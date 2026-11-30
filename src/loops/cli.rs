@@ -17,10 +17,11 @@ use crate::loops::free_check::{
 use crate::loops::models::{
     check_project_models_references, is_confirmed, load_project_models_from_repo, parse_use_flag,
     record_confirmation, resolve_workflow, write_default_in_toml_file, ModelChoice, ModelSource,
-    ProjectModels, WorkflowOrigin,
+    ProjectModels, StageResolution, WorkflowOrigin,
 };
 use crate::loops::preflight::{
-    probe_targets, run_preflight_with_options, ProbeFailure, ProbeMethod, ProbeRecord, ProbeTarget,
+    probe_targets_split, run_preflight_with_options, ProbeFailure, ProbeMethod, ProbeRecord,
+    ProbeTarget,
 };
 use crate::loops::process::SystemClock;
 use crate::loops::report::render_report_with_secrets;
@@ -742,6 +743,9 @@ fn load_roles_for_workflow(
 ) -> Result<BTreeMap<String, String>> {
     let mut roles = BTreeMap::new();
     for st in &wf.stages {
+        if st.is_command() {
+            continue;
+        }
         if roles.contains_key(&st.role) {
             continue;
         }
@@ -906,12 +910,18 @@ pub fn resolve_opencode_api_key_with(
     key
 }
 
+fn workflow_uses_provider(workflow: &Workflow, target: Provider) -> bool {
+    workflow.stages.iter().any(|s| {
+        !s.is_command()
+            && (s.provider == Some(target)
+                || s.escalate.iter().any(|e| e.choice.provider == target)
+                || s.fallback.iter().any(|f| f.provider == target))
+    })
+}
+
 /// The key, when some stage needs it: asking for it may start the user's shell.
 fn opencode_key_for(workflow: &Workflow) -> Option<String> {
-    workflow
-        .stages
-        .iter()
-        .any(|s| s.provider == Some(Provider::Opencode))
+    workflow_uses_provider(workflow, Provider::Opencode)
         .then(resolve_opencode_api_key)
         .flatten()
 }
@@ -979,11 +989,7 @@ pub fn pi_check_notes(
     install: &Result<PiInstall, String>,
     sandbox_kind: &str,
 ) -> Result<Vec<String>, String> {
-    if !workflow
-        .stages
-        .iter()
-        .any(|s| s.provider == Some(Provider::Pi))
-    {
+    if !workflow_uses_provider(workflow, Provider::Pi) {
         return Ok(Vec::new());
     }
     // Only `bwrap` mounts the managed install; `inherited` and `none` run the user's real pi.
@@ -1995,6 +2001,101 @@ fn parse_use_overrides(raw_flags: &[String]) -> Result<Vec<(String, ModelChoice)
     Ok(parsed)
 }
 
+fn stage_resolution_summary(
+    st: &StageResolution,
+    include_origin_label: bool,
+    mark_repo: bool,
+) -> String {
+    if let Some(cmd) = &st.command {
+        let repo_mark = if mark_repo && st.command_from_repo {
+            " [repositório]"
+        } else {
+            ""
+        };
+        if include_origin_label {
+            format!(
+                "  {} (command): {} — origem: {}{}",
+                st.stage_id, cmd, st.source, repo_mark
+            )
+        } else {
+            format!(
+                "  {} (command): {} [{}{}]",
+                st.stage_id, cmd, st.source, repo_mark
+            )
+        }
+    } else {
+        let repo_mark = if mark_repo && st.from_repo {
+            " [repositório]"
+        } else {
+            ""
+        };
+        let choice_disp = st
+            .choice
+            .as_ref()
+            .map_or_else(|| "command".to_string(), ModelChoice::display);
+        if include_origin_label {
+            format!(
+                "  {} ({}): {} — origem: {}{}",
+                st.stage_id, st.role, choice_disp, st.source, repo_mark
+            )
+        } else {
+            format!(
+                "  {} ({}): {} [{}{}]",
+                st.stage_id, st.role, choice_disp, st.source, repo_mark
+            )
+        }
+    }
+}
+
+fn stage_extra_model_lines(st: &StageResolution, mark_repo: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !st.fallback.is_empty() {
+        let list = st
+            .fallback
+            .iter()
+            .map(ModelChoice::display)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let repo_mark = if mark_repo && st.fallback_from_repo {
+            " [repositório]"
+        } else {
+            ""
+        };
+        lines.push(format!("    fallback: {list}{repo_mark}"));
+    }
+    if !st.escalate.is_empty() {
+        let list = st
+            .escalate
+            .iter()
+            .map(|e| format!("ciclo {} -> {}", e.from_cycle, e.choice.display()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let repo_mark = if mark_repo && st.escalate_from_repo {
+            " [repositório]"
+        } else {
+            ""
+        };
+        lines.push(format!("    escalate: {list}{repo_mark}"));
+    }
+    lines
+}
+
+fn warn_fallback_free_check_failures(fallback_planned: &[PlannedCheck], extra_secrets: &[String]) {
+    let mut seen = std::collections::BTreeSet::new();
+    for item in fallback_planned {
+        if let PlanAction::Fail(reason) = &item.action {
+            let msg = format!(
+                "aviso: fallback {} indisponível ({})",
+                item.target.choice.display(),
+                reason
+            );
+            if seen.insert(msg.clone()) {
+                eprint_redacted(&msg, extra_secrets);
+            }
+        }
+    }
+}
+
 fn cmd_models(
     paths: &CockpitPaths,
     action: Option<ModelsSubcommand>,
@@ -2075,15 +2176,15 @@ fn cmd_models(
                 .map_err(|e| LoopError::err(format!("{e:#}")))?;
             println!("Confirmação registrada para '{workflow}':");
             for st in &resolution.stages {
-                if st.from_repo {
-                    let choice_disp = st
-                        .choice
-                        .as_ref()
-                        .map_or_else(|| "command".to_string(), ModelChoice::display);
-                    println!(
-                        "  {} ({}): {} [{}]",
-                        st.stage_id, st.role, choice_disp, st.source
-                    );
+                if st.from_repo
+                    || st.command_from_repo
+                    || st.fallback_from_repo
+                    || st.escalate_from_repo
+                {
+                    println!("{}", stage_resolution_summary(st, false, false));
+                    for extra_line in stage_extra_model_lines(st, true) {
+                        println!("{extra_line}");
+                    }
                 }
             }
             Ok(())
@@ -2113,15 +2214,10 @@ fn cmd_models(
 
             println!("Modelos efetivos de '{wf_name}':");
             for st in &resolution.stages {
-                let repo_mark = if st.from_repo { " [repositório]" } else { "" };
-                let choice_disp = st
-                    .choice
-                    .as_ref()
-                    .map_or_else(|| "command".to_string(), ModelChoice::display);
-                println!(
-                    "  {} ({}): {} — origem: {}{}",
-                    st.stage_id, st.role, choice_disp, st.source, repo_mark
-                );
+                println!("{}", stage_resolution_summary(st, true, true));
+                for extra_line in stage_extra_model_lines(st, true) {
+                    println!("{extra_line}");
+                }
             }
             if resolution.needs_confirmation() {
                 if let Some(r) = &repo {
@@ -2601,9 +2697,15 @@ fn cmd_check(
         ))
     })?;
 
-    let targets = probe_targets(&resolution.workflow);
-    let providers = distinct_providers(&targets);
-    let pi_providers = pi_providers_of(&targets);
+    let split = probe_targets_split(&resolution.workflow);
+    let all_targets: Vec<ProbeTarget> = split
+        .required
+        .iter()
+        .chain(split.fallback_only.iter())
+        .cloned()
+        .collect();
+    let providers = distinct_providers(&all_targets);
+    let pi_providers = pi_providers_of(&all_targets);
     let cancel = install_cancel_signal_flag();
     let clock = SystemClock::new();
     let free_outcomes = run_free_checks_with_options(
@@ -2635,7 +2737,7 @@ fn cmd_check(
         path_var.as_deref(),
     );
     let checks = build_free_checks_for_targets(
-        &targets,
+        &split.required,
         &free_outcomes,
         &paths.home_dir,
         sandbox.agy_state_dir(),
@@ -2656,13 +2758,32 @@ fn cmd_check(
         return Err(LoopError::err(redact_loop_text(&joined, &refs)));
     }
 
+    let now_ms = unix_now_ms();
+    let fallback_checks = build_free_checks_for_targets(
+        &split.fallback_only,
+        &free_outcomes,
+        &paths.home_dir,
+        sandbox.agy_state_dir(),
+        opencode_key.as_deref(),
+        sandbox.kind(),
+    );
+    let fallback_planned = plan_preflight(
+        &split.fallback_only,
+        &fallback_checks,
+        &evidence,
+        &cfg.preflight,
+        &identities,
+        now_ms,
+    );
+    warn_fallback_free_check_failures(&fallback_planned, &extra);
+
     let planned = plan_preflight(
-        &targets,
+        &split.required,
         &checks,
         &evidence,
         &cfg.preflight,
         &identities,
-        unix_now_ms(),
+        now_ms,
     );
 
     println!("{}", check_header(workflow_name, sandbox.kind()));
@@ -2676,14 +2797,24 @@ fn cmd_check(
     }
     println!("Modelos resolvidos:");
     for st in &resolution.stages {
-        let choice_disp = st
-            .choice
-            .as_ref()
-            .map_or_else(|| "command".to_string(), ModelChoice::display);
-        println!(
-            "  {} ({}): {} [{}]",
-            st.stage_id, st.role, choice_disp, st.source
-        );
+        if let Some(cmd) = &st.command {
+            println!(
+                "  {} (command): {} [determinístico — sem probe de modelo]",
+                st.stage_id, cmd
+            );
+        } else {
+            let choice_disp = st
+                .choice
+                .as_ref()
+                .map_or_else(|| "command".to_string(), ModelChoice::display);
+            println!(
+                "  {} ({}): {} [{}]",
+                st.stage_id, st.role, choice_disp, st.source
+            );
+            for extra_line in stage_extra_model_lines(st, false) {
+                println!("{extra_line}");
+            }
+        }
     }
     println!(
         "Pré-teste (modo: {}, validade: {}h):",
@@ -2725,7 +2856,7 @@ fn cmd_check(
         )))
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
         let probes = run_preflight_with_options(
-            &targets,
+            &all_targets,
             sandbox.as_ref(),
             probe_dir.path(),
             &cancel,
@@ -2954,14 +3085,10 @@ async fn cmd_run(
         }
         eprintln!("Modelos escolhidos para '{workflow_name}':");
         for st in &to_confirm.stages {
-            let choice_disp = st
-                .choice
-                .as_ref()
-                .map_or_else(|| "command".to_string(), ModelChoice::display);
-            eprintln!(
-                "  {} ({}): {} [{}]",
-                st.stage_id, st.role, choice_disp, st.source
-            );
+            eprintln!("{}", stage_resolution_summary(st, false, true));
+            for extra_line in stage_extra_model_lines(st, true) {
+                eprintln!("{extra_line}");
+            }
         }
         eprint!("Confirmar execução com esses modelos do repositório? [y/N]: ");
         let _ = std::io::stderr().flush();
@@ -2993,8 +3120,14 @@ async fn cmd_run(
 
     // 5. Three-level preflight: Level 1 (free CLI checks) -> Level 2 (evidence store) -> Level 3 (lean probes)
     let cancel = install_cancel_signal_flag();
-    let targets = probe_targets(&resolution.workflow);
-    let providers = distinct_providers(&targets);
+    let split = probe_targets_split(&resolution.workflow);
+    let all_targets: Vec<ProbeTarget> = split
+        .required
+        .iter()
+        .chain(split.fallback_only.iter())
+        .cloned()
+        .collect();
+    let providers = distinct_providers(&all_targets);
     let preflight_dir = TempDirGuard::create(
         paths
             .state_dir
@@ -3004,7 +3137,7 @@ async fn cmd_run(
     .map_err(|e| LoopError::err(format!("{e:#}")))?;
     let clock = SystemClock::new();
 
-    let pi_providers = pi_providers_of(&targets);
+    let pi_providers = pi_providers_of(&all_targets);
     let free_outcomes = run_free_checks_with_options(
         &providers,
         sandbox.as_ref(),
@@ -3033,8 +3166,27 @@ async fn cmd_run(
         evidence.salt(),
         path_var.as_deref(),
     );
+    let now_ms = unix_now_ms();
+    let fallback_checks = build_free_checks_for_targets(
+        &split.fallback_only,
+        &free_outcomes,
+        &paths.home_dir,
+        sandbox.agy_state_dir(),
+        opencode_key.as_deref(),
+        sandbox.kind(),
+    );
+    let fallback_planned = plan_preflight(
+        &split.fallback_only,
+        &fallback_checks,
+        &evidence,
+        &cfg.preflight,
+        &initial_identities,
+        now_ms,
+    );
+    warn_fallback_free_check_failures(&fallback_planned, &extra_secrets);
+
     let free_checks = build_free_checks_for_targets(
-        &targets,
+        &split.required,
         &free_outcomes,
         &paths.home_dir,
         sandbox.agy_state_dir(),
@@ -3042,12 +3194,12 @@ async fn cmd_run(
         sandbox.kind(),
     );
     let planned = plan_preflight(
-        &targets,
+        &split.required,
         &free_checks,
         &evidence,
         &cfg.preflight,
         &initial_identities,
-        unix_now_ms(),
+        now_ms,
     );
     if let Some(fail_msg) = format_plan_failures(&planned, &extra_secrets) {
         return Err(LoopError::err(fail_msg));
@@ -3063,7 +3215,7 @@ async fn cmd_run(
         eprintln!(
             "Pré-teste: {} modelo(s) via chamada real ({} no total)...",
             to_probe.len(),
-            targets.len()
+            split.required.len()
         );
     }
 
@@ -4856,5 +5008,237 @@ mod tests {
             msgs[0].pointer_state,
             crate::orch::PointerState::Acknowledged
         );
+    }
+
+    #[test]
+    fn load_roles_for_workflow_skips_command_stages() {
+        use crate::loops::workflow::Stage;
+
+        let tmp = TempDir::new().unwrap();
+        let paths = CockpitPaths {
+            home_dir: tmp.path().to_path_buf(),
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            state_dir: tmp.path().join("state"),
+            runtime_dir: tmp.path().join("runtime"),
+        };
+        let wf = Workflow {
+            name: "cmd-wf".to_string(),
+            description: "desc".to_string(),
+            max_cycles: 3,
+            stage_timeout_secs: 60,
+            stall_secs: 60,
+            tool_stall_secs: 1200,
+            max_duration_secs: 300,
+            stages: vec![
+                Stage {
+                    id: "implement".to_string(),
+                    role: "worker".to_string(),
+                    command: None,
+                    timeout_secs: None,
+                    provider: Some(Provider::Claude),
+                    model: Some("sonnet".to_string()),
+                    reads: Vec::new(),
+                    writes: None,
+                    edits: true,
+                    next: Some("gate".to_string()),
+                    verdict_gate: false,
+                    on_pass: None,
+                    on_retry: None,
+                    on_fail: None,
+                    fallback: Vec::new(),
+                    escalate: Vec::new(),
+                },
+                Stage {
+                    id: "gate".to_string(),
+                    role: String::new(),
+                    command: Some("cargo test".to_string()),
+                    timeout_secs: Some(300),
+                    provider: None,
+                    model: None,
+                    reads: Vec::new(),
+                    writes: Some("gate.log".to_string()),
+                    edits: false,
+                    next: None,
+                    verdict_gate: false,
+                    on_pass: Some("done".to_string()),
+                    on_retry: None,
+                    on_fail: Some("implement".to_string()),
+                    fallback: Vec::new(),
+                    escalate: Vec::new(),
+                },
+            ],
+        };
+        let roles = load_roles_for_workflow(&wf, None, &paths).unwrap();
+        assert!(roles.contains_key("worker"));
+        assert_eq!(roles.len(), 1);
+    }
+
+    #[test]
+    fn workflow_uses_provider_checks_fallback_and_escalate_and_skips_command() {
+        use crate::loops::models::CycleEscalation;
+        use crate::loops::workflow::Stage;
+
+        let wf = Workflow {
+            name: "fb-esc-wf".to_string(),
+            description: "desc".to_string(),
+            max_cycles: 3,
+            stage_timeout_secs: 60,
+            stall_secs: 60,
+            tool_stall_secs: 1200,
+            max_duration_secs: 300,
+            stages: vec![
+                Stage {
+                    id: "implement".to_string(),
+                    role: "worker".to_string(),
+                    command: None,
+                    timeout_secs: None,
+                    provider: Some(Provider::Claude),
+                    model: Some("haiku".to_string()),
+                    reads: Vec::new(),
+                    writes: None,
+                    edits: true,
+                    next: Some("gate".to_string()),
+                    verdict_gate: false,
+                    on_pass: None,
+                    on_retry: None,
+                    on_fail: None,
+                    fallback: vec![ModelChoice {
+                        provider: Provider::Opencode,
+                        model: Some("zai/glm-5.3-flash".to_string()),
+                    }],
+                    escalate: vec![CycleEscalation {
+                        from_cycle: 2,
+                        choice: ModelChoice {
+                            provider: Provider::Pi,
+                            model: Some("zai/glm-5".to_string()),
+                        },
+                    }],
+                },
+                Stage {
+                    id: "gate".to_string(),
+                    role: String::new(),
+                    command: Some("cargo test".to_string()),
+                    timeout_secs: Some(300),
+                    provider: None,
+                    model: None,
+                    reads: Vec::new(),
+                    writes: None,
+                    edits: false,
+                    next: None,
+                    verdict_gate: false,
+                    on_pass: Some("done".to_string()),
+                    on_retry: None,
+                    on_fail: Some("implement".to_string()),
+                    fallback: Vec::new(),
+                    escalate: Vec::new(),
+                },
+            ],
+        };
+
+        assert!(workflow_uses_provider(&wf, Provider::Claude));
+        assert!(workflow_uses_provider(&wf, Provider::Opencode));
+        assert!(workflow_uses_provider(&wf, Provider::Pi));
+        assert!(!workflow_uses_provider(&wf, Provider::Agy));
+
+        let err = pi_run_gate(&wf, &Err("pi ausente".to_string()), "bwrap").unwrap_err();
+        assert_eq!(err, "pi ausente");
+    }
+
+    #[test]
+    fn frozen_run_config_roundtrips_command_fallback_escalate_and_timeout() {
+        use crate::loops::models::CycleEscalation;
+        use crate::loops::workflow::Stage;
+
+        let wf = Workflow {
+            name: "full-wf".to_string(),
+            description: "desc".to_string(),
+            max_cycles: 3,
+            stage_timeout_secs: 60,
+            stall_secs: 60,
+            tool_stall_secs: 1200,
+            max_duration_secs: 300,
+            stages: vec![
+                Stage {
+                    id: "implement".to_string(),
+                    role: "worker".to_string(),
+                    command: None,
+                    timeout_secs: Some(900),
+                    provider: Some(Provider::Claude),
+                    model: Some("haiku".to_string()),
+                    reads: Vec::new(),
+                    writes: None,
+                    edits: true,
+                    next: Some("gate".to_string()),
+                    verdict_gate: false,
+                    on_pass: None,
+                    on_retry: None,
+                    on_fail: None,
+                    fallback: vec![ModelChoice {
+                        provider: Provider::Agy,
+                        model: Some("gemini-test".to_string()),
+                    }],
+                    escalate: vec![CycleEscalation {
+                        from_cycle: 2,
+                        choice: ModelChoice {
+                            provider: Provider::Claude,
+                            model: Some("sonnet".to_string()),
+                        },
+                    }],
+                },
+                Stage {
+                    id: "gate".to_string(),
+                    role: String::new(),
+                    command: Some("cargo test".to_string()),
+                    timeout_secs: Some(1500),
+                    provider: None,
+                    model: None,
+                    reads: Vec::new(),
+                    writes: Some("gate.log".to_string()),
+                    edits: false,
+                    next: None,
+                    verdict_gate: false,
+                    on_pass: Some("done".to_string()),
+                    on_retry: None,
+                    on_fail: Some("implement".to_string()),
+                    fallback: Vec::new(),
+                    escalate: Vec::new(),
+                },
+            ],
+        };
+
+        let frozen = FrozenRunConfig {
+            run_id: "r-test".to_string(),
+            workflow: wf.clone(),
+            roles: BTreeMap::from([("worker".to_string(), "work".to_string())]),
+            input_prompt: "fix".to_string(),
+            sandbox_kind: "inherited".to_string(),
+            sandbox: SandboxConfig::Inherited,
+            env_pass: Vec::new(),
+            sandbox_exposures: Vec::new(),
+            branch: "loop/full-wf-r-test".to_string(),
+            base_commit: Some("abc".to_string()),
+            caller: None,
+            model_sources: BTreeMap::new(),
+            preflight: Vec::new(),
+            evidence_identities: BTreeMap::new(),
+            evidence_salt: None,
+            workspace: FrozenWorkspaceMeta {
+                main_git_dir: PathBuf::from("/tmp/repo/.git"),
+                workspace_path: PathBuf::from("/tmp/ws"),
+                index_file: PathBuf::from("/tmp/idx"),
+                branch: "loop/full-wf-r-test".to_string(),
+                base_commit: "abc".to_string(),
+                base_tree: "def".to_string(),
+                base_gitlinks: BTreeMap::new(),
+                disabled_filters: Vec::new(),
+                lfs_enabled: false,
+            },
+            path: None,
+        };
+
+        let json = serde_json::to_string(&frozen).unwrap();
+        let decoded: FrozenRunConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.workflow, wf);
     }
 }

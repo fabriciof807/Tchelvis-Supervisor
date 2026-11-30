@@ -94,7 +94,38 @@ pub struct ProbeRecord {
     pub duration_ms: u64,
 }
 
-pub fn probe_targets(workflow: &Workflow) -> Vec<ProbeTarget> {
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SplitProbeTargets {
+    pub required: Vec<ProbeTarget>,
+    pub fallback_only: Vec<ProbeTarget>,
+}
+
+fn push_probe_target<'a>(
+    targets: &mut Vec<ProbeTarget>,
+    index_by_pair: &mut BTreeMap<(&'static str, Option<&'a str>), usize>,
+    provider: Provider,
+    model: Option<&'a str>,
+    stage_id: &str,
+) {
+    let key = (provider.as_str(), model);
+    if let Some(&idx) = index_by_pair.get(&key) {
+        if !targets[idx].stage_ids.iter().any(|s| s == stage_id) {
+            targets[idx].stage_ids.push(stage_id.to_string());
+        }
+    } else {
+        let idx = targets.len();
+        index_by_pair.insert(key, idx);
+        targets.push(ProbeTarget {
+            choice: ModelChoice {
+                provider,
+                model: model.map(str::to_string),
+            },
+            stage_ids: vec![stage_id.to_string()],
+        });
+    }
+}
+
+pub fn probe_targets_split(workflow: &Workflow) -> SplitProbeTargets {
     let stage_by_id: BTreeMap<&str, &Stage> =
         workflow.stages.iter().map(|s| (s.id.as_str(), s)).collect();
 
@@ -111,6 +142,7 @@ pub fn probe_targets(workflow: &Workflow) -> Vec<ProbeTarget> {
                 st.next.as_deref(),
                 st.on_pass.as_deref(),
                 st.on_retry.as_deref(),
+                st.on_fail.as_deref(),
             ]
             .into_iter()
             .flatten()
@@ -131,28 +163,62 @@ pub fn probe_targets(workflow: &Workflow) -> Vec<ProbeTarget> {
         }
     }
 
-    let mut targets: Vec<ProbeTarget> = Vec::new();
-    let mut index_by_pair: BTreeMap<(&'static str, Option<&str>), usize> = BTreeMap::new();
-    for st in ordered {
+    let mut required: Vec<ProbeTarget> = Vec::new();
+    let mut req_index: BTreeMap<(&'static str, Option<&str>), usize> = BTreeMap::new();
+    for st in &ordered {
+        if st.is_command() {
+            continue;
+        }
         let Some(provider) = st.provider else {
             continue;
         };
-        let key = (provider.as_str(), st.model.as_deref());
-        if let Some(&idx) = index_by_pair.get(&key) {
-            targets[idx].stage_ids.push(st.id.clone());
-        } else {
-            let idx = targets.len();
-            index_by_pair.insert(key, idx);
-            targets.push(ProbeTarget {
-                choice: ModelChoice {
-                    provider,
-                    model: st.model.clone(),
-                },
-                stage_ids: vec![st.id.clone()],
-            });
+        push_probe_target(
+            &mut required,
+            &mut req_index,
+            provider,
+            st.model.as_deref(),
+            &st.id,
+        );
+        for esc in &st.escalate {
+            push_probe_target(
+                &mut required,
+                &mut req_index,
+                esc.choice.provider,
+                esc.choice.model.as_deref(),
+                &st.id,
+            );
         }
     }
-    targets
+
+    let mut fallback_only: Vec<ProbeTarget> = Vec::new();
+    let mut fb_index: BTreeMap<(&'static str, Option<&str>), usize> = BTreeMap::new();
+    for st in &ordered {
+        if st.is_command() {
+            continue;
+        }
+        for fb in &st.fallback {
+            let key = (fb.provider.as_str(), fb.model.as_deref());
+            if req_index.contains_key(&key) {
+                continue;
+            }
+            push_probe_target(
+                &mut fallback_only,
+                &mut fb_index,
+                fb.provider,
+                fb.model.as_deref(),
+                &st.id,
+            );
+        }
+    }
+
+    SplitProbeTargets {
+        required,
+        fallback_only,
+    }
+}
+
+pub fn probe_targets(workflow: &Workflow) -> Vec<ProbeTarget> {
+    probe_targets_split(workflow).required
 }
 
 fn sanitize_probe_reason(raw: &str, extra_secrets: &[&str]) -> String {
@@ -1081,5 +1147,160 @@ echo $$ > "{}"
                 .collect();
         assert!(!stage_argv.iter().any(|a| a == "--tools"));
         assert!(!stage_argv.iter().any(|a| a == "--system-prompt"));
+    }
+
+    #[test]
+    fn probe_targets_split_skips_command_stages_and_follows_on_fail() {
+        let mut s1 = make_stage("implement", Provider::Claude, Some("sonnet"));
+        s1.next = Some("gate".to_string());
+
+        let cmd_stage = Stage {
+            id: "gate".to_string(),
+            role: String::new(),
+            command: Some("cargo test".to_string()),
+            timeout_secs: Some(300),
+            provider: None,
+            model: None,
+            reads: Vec::new(),
+            writes: Some("gate.log".to_string()),
+            edits: false,
+            next: None,
+            verdict_gate: false,
+            on_pass: Some("done".to_string()),
+            on_retry: None,
+            on_fail: Some("repair".to_string()),
+            fallback: Vec::new(),
+            escalate: Vec::new(),
+        };
+
+        let mut s3 = make_stage("repair", Provider::Agy, Some("gemini-test"));
+        s3.next = Some("gate".to_string());
+
+        let wf = Workflow {
+            name: "cmd-wf".to_string(),
+            description: "desc".to_string(),
+            max_cycles: 3,
+            stage_timeout_secs: 60,
+            stall_secs: 60,
+            tool_stall_secs: 1200,
+            max_duration_secs: 300,
+            stages: vec![s1, cmd_stage, s3],
+        };
+
+        let split = probe_targets_split(&wf);
+        assert_eq!(
+            split.required,
+            vec![
+                ProbeTarget {
+                    choice: ModelChoice {
+                        provider: Provider::Claude,
+                        model: Some("sonnet".to_string()),
+                    },
+                    stage_ids: vec!["implement".to_string()],
+                },
+                ProbeTarget {
+                    choice: ModelChoice {
+                        provider: Provider::Agy,
+                        model: Some("gemini-test".to_string()),
+                    },
+                    stage_ids: vec!["repair".to_string()],
+                },
+            ]
+        );
+        assert!(split.fallback_only.is_empty());
+        assert_eq!(probe_targets(&wf), split.required);
+    }
+
+    #[test]
+    fn probe_targets_split_puts_escalate_in_required_and_dedups_fallback() {
+        use crate::loops::models::CycleEscalation;
+
+        let mut s1 = make_stage("implement", Provider::Claude, Some("haiku"));
+        s1.next = Some("review".to_string());
+        s1.escalate = vec![
+            CycleEscalation {
+                from_cycle: 2,
+                choice: ModelChoice {
+                    provider: Provider::Claude,
+                    model: Some("sonnet".to_string()),
+                },
+            },
+            CycleEscalation {
+                from_cycle: 3,
+                choice: ModelChoice {
+                    provider: Provider::Claude,
+                    model: Some("haiku".to_string()),
+                },
+            },
+        ];
+        s1.fallback = vec![
+            ModelChoice {
+                provider: Provider::Claude,
+                model: Some("sonnet".to_string()),
+            },
+            ModelChoice {
+                provider: Provider::Opencode,
+                model: Some("zai/glm-5.3-flash".to_string()),
+            },
+        ];
+
+        let mut s2 = make_stage("review", Provider::Agy, Some("gemini-test"));
+        s2.verdict_gate = true;
+        s2.next = None;
+        s2.on_pass = Some("done".to_string());
+        s2.on_retry = Some("implement".to_string());
+        s2.fallback = vec![ModelChoice {
+            provider: Provider::Opencode,
+            model: Some("zai/glm-5.3-flash".to_string()),
+        }];
+
+        let wf = Workflow {
+            name: "esc-fb-wf".to_string(),
+            description: "desc".to_string(),
+            max_cycles: 4,
+            stage_timeout_secs: 60,
+            stall_secs: 60,
+            tool_stall_secs: 1200,
+            max_duration_secs: 300,
+            stages: vec![s1, s2],
+        };
+
+        let split = probe_targets_split(&wf);
+        assert_eq!(
+            split.required,
+            vec![
+                ProbeTarget {
+                    choice: ModelChoice {
+                        provider: Provider::Claude,
+                        model: Some("haiku".to_string()),
+                    },
+                    stage_ids: vec!["implement".to_string()],
+                },
+                ProbeTarget {
+                    choice: ModelChoice {
+                        provider: Provider::Claude,
+                        model: Some("sonnet".to_string()),
+                    },
+                    stage_ids: vec!["implement".to_string()],
+                },
+                ProbeTarget {
+                    choice: ModelChoice {
+                        provider: Provider::Agy,
+                        model: Some("gemini-test".to_string()),
+                    },
+                    stage_ids: vec!["review".to_string()],
+                },
+            ]
+        );
+        assert_eq!(
+            split.fallback_only,
+            vec![ProbeTarget {
+                choice: ModelChoice {
+                    provider: Provider::Opencode,
+                    model: Some("zai/glm-5.3-flash".to_string()),
+                },
+                stage_ids: vec!["implement".to_string(), "review".to_string()],
+            }]
+        );
     }
 }

@@ -3842,3 +3842,500 @@ fn reading_the_result_from_the_caller_terminal_acknowledges_the_end_notice() {
     assert_eq!(with_other.stdout, without.stdout);
     assert!(store.list_messages_for_run("loop_x1").unwrap().is_empty());
 }
+
+fn first_run_id_in(repo: &Path) -> String {
+    for entry in fs::read_dir(repo.join(".loops/runs")).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.path().is_dir() && !name.starts_with('.') {
+            return name;
+        }
+    }
+    panic!("nenhum run_id encontrado em .loops/runs");
+}
+
+#[test]
+fn command_stage_fails_cycle_one_delivers_gate_log_and_passes_cycle_two() {
+    let h = LoopHarness::new();
+    h.write_default_inherited_config(2, true);
+    h.write_accounts();
+
+    let wf_dir = h.repo.join(".loops/workflows");
+    fs::create_dir_all(&wf_dir).unwrap();
+    fs::write(
+        wf_dir.join("cmd-gate.toml"),
+        r#"name = "cmd-gate"
+description = "Worker followed by deterministic command gate"
+max_cycles = 3
+stage_timeout_secs = 60
+stall_secs = 60
+max_duration_secs = 300
+
+[[stages]]
+id = "implement"
+role = "worker"
+provider = "claude"
+model = "sonnet"
+reads = ["gate.log"]
+edits = true
+next = "gate"
+
+[[stages]]
+id = "gate"
+command = "test -f ok.flag || (echo 'missing ok.flag' && exit 1)"
+writes = "gate.log"
+edits = false
+on_pass = "done"
+on_fail = "implement"
+"#,
+    )
+    .unwrap();
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-m", "add cmd-gate workflow"]);
+
+    let claude_script = r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+
+argv = sys.argv[1:]
+if argv[:2] == ["auth", "status"]:
+    print(json.dumps({
+        "loggedIn": True,
+        "authMethod": "claude.ai",
+        "apiProvider": "firstParty",
+        "email": "fake-user@example.com",
+    }))
+    sys.exit(0)
+
+prompt = sys.stdin.read()
+if prompt.strip() == "Reply with exactly: OK":
+    print(json.dumps({
+        "type": "result",
+        "is_error": False,
+        "num_turns": 1,
+        "total_cost_usd": 0.0005,
+        "usage": {"input_tokens": 10, "output_tokens": 2},
+        "result": "OK",
+    }))
+    sys.exit(0)
+
+cwd = pathlib.Path.cwd()
+gate_in = cwd / ".tchelvis-loop" / "in" / "gate.log"
+trace_dir = pathlib.Path(os.environ["LOOP_TEST_TRACE_DIR"])
+if gate_in.is_file():
+    text = gate_in.read_text()
+    (trace_dir / "saw_gate_log.txt").write_text(text)
+    if "missing ok.flag" in text:
+        (cwd / "ok.flag").write_text("ok\n")
+else:
+    (cwd / "work.txt").write_text("cycle 1 attempt\n")
+
+print(json.dumps({
+    "type": "result",
+    "is_error": False,
+    "num_turns": 1,
+    "total_cost_usd": 0.01,
+    "usage": {"input_tokens": 50, "output_tokens": 20},
+    "result": "done",
+}))
+"#;
+    common::write_executable(h.bin_dir.join("claude"), claude_script);
+
+    let confirm_out = h
+        .cmd()
+        .args(["loop", "models", "confirm", "cmd-gate"])
+        .output()
+        .unwrap();
+    assert!(
+        confirm_out.status.success(),
+        "confirm failed: {}",
+        String::from_utf8_lossy(&confirm_out.stderr)
+    );
+
+    let run_out = h
+        .cmd()
+        .args(["loop", "run", "cmd-gate", "corrigir ok.flag"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        run_out.status.code(),
+        Some(0),
+        "loop run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+
+    let saw = fs::read_to_string(h.trace_dir.join("saw_gate_log.txt")).unwrap();
+    assert!(saw.contains("missing ok.flag"), "gate.log content: {saw}");
+
+    let run_id = first_run_id_in(&h.repo);
+    let run_dir = h.repo.join(".loops/runs").join(&run_id);
+    let state = load_state(&run_dir).unwrap();
+    assert_eq!(state.status, tchelvis::loops::state::RunStatus::Pass);
+    assert_eq!(state.current_cycle, 2);
+
+    let report = fs::read_to_string(run_dir.join("report.md")).unwrap();
+    assert!(report.contains("gate"), "report missing gate: {report}");
+    assert!(
+        report.contains("gate.log"),
+        "report missing gate.log: {report}"
+    );
+
+    let branch = state.branch.as_deref().expect("branch in state");
+    let branch_out = h.git(&["branch", "--list", branch]);
+    let branches = String::from_utf8_lossy(&branch_out.stdout);
+    assert!(
+        branches.contains(branch),
+        "branch {branch} not published: {branches}"
+    );
+}
+
+#[test]
+fn repo_command_stage_requires_confirmation_and_invalidates_on_command_change() {
+    let h = LoopHarness::new();
+    h.write_default_inherited_config(2, true);
+    h.write_accounts();
+
+    let wf_dir = h.repo.join(".loops/workflows");
+    fs::create_dir_all(&wf_dir).unwrap();
+    let wf_path = wf_dir.join("cmd-confirm.toml");
+    let make_wf = |cmd: &str| {
+        format!(
+            r#"name = "cmd-confirm"
+description = "Confirm command workflow"
+max_cycles = 2
+stage_timeout_secs = 60
+stall_secs = 60
+max_duration_secs = 300
+
+[[stages]]
+id = "implement"
+role = "worker"
+edits = true
+next = "gate"
+
+[[stages]]
+id = "gate"
+command = "{cmd}"
+edits = false
+on_pass = "done"
+on_fail = "implement"
+"#
+        )
+    };
+    fs::write(&wf_path, make_wf("true")).unwrap();
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-m", "add cmd-confirm workflow"]);
+
+    let models_out = h
+        .cmd()
+        .args(["loop", "models", "cmd-confirm"])
+        .output()
+        .unwrap();
+    assert!(models_out.status.success());
+    let models_stdout = String::from_utf8_lossy(&models_out.stdout);
+    assert!(
+        models_stdout.contains("gate (command): true"),
+        "models output: {models_stdout}"
+    );
+
+    let unconfirmed = h
+        .cmd()
+        .args(["loop", "run", "cmd-confirm", "tarefa 1"])
+        .output()
+        .unwrap();
+    assert_ne!(unconfirmed.status.code(), Some(0));
+    let unconfirmed_err = String::from_utf8_lossy(&unconfirmed.stderr);
+    assert!(
+        unconfirmed_err.contains("models confirm"),
+        "expected confirmation prompt error: {unconfirmed_err}"
+    );
+
+    let confirm_out = h
+        .cmd()
+        .args(["loop", "models", "confirm", "cmd-confirm"])
+        .output()
+        .unwrap();
+    assert!(
+        confirm_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&confirm_out.stderr)
+    );
+
+    let confirmed_run = h
+        .cmd()
+        .args(["loop", "run", "cmd-confirm", "tarefa 1"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        confirmed_run.status.code(),
+        Some(0),
+        "confirmed run failed: {}",
+        String::from_utf8_lossy(&confirmed_run.stderr)
+    );
+
+    // Changing the command in the repository must invalidate the previous confirmation.
+    fs::write(&wf_path, make_wf("echo changed")).unwrap();
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-m", "change command"]);
+
+    let after_change = h
+        .cmd()
+        .args(["loop", "run", "cmd-confirm", "tarefa 2"])
+        .output()
+        .unwrap();
+    assert_ne!(after_change.status.code(), Some(0));
+    let after_err = String::from_utf8_lossy(&after_change.stderr);
+    assert!(
+        after_err.contains("models confirm"),
+        "expected re-confirmation after command change: {after_err}"
+    );
+}
+
+#[test]
+fn fallback_activates_on_reviewer_quota_error_and_passes() {
+    let h = LoopHarness::new();
+    h.write_default_inherited_config(2, true);
+    h.write_accounts();
+
+    let wf_dir = h.repo.join(".loops/workflows");
+    fs::create_dir_all(&wf_dir).unwrap();
+    fs::write(
+        wf_dir.join("fb-review.toml"),
+        r#"name = "fb-review"
+description = "Reviewer with fallback"
+max_cycles = 2
+stage_timeout_secs = 60
+stall_secs = 60
+max_duration_secs = 300
+
+[[stages]]
+id = "implement"
+role = "worker"
+provider = "claude"
+model = "sonnet"
+edits = true
+next = "review"
+
+[[stages]]
+id = "review"
+role = "reviewer"
+provider = "agy"
+model = "gemini-test"
+fallback = ["claude:haiku"]
+writes = "review.md"
+edits = false
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
+"#,
+    )
+    .unwrap();
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-m", "add fb-review workflow"]);
+
+    // Override `agy` so `models` and `Reply with exactly: OK` pass,
+    // but the real review stage fails with a quota message.
+    let agy_script = r#"#!/usr/bin/env python3
+import json, sys
+
+argv = sys.argv[1:]
+if argv[:1] == ["models"]:
+    print("gemini-test\tGemini Test")
+    sys.exit(0)
+
+prompt = ""
+if "-p" in argv:
+    idx = argv.index("-p")
+    if idx + 1 < len(argv):
+        prompt = argv[idx + 1]
+
+if prompt.strip() == "Reply with exactly: OK":
+    print(json.dumps({
+        "event": "result",
+        "result": {
+            "status": "SUCCESS",
+            "usage": {"input_tokens": 5, "output_tokens": 1, "cache_read_tokens": 0}
+        }
+    }))
+    sys.exit(0)
+
+sys.stderr.write("You've hit your 5-hour limit\n")
+sys.exit(1)
+"#;
+    common::write_executable(h.bin_dir.join("agy"), agy_script);
+
+    let confirm_out = h
+        .cmd()
+        .args(["loop", "models", "confirm", "fb-review"])
+        .output()
+        .unwrap();
+    assert!(confirm_out.status.success());
+
+    let run_out = h
+        .cmd()
+        .args(["loop", "run", "fb-review", "implementar feature"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        run_out.status.code(),
+        Some(0),
+        "loop run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+
+    let run_id = first_run_id_in(&h.repo);
+    let run_dir = h.repo.join(".loops/runs").join(&run_id);
+    let state = load_state(&run_dir).unwrap();
+    assert_eq!(state.status, tchelvis::loops::state::RunStatus::Pass);
+    assert!(
+        state
+            .executions
+            .iter()
+            .any(|e| e.fallback_from.as_deref() == Some("agy:gemini-test") && e.outcome == "PASS"),
+        "expected fallback execution in state: {:?}",
+        state.executions
+    );
+
+    let report = fs::read_to_string(run_dir.join("report.md")).unwrap();
+    assert!(
+        report.contains("## Trocas de modelo"),
+        "report missing model swap section: {report}"
+    );
+}
+
+#[test]
+fn escalate_ladder_switches_model_from_cycle_two_and_records_in_state_and_report() {
+    let h = LoopHarness::new();
+    h.write_default_inherited_config(2, true);
+    h.write_accounts();
+
+    let wf_dir = h.repo.join(".loops/workflows");
+    fs::create_dir_all(&wf_dir).unwrap();
+    fs::write(
+        wf_dir.join("esc-ladder.toml"),
+        r#"name = "esc-ladder"
+description = "Escalate worker model on cycle 2"
+max_cycles = 3
+stage_timeout_secs = 60
+stall_secs = 60
+max_duration_secs = 300
+
+[[stages]]
+id = "implement"
+role = "worker"
+provider = "claude"
+model = "haiku"
+escalate = [{ from_cycle = 2, use = "claude:sonnet" }]
+edits = true
+next = "review"
+
+[[stages]]
+id = "review"
+role = "reviewer"
+provider = "agy"
+model = "gemini-test"
+writes = "review.md"
+edits = false
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
+"#,
+    )
+    .unwrap();
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-m", "add esc-ladder workflow"]);
+
+    // Override `agy` so cycle 1 returns RETRY and cycle 2 returns PASS.
+    let agy_script = r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+
+argv = sys.argv[1:]
+if argv[:1] == ["models"]:
+    print("gemini-test\tGemini Test")
+    sys.exit(0)
+
+prompt = ""
+if "-p" in argv:
+    idx = argv.index("-p")
+    if idx + 1 < len(argv):
+        prompt = argv[idx + 1]
+
+if prompt.strip() == "Reply with exactly: OK":
+    print(json.dumps({
+        "event": "result",
+        "result": {
+            "status": "SUCCESS",
+            "usage": {"input_tokens": 5, "output_tokens": 1, "cache_read_tokens": 0}
+        }
+    }))
+    sys.exit(0)
+
+trace_dir = pathlib.Path(os.environ["LOOP_TEST_TRACE_DIR"])
+marker = trace_dir / "agy_review_count"
+count = int(marker.read_text()) + 1 if marker.is_file() else 1
+marker.write_text(str(count))
+verdict = "RETRY" if count == 1 else "PASS"
+
+out_path = pathlib.Path.cwd() / ".tchelvis-loop" / "out" / "review.md"
+out_path.parent.mkdir(parents=True, exist_ok=True)
+out_path.write_text(f"Review #{count}\nVERDICT: {verdict}\n")
+
+print(json.dumps({
+    "event": "result",
+    "result": {
+        "status": "SUCCESS",
+        "usage": {"input_tokens": 20, "output_tokens": 10, "cache_read_tokens": 0}
+    }
+}))
+"#;
+    common::write_executable(h.bin_dir.join("agy"), agy_script);
+
+    let confirm_out = h
+        .cmd()
+        .args(["loop", "models", "confirm", "esc-ladder"])
+        .output()
+        .unwrap();
+    assert!(confirm_out.status.success());
+
+    let run_out = h
+        .cmd()
+        .args(["loop", "run", "esc-ladder", "corrigir modulo"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        run_out.status.code(),
+        Some(0),
+        "loop run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+
+    let run_id = first_run_id_in(&h.repo);
+    let run_dir = h.repo.join(".loops/runs").join(&run_id);
+    let state = load_state(&run_dir).unwrap();
+    assert_eq!(state.status, tchelvis::loops::state::RunStatus::Pass);
+    assert_eq!(state.current_cycle, 2);
+
+    let impl_c1 = state
+        .executions
+        .iter()
+        .find(|e| e.stage_id == "implement" && e.cycle == 1)
+        .unwrap();
+    assert_eq!(impl_c1.model.as_deref(), Some("haiku"));
+    assert_eq!(impl_c1.escalated_from_cycle, None);
+
+    let impl_c2 = state
+        .executions
+        .iter()
+        .find(|e| e.stage_id == "implement" && e.cycle == 2)
+        .unwrap();
+    assert_eq!(impl_c2.model.as_deref(), Some("sonnet"));
+    assert_eq!(impl_c2.escalated_from_cycle, Some(2));
+
+    let report = fs::read_to_string(run_dir.join("report.md")).unwrap();
+    assert!(
+        report.contains("## Trocas de modelo"),
+        "report missing model swap section: {report}"
+    );
+}
