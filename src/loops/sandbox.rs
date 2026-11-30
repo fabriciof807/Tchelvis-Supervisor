@@ -579,6 +579,22 @@ pub fn wrap_for_provider(
     Ok(cmd)
 }
 
+/// Wraps a deterministic `command` stage inside the configured sandbox without LLM credentials.
+pub fn wrap_for_command(
+    sandbox: &dyn Sandbox,
+    command: &str,
+    workspace: &Path,
+) -> Result<SandboxedCommand> {
+    let argv = [
+        OsString::from("/bin/sh"),
+        OsString::from("-c"),
+        OsString::from(command),
+    ];
+    let mut cmd = sandbox.wrap(&argv, workspace)?;
+    cmd.env.retain(|(k, _)| k != "OPENCODE_API_KEY");
+    Ok(cmd)
+}
+
 pub struct BwrapSandbox {
     pub home_ro: Vec<String>,
     pub env_pass: Vec<String>,
@@ -2413,5 +2429,71 @@ mod tests {
             assert_ne!(name, "DBUS_SESSION_BUS_ADDRESS");
             assert_ne!(name, "XDG_RUNTIME_DIR");
         }
+    }
+
+    #[test]
+    fn wrap_for_command_omits_llm_credentials_and_opencode_key() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        let state = tmp.path().join("state");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(home.join(".claude/.credentials.json"), "{}").unwrap();
+        fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+        fs::write(home.join(AGY_TOKEN_REL), "tok").unwrap();
+        fs::create_dir_all(home.join(".pi/agent")).unwrap();
+        fs::write(home.join(".pi/agent/auth.json"), "{}").unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&state).unwrap();
+
+        let sb = BwrapSandbox::new(vec![], vec!["OPENCODE_API_KEY".to_string()], state);
+        let cmd = wrap_for_command(&sb, "cargo test --locked", &ws).unwrap();
+        let argv_joined: String = cmd
+            .argv
+            .iter()
+            .map(|a| a.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !argv_joined.contains(".claude/.credentials.json"),
+            "argv must not mount claude credentials: {argv_joined}"
+        );
+        assert!(
+            !argv_joined.contains("antigravity-oauth-token"),
+            "argv must not mount agy token: {argv_joined}"
+        );
+        assert!(
+            !argv_joined.contains(".pi/agent/auth.json"),
+            "argv must not mount pi auth: {argv_joined}"
+        );
+        assert!(
+            argv_joined.ends_with("/bin/sh -c cargo test --locked"),
+            "expected /bin/sh -c <command> tail: {argv_joined}"
+        );
+        assert!(
+            !cmd.env.iter().any(|(k, _)| k == "OPENCODE_API_KEY"),
+            "OPENCODE_API_KEY must be stripped"
+        );
+
+        let fake = StubSandbox {
+            kind: "bwrap",
+            env: vec![
+                (OsString::from("PATH"), OsString::from("/usr/bin")),
+                (
+                    OsString::from("OPENCODE_API_KEY"),
+                    OsString::from("sk-leak"),
+                ),
+            ],
+        };
+        let fake_cmd = wrap_for_command(&fake, "echo ok", &ws).unwrap();
+        assert!(!fake_cmd.env.iter().any(|(k, _)| k == "OPENCODE_API_KEY"));
+        assert_eq!(
+            fake_cmd.argv,
+            vec![
+                OsString::from("/bin/sh"),
+                OsString::from("-c"),
+                OsString::from("echo ok"),
+            ]
+        );
     }
 }

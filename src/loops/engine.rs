@@ -8,17 +8,17 @@ use crate::loops::process::{
     run_process_diagnosed, Clock, Limits, Outcome, StopSnapshot, ToolWatch,
 };
 use crate::loops::report::render_report_with_secrets;
-use crate::loops::sandbox::{wrap_for_provider, Sandbox};
+use crate::loops::sandbox::{wrap_for_command, wrap_for_provider, Sandbox};
 use crate::loops::state::{
     redact_loop_text, sanitize_single_line, save_state, ActiveStage, CallerInfo, Execution,
     RunState, RunStatus, StopDiagnostic, StopLimit, StopProcess, ToolSignal, ToolSilence, Usage,
     LOOP_STATE_SCHEMA_VERSION,
 };
 use crate::loops::verdict::{parse_verdict, summary_line, MAX_SUMMARY_CHARS};
-use crate::loops::workflow::{Provider, Stage, Workflow};
+use crate::loops::workflow::{ModelChoice, Provider, Stage, Workflow};
 use crate::loops::workspace::Workspace;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -34,6 +34,9 @@ const MAX_REASON_CHARS: usize = 500;
 const MAX_STOP_TOOLS: usize = 10;
 const MAX_STOP_PROCESSES: usize = 20;
 const MAX_STOP_NAME_CHARS: usize = 64;
+const MAX_COMMAND_ARTIFACT_BYTES: usize = 64 * 1024;
+const COMMAND_HEAD_BYTES: usize = 8 * 1024;
+const COMMAND_TAIL_BYTES: usize = 56 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StageOutcome {
@@ -74,6 +77,8 @@ pub struct StageRequest<'a> {
     pub cycle: u32,
     pub exec_seq: usize,
     pub stage: &'a Stage,
+    /// Effective provider/model for this attempt (set by `escalate` or `fallback`); `None` for `command` stages.
+    pub choice: Option<ModelChoice>,
     pub workspace: &'a Path,
     pub prompt: &'a str,
     pub log_path: &'a Path,
@@ -118,13 +123,144 @@ impl<'a> ProcessStageRunner<'a> {
         self.extra_secrets = extra_secrets;
         self
     }
+
+    fn run_command_stage(
+        &self,
+        req: &StageRequest<'_>,
+        command: &str,
+        extra_refs: &[&str],
+    ) -> StageResult {
+        let sandboxed = match wrap_for_command(self.sandbox, command, req.workspace) {
+            Ok(s) => s,
+            Err(e) => {
+                return StageResult {
+                    outcome: StageOutcome::Error,
+                    usage: Usage::default(),
+                    error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                    stop: None,
+                    tool_silence: None,
+                };
+            }
+        };
+
+        let mut sampler = WorkspaceSampler::new(req.workspace, self.clock);
+        let pulse = req.pulse;
+        let limits = Limits {
+            timeout: req.limits.timeout,
+            stall: req.limits.timeout,
+        };
+        let mut stop_snapshot: Option<StopSnapshot> = None;
+        let proc_res = run_process_diagnosed(
+            sandboxed,
+            b"",
+            req.log_path,
+            limits,
+            self.clock,
+            req.cancel,
+            &mut |_| {
+                pulse(true);
+            },
+            &mut || {
+                pulse(false);
+                if sampler.sample_throttled() {
+                    pulse(true);
+                    true
+                } else {
+                    false
+                }
+            },
+            None,
+            &mut stop_snapshot,
+        );
+
+        let interrupted = matches!(
+            &proc_res,
+            Ok(Outcome::Stalled) | Ok(Outcome::TimedOut) | Ok(Outcome::Cancelled)
+        );
+        let stop = if interrupted {
+            stop_snapshot.map(|snapshot| StopDiagnostic {
+                last_event: None,
+                last_output_at_ms: snapshot.last_output_at_ms,
+                silent_ms: snapshot.silent_ms,
+                cli_alive: snapshot.cli_alive,
+                running_tools: None,
+                processes: snapshot.processes,
+                processes_total: snapshot.processes_total,
+                limit: snapshot.limit,
+                limit_secs: None,
+                tool_signal: snapshot.tool_signal,
+            })
+        } else {
+            None
+        };
+
+        match proc_res {
+            Err(e) => StageResult {
+                outcome: StageOutcome::Error,
+                usage: Usage::default(),
+                error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                stop: None,
+                tool_silence: None,
+            },
+            Ok(Outcome::Exited(0)) => StageResult {
+                outcome: StageOutcome::Ok,
+                usage: Usage::default(),
+                error: None,
+                stop: None,
+                tool_silence: None,
+            },
+            Ok(Outcome::Exited(code)) => StageResult {
+                outcome: StageOutcome::NonZeroExit(code),
+                usage: Usage::default(),
+                error: Some(format!("comando retornou código {code}")),
+                stop: None,
+                tool_silence: None,
+            },
+            Ok(Outcome::Signaled(sig)) => StageResult {
+                outcome: StageOutcome::Signaled(sig),
+                usage: Usage::default(),
+                error: Some(format!("processo encerrado pelo sinal {sig}")),
+                stop: None,
+                tool_silence: None,
+            },
+            Ok(Outcome::TimedOut) => StageResult {
+                outcome: StageOutcome::TimedOut,
+                usage: Usage::default(),
+                error: None,
+                stop,
+                tool_silence: None,
+            },
+            Ok(Outcome::Stalled) => StageResult {
+                outcome: StageOutcome::Stalled,
+                usage: Usage::default(),
+                error: None,
+                stop,
+                tool_silence: None,
+            },
+            Ok(Outcome::Cancelled) => StageResult {
+                outcome: StageOutcome::Cancelled,
+                usage: Usage::default(),
+                error: None,
+                stop: None,
+                tool_silence: None,
+            },
+        }
+    }
 }
 
 impl<'a> StageRunner for ProcessStageRunner<'a> {
     fn run(&mut self, req: StageRequest<'_>) -> StageResult {
         let extra_refs: Vec<&str> = self.extra_secrets.iter().map(|s| s.as_str()).collect();
-        let provider = req.stage.provider.expect("LLM stage has provider");
-        let cmd = match adapter_command(provider, req.stage.model.as_deref(), req.prompt) {
+        if let Some(cmd_str) = req.stage.command.as_deref() {
+            return self.run_command_stage(&req, cmd_str, &extra_refs);
+        }
+
+        let choice = req.choice.clone().unwrap_or_else(|| ModelChoice {
+            provider: req.stage.provider.expect("LLM stage has provider"),
+            model: req.stage.model.clone(),
+        });
+        let provider = choice.provider;
+        let cmd = match adapter_command(provider, choice.model.as_deref(), req.prompt) {
             Ok(c) => c,
             Err(e) => {
                 return StageResult {
@@ -540,6 +676,110 @@ fn write_text_file(path: &Path, content: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn capture_command_artifact(
+    log_path: &Path,
+    log_rel: &str,
+    extra_secrets: &[&str],
+) -> anyhow::Result<String> {
+    let bytes = match fs::read(log_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let raw = String::from_utf8_lossy(&bytes);
+    let redacted = redact_loop_text(&raw, extra_secrets);
+    if redacted.len() <= MAX_COMMAND_ARTIFACT_BYTES {
+        return Ok(redacted);
+    }
+    let head_end = floor_char_boundary(&redacted, COMMAND_HEAD_BYTES);
+    let tail_start =
+        ceil_char_boundary(&redacted, redacted.len().saturating_sub(COMMAND_TAIL_BYTES));
+    if head_end >= tail_start {
+        return Ok(redacted);
+    }
+    Ok(format!(
+        "{}\n[... tchelvis: saída truncada; log completo em {log_rel} ...]\n{}",
+        &redacted[..head_end],
+        &redacted[tail_start..]
+    ))
+}
+
+fn last_non_empty_log_line(log_path: &Path, extra_secrets: &[&str]) -> Option<String> {
+    let bytes = fs::read(log_path).ok()?;
+    let raw = String::from_utf8_lossy(&bytes);
+    let last = raw.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+    let redacted = redact_loop_text(last, extra_secrets);
+    let clean = sanitize_single_line(&redacted, Some(140));
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn select_stage_candidates(
+    stage: &Stage,
+    current_cycle: u32,
+    failed_models_in_run: &BTreeSet<(Provider, Option<String>)>,
+) -> (Vec<ModelChoice>, Option<u32>) {
+    let escalated_rule = stage
+        .escalate
+        .iter()
+        .filter(|r| r.from_cycle <= current_cycle)
+        .max_by_key(|r| r.from_cycle);
+    let escalated_from_cycle = escalated_rule.map(|r| r.from_cycle);
+    let primary = escalated_rule
+        .map(|r| r.choice.clone())
+        .unwrap_or_else(|| ModelChoice {
+            provider: stage.provider.expect("LLM stage has provider"),
+            model: stage.model.clone(),
+        });
+
+    let mut raw_candidates = Vec::with_capacity(1 + stage.fallback.len());
+    raw_candidates.push(primary);
+    for fb in &stage.fallback {
+        if !raw_candidates.contains(fb) {
+            raw_candidates.push(fb.clone());
+        }
+    }
+
+    let mut filtered: Vec<ModelChoice> = raw_candidates
+        .iter()
+        .filter(|c| !failed_models_in_run.contains(&(c.provider, c.model.clone())))
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        if let Some(first) = raw_candidates.into_iter().next() {
+            filtered.push(first);
+        }
+    }
+    (filtered, escalated_from_cycle)
+}
+
+fn should_trigger_fallback(result: &StageResult) -> bool {
+    matches!(
+        result.outcome,
+        StageOutcome::NonZeroExit(_) | StageOutcome::Error | StageOutcome::Signaled(_)
+    ) || (result.outcome == StageOutcome::Ok && result.error.is_some())
+        || (result.outcome == StageOutcome::Stalled
+            && result
+                .stop
+                .as_ref()
+                .is_some_and(|s| s.last_output_at_ms.is_none()))
+}
+
 struct SharedState {
     run_dir: PathBuf,
     last_heartbeat_mono_ms: u64,
@@ -788,8 +1028,8 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             let mut current_cycle: u32 = 1;
             let mut exec_seq: usize = 0;
             let mut malformed_retried = false;
+            let mut failed_models_in_run: BTreeSet<(Provider, Option<String>)> = BTreeSet::new();
             let max_dur_ms = self.config.workflow.max_duration_secs.saturating_mul(1000);
-            let stage_timeout_ms = self.config.workflow.stage_timeout_secs.saturating_mul(1000);
             let stall_ms = self.config.workflow.stall_secs.saturating_mul(1000);
 
             loop {
@@ -825,6 +1065,316 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     );
                     break;
                 };
+
+                let stage_timeout_ms = stage
+                    .timeout_secs
+                    .unwrap_or(self.config.workflow.stage_timeout_secs)
+                    .saturating_mul(1000);
+                let remaining_ms = max_dur_ms.saturating_sub(elapsed_ms);
+                let effective_timeout_ms = stage_timeout_ms.min(remaining_ms);
+
+                if stage.is_command() {
+                    let Some(cmd_str) = stage.command.as_deref() else {
+                        end_run(
+                            RunStatus::Error,
+                            Some(format!("etapa '{}' sem comando", stage.id)),
+                            None,
+                        );
+                        break;
+                    };
+                    exec_seq += 1;
+                    let log_rel = format!("logs/c{current_cycle}-{exec_seq:02}-{}.log", stage.id);
+                    let log_path = self.config.run_dir.join(&log_rel);
+
+                    {
+                        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.state.current_cycle = current_cycle;
+                        guard.state.active_stage = Some(ActiveStage {
+                            stage_id: stage.id.clone(),
+                            role: "command".to_string(),
+                            provider: None,
+                            started_at_ms: self.clock.now_ms(),
+                        });
+                    }
+                    if let Err(err) = persist_now() {
+                        end_run(RunStatus::Error, Some(err), None);
+                        break;
+                    }
+
+                    let stage_started_now = self.clock.now_ms();
+                    let stage_started_mono = self.clock.monotonic_ms();
+                    let result = self.runner.run(StageRequest {
+                        run_id: &self.config.run_id,
+                        cycle: current_cycle,
+                        exec_seq,
+                        stage,
+                        choice: None,
+                        workspace: self.workspace.path(),
+                        prompt: "",
+                        log_path: &log_path,
+                        limits: Limits {
+                            timeout: Duration::from_millis(effective_timeout_ms),
+                            stall: Duration::from_millis(effective_timeout_ms),
+                        },
+                        tool_stall: Duration::from_millis(effective_timeout_ms),
+                        cancel: &self.config.cancel,
+                        pulse: &pulse,
+                    });
+                    let stage_finished_now = self.clock.now_ms();
+                    let stage_duration_ms =
+                        self.clock.monotonic_ms().saturating_sub(stage_started_mono);
+
+                    let push_cmd_exec = |outcome: &str, err: Option<String>| {
+                        let clean_err = err.map(|e| sanitize_reason(&e, extra_secrets));
+                        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.state.active_stage = None;
+                        guard.state.executions.push(Execution {
+                            cycle: current_cycle,
+                            stage_id: stage.id.clone(),
+                            role: "command".to_string(),
+                            provider: None,
+                            model: None,
+                            model_source: None,
+                            command: Some(cmd_str.to_string()),
+                            fallback_from: None,
+                            escalated_from_cycle: None,
+                            started_at_ms: stage_started_now,
+                            finished_at_ms: Some(stage_finished_now),
+                            duration_ms: stage_duration_ms,
+                            usage: Usage::default(),
+                            verdict: None,
+                            outcome: outcome.to_string(),
+                            error: clean_err,
+                            log_file: Some(log_rel.clone()),
+                            stop: result
+                                .stop
+                                .clone()
+                                .map(|stop| sanitize_stop(stop, extra_secrets)),
+                            tool_silence: None,
+                        });
+                    };
+
+                    if let Some(err) = write_error() {
+                        push_cmd_exec("ERROR", Some(err.clone()));
+                        end_run(RunStatus::Error, Some(err), None);
+                        break;
+                    }
+
+                    // Best-effort cleanup if an interrupted command touched a read-only workspace.
+                    if !matches!(
+                        result.outcome,
+                        StageOutcome::Ok | StageOutcome::NonZeroExit(_)
+                    ) {
+                        if let (Some(prev), Ok(tree)) =
+                            (current_tree.as_deref(), self.workspace.snapshot())
+                        {
+                            if stage.edits {
+                                current_tree = Some(tree);
+                            } else if tree != prev {
+                                let _ = self.workspace.restore(prev);
+                            }
+                        }
+                    }
+
+                    match result.outcome {
+                        StageOutcome::Cancelled => {
+                            push_cmd_exec("CANCELLED", result.error);
+                            end_run(
+                                RunStatus::Cancelled,
+                                Some("execução cancelada".to_string()),
+                                None,
+                            );
+                            break;
+                        }
+                        StageOutcome::TimedOut => {
+                            let total_elapsed =
+                                self.clock.monotonic_ms().saturating_sub(start_mono_ms);
+                            if total_elapsed >= max_dur_ms {
+                                push_cmd_exec("MAX_DURATION", result.error);
+                                end_run(
+                                    RunStatus::Escalate,
+                                    Some(
+                                        "tempo máximo do loop atingido (MAX_DURATION)".to_string(),
+                                    ),
+                                    None,
+                                );
+                            } else {
+                                push_cmd_exec("TIMEOUT", result.error);
+                                end_run(
+                                    RunStatus::Escalate,
+                                    Some(
+                                        "tempo limite da etapa atingido (STAGE_TIMEOUT)"
+                                            .to_string(),
+                                    ),
+                                    None,
+                                );
+                            }
+                            break;
+                        }
+                        StageOutcome::Stalled => {
+                            push_cmd_exec("STALLED", result.error);
+                            end_run(
+                                RunStatus::Escalate,
+                                Some("etapa travada sem atividade (STALLED)".to_string()),
+                                None,
+                            );
+                            break;
+                        }
+                        StageOutcome::Signaled(sig) => {
+                            let msg = result.error.unwrap_or_else(|| {
+                                format!("etapa '{}' encerrada pelo sinal {sig}", stage.id)
+                            });
+                            push_cmd_exec("ERROR", Some(msg.clone()));
+                            end_run(RunStatus::Error, Some(msg), None);
+                            break;
+                        }
+                        StageOutcome::Error => {
+                            let msg = result
+                                .error
+                                .unwrap_or_else(|| format!("falha na etapa '{}'", stage.id));
+                            push_cmd_exec("ERROR", Some(msg.clone()));
+                            end_run(RunStatus::Error, Some(msg), None);
+                            break;
+                        }
+                        StageOutcome::Ok | StageOutcome::NonZeroExit(_) => {}
+                    }
+
+                    // Enforce `edits = false` on completed/failed commands before collecting writes.
+                    let prev_tree = current_tree.as_deref().unwrap_or_default().to_string();
+                    match self.workspace.snapshot() {
+                        Ok(new_tree) => {
+                            if !stage.edits && new_tree != prev_tree {
+                                let restore_err = self.workspace.restore(&prev_tree).err();
+                                let msg = match restore_err {
+                                    Some(re) => format!(
+                                        "etapa '{}' (edits=false) alterou o workspace e falhou ao restaurar: {re:#}",
+                                        stage.id
+                                    ),
+                                    None => format!(
+                                        "etapa '{}' (edits=false) alterou o workspace; alterações revertidas",
+                                        stage.id
+                                    ),
+                                };
+                                push_cmd_exec("ERROR", Some(msg.clone()));
+                                end_run(RunStatus::Error, Some(msg), None);
+                                break;
+                            }
+                            current_tree = Some(new_tree);
+                        }
+                        Err(e) => {
+                            let msg =
+                                format!("falha ao capturar snapshot após '{}': {e:#}", stage.id);
+                            push_cmd_exec("ERROR", Some(msg.clone()));
+                            end_run(RunStatus::Error, Some(msg), None);
+                            break;
+                        }
+                    }
+
+                    if let Some(out_name) = &stage.writes {
+                        match capture_command_artifact(&log_path, &log_rel, extra_secrets) {
+                            Ok(content) => {
+                                if let Err(e) =
+                                    write_text_file(&self.config.run_dir.join(out_name), &content)
+                                {
+                                    let msg =
+                                        format!("falha ao salvar artefato '{out_name}': {e:#}");
+                                    push_cmd_exec("ERROR", Some(msg.clone()));
+                                    end_run(RunStatus::Error, Some(msg), None);
+                                    break;
+                                }
+                                let archive = format!("c{current_cycle}-{out_name}");
+                                if let Err(e) =
+                                    write_text_file(&self.config.run_dir.join(&archive), &content)
+                                {
+                                    let msg =
+                                        format!("falha ao arquivar artefato '{archive}': {e:#}");
+                                    push_cmd_exec("ERROR", Some(msg.clone()));
+                                    end_run(RunStatus::Error, Some(msg), None);
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let msg = format!(
+                                    "falha ao capturar saída '{}' da etapa '{}': {e:#}",
+                                    out_name, stage.id
+                                );
+                                push_cmd_exec("ERROR", Some(msg.clone()));
+                                end_run(RunStatus::Error, Some(msg), None);
+                                break;
+                            }
+                        }
+                    }
+
+                    match result.outcome {
+                        StageOutcome::Ok => {
+                            push_cmd_exec("PASS", None);
+                            match stage.on_pass.as_deref() {
+                                Some("done") => {
+                                    end_run(
+                                        RunStatus::Pass,
+                                        None,
+                                        Some(format!("etapa '{}' concluída (exit 0)", stage.id)),
+                                    );
+                                    break;
+                                }
+                                Some(target) => {
+                                    current_stage_id = target.to_string();
+                                    malformed_retried = false;
+                                }
+                                None => {
+                                    end_run(
+                                        RunStatus::Error,
+                                        Some(format!("etapa '{}' sem 'on_pass'", stage.id)),
+                                        None,
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                        StageOutcome::NonZeroExit(code) => {
+                            let err_msg = format!("comando retornou código {code}");
+                            push_cmd_exec("FAIL", Some(err_msg));
+                            if current_cycle >= self.config.workflow.max_cycles {
+                                let sum = last_non_empty_log_line(&log_path, extra_secrets)
+                                    .unwrap_or_else(|| format!("comando retornou código {code}"));
+                                end_run(
+                                    RunStatus::Escalate,
+                                    Some(format!(
+                                        "máximo de ciclos atingido ({}/{})",
+                                        current_cycle, self.config.workflow.max_cycles
+                                    )),
+                                    Some(sum),
+                                );
+                                break;
+                            }
+                            match stage.on_fail.as_deref() {
+                                Some(target) if target != "done" => {
+                                    current_cycle += 1;
+                                    current_stage_id = target.to_string();
+                                    malformed_retried = false;
+                                }
+                                _ => {
+                                    end_run(
+                                        RunStatus::Error,
+                                        Some(format!(
+                                            "etapa '{}' com 'on_fail' inválido",
+                                            stage.id
+                                        )),
+                                        None,
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                        _ => unreachable!("handled above"),
+                    }
+
+                    if let Err(err) = persist_now() {
+                        end_run(RunStatus::Error, Some(err), None);
+                        break;
+                    }
+                    continue;
+                }
 
                 let Some(role_text) = self.config.roles.get(&stage.role) else {
                     end_run(
@@ -892,66 +1442,237 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                 }
 
                 let prompt = build_prompt(role_text, stage, &available_reads);
-                exec_seq += 1;
-                let log_rel = format!("logs/c{current_cycle}-{exec_seq:02}-{}.log", stage.id);
-                let log_path = self.config.run_dir.join(&log_rel);
+                let (candidates, escalated_from_cycle) =
+                    select_stage_candidates(stage, current_cycle, &failed_models_in_run);
+                let base_model_source = self.model_sources.get(&stage.id).copied();
 
-                {
-                    let stage_provider = stage.provider.expect("LLM stage has provider");
-                    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.state.current_cycle = current_cycle;
-                    guard.state.active_stage = Some(ActiveStage {
-                        stage_id: stage.id.clone(),
-                        role: stage.role.clone(),
-                        provider: stage_provider,
-                        started_at_ms: self.clock.now_ms(),
-                    });
+                struct SettledAttempt {
+                    choice: ModelChoice,
+                    escalated_from_cycle: Option<u32>,
+                    fallback_from: Option<String>,
+                    model_source: Option<ModelSource>,
+                    result: StageResult,
+                    log_rel: String,
+                    started_now: i64,
+                    finished_now: i64,
+                    duration_ms: u64,
                 }
-                if let Err(err) = persist_now() {
-                    end_run(RunStatus::Error, Some(err), None);
+
+                let mut prev_failed_display: Option<String> = None;
+                let mut settled_attempt: Option<SettledAttempt> = None;
+                let mut abort_loop = false;
+
+                for (idx, choice) in candidates.iter().enumerate() {
+                    let has_next_candidate = idx + 1 < candidates.len();
+                    let attempt_escalated = if idx == 0 { escalated_from_cycle } else { None };
+                    let attempt_fallback_from = prev_failed_display.clone();
+                    let attempt_model_source = if idx == 0 && escalated_from_cycle.is_none() {
+                        base_model_source
+                    } else {
+                        None
+                    };
+
+                    exec_seq += 1;
+                    let log_rel = format!("logs/c{current_cycle}-{exec_seq:02}-{}.log", stage.id);
+                    let log_path = self.config.run_dir.join(&log_rel);
+
+                    {
+                        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.state.current_cycle = current_cycle;
+                        guard.state.active_stage = Some(ActiveStage {
+                            stage_id: stage.id.clone(),
+                            role: stage.role.clone(),
+                            provider: Some(choice.provider),
+                            started_at_ms: self.clock.now_ms(),
+                        });
+                    }
+                    if let Err(err) = persist_now() {
+                        end_run(RunStatus::Error, Some(err), None);
+                        abort_loop = true;
+                        break;
+                    }
+
+                    let attempt_elapsed = self.clock.monotonic_ms().saturating_sub(start_mono_ms);
+                    let attempt_remaining = max_dur_ms.saturating_sub(attempt_elapsed);
+                    let attempt_timeout_ms = stage_timeout_ms.min(attempt_remaining);
+                    let stage_started_now = self.clock.now_ms();
+                    let stage_started_mono = self.clock.monotonic_ms();
+
+                    let result = self.runner.run(StageRequest {
+                        run_id: &self.config.run_id,
+                        cycle: current_cycle,
+                        exec_seq,
+                        stage,
+                        choice: Some(choice.clone()),
+                        workspace: self.workspace.path(),
+                        prompt: &prompt,
+                        log_path: &log_path,
+                        limits: Limits {
+                            timeout: Duration::from_millis(attempt_timeout_ms),
+                            stall: Duration::from_millis(stall_ms),
+                        },
+                        tool_stall: Duration::from_millis(
+                            self.config.workflow.tool_stall_secs.saturating_mul(1000),
+                        ),
+                        cancel: &self.config.cancel,
+                        pulse: &pulse,
+                    });
+
+                    let stage_finished_now = self.clock.now_ms();
+                    let stage_duration_ms =
+                        self.clock.monotonic_ms().saturating_sub(stage_started_mono);
+
+                    if let Some(rec) = self.evidence.as_mut() {
+                        match result.outcome {
+                            StageOutcome::Ok if result.error.is_none() => {
+                                rec.record(
+                                    choice.provider,
+                                    choice.model.as_deref(),
+                                    stage_finished_now,
+                                );
+                            }
+                            StageOutcome::Cancelled => {}
+                            _ => {
+                                rec.discard(choice.provider, choice.model.as_deref());
+                            }
+                        }
+                    }
+
+                    if let Some(err) = write_error() {
+                        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.state.active_stage = None;
+                        guard.state.executions.push(Execution {
+                            cycle: current_cycle,
+                            stage_id: stage.id.clone(),
+                            role: stage.role.clone(),
+                            provider: Some(choice.provider),
+                            model: choice.model.clone(),
+                            model_source: attempt_model_source,
+                            command: None,
+                            fallback_from: attempt_fallback_from,
+                            escalated_from_cycle: attempt_escalated,
+                            started_at_ms: stage_started_now,
+                            finished_at_ms: Some(stage_finished_now),
+                            duration_ms: stage_duration_ms,
+                            usage: result.usage,
+                            verdict: None,
+                            outcome: "ERROR".to_string(),
+                            error: Some(err.clone()),
+                            log_file: Some(log_rel),
+                            stop: result
+                                .stop
+                                .clone()
+                                .map(|stop| sanitize_stop(stop, extra_secrets)),
+                            tool_silence: result.tool_silence,
+                        });
+                        drop(guard);
+                        end_run(RunStatus::Error, Some(err), None);
+                        abort_loop = true;
+                        break;
+                    }
+
+                    if should_trigger_fallback(&result) && has_next_candidate {
+                        failed_models_in_run.insert((choice.provider, choice.model.clone()));
+                        let fail_outcome = if result.outcome == StageOutcome::Stalled {
+                            "STALLED"
+                        } else {
+                            "ERROR"
+                        };
+                        let clean_err = result
+                            .error
+                            .clone()
+                            .map(|e| sanitize_reason(&e, extra_secrets));
+                        {
+                            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.state.active_stage = None;
+                            guard.state.executions.push(Execution {
+                                cycle: current_cycle,
+                                stage_id: stage.id.clone(),
+                                role: stage.role.clone(),
+                                provider: Some(choice.provider),
+                                model: choice.model.clone(),
+                                model_source: attempt_model_source,
+                                command: None,
+                                fallback_from: attempt_fallback_from,
+                                escalated_from_cycle: attempt_escalated,
+                                started_at_ms: stage_started_now,
+                                finished_at_ms: Some(stage_finished_now),
+                                duration_ms: stage_duration_ms,
+                                usage: result.usage,
+                                verdict: None,
+                                outcome: fail_outcome.to_string(),
+                                error: clean_err,
+                                log_file: Some(log_rel),
+                                stop: result.stop.map(|stop| sanitize_stop(stop, extra_secrets)),
+                                tool_silence: result.tool_silence,
+                            });
+                        }
+
+                        if let Some(prev) = current_tree.as_deref() {
+                            match self.workspace.snapshot() {
+                                Ok(tree) if tree != prev => {
+                                    if let Err(e) = self.workspace.restore(prev) {
+                                        let msg = format!(
+                                            "falha ao restaurar workspace antes de fallback em '{}': {e:#}",
+                                            stage.id
+                                        );
+                                        end_run(RunStatus::Error, Some(msg), None);
+                                        abort_loop = true;
+                                        break;
+                                    }
+                                }
+                                Err(e) if stage.edits => {
+                                    let msg = format!(
+                                        "falha ao capturar snapshot antes de fallback em '{}': {e:#}",
+                                        stage.id
+                                    );
+                                    end_run(RunStatus::Error, Some(msg), None);
+                                    abort_loop = true;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        prev_failed_display = Some(choice.display());
+                        continue;
+                    }
+
+                    if should_trigger_fallback(&result) {
+                        failed_models_in_run.insert((choice.provider, choice.model.clone()));
+                    }
+
+                    settled_attempt = Some(SettledAttempt {
+                        choice: choice.clone(),
+                        escalated_from_cycle: attempt_escalated,
+                        fallback_from: attempt_fallback_from,
+                        model_source: attempt_model_source,
+                        result,
+                        log_rel,
+                        started_now: stage_started_now,
+                        finished_now: stage_finished_now,
+                        duration_ms: stage_duration_ms,
+                    });
                     break;
                 }
 
-                let remaining_ms = max_dur_ms.saturating_sub(elapsed_ms);
-                let effective_timeout_ms = stage_timeout_ms.min(remaining_ms);
-                let stage_started_now = self.clock.now_ms();
-                let stage_started_mono = self.clock.monotonic_ms();
-
-                let result = self.runner.run(StageRequest {
-                    run_id: &self.config.run_id,
-                    cycle: current_cycle,
-                    exec_seq,
-                    stage,
-                    workspace: self.workspace.path(),
-                    prompt: &prompt,
-                    log_path: &log_path,
-                    limits: Limits {
-                        timeout: Duration::from_millis(effective_timeout_ms),
-                        stall: Duration::from_millis(stall_ms),
-                    },
-                    tool_stall: Duration::from_millis(
-                        self.config.workflow.tool_stall_secs.saturating_mul(1000),
-                    ),
-                    cancel: &self.config.cancel,
-                    pulse: &pulse,
-                });
-
-                let stage_finished_now = self.clock.now_ms();
-                let stage_duration_ms =
-                    self.clock.monotonic_ms().saturating_sub(stage_started_mono);
-
-                let stage_provider = stage.provider.expect("LLM stage has provider");
-                if let Some(rec) = self.evidence.as_mut() {
-                    match result.outcome {
-                        StageOutcome::Ok if result.error.is_none() => {
-                            rec.record(stage_provider, stage.model.as_deref(), stage_finished_now);
-                        }
-                        StageOutcome::Cancelled => {}
-                        _ => {
-                            rec.discard(stage_provider, stage.model.as_deref());
-                        }
-                    }
+                if abort_loop {
+                    break;
                 }
+                let Some(SettledAttempt {
+                    choice,
+                    escalated_from_cycle: attempt_escalated,
+                    fallback_from: attempt_fallback_from,
+                    model_source: attempt_model_source,
+                    result,
+                    log_rel,
+                    started_now: stage_started_now,
+                    finished_now: stage_finished_now,
+                    duration_ms: stage_duration_ms,
+                }) = settled_attempt
+                else {
+                    break;
+                };
 
                 // A stage that did not finish well: an editor's work is kept for the branch, and a
                 // reader's edits are undone. Best effort, the run is ending anyway.
@@ -968,37 +1689,6 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     }
                 }
 
-                let model_source = self.model_sources.get(&stage.id).copied();
-
-                if let Some(err) = write_error() {
-                    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.state.active_stage = None;
-                    guard.state.executions.push(Execution {
-                        cycle: current_cycle,
-                        stage_id: stage.id.clone(),
-                        role: stage.role.clone(),
-                        provider: stage_provider,
-                        model: stage.model.clone(),
-                        model_source,
-                        started_at_ms: stage_started_now,
-                        finished_at_ms: Some(stage_finished_now),
-                        duration_ms: stage_duration_ms,
-                        usage: result.usage,
-                        verdict: None,
-                        outcome: "ERROR".to_string(),
-                        error: Some(err.clone()),
-                        log_file: Some(log_rel),
-                        stop: result
-                            .stop
-                            .clone()
-                            .map(|stop| sanitize_stop(stop, extra_secrets)),
-                        tool_silence: result.tool_silence,
-                    });
-                    drop(guard);
-                    end_run(RunStatus::Error, Some(err), None);
-                    break;
-                }
-
                 let push_exec = |outcome: &str, verdict: Option<_>, err: Option<String>| {
                     let clean_err = err.map(|e| sanitize_reason(&e, extra_secrets));
                     let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -1007,9 +1697,12 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         cycle: current_cycle,
                         stage_id: stage.id.clone(),
                         role: stage.role.clone(),
-                        provider: stage_provider,
-                        model: stage.model.clone(),
-                        model_source,
+                        provider: Some(choice.provider),
+                        model: choice.model.clone(),
+                        model_source: attempt_model_source,
+                        command: None,
+                        fallback_from: attempt_fallback_from.clone(),
+                        escalated_from_cycle: attempt_escalated,
                         started_at_ms: stage_started_now,
                         finished_at_ms: Some(stage_finished_now),
                         duration_ms: stage_duration_ms,
@@ -2455,7 +3148,7 @@ on_retry = "implement"
                 .unwrap_or_else(|| panic!("no active_stage during {stage_id}"));
             assert_eq!(stage.stage_id, stage_id);
             assert_eq!(stage.role, role);
-            assert_eq!(stage.provider, Provider::Claude);
+            assert_eq!(stage.provider, Some(Provider::Claude));
         };
 
         let mut runner = ScriptedRunner::new();
@@ -2955,6 +3648,7 @@ on_retry = "implement"
             cycle: 1,
             exec_seq: 1,
             stage: &stage,
+            choice: None,
             workspace: ws.path(),
             prompt: "faça algo",
             log_path: &log_path,
@@ -3346,6 +4040,7 @@ on_retry = "implement"
             cycle: 1,
             exec_seq: 1,
             stage: &stage,
+            choice: None,
             workspace: ws.path(),
             prompt: "faça algo",
             log_path: &log_path,
@@ -3376,5 +4071,799 @@ on_retry = "implement"
             stop.silent_ms
         );
         assert_eq!(stop.hint(), "ferramenta em execução: bash");
+    }
+
+    fn base_defaults() -> RoleDefaults {
+        let mut defaults: RoleDefaults = BTreeMap::new();
+        for role in ["worker", "reviewer", "critic"] {
+            defaults.insert(
+                role.to_string(),
+                RoleDefault {
+                    provider: Provider::Claude,
+                    model: Some("haiku".to_string()),
+                    fallback: Vec::new(),
+                    escalate: Vec::new(),
+                },
+            );
+        }
+        defaults
+    }
+
+    fn ok_result() -> StageResult {
+        StageResult {
+            outcome: StageOutcome::Ok,
+            ..StageResult::default()
+        }
+    }
+
+    #[test]
+    fn command_stage_pass_direct_to_done() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let wf = parse_workflow(
+            r#"
+name = "cmd-only"
+description = "test"
+max_cycles = 2
+stage_timeout_secs = 60
+stall_secs = 15
+max_duration_secs = 300
+
+[[stages]]
+id = "gate"
+command = "cargo test --locked"
+timeout_secs = 120
+on_pass = "done"
+on_fail = "gate"
+"#,
+            &base_defaults(),
+        )
+        .unwrap();
+
+        let mut runner = ScriptedRunner::new();
+        runner.push(|req| {
+            assert!(req.choice.is_none());
+            assert_eq!(req.limits.timeout, Duration::from_secs(120));
+            assert_eq!(req.limits.stall, Duration::from_secs(120));
+            ok_result()
+        });
+
+        let clock = FakeClock::new();
+        let cfg = make_config(&tmp, wf);
+        let state = Engine::new(cfg, ws, runner, clock).run();
+        assert_eq!(state.status, RunStatus::Pass);
+        assert_eq!(state.executions.len(), 1);
+        assert_eq!(state.executions[0].provider, None);
+        assert_eq!(
+            state.executions[0].command.as_deref(),
+            Some("cargo test --locked")
+        );
+        assert_eq!(state.executions[0].outcome, "PASS");
+    }
+
+    #[test]
+    fn command_stage_fail_then_implement_then_pass_delivers_gate_log() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let wf = parse_workflow(
+            r#"
+name = "cmd-loop"
+description = "test"
+max_cycles = 3
+stage_timeout_secs = 60
+stall_secs = 15
+max_duration_secs = 300
+
+[[stages]]
+id = "implement"
+role = "worker"
+reads = ["input.md", "gate.log"]
+edits = true
+next = "gate"
+
+[[stages]]
+id = "gate"
+command = "tools/validate.sh"
+writes = "gate.log"
+on_pass = "done"
+on_fail = "implement"
+"#,
+            &base_defaults(),
+        )
+        .unwrap();
+
+        let mut runner = ScriptedRunner::new();
+        // Cycle 1: implement
+        runner.push(|req| {
+            fs::write(req.workspace.join("lib.rs"), "pub fn bad() {}\n").unwrap();
+            ok_result()
+        });
+        // Cycle 1: gate fails and writes log
+        runner.push(|req| {
+            fs::write(req.log_path, "line 1\nerror: test_foo failed\n").unwrap();
+            StageResult {
+                outcome: StageOutcome::NonZeroExit(1),
+                error: Some("comando retornou código 1".to_string()),
+                ..StageResult::default()
+            }
+        });
+        // Cycle 2: implement receives gate.log
+        runner.push(|req| {
+            let in_gate = fs::read_to_string(
+                req.workspace
+                    .join(EXCHANGE_DIR)
+                    .join(IN_DIR)
+                    .join("gate.log"),
+            )
+            .unwrap();
+            assert!(in_gate.contains("test_foo failed"), "{in_gate}");
+            fs::write(req.workspace.join("lib.rs"), "pub fn good() {}\n").unwrap();
+            ok_result()
+        });
+        // Cycle 2: gate passes
+        runner.push(|req| {
+            fs::write(req.log_path, "all tests ok\n").unwrap();
+            ok_result()
+        });
+
+        let clock = FakeClock::new();
+        let cfg = make_config(&tmp, wf);
+        let run_dir = cfg.run_dir.clone();
+        let state = Engine::new(cfg, ws, runner, clock).run();
+        assert_eq!(state.status, RunStatus::Pass);
+        assert_eq!(state.current_cycle, 2);
+        assert_eq!(state.executions.len(), 4);
+        assert_eq!(state.executions[1].outcome, "FAIL");
+        assert_eq!(state.executions[3].outcome, "PASS");
+        assert!(run_dir.join("c1-gate.log").is_file());
+        assert_eq!(
+            fs::read_to_string(run_dir.join("gate.log")).unwrap(),
+            "all tests ok\n"
+        );
+    }
+
+    #[test]
+    fn command_stage_fail_until_max_cycles_escalates_with_last_line() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let wf = parse_workflow(
+            r#"
+name = "cmd-escalate"
+description = "test"
+max_cycles = 2
+stage_timeout_secs = 60
+stall_secs = 15
+max_duration_secs = 300
+
+[[stages]]
+id = "implement"
+role = "worker"
+edits = true
+next = "gate"
+
+[[stages]]
+id = "gate"
+command = "tools/validate.sh"
+on_pass = "done"
+on_fail = "implement"
+"#,
+            &base_defaults(),
+        )
+        .unwrap();
+
+        let mut runner = ScriptedRunner::new();
+        runner.push(|_| ok_result());
+        runner.push(|req| {
+            fs::write(req.log_path, "fail 1\n").unwrap();
+            StageResult {
+                outcome: StageOutcome::NonZeroExit(2),
+                ..StageResult::default()
+            }
+        });
+        runner.push(|_| ok_result());
+        runner.push(|req| {
+            fs::write(
+                req.log_path,
+                "detail\nfatal: assertion failed at line 42\n\n",
+            )
+            .unwrap();
+            StageResult {
+                outcome: StageOutcome::NonZeroExit(2),
+                ..StageResult::default()
+            }
+        });
+
+        let clock = FakeClock::new();
+        let cfg = make_config(&tmp, wf);
+        let state = Engine::new(cfg, ws, runner, clock).run();
+        assert_eq!(state.status, RunStatus::Escalate);
+        assert_eq!(state.summary, "fatal: assertion failed at line 42");
+    }
+
+    #[test]
+    fn command_stage_truncates_utf8_safely_and_redacts_secrets() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let wf = parse_workflow(
+            r#"
+name = "cmd-truncate"
+description = "test"
+max_cycles = 1
+stage_timeout_secs = 60
+stall_secs = 15
+max_duration_secs = 300
+
+[[stages]]
+id = "gate"
+command = "tools/noisy.sh"
+writes = "gate.log"
+on_pass = "done"
+on_fail = "gate"
+"#,
+            &base_defaults(),
+        )
+        .unwrap();
+
+        let mut runner = ScriptedRunner::new();
+        runner.push(|req| {
+            // Mix multibyte UTF-8 ("áé🚀") across 8 KiB and 56 KiB boundaries + secret token.
+            let chunk = "áéíóú🚀_0123456789abcdef\n";
+            let mut body = String::from("HEAD_TOKEN=ghp_1234567890abcdefghij1234567890abcdef\n");
+            while body.len() < 80 * 1024 {
+                body.push_str(chunk);
+            }
+            body.push_str("TAIL_SECRET=super-extra-secret-token-999\n");
+            fs::write(req.log_path, body).unwrap();
+            ok_result()
+        });
+
+        let clock = FakeClock::new();
+        let cfg = make_config(&tmp, wf);
+        let run_dir = cfg.run_dir.clone();
+        let state = Engine::new(cfg, ws, runner, clock)
+            .with_extra_secrets(vec!["super-extra-secret-token-999".to_string()])
+            .run();
+        assert_eq!(state.status, RunStatus::Pass);
+
+        let gate_log = fs::read_to_string(run_dir.join("gate.log")).unwrap();
+        assert!(
+            gate_log.contains("[... tchelvis: saída truncada; log completo em logs/"),
+            "missing truncation marker"
+        );
+        assert!(!gate_log.contains("ghp_1234567890"), "{gate_log}");
+        assert!(
+            !gate_log.contains("super-extra-secret-token-999"),
+            "{gate_log}"
+        );
+        assert!(gate_log.contains("[REDACTED]"));
+        assert!(gate_log.len() < 66 * 1024);
+    }
+
+    #[test]
+    fn command_stage_violating_edits_false_restores_and_errors() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let ws_path = ws.path().to_path_buf();
+        let wf = parse_workflow(
+            r#"
+name = "cmd-readonly"
+description = "test"
+max_cycles = 1
+stage_timeout_secs = 60
+stall_secs = 15
+max_duration_secs = 300
+
+[[stages]]
+id = "gate"
+command = "touch dirty.txt"
+on_pass = "done"
+on_fail = "gate"
+"#,
+            &base_defaults(),
+        )
+        .unwrap();
+
+        let mut runner = ScriptedRunner::new();
+        runner.push(|req| {
+            fs::write(req.workspace.join("dirty.txt"), "oops").unwrap();
+            ok_result()
+        });
+
+        let clock = FakeClock::new();
+        let cfg = make_config(&tmp, wf);
+        let state = Engine::new(cfg, ws, runner, clock).run();
+        assert_eq!(state.status, RunStatus::Error);
+        assert!(!ws_path.join("dirty.txt").exists());
+    }
+
+    #[test]
+    fn fallback_triggers_on_nonzero_result_error_and_silent_stall() {
+        for (label, fail_result) in [
+            (
+                "nonzero",
+                StageResult {
+                    outcome: StageOutcome::NonZeroExit(1),
+                    error: Some("quota exceeded".to_string()),
+                    ..StageResult::default()
+                },
+            ),
+            (
+                "ok_with_error",
+                StageResult {
+                    outcome: StageOutcome::Ok,
+                    error: Some("OAuth token revoked".to_string()),
+                    ..StageResult::default()
+                },
+            ),
+            (
+                "silent_stall",
+                StageResult {
+                    outcome: StageOutcome::Stalled,
+                    stop: Some(StopDiagnostic {
+                        last_event: None,
+                        last_output_at_ms: None,
+                        silent_ms: 15_000,
+                        cli_alive: true,
+                        running_tools: None,
+                        processes: vec![],
+                        processes_total: 0,
+                        limit: Some(StopLimit::Stall),
+                        limit_secs: Some(15),
+                        tool_signal: None,
+                    }),
+                    ..StageResult::default()
+                },
+            ),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let ws = FakeWorkspace::new(tmp.path().join("ws"));
+            let wf = parse_workflow(
+                r#"
+name = "fb"
+description = "test"
+max_cycles = 1
+stage_timeout_secs = 60
+stall_secs = 15
+max_duration_secs = 300
+
+[[stages]]
+id = "review"
+role = "reviewer"
+provider = "claude"
+model = "haiku"
+fallback = ["agy:gemini-4-hydrogen"]
+writes = "review.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "review"
+"#,
+                &base_defaults(),
+            )
+            .unwrap();
+
+            let mut runner = ScriptedRunner::new();
+            let fail_clone = fail_result.clone();
+            runner.push(move |req| {
+                assert_eq!(
+                    req.choice.as_ref().map(|c| c.display()),
+                    Some("claude:haiku".to_string()),
+                    "{label}"
+                );
+                fail_clone.clone()
+            });
+            runner.push(move |req| {
+                assert_eq!(
+                    req.choice.as_ref().map(|c| c.display()),
+                    Some("agy:gemini-4-hydrogen".to_string()),
+                    "{label}"
+                );
+                write_out(req.workspace, "review.md", "Resumo ok\nVERDICT: PASS\n");
+                ok_result()
+            });
+
+            let clock = FakeClock::new();
+            let cfg = make_config(&tmp, wf);
+            let ev = RecordingEvidence::default();
+            let state = Engine::new(cfg, ws, runner, clock)
+                .with_evidence_recorder(ev.clone())
+                .run();
+            assert_eq!(state.status, RunStatus::Pass, "{label}");
+            assert_eq!(state.executions.len(), 2, "{label}");
+            assert_eq!(
+                state.executions[1].fallback_from.as_deref(),
+                Some("claude:haiku"),
+                "{label}"
+            );
+            assert_eq!(
+                *ev.0.lock().unwrap(),
+                vec![
+                    ("discard".into(), Provider::Claude, Some("haiku".into())),
+                    (
+                        "record".into(),
+                        Provider::Agy,
+                        Some("gemini-4-hydrogen".into())
+                    ),
+                ],
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_restores_workspace_when_edits_true() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let ws_path = ws.path().to_path_buf();
+        let wf = parse_workflow(
+            r#"
+name = "fb-restore"
+description = "test"
+max_cycles = 1
+stage_timeout_secs = 60
+stall_secs = 15
+max_duration_secs = 300
+
+[[stages]]
+id = "implement"
+role = "worker"
+provider = "claude"
+model = "haiku"
+fallback = ["pi:openrouter/x"]
+edits = true
+next = "review"
+
+[[stages]]
+id = "review"
+role = "reviewer"
+writes = "review.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
+"#,
+            &base_defaults(),
+        )
+        .unwrap();
+
+        let mut runner = ScriptedRunner::new();
+        runner.push(|req| {
+            fs::write(req.workspace.join("half_baked.rs"), "broken").unwrap();
+            StageResult {
+                outcome: StageOutcome::NonZeroExit(1),
+                ..StageResult::default()
+            }
+        });
+        runner.push(|req| {
+            assert!(
+                !req.workspace.join("half_baked.rs").exists(),
+                "workspace must be restored before fallback"
+            );
+            fs::write(req.workspace.join("clean.rs"), "ok").unwrap();
+            ok_result()
+        });
+        runner.push(|req| {
+            write_out(req.workspace, "review.md", "ok\nVERDICT: PASS\n");
+            ok_result()
+        });
+
+        let clock = FakeClock::new();
+        let cfg = make_config(&tmp, wf);
+        let state = Engine::new(cfg, ws, runner, clock).run();
+        assert_eq!(state.status, RunStatus::Pass);
+        assert!(!ws_path.join("half_baked.rs").exists());
+        assert!(ws_path.join("clean.rs").exists());
+    }
+
+    #[test]
+    fn fallback_not_triggered_on_retry_edits_false_timeout_or_output_stall() {
+        // 1. RETRY
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = FakeWorkspace::new(tmp.path().join("ws"));
+            let wf = parse_workflow(
+                r#"
+name = "no-fb-retry"
+description = "test"
+max_cycles = 1
+stage_timeout_secs = 60
+stall_secs = 15
+max_duration_secs = 300
+
+[[stages]]
+id = "review"
+role = "reviewer"
+provider = "claude"
+model = "haiku"
+fallback = ["agy:gemini-4-hydrogen"]
+writes = "review.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "review"
+"#,
+                &base_defaults(),
+            )
+            .unwrap();
+            let mut runner = ScriptedRunner::new();
+            runner.push(|req| {
+                write_out(req.workspace, "review.md", "falta teste\nVERDICT: RETRY\n");
+                ok_result()
+            });
+            let clock = FakeClock::new();
+            let state = Engine::new(make_config(&tmp, wf), ws, runner, clock).run();
+            assert_eq!(state.status, RunStatus::Escalate);
+            assert_eq!(state.executions.len(), 1);
+        }
+
+        // 2. edits = false violation
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = FakeWorkspace::new(tmp.path().join("ws"));
+            let wf = parse_workflow(
+                r#"
+name = "no-fb-edits"
+description = "test"
+max_cycles = 1
+stage_timeout_secs = 60
+stall_secs = 15
+max_duration_secs = 300
+
+[[stages]]
+id = "review"
+role = "reviewer"
+provider = "claude"
+model = "haiku"
+fallback = ["agy:gemini-4-hydrogen"]
+writes = "review.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "review"
+"#,
+                &base_defaults(),
+            )
+            .unwrap();
+            let mut runner = ScriptedRunner::new();
+            runner.push(|req| {
+                fs::write(req.workspace.join("illegal.rs"), "x").unwrap();
+                write_out(req.workspace, "review.md", "ok\nVERDICT: PASS\n");
+                ok_result()
+            });
+            let clock = FakeClock::new();
+            let state = Engine::new(make_config(&tmp, wf), ws, runner, clock).run();
+            assert_eq!(state.status, RunStatus::Error);
+            assert_eq!(state.executions.len(), 1);
+        }
+
+        // 3. TimedOut and 4. Stalled with last_output_at_ms.is_some()
+        for (label, res) in [
+            (
+                "timeout",
+                StageResult {
+                    outcome: StageOutcome::TimedOut,
+                    ..StageResult::default()
+                },
+            ),
+            (
+                "stall_with_output",
+                StageResult {
+                    outcome: StageOutcome::Stalled,
+                    stop: Some(StopDiagnostic {
+                        last_event: Some("text".to_string()),
+                        last_output_at_ms: Some(2500),
+                        silent_ms: 15_000,
+                        cli_alive: true,
+                        running_tools: None,
+                        processes: vec![],
+                        processes_total: 0,
+                        limit: Some(StopLimit::Stall),
+                        limit_secs: Some(15),
+                        tool_signal: None,
+                    }),
+                    ..StageResult::default()
+                },
+            ),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let ws = FakeWorkspace::new(tmp.path().join("ws"));
+            let wf = parse_workflow(
+                r#"
+name = "no-fb-stop"
+description = "test"
+max_cycles = 1
+stage_timeout_secs = 60
+stall_secs = 15
+max_duration_secs = 300
+
+[[stages]]
+id = "review"
+role = "reviewer"
+provider = "claude"
+model = "haiku"
+fallback = ["agy:gemini-4-hydrogen"]
+writes = "review.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "review"
+"#,
+                &base_defaults(),
+            )
+            .unwrap();
+            let mut runner = ScriptedRunner::new();
+            runner.push(move |_| res.clone());
+            let clock = FakeClock::new();
+            let state = Engine::new(make_config(&tmp, wf), ws, runner, clock).run();
+            assert_eq!(state.status, RunStatus::Escalate, "{label}");
+            assert_eq!(state.executions.len(), 1, "{label}");
+        }
+    }
+
+    #[test]
+    fn failed_models_in_run_skips_failed_primary_in_cycle_2() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let wf = parse_workflow(
+            r#"
+name = "skip-failed"
+description = "test"
+max_cycles = 2
+stage_timeout_secs = 60
+stall_secs = 15
+max_duration_secs = 300
+
+[[stages]]
+id = "implement"
+role = "worker"
+provider = "claude"
+model = "haiku"
+fallback = ["agy:gemini-4-hydrogen"]
+edits = true
+next = "review"
+
+[[stages]]
+id = "review"
+role = "reviewer"
+writes = "review.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
+"#,
+            &base_defaults(),
+        )
+        .unwrap();
+
+        let mut runner = ScriptedRunner::new();
+        // Cycle 1 implement: claude fails -> agy succeeds
+        runner.push(|req| {
+            assert_eq!(req.choice.as_ref().unwrap().provider, Provider::Claude);
+            StageResult {
+                outcome: StageOutcome::NonZeroExit(1),
+                ..StageResult::default()
+            }
+        });
+        runner.push(|req| {
+            assert_eq!(req.choice.as_ref().unwrap().provider, Provider::Agy);
+            ok_result()
+        });
+        // Cycle 1 review: RETRY
+        runner.push(|req| {
+            write_out(req.workspace, "review.md", "ajuste\nVERDICT: RETRY\n");
+            ok_result()
+        });
+        // Cycle 2 implement: skips claude, calls agy directly!
+        runner.push(|req| {
+            assert_eq!(req.choice.as_ref().unwrap().provider, Provider::Agy);
+            ok_result()
+        });
+        // Cycle 2 review: PASS
+        runner.push(|req| {
+            write_out(req.workspace, "review.md", "ok\nVERDICT: PASS\n");
+            ok_result()
+        });
+
+        let clock = FakeClock::new();
+        let state = Engine::new(make_config(&tmp, wf), ws, runner, clock).run();
+        assert_eq!(state.status, RunStatus::Pass);
+        assert_eq!(state.executions.len(), 5);
+        assert_eq!(state.executions[3].provider, Some(Provider::Agy));
+        assert_eq!(state.executions[3].fallback_from, None);
+    }
+
+    #[test]
+    fn escalate_switches_model_in_cycles_2_and_3_and_combines_with_fallback() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let wf = parse_workflow(
+            r#"
+name = "escalate-fb"
+description = "test"
+max_cycles = 3
+stage_timeout_secs = 60
+stall_secs = 15
+max_duration_secs = 300
+
+[[stages]]
+id = "implement"
+role = "worker"
+provider = "claude"
+model = "haiku"
+fallback = ["pi:openrouter/x"]
+escalate = [
+  { from_cycle = 2, use = "agy:gemini-4-hydrogen-medium" },
+  { from_cycle = 3, use = "claude:claude-sonnet-5-5" },
+]
+edits = true
+next = "review"
+
+[[stages]]
+id = "review"
+role = "reviewer"
+writes = "review.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
+"#,
+            &base_defaults(),
+        )
+        .unwrap();
+
+        let mut runner = ScriptedRunner::new();
+        // Cycle 1: claude:haiku -> review RETRY
+        runner.push(|req| {
+            assert_eq!(
+                req.choice.as_ref().unwrap().display(),
+                "claude:haiku".to_string()
+            );
+            ok_result()
+        });
+        runner.push(|req| {
+            write_out(req.workspace, "review.md", "c1\nVERDICT: RETRY\n");
+            ok_result()
+        });
+        // Cycle 2: escalated to agy:gemini-4-hydrogen-medium -> fails -> fallback to pi:openrouter/x -> review RETRY
+        runner.push(|req| {
+            assert_eq!(
+                req.choice.as_ref().unwrap().display(),
+                "agy:gemini-4-hydrogen-medium".to_string()
+            );
+            StageResult {
+                outcome: StageOutcome::Error,
+                error: Some("503".to_string()),
+                ..StageResult::default()
+            }
+        });
+        runner.push(|req| {
+            assert_eq!(
+                req.choice.as_ref().unwrap().display(),
+                "pi:openrouter/x".to_string()
+            );
+            ok_result()
+        });
+        runner.push(|req| {
+            write_out(req.workspace, "review.md", "c2\nVERDICT: RETRY\n");
+            ok_result()
+        });
+        // Cycle 3: escalated to claude:claude-sonnet-5-5 -> PASS
+        runner.push(|req| {
+            assert_eq!(
+                req.choice.as_ref().unwrap().display(),
+                "claude:claude-sonnet-5-5".to_string()
+            );
+            ok_result()
+        });
+        runner.push(|req| {
+            write_out(req.workspace, "review.md", "c3\nVERDICT: PASS\n");
+            ok_result()
+        });
+
+        let clock = FakeClock::new();
+        let state = Engine::new(make_config(&tmp, wf), ws, runner, clock).run();
+        assert_eq!(state.status, RunStatus::Pass);
+        assert_eq!(state.executions.len(), 7);
+        assert_eq!(state.executions[0].escalated_from_cycle, None);
+        assert_eq!(state.executions[2].escalated_from_cycle, Some(2));
+        assert_eq!(state.executions[3].escalated_from_cycle, None);
+        assert_eq!(
+            state.executions[3].fallback_from.as_deref(),
+            Some("agy:gemini-4-hydrogen-medium")
+        );
+        assert_eq!(state.executions[5].escalated_from_cycle, Some(3));
     }
 }

@@ -260,10 +260,17 @@ pub struct Execution {
     pub cycle: u32,
     pub stage_id: String,
     pub role: String,
-    pub provider: Provider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Provider>,
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_source: Option<ModelSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalated_from_cycle: Option<u32>,
     pub started_at_ms: i64,
     pub finished_at_ms: Option<i64>,
     pub duration_ms: u64,
@@ -284,7 +291,8 @@ pub struct Execution {
 pub struct ActiveStage {
     pub stage_id: String,
     pub role: String,
-    pub provider: Provider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Provider>,
     pub started_at_ms: i64,
 }
 
@@ -339,8 +347,14 @@ pub fn loop_progress_from_state(s: &RunState) -> LoopProgress {
         status: s.status.as_str().to_string(),
         cycle: s.current_cycle,
         max_cycles: s.max_cycles,
-        role: stage.map(|st| st.role.clone()),
-        provider: stage.map(|st| st.provider.as_str().to_string()),
+        role: stage.map(|st| match st.provider {
+            Some(_) => st.role.clone(),
+            None => st.stage_id.clone(),
+        }),
+        provider: stage.map(|st| match st.provider {
+            Some(p) => p.as_str().to_string(),
+            None => "command".to_string(),
+        }),
     }
 }
 
@@ -628,9 +642,12 @@ mod tests {
                 cycle: 1,
                 stage_id: "implement".into(),
                 role: "worker".into(),
-                provider: Provider::Opencode,
+                provider: Some(Provider::Opencode),
                 model: None,
                 model_source: None,
+                command: None,
+                fallback_from: None,
+                escalated_from_cycle: None,
                 started_at_ms: 1,
                 finished_at_ms: Some(2),
                 duration_ms: 1,
@@ -652,9 +669,12 @@ mod tests {
                 cycle: 1,
                 stage_id: "review".into(),
                 role: "reviewer".into(),
-                provider: Provider::Agy,
+                provider: Some(Provider::Agy),
                 model: None,
                 model_source: None,
+                command: None,
+                fallback_from: None,
+                escalated_from_cycle: None,
                 started_at_ms: 2,
                 finished_at_ms: Some(3),
                 duration_ms: 1,
@@ -784,9 +804,12 @@ mod tests {
             cycle: 1,
             stage_id: "implement".into(),
             role: "worker".into(),
-            provider: Provider::Claude,
+            provider: Some(Provider::Claude),
             model: Some("haiku".into()),
             model_source: Some(ModelSource::ProjectStage),
+            command: None,
+            fallback_from: None,
+            escalated_from_cycle: None,
             started_at_ms: 1000,
             finished_at_ms: Some(2000),
             duration_ms: 1000,
@@ -906,9 +929,12 @@ mod tests {
             cycle: 1,
             stage_id: "implement".into(),
             role: "worker".into(),
-            provider: Provider::Pi,
+            provider: Some(Provider::Pi),
             model: Some("openrouter/x".into()),
             model_source: None,
+            command: None,
+            fallback_from: None,
+            escalated_from_cycle: None,
             started_at_ms: 1_000,
             finished_at_ms: Some(2_500),
             duration_ms: 1_500,
@@ -973,9 +999,12 @@ mod tests {
             cycle: 1,
             stage_id: "implement".into(),
             role: "worker".into(),
-            provider: Provider::Pi,
+            provider: Some(Provider::Pi),
             model: None,
             model_source: None,
+            command: None,
+            fallback_from: None,
+            escalated_from_cycle: None,
             started_at_ms: 1_000,
             finished_at_ms: Some(2_500),
             duration_ms: 1_500,
@@ -1027,7 +1056,7 @@ mod tests {
         state.active_stage = Some(ActiveStage {
             stage_id: "implement".to_string(),
             role: "worker".to_string(),
-            provider: Provider::Pi,
+            provider: Some(Provider::Pi),
             started_at_ms: 1500,
         });
         save_state(dir.path(), &state).unwrap();
@@ -1049,7 +1078,7 @@ mod tests {
         state.active_stage = Some(ActiveStage {
             stage_id: "implement".to_string(),
             role: "worker".to_string(),
-            provider: Provider::Pi,
+            provider: Some(Provider::Pi),
             started_at_ms: 1500,
         });
         let progress = loop_progress_from_state(&state);
@@ -1082,7 +1111,7 @@ mod tests {
             state.active_stage = Some(ActiveStage {
                 stage_id: "implement".to_string(),
                 role: "worker".to_string(),
-                provider: Provider::Pi,
+                provider: Some(Provider::Pi),
                 started_at_ms: 1500,
             });
             let progress = loop_progress_from_state(&state);
@@ -1090,5 +1119,66 @@ mod tests {
             assert_eq!(progress.role, None);
             assert_eq!(progress.provider, None);
         }
+    }
+
+    #[test]
+    fn progress_for_command_stage_reports_stage_id_and_command_provider() {
+        let mut state = sample_state(RunStatus::Running);
+        state.active_stage = Some(ActiveStage {
+            stage_id: "gate".to_string(),
+            role: "command".to_string(),
+            provider: None,
+            started_at_ms: 1500,
+        });
+        let progress = loop_progress_from_state(&state);
+        assert_eq!(progress.role.as_deref(), Some("gate"));
+        assert_eq!(progress.provider.as_deref(), Some("command"));
+    }
+
+    #[test]
+    fn legacy_state_json_without_new_execution_fields_deserializes() {
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "run_id": "2026-11-30-legacy",
+            "workflow": "wf",
+            "status": "RUNNING",
+            "sandbox": "bwrap",
+            "current_cycle": 1,
+            "max_cycles": 3,
+            "heartbeat_at_ms": 1000,
+            "last_activity_at_ms": 1000,
+            "started_at_ms": 1000,
+            "executions": [
+                {
+                    "cycle": 1,
+                    "stage_id": "implement",
+                    "role": "worker",
+                    "provider": "claude",
+                    "model": "haiku",
+                    "started_at_ms": 1000,
+                    "finished_at_ms": 2000,
+                    "duration_ms": 1000,
+                    "usage": {},
+                    "verdict": null,
+                    "outcome": "OK"
+                }
+            ],
+            "active_stage": {
+                "stage_id": "review",
+                "role": "reviewer",
+                "provider": "claude",
+                "started_at_ms": 2000
+            }
+        }"#;
+        let parsed = parse_state(legacy_json).unwrap();
+        assert_eq!(parsed.executions.len(), 1);
+        assert_eq!(parsed.executions[0].provider, Some(Provider::Claude));
+        assert_eq!(parsed.executions[0].command, None);
+        assert_eq!(parsed.executions[0].fallback_from, None);
+        assert_eq!(parsed.executions[0].escalated_from_cycle, None);
+        assert_eq!(
+            parsed.active_stage.as_ref().and_then(|s| s.provider),
+            Some(Provider::Claude)
+        );
     }
 }

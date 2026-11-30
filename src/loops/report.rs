@@ -113,7 +113,10 @@ fn artifact_names(dir: &Path) -> Vec<String> {
             entries
                 .flatten()
                 .filter_map(|e| e.file_name().into_string().ok())
-                .filter(|n| n.ends_with(".md") && n != "report.md")
+                .filter(|n| {
+                    (n.ends_with(".md") || n.ends_with(".log") || n.ends_with(".txt"))
+                        && n != "report.md"
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -326,12 +329,20 @@ pub fn render_report_with_secrets(state: &RunState, dir: &Path, extra_secrets: &
         for exec in &state.executions {
             let stage_id = escape_table_cell(&sanitize_line(&exec.stage_id, None, extra_secrets));
             let role = escape_table_cell(&sanitize_line(&exec.role, None, extra_secrets));
-            let model = exec
-                .model
-                .as_deref()
-                .map(|m| escape_table_cell(&sanitize_line(m, None, extra_secrets)))
-                .filter(|m| !m.is_empty())
-                .unwrap_or_else(|| "-".to_string());
+            let provider = exec.provider.map(|p| p.as_str()).unwrap_or("command");
+            let model = if exec.provider.is_none() {
+                exec.command
+                    .as_deref()
+                    .map(|c| escape_table_cell(&sanitize_line(c, Some(80), extra_secrets)))
+                    .filter(|c| !c.is_empty())
+                    .unwrap_or_else(|| "-".to_string())
+            } else {
+                exec.model
+                    .as_deref()
+                    .map(|m| escape_table_cell(&sanitize_line(m, None, extra_secrets)))
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| "-".to_string())
+            };
             let source = exec
                 .model_source
                 .map(|s| escape_table_cell(&sanitize_line(s.as_str(), None, extra_secrets)))
@@ -381,7 +392,7 @@ pub fn render_report_with_secrets(state: &RunState, dir: &Path, extra_secrets: &
                 exec.cycle,
                 stage_id,
                 role,
-                exec.provider,
+                provider,
                 model,
                 source,
                 turns,
@@ -391,6 +402,39 @@ pub fn render_report_with_secrets(state: &RunState, dir: &Path, extra_secrets: &
                 cost,
                 dur,
                 outcome
+            );
+        }
+    }
+
+    let model_changes: Vec<&Execution> = state
+        .executions
+        .iter()
+        .filter(|exec| exec.fallback_from.is_some() || exec.escalated_from_cycle.is_some())
+        .collect();
+    if !model_changes.is_empty() {
+        let _ = writeln!(out, "\n## Trocas de modelo\n");
+        for exec in model_changes {
+            let stage = sanitize_line(&exec.stage_id, None, extra_secrets);
+            let target_model = match (exec.provider, exec.model.as_deref()) {
+                (Some(p), Some(m)) if !m.is_empty() => format!("{p}:{m}"),
+                (Some(p), _) => p.as_str().to_string(),
+                (None, _) => "command".to_string(),
+            };
+            let target_clean = sanitize_line(&target_model, None, extra_secrets);
+            let mut details = Vec::new();
+            if let Some(from_cycle) = exec.escalated_from_cycle {
+                details.push(format!("escalate a partir do ciclo {from_cycle}"));
+            }
+            if let Some(prev) = exec.fallback_from.as_deref() {
+                let prev_clean = sanitize_line(prev, None, extra_secrets);
+                details.push(format!("fallback de `{prev_clean}`"));
+            }
+            let outcome = sanitize_line(&exec.outcome, None, extra_secrets);
+            let _ = writeln!(
+                out,
+                "- Ciclo {} · `{stage}` → `{target_clean}` ({}; resultado: {outcome})",
+                exec.cycle,
+                details.join(", ")
             );
         }
     }
@@ -742,9 +786,12 @@ mod tests {
                 cycle: 1,
                 stage_id: "implement".to_string(),
                 role: "worker".to_string(),
-                provider: Provider::Claude,
+                provider: Some(Provider::Claude),
                 model: Some("haiku".to_string()),
                 model_source: Some(crate::loops::models::ModelSource::RunFlag),
+                command: None,
+                fallback_from: None,
+                escalated_from_cycle: None,
                 started_at_ms: 1000,
                 finished_at_ms: Some(3000),
                 duration_ms: 2000,
@@ -872,9 +919,12 @@ mod tests {
                     cycle: 1,
                     stage_id: "implement".to_string(),
                     role: "worker".to_string(),
-                    provider: Provider::Opencode,
+                    provider: Some(Provider::Opencode),
                     model: Some("zai/glm-5.3-flash".to_string()),
                     model_source: Some(crate::loops::models::ModelSource::ProjectStage),
+                    command: None,
+                    fallback_from: None,
+                    escalated_from_cycle: None,
                     started_at_ms: 1000,
                     finished_at_ms: Some(5000),
                     duration_ms: 4000,
@@ -896,9 +946,12 @@ mod tests {
                     cycle: 1,
                     stage_id: "audit".to_string(),
                     role: "critic".to_string(),
-                    provider: Provider::Claude,
+                    provider: Some(Provider::Claude),
                     model: None,
                     model_source: None,
+                    command: None,
+                    fallback_from: None,
+                    escalated_from_cycle: None,
                     started_at_ms: 5000,
                     finished_at_ms: Some(10000),
                     duration_ms: 5000,
@@ -920,9 +973,12 @@ mod tests {
                     cycle: 2,
                     stage_id: "audit".to_string(),
                     role: "critic".to_string(),
-                    provider: Provider::Claude,
+                    provider: Some(Provider::Claude),
                     model: None,
                     model_source: None,
+                    command: None,
+                    fallback_from: None,
+                    escalated_from_cycle: None,
                     started_at_ms: 10000,
                     finished_at_ms: Some(15000),
                     duration_ms: 5000,
@@ -1024,5 +1080,66 @@ mod tests {
         );
         // The name is reported without code spans, so a stray backtick cannot break the section.
         assert!(!md.contains("**Processos (2 de 5):**\n  - `late"), "{md}");
+    }
+
+    #[test]
+    fn report_includes_log_and_txt_artifacts_command_timeline_and_model_changes() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("gate.log"), "ok\n").unwrap();
+        std::fs::write(dir.join("c1-gate.log"), "ok\n").unwrap();
+        std::fs::write(dir.join("c1-notes.txt"), "nota ciclo 1\n").unwrap();
+        std::fs::write(dir.join("notes.txt"), "nota atual\n").unwrap();
+        std::fs::write(dir.join("report.md"), "ignorar\n").unwrap();
+
+        let mut state = rich_state();
+        state.executions[1].fallback_from = Some("opencode:zai/glm-5.3-flash".to_string());
+        state.executions[2].escalated_from_cycle = Some(2);
+        state.executions[2].model = Some("claude-sonnet-5-5".to_string());
+        state.executions.push(Execution {
+            cycle: 2,
+            stage_id: "gate".to_string(),
+            role: "command".to_string(),
+            provider: None,
+            model: None,
+            model_source: None,
+            command: Some("game/tools/validate.sh --fast".to_string()),
+            fallback_from: None,
+            escalated_from_cycle: None,
+            started_at_ms: 15_000,
+            finished_at_ms: Some(16_000),
+            duration_ms: 1_000,
+            usage: Usage::default(),
+            verdict: None,
+            outcome: "PASS".to_string(),
+            error: None,
+            log_file: Some("logs/c2-04-gate.log".to_string()),
+            stop: None,
+            tool_silence: None,
+        });
+
+        let md = render_report(&state, dir);
+        assert!(md.contains("### `gate.log`"), "{md}");
+        assert!(
+            !md.contains("### `c1-gate.log`"),
+            "identical cycle log copy should be deduplicated: {md}"
+        );
+        assert!(md.contains("### `notes.txt`"), "{md}");
+        assert!(md.contains("### `c1-notes.txt`"), "{md}");
+        assert!(
+            md.contains("| 2 | `gate` | command | command | game/tools/validate.sh --fast |"),
+            "{md}"
+        );
+        assert!(md.contains("## Trocas de modelo"), "{md}");
+        assert!(
+            md.contains("fallback de `opencode:zai/glm-5.3-flash`"),
+            "{md}"
+        );
+        assert!(md.contains("escalate a partir do ciclo 2"), "{md}");
+
+        // Without any model changes, the section is omitted.
+        let clean = rich_state();
+        let clean_md = render_report(&clean, dir);
+        assert!(!clean_md.contains("## Trocas de modelo"), "{clean_md}");
     }
 }

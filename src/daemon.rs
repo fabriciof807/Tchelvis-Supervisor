@@ -1228,7 +1228,7 @@ mod tests {
             active_stage: Some(crate::loops::state::ActiveStage {
                 stage_id: "implement".to_string(),
                 role: "worker".to_string(),
-                provider: crate::loops::workflow::Provider::Pi,
+                provider: Some(crate::loops::workflow::Provider::Pi),
                 started_at_ms: 8_000,
             }),
         };
