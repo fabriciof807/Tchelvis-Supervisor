@@ -41,7 +41,7 @@ with the UI track.
 | M8 | Supervisor chat + Pi Durable ([design](docs/superpowers/specs/2026-11-17-supervisor-chat-design.md)) | M1b | **Phase A implemented** (`dd16bd3`, `238191a`, `6c472d3`); **Phase B: adopt Pi Durable** |
 | M9 | `files-yazi` mod: Files button opens yazi in a split beside the focused terminal | — | Design agreed (not planned) |
 | M10 | User-configurable supervisor `[guardrails]` ([design](docs/superpowers/specs/2026-11-22-supervisor-guardrails-config-design.md)) | M0 | **Implemented**; host validation pending |
-| M11 | Declarative multi-agent loops (`tchelvis loop`, [design](docs/superpowers/specs/2026-11-23-loop-engine-design.md)) | M10 | **Phase A validated on the host** (2026-11-24); **Phase B: pi adapter** implemented (host validation pending); Incus and Phase C pending |
+| M11 | Declarative multi-agent loops (`tchelvis loop`, [design](docs/superpowers/specs/2026-11-23-loop-engine-design.md)) | M10 | **Phase A validated on the host** (2026-11-24); **Phase B in progress:** `pi` adapter, `command` stages, `fallback`, `escalate`, and per-stage `timeout_secs`; remaining Phase B & Incus planned |
 
 ### M0 — Container validation & config hardening
 Make the `llama.cpp` container path (commit `6a38eee`) reliable on the real host before building on it.
@@ -171,7 +171,7 @@ a closed `allow_tools` list, and `tchelvis supervisor rules [test]` for dry runs
 stays immutable and an invalid table turns automatic replies off.
 Design: [guardrails config spec](docs/superpowers/specs/2026-11-22-supervisor-guardrails-config-design.md).
 
-### M11 — Declarative multi-agent loops (Phase A validated; Phase B pi adapter; Phase C planned)
+### M11 — Declarative multi-agent loops (Phase A validated; Phase B in progress; Phase C planned)
 `tchelvis loop`: a fixed engine runs headless worker/reviewer/critic stages from TOML workflows inside a mandatory sandbox (`bwrap` default, `inherited` inside containers, `none` unsandboxed behind `allow_unsandboxed = true`, `incus` planned), exchanging files through symlink-safe `.tchelvis-loop/{in,out}` directories. The caller ends its turn and the daemon wakes it once, when the loop finishes, stalls, errors, or is cancelled. Design: [loop engine spec](docs/superpowers/specs/2026-11-23-loop-engine-design.md).
 - **Operational guarantees & security notes:**
   - The loop never merges or pushes (commits only to a local `loop/<workflow>-<run-id>` branch, leaving checkout and `.gitignore` untouched).
@@ -182,6 +182,17 @@ Design: [guardrails config spec](docs/superpowers/specs/2026-11-22-supervisor-gu
 - **Unsandboxed kind (`none`) implemented (ai-box validation pending):** `kind = "none"` plus `allow_unsandboxed = true` runs the stages as the user, with `HOME`, network and the `tchelvis` state in reach; `loop result`/`status` line 1 and `report.md` say `SEM SANDBOX`, and the ticket coordinator asks before merging such a run.
 - **Fleet stage label and quieter end notices (implemented 2026-11-26; host validation pending):** the loop's Fleet card and the parent's active-children line show the active stage and cycle (`worker: pi · 1/3`, then the final status) ([spec](docs/superpowers/specs/2026-11-26-loop-fleet-stage-label-design.md)); `loop status|result|report` from the caller terminal acknowledge the end notice, the notice waits 30 s before its pointer, a late pointer shows its age, and `loop run` no longer prints the pi credentials note ([spec](docs/superpowers/specs/2026-11-26-loop-notify-noise-design.md)).
 - **Phase B — `pi` as a stage provider (implemented; host validation pending):** only the managed install (`~/.pi/agent`) is accepted; stages run `pi -p --mode json` with the prompt on `stdin` and report turns, tokens, cache, and cost from the event stream. Credentials are narrowed to `auth.json`, `models-store.json`, and `models.json` (bwrap mounts or symlinks in a scratch `PI_CODING_AGENT_DIR`), each provider is a separate account identity, and `check` warns that a pi stage sees every credential in the agent's `auth.json`.
+- **Phase B — `command` stage, `fallback`, `escalate`, and per-stage `timeout_secs` ([design](docs/superpowers/specs/2026-11-30-loop-command-fallback-escalate-design.md)):** deterministic sandboxed `command` stages (no LLM, no LLM credentials, repo confirmation required), provider/model `fallback` on infra/quota/auth/zero-output-stall errors, cycle-based model ladder (`escalate`), and optional per-stage `timeout_secs`.
+- **Phase B — remaining planned items (updated 2026-11-30 from 40-run telemetry):**
+  - `loop resume <run-id>` (resume interrupted run in-place) and `loop run --continue <run-id> [--note <file>] [--max-cycles <n>]` (new chained run via `parent_run_id`).
+  - Early startup stall detection (`startup_stall_secs` when zero output was emitted from start, with 1 safe retry/fallback).
+  - `tchelvis loop stats [--since <date>] [--by provider|model|workflow]` (including `stall` vs `tool_stall` vs `zero_output` breakdown).
+  - Shared `.loops/` across git worktrees via `--git-common-dir` fallback with divergence warning in `loop check`.
+  - Per-stage / per-run consumption budgets (`max_turns`, `max_tokens`, `max_cost_usd`).
+  - Built-in `cycle.diff` (incremental diff since previous cycle) and stagnation short-circuit (`NO_PROGRESS` when `edits = true` after `RETRY` produces no tree change).
+  - Opt-in persistent caches (intra-run `XDG_CACHE_HOME` in `bwrap`; inter-run CoW seed configured in `~/.config/tchelvis/loops.toml`).
+  - Self-contained `report.html`, `codex` adapter, and `incus` sandbox.
+  - _Explicitly deferred out of Phase B for now:_ `VERDICT: PASS_WITH_NOTES` (risk of diluting `PASS`/`RETRY`; `RESUMO:` already surfaces notes) and `--attach` (symptoms of non-git `.work/` dependencies).
 
 ### M6 — Delegator mode & multi-agent orchestration (implemented)
 Event-driven parent-child agent orchestration (`tchelvis orch`) over Herdr (`hc`) terminals. Design: [M6 spec](docs/designs/m6-orchestration.md).

@@ -258,7 +258,7 @@ No máximo 10 arquivos; nomes e resumo têm caracteres de controle removidos. O 
 | Fase | Entrega |
 |---|---|
 | **A** | Validação, sandbox `inherited` e `bwrap` (Incus em seguida), git seguro, 3 adapters, motor, vigia e aviso único, 5 linhas, `report.md` |
-| **B** | `resume`, modelo reserva por etapa (usado se o primeiro falhar no meio do loop, e testado antes como os demais), `report.html`, `pi` e `codex`, limite de tokens, `checks` determinísticos (ex.: `cargo test`) antes do gate |
+| **B** | `pi` (feito), etapa `command` determinística, `fallback` por provider/modelo, `escalate` por ciclo e `timeout_secs` por etapa (spec `2026-11-30`), `resume` + `--continue`, `startup_stall_secs`, `loop stats`, `.loops/` compartilhado via `--git-common-dir`, limites de consumo (`max_turns`/`max_tokens`/`max_cost_usd`), `cycle.diff` + `NO_PROGRESS`, cache opt-in, `report.html`, `codex`, `incus` |
 | **C** | Aprovação de comandos com `[guardrails]`, `custom`, aba no mod |
 
 ## Mudanças em relação à especificação original
