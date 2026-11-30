@@ -1248,8 +1248,10 @@ mod tests {
         let stage = Stage {
             id: "audit".into(),
             role: "critic".into(),
-            provider: Provider::Claude,
+            provider: Some(Provider::Claude),
             model: None,
+            command: None,
+            timeout_secs: None,
             reads: vec!["input.md".into(), "review.md".into(), "current.diff".into()],
             writes: Some("critic.md".into()),
             edits: false,
@@ -1257,6 +1259,9 @@ mod tests {
             verdict_gate: true,
             on_pass: Some("done".into()),
             on_retry: Some("implement".into()),
+            on_fail: None,
+            fallback: Vec::new(),
+            escalate: Vec::new(),
         };
         let prompt = build_prompt(
             "Voce e o critic.",

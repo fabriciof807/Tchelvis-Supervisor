@@ -214,7 +214,7 @@ fn validate_home_relative_path(entry: &str, field: &str) -> Result<()> {
 }
 
 pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
-    let parsed: RawLoopsConfig = toml::from_str(raw).map_err(|e| {
+    let mut parsed: RawLoopsConfig = toml::from_str(raw).map_err(|e| {
         anyhow::anyhow!(
             "configuração loops.toml inválida ({})",
             crate::loops::workflow::toml_error_reason(raw, &e)
@@ -231,7 +231,7 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
         }
     }
 
-    for (role, def) in &parsed.defaults {
+    for (role, def) in &mut parsed.defaults {
         if role.is_empty()
             || role.starts_with('.')
             || role.contains('/')
@@ -244,6 +244,12 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
             crate::loops::workflow::validate_model_name(model)
                 .map_err(|e| anyhow::anyhow!("[defaults.{role}]: {e}"))?;
         }
+        crate::loops::workflow::validate_fallback_and_escalate(
+            &format!("[defaults.{role}]"),
+            &def.fallback,
+            &mut def.escalate,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
 
     if let Some(bwrap) = &parsed.sandbox.bwrap {
@@ -623,5 +629,71 @@ model = "claude-sonnet-4"
                 home_ro: vec![".cargo".into()]
             }
         );
+    }
+
+    #[test]
+    fn defaults_fallback_and_escalate_valid_and_sorted() {
+        let raw = r#"
+[defaults.worker]
+provider = "opencode"
+model = "zai/glm-5.3-flash"
+fallback = ["agy:gemini-4-hydrogen", "claude"]
+escalate = [
+  { from_cycle = 3, use = "claude:claude-sonnet-5-5" },
+  { from_cycle = 2, use = "pi:opencode-go/glm-5.3:high" },
+]
+"#;
+        let cfg = parse_loops_config(raw).expect("valid fallback and escalate");
+        let w = &cfg.defaults["worker"];
+        assert_eq!(w.fallback.len(), 2);
+        assert_eq!(w.escalate.len(), 2);
+        assert_eq!(w.escalate[0].from_cycle, 2);
+        assert_eq!(w.escalate[1].from_cycle, 3);
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: LoopsConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn defaults_rejects_invalid_fallback_and_escalate() {
+        let cases = [
+            r#"
+[defaults.worker]
+provider = "claude"
+fallback = ["claude", "agy", "opencode", "claude:a", "agy:b", "opencode:c"]
+"#,
+            r#"
+[defaults.worker]
+provider = "claude"
+fallback = ["pi:bare-model"]
+"#,
+            r#"
+[defaults.worker]
+provider = "claude"
+escalate = [{ from_cycle = 1, use = "claude" }]
+"#,
+            r#"
+[defaults.worker]
+provider = "claude"
+escalate = [{ from_cycle = 21, use = "claude" }]
+"#,
+            r#"
+[defaults.worker]
+provider = "claude"
+escalate = [
+  { from_cycle = 2, use = "claude" },
+  { from_cycle = 2, use = "agy" },
+]
+"#,
+            r#"
+[defaults.worker]
+provider = "claude"
+escalate = [{ from_cycle = 2, use = "pi:bare" }]
+"#,
+        ];
+        for raw in cases {
+            assert!(parse_loops_config(raw).is_err(), "expected err for:\n{raw}");
+        }
     }
 }

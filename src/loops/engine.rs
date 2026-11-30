@@ -123,8 +123,8 @@ impl<'a> ProcessStageRunner<'a> {
 impl<'a> StageRunner for ProcessStageRunner<'a> {
     fn run(&mut self, req: StageRequest<'_>) -> StageResult {
         let extra_refs: Vec<&str> = self.extra_secrets.iter().map(|s| s.as_str()).collect();
-        let cmd = match adapter_command(req.stage.provider, req.stage.model.as_deref(), req.prompt)
-        {
+        let provider = req.stage.provider.expect("LLM stage has provider");
+        let cmd = match adapter_command(provider, req.stage.model.as_deref(), req.prompt) {
             Ok(c) => c,
             Err(e) => {
                 return StageResult {
@@ -139,7 +139,7 @@ impl<'a> StageRunner for ProcessStageRunner<'a> {
 
         let sandboxed = match wrap_for_provider(
             self.sandbox,
-            req.stage.provider,
+            provider,
             &cmd.argv,
             req.workspace,
             // One scratch directory per stage execution, so a stage never inherits another's files.
@@ -160,7 +160,7 @@ impl<'a> StageRunner for ProcessStageRunner<'a> {
 
         // The monitor asks the parser what is open while `on_line` feeds it, so the parser is
         // shared through a `RefCell` rather than moved into one closure.
-        let parser = RefCell::new(EventParser::new(req.stage.provider));
+        let parser = RefCell::new(EventParser::new(provider));
         let mut sampler = WorkspaceSampler::new(req.workspace, self.clock);
         let pulse = req.pulse;
         let mut tool_watch = ToolWatch {
@@ -897,12 +897,13 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                 let log_path = self.config.run_dir.join(&log_rel);
 
                 {
+                    let stage_provider = stage.provider.expect("LLM stage has provider");
                     let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                     guard.state.current_cycle = current_cycle;
                     guard.state.active_stage = Some(ActiveStage {
                         stage_id: stage.id.clone(),
                         role: stage.role.clone(),
-                        provider: stage.provider,
+                        provider: stage_provider,
                         started_at_ms: self.clock.now_ms(),
                     });
                 }
@@ -939,14 +940,15 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                 let stage_duration_ms =
                     self.clock.monotonic_ms().saturating_sub(stage_started_mono);
 
+                let stage_provider = stage.provider.expect("LLM stage has provider");
                 if let Some(rec) = self.evidence.as_mut() {
                     match result.outcome {
                         StageOutcome::Ok if result.error.is_none() => {
-                            rec.record(stage.provider, stage.model.as_deref(), stage_finished_now);
+                            rec.record(stage_provider, stage.model.as_deref(), stage_finished_now);
                         }
                         StageOutcome::Cancelled => {}
                         _ => {
-                            rec.discard(stage.provider, stage.model.as_deref());
+                            rec.discard(stage_provider, stage.model.as_deref());
                         }
                     }
                 }
@@ -975,7 +977,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         cycle: current_cycle,
                         stage_id: stage.id.clone(),
                         role: stage.role.clone(),
-                        provider: stage.provider,
+                        provider: stage_provider,
                         model: stage.model.clone(),
                         model_source,
                         started_at_ms: stage_started_now,
@@ -1005,7 +1007,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         cycle: current_cycle,
                         stage_id: stage.id.clone(),
                         role: stage.role.clone(),
-                        provider: stage.provider,
+                        provider: stage_provider,
                         model: stage.model.clone(),
                         model_source,
                         started_at_ms: stage_started_now,
@@ -1581,6 +1583,8 @@ mod tests {
                 RoleDefault {
                     provider: Provider::Claude,
                     model: None,
+                    fallback: Vec::new(),
+                    escalate: Vec::new(),
                 },
             );
         }
@@ -2687,7 +2691,7 @@ on_retry = "implement"
         );
 
         let mut wf = wrc_workflow(1);
-        wf.stages[0].provider = Provider::Pi;
+        wf.stages[0].provider = Some(Provider::Pi);
         wf.stages[0].model = Some("opencode-go/glm-5.3".into());
 
         let ws = FakeWorkspace::new(tmp.path().join("ws"));
@@ -2733,9 +2737,9 @@ on_retry = "implement"
         );
 
         let mut wf = wrc_workflow(2);
-        wf.stages[0].provider = crate::loops::workflow::Provider::Opencode;
+        wf.stages[0].provider = Some(crate::loops::workflow::Provider::Opencode);
         wf.stages[0].model = Some("zai/glm".into());
-        wf.stages[1].provider = crate::loops::workflow::Provider::Claude;
+        wf.stages[1].provider = Some(crate::loops::workflow::Provider::Claude);
 
         let ws = FakeWorkspace::new(tmp.path().join("ws"));
         let sb = PassthroughSandbox { bin_dir };
@@ -2801,11 +2805,11 @@ on_retry = "implement"
     #[test]
     fn engine_records_ok_discards_only_failing_pair_and_keeps_on_cancel_missing_and_malformed() {
         let mut wf = wrc_workflow(2);
-        wf.stages[0].provider = Provider::Claude;
+        wf.stages[0].provider = Some(Provider::Claude);
         wf.stages[0].model = Some("sonnet".into());
-        wf.stages[1].provider = Provider::Agy;
+        wf.stages[1].provider = Some(Provider::Agy);
         wf.stages[1].model = None;
-        wf.stages[2].provider = Provider::Claude;
+        wf.stages[2].provider = Some(Provider::Claude);
         wf.stages[2].model = Some("haiku".into());
 
         // 1. Failing stage discards ONLY its own (provider, model) pair; earlier OK stage records its own.
@@ -2926,7 +2930,7 @@ on_retry = "implement"
         crate::test_support::write_executable(bin_dir.join(provider.as_str()), script);
 
         let mut stage = wrc_workflow(1).stages[0].clone();
-        stage.provider = provider;
+        stage.provider = Some(provider);
         stage.model = (provider == Provider::Pi).then(|| "opencode-go/glm-5.3".to_string());
 
         let ws = FakeWorkspace::new(tmp.path().join("ws"));
@@ -3326,7 +3330,7 @@ on_retry = "implement"
         );
 
         let mut wf = wrc_workflow(1);
-        wf.stages[0].provider = Provider::Pi;
+        wf.stages[0].provider = Some(Provider::Pi);
         wf.stages[0].model = Some("opencode-go/glm-5.3".into());
         let stage = wf.stages[0].clone();
 

@@ -8,6 +8,8 @@ pub const DEFAULT_STAGE_TIMEOUT_SECS: u64 = 1800;
 pub const DEFAULT_STALL_SECS: u64 = 600;
 pub const DEFAULT_TOOL_STALL_SECS: u64 = 1200;
 pub const DEFAULT_MAX_DURATION_SECS: u64 = 7200;
+pub const MAX_FALLBACKS: usize = 5;
+pub const MAX_COMMAND_BYTES: usize = 4096;
 const LIMIT_MAX_CYCLES: u64 = 20;
 const LIMIT_SECS: u64 = 7 * 24 * 3600;
 
@@ -64,6 +66,8 @@ const STAGE_KEYS: &[&str] = &[
     "role",
     "provider",
     "model",
+    "command",
+    "timeout_secs",
     "reads",
     "writes",
     "edits",
@@ -71,6 +75,9 @@ const STAGE_KEYS: &[&str] = &[
     "verdict_gate",
     "on_pass",
     "on_retry",
+    "on_fail",
+    "fallback",
+    "escalate",
 ];
 
 const RESERVED_READ_AND_WRITE: &[&str] = &["state.json", "report.md", "report.html", "logs"];
@@ -118,10 +125,111 @@ impl FromStr for Provider {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ModelChoice {
+    pub provider: Provider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl ModelChoice {
+    pub fn display(&self) -> String {
+        match &self.model {
+            Some(m) => format!("{}:{m}", self.provider),
+            None => self.provider.to_string(),
+        }
+    }
+}
+
+pub fn parse_model_choice(raw: &str) -> Result<ModelChoice, String> {
+    let (provider_str, model) = match raw.split_once(':') {
+        Some((p, m)) => {
+            validate_model_name(m)?;
+            (p, Some(m.to_string()))
+        }
+        None => (raw, None),
+    };
+    if provider_str.is_empty() {
+        return Err("provider ausente".to_string());
+    }
+    let provider = Provider::from_str(provider_str)?;
+    if provider == Provider::Pi {
+        validate_pi_model(model.as_deref())?;
+    }
+    Ok(ModelChoice { provider, model })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CycleEscalation {
+    pub from_cycle: u32,
+    pub choice: ModelChoice,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCycleEscalation {
+    from_cycle: u32,
+    #[serde(rename = "use")]
+    use_choice: String,
+}
+
+impl Serialize for CycleEscalation {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        RawCycleEscalation {
+            from_cycle: self.from_cycle,
+            use_choice: self.choice.display(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CycleEscalation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawCycleEscalation::deserialize(deserializer)?;
+        let choice = parse_model_choice(&raw.use_choice).map_err(serde::de::Error::custom)?;
+        Ok(CycleEscalation {
+            from_cycle: raw.from_cycle,
+            choice,
+        })
+    }
+}
+
+pub(crate) mod serde_model_choice_vec {
+    use super::{parse_model_choice, ModelChoice};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        choices: &[ModelChoice],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let strings: Vec<String> = choices.iter().map(ModelChoice::display).collect();
+        strings.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<ModelChoice>, D::Error> {
+        let strings = Vec::<String>::deserialize(deserializer)?;
+        strings
+            .into_iter()
+            .map(|s| parse_model_choice(&s).map_err(serde::de::Error::custom))
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RoleDefault {
     pub provider: Provider,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "serde_model_choice_vec"
+    )]
+    pub fallback: Vec<ModelChoice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub escalate: Vec<CycleEscalation>,
 }
 
 pub type RoleDefaults = BTreeMap<String, RoleDefault>;
@@ -130,8 +238,13 @@ pub type RoleDefaults = BTreeMap<String, RoleDefault>;
 pub struct Stage {
     pub id: String,
     pub role: String,
-    pub provider: Provider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Provider>,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
     pub reads: Vec<String>,
     pub writes: Option<String>,
     pub edits: bool,
@@ -139,6 +252,43 @@ pub struct Stage {
     pub verdict_gate: bool,
     pub on_pass: Option<String>,
     pub on_retry: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_fail: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback: Vec<ModelChoice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub escalate: Vec<CycleEscalation>,
+}
+
+impl Stage {
+    pub fn is_command(&self) -> bool {
+        self.command.is_some()
+    }
+
+    pub fn primary_and_escalate_choices(&self) -> Vec<ModelChoice> {
+        if self.is_command() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some(provider) = self.provider {
+            out.push(ModelChoice {
+                provider,
+                model: self.model.clone(),
+            });
+        }
+        for esc in &self.escalate {
+            out.push(esc.choice.clone());
+        }
+        out
+    }
+
+    pub fn fallback_choices(&self) -> &[ModelChoice] {
+        if self.is_command() {
+            &[]
+        } else {
+            &self.fallback
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +309,8 @@ pub struct UnresolvedStage {
     pub role: String,
     pub provider: Option<Provider>,
     pub model: Option<String>,
+    pub command: Option<String>,
+    pub timeout_secs: Option<u64>,
     pub reads: Vec<String>,
     pub writes: Option<String>,
     pub edits: bool,
@@ -166,6 +318,9 @@ pub struct UnresolvedStage {
     pub verdict_gate: bool,
     pub on_pass: Option<String>,
     pub on_retry: Option<String>,
+    pub on_fail: Option<String>,
+    pub fallback: Vec<ModelChoice>,
+    pub escalate: Vec<CycleEscalation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,6 +489,49 @@ fn read_positive_u64(
     }
 }
 
+pub(crate) fn validate_fallback_and_escalate(
+    label: &str,
+    fallback: &[ModelChoice],
+    escalate: &mut [CycleEscalation],
+) -> Result<(), String> {
+    if fallback.len() > MAX_FALLBACKS {
+        return Err(format!(
+            "{label}: 'fallback' aceita no máximo {MAX_FALLBACKS} entradas"
+        ));
+    }
+    for mc in fallback {
+        if let Some(m) = &mc.model {
+            validate_model_name(m).map_err(|e| format!("{label}: {e}"))?;
+        }
+        if mc.provider == Provider::Pi {
+            validate_pi_model(mc.model.as_deref()).map_err(|e| format!("{label}: {e}"))?;
+        }
+    }
+    let mut seen_cycles = BTreeSet::new();
+    for esc in escalate.iter() {
+        if !(2..=LIMIT_MAX_CYCLES as u32).contains(&esc.from_cycle) {
+            return Err(format!(
+                "{label}: 'escalate' from_cycle deve estar entre 2 e {LIMIT_MAX_CYCLES} (recebido {})",
+                esc.from_cycle
+            ));
+        }
+        if !seen_cycles.insert(esc.from_cycle) {
+            return Err(format!(
+                "{label}: 'escalate' tem from_cycle={} duplicado",
+                esc.from_cycle
+            ));
+        }
+        if let Some(m) = &esc.choice.model {
+            validate_model_name(m).map_err(|e| format!("{label}: {e}"))?;
+        }
+        if esc.choice.provider == Provider::Pi {
+            validate_pi_model(esc.choice.model.as_deref()).map_err(|e| format!("{label}: {e}"))?;
+        }
+    }
+    escalate.sort_by_key(|e| e.from_cycle);
+    Ok(())
+}
+
 pub fn parse_workflow_unresolved(raw: &str) -> Result<UnresolvedWorkflow, Vec<String>> {
     parse_workflow_inner(raw, None)
 }
@@ -354,8 +552,10 @@ pub fn parse_workflow(raw: &str, defaults: &RoleDefaults) -> Result<Workflow, Ve
             .map(|s| Stage {
                 id: s.id,
                 role: s.role,
-                provider: s.provider.expect("parse_workflow_inner resolved provider"),
+                provider: s.provider,
                 model: s.model,
+                command: s.command,
+                timeout_secs: s.timeout_secs,
                 reads: s.reads,
                 writes: s.writes,
                 edits: s.edits,
@@ -363,6 +563,9 @@ pub fn parse_workflow(raw: &str, defaults: &RoleDefaults) -> Result<Workflow, Ve
                 verdict_gate: s.verdict_gate,
                 on_pass: s.on_pass,
                 on_retry: s.on_retry,
+                on_fail: s.on_fail,
+                fallback: s.fallback,
+                escalate: s.escalate,
             })
             .collect(),
     })
@@ -533,97 +736,63 @@ fn parse_workflow_inner(
             errors.push(format!("etapa '{raw_id}': id duplicado"));
         }
 
-        let role = match st.get("role") {
-            Some(toml::Value::String(s)) => {
-                if !is_valid_role_name(s) {
-                    errors.push(format!("etapa '{label}': role inválido '{s}'"));
+        let read_opt_str = |field: &str, errs: &mut Vec<String>| -> Option<String> {
+            match st.get(field) {
+                None => None,
+                Some(toml::Value::String(s)) => Some(s.clone()),
+                Some(_) => {
+                    errs.push(format!(
+                        "etapa '{label}': campo '{field}' deve ser uma string"
+                    ));
+                    None
                 }
-                s.clone()
-            }
-            Some(_) => {
-                errors.push(format!("etapa '{label}': campo 'role' deve ser uma string"));
-                String::new()
-            }
-            None => {
-                errors.push(format!("etapa '{label}': campo obrigatório 'role' ausente"));
-                String::new()
             }
         };
 
-        let mut model_invalid_or_missing_provider = false;
-        let stage_model = match st.get("model") {
+        let timeout_secs = match st.get("timeout_secs") {
             None => None,
-            Some(toml::Value::String(s)) => {
-                if let Err(e) = validate_model_name(s) {
-                    errors.push(format!("etapa '{label}': {e}"));
+            Some(toml::Value::Integer(v)) => {
+                if *v <= 0 || (*v as u64) > LIMIT_SECS {
+                    errors.push(format!(
+                        "etapa '{label}': 'timeout_secs' deve estar entre 1 e {LIMIT_SECS} (recebido {v})"
+                    ));
                     None
                 } else {
-                    Some(s.clone())
+                    Some(*v as u64)
                 }
             }
             Some(_) => {
                 errors.push(format!(
-                    "etapa '{label}': campo 'model' deve ser uma string"
+                    "etapa '{label}': campo 'timeout_secs' deve ser um número inteiro positivo"
                 ));
-                model_invalid_or_missing_provider = true;
                 None
             }
         };
 
-        let (provider, model) = match st.get("provider") {
-            Some(toml::Value::String(s)) => match Provider::from_str(s) {
-                Ok(p) => (Some(p), stage_model),
-                Err(msg) => {
-                    errors.push(format!("etapa '{label}': {msg}"));
-                    (Some(Provider::Claude), stage_model)
+        let is_command = st.contains_key("command");
+        let command = match st.get("command") {
+            None => None,
+            Some(toml::Value::String(s)) => {
+                if s.trim().is_empty() {
+                    errors.push(format!("etapa '{label}': 'command' não pode ser vazio"));
+                } else if s.contains('\0') {
+                    errors.push(format!(
+                        "etapa '{label}': 'command' não pode conter byte nulo"
+                    ));
+                } else if s.len() > MAX_COMMAND_BYTES {
+                    errors.push(format!(
+                        "etapa '{label}': 'command' excede {MAX_COMMAND_BYTES} bytes"
+                    ));
                 }
-            },
+                Some(s.clone())
+            }
             Some(_) => {
                 errors.push(format!(
-                    "etapa '{label}': campo 'provider' deve ser uma string"
+                    "etapa '{label}': campo 'command' deve ser uma string"
                 ));
-                (Some(Provider::Claude), stage_model)
-            }
-            None => {
-                if stage_model.is_some() && !model_invalid_or_missing_provider {
-                    errors.push(format!("etapa '{label}': 'model' informado sem 'provider'"));
-                    (Some(Provider::Claude), stage_model)
-                } else if let Some(defs) = defaults {
-                    if let Some(def) = defs.get(&role) {
-                        (Some(def.provider), def.model.clone())
-                    } else {
-                        errors.push(format!(
-                            "etapa '{label}': provider ausente e sem padrão em [defaults.{role}] para o role '{role}'"
-                        ));
-                        (Some(Provider::Claude), None)
-                    }
-                } else {
-                    (None, None)
-                }
+                Some(String::new())
             }
         };
-
-        let mut reads = Vec::new();
-        let mut valid_reads = Vec::new();
-        match st.get("reads") {
-            None => {}
-            Some(toml::Value::Array(arr)) => {
-                for item in arr {
-                    match item {
-                        toml::Value::String(s) => {
-                            if check_artifact_name(s, false, &label, &mut errors) {
-                                valid_reads.push(s.clone());
-                            }
-                            reads.push(s.clone());
-                        }
-                        _ => errors.push(format!(
-                            "etapa '{label}': itens de 'reads' devem ser strings"
-                        )),
-                    }
-                }
-            }
-            Some(_) => errors.push(format!("etapa '{label}': campo 'reads' deve ser um array")),
-        }
 
         let writes = match st.get("writes") {
             None => None,
@@ -648,72 +817,302 @@ fn parse_workflow_inner(
             }
         };
 
-        let verdict_gate = match st.get("verdict_gate") {
-            None => false,
-            Some(toml::Value::Boolean(b)) => *b,
-            Some(_) => {
-                errors.push(format!(
-                    "etapa '{label}': campo 'verdict_gate' deve ser booleano"
-                ));
-                false
-            }
-        };
-
-        let read_opt_str = |field: &str, errs: &mut Vec<String>| -> Option<String> {
-            match st.get(field) {
-                None => None,
-                Some(toml::Value::String(s)) => Some(s.clone()),
-                Some(_) => {
-                    errs.push(format!(
-                        "etapa '{label}': campo '{field}' deve ser uma string"
+        let (
+            role,
+            provider,
+            model,
+            reads,
+            valid_reads,
+            next,
+            verdict_gate,
+            on_pass,
+            on_retry,
+            on_fail,
+            fallback,
+            escalate,
+        ) = if is_command {
+            for forbidden in [
+                "role",
+                "provider",
+                "model",
+                "reads",
+                "verdict_gate",
+                "next",
+                "on_retry",
+                "fallback",
+                "escalate",
+            ] {
+                if st.contains_key(forbidden) {
+                    errors.push(format!(
+                        "etapa '{label}': etapa com 'command' não pode definir '{forbidden}'"
                     ));
-                    None
                 }
             }
-        };
-
-        let next = read_opt_str("next", &mut errors);
-        let on_pass = read_opt_str("on_pass", &mut errors);
-        let on_retry = read_opt_str("on_retry", &mut errors);
-
-        if verdict_gate {
-            if writes.is_none() {
+            let on_pass = read_opt_str("on_pass", &mut errors);
+            if on_pass.is_none() && !st.contains_key("on_pass") {
                 errors.push(format!(
-                    "etapa '{label}': etapa com verdict_gate exige 'writes'"
+                    "etapa '{label}': etapa com 'command' exige 'on_pass'"
                 ));
             }
-            if next.is_some() {
+            let on_fail = read_opt_str("on_fail", &mut errors);
+            if on_fail.is_none() && !st.contains_key("on_fail") {
                 errors.push(format!(
-                    "etapa '{label}': etapa com verdict_gate não pode definir 'next'"
+                    "etapa '{label}': etapa com 'command' exige 'on_fail'"
                 ));
             }
-            if on_pass.is_none() {
-                errors.push(format!(
-                    "etapa '{label}': etapa com verdict_gate exige 'on_pass'"
-                ));
-            }
-            if on_retry.is_none() {
-                errors.push(format!(
-                    "etapa '{label}': etapa com verdict_gate exige 'on_retry'"
-                ));
-            }
+            (
+                String::new(),
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+                false,
+                on_pass,
+                None,
+                on_fail,
+                Vec::new(),
+                Vec::new(),
+            )
         } else {
-            if on_pass.is_some() {
+            if st.contains_key("on_fail") {
                 errors.push(format!(
-                    "etapa '{label}': etapa sem verdict_gate não pode definir 'on_pass'"
+                    "etapa '{label}': 'on_fail' só é permitido em etapas com 'command'"
                 ));
             }
-            if on_retry.is_some() {
-                errors.push(format!(
-                    "etapa '{label}': etapa sem verdict_gate não pode definir 'on_retry'"
-                ));
+
+            let role = match st.get("role") {
+                Some(toml::Value::String(s)) => {
+                    if !is_valid_role_name(s) {
+                        errors.push(format!("etapa '{label}': role inválido '{s}'"));
+                    }
+                    s.clone()
+                }
+                Some(_) => {
+                    errors.push(format!("etapa '{label}': campo 'role' deve ser uma string"));
+                    String::new()
+                }
+                None => {
+                    errors.push(format!("etapa '{label}': campo obrigatório 'role' ausente"));
+                    String::new()
+                }
+            };
+
+            let mut model_invalid_or_missing_provider = false;
+            let stage_model = match st.get("model") {
+                None => None,
+                Some(toml::Value::String(s)) => {
+                    if let Err(e) = validate_model_name(s) {
+                        errors.push(format!("etapa '{label}': {e}"));
+                        None
+                    } else {
+                        Some(s.clone())
+                    }
+                }
+                Some(_) => {
+                    errors.push(format!(
+                        "etapa '{label}': campo 'model' deve ser uma string"
+                    ));
+                    model_invalid_or_missing_provider = true;
+                    None
+                }
+            };
+
+            let has_explicit_provider = st.contains_key("provider");
+            let (provider, model) = match st.get("provider") {
+                Some(toml::Value::String(s)) => match Provider::from_str(s) {
+                    Ok(p) => (Some(p), stage_model),
+                    Err(msg) => {
+                        errors.push(format!("etapa '{label}': {msg}"));
+                        (Some(Provider::Claude), stage_model)
+                    }
+                },
+                Some(_) => {
+                    errors.push(format!(
+                        "etapa '{label}': campo 'provider' deve ser uma string"
+                    ));
+                    (Some(Provider::Claude), stage_model)
+                }
+                None => {
+                    if stage_model.is_some() && !model_invalid_or_missing_provider {
+                        errors.push(format!("etapa '{label}': 'model' informado sem 'provider'"));
+                        (Some(Provider::Claude), stage_model)
+                    } else if let Some(defs) = defaults {
+                        if let Some(def) = defs.get(&role) {
+                            (Some(def.provider), def.model.clone())
+                        } else {
+                            errors.push(format!(
+                                "etapa '{label}': provider ausente e sem padrão em [defaults.{role}] para o role '{role}'"
+                            ));
+                            (Some(Provider::Claude), None)
+                        }
+                    } else {
+                        (None, None)
+                    }
+                }
+            };
+
+            let mut fallback = Vec::new();
+            if let Some(fb_val) = st.get("fallback") {
+                if !has_explicit_provider {
+                    errors.push(format!(
+                        "etapa '{label}': 'fallback' exige 'provider' definido na etapa"
+                    ));
+                }
+                match fb_val {
+                    toml::Value::Array(arr) => {
+                        if arr.len() > MAX_FALLBACKS {
+                            errors.push(format!(
+                                "etapa '{label}': 'fallback' aceita no máximo {MAX_FALLBACKS} entradas"
+                            ));
+                        }
+                        for item in arr {
+                            match item {
+                                toml::Value::String(s) => match parse_model_choice(s) {
+                                    Ok(mc) => fallback.push(mc),
+                                    Err(e) => errors.push(format!(
+                                        "etapa '{label}': fallback inválido '{s}': {e}"
+                                    )),
+                                },
+                                _ => errors.push(format!(
+                                    "etapa '{label}': itens de 'fallback' devem ser strings"
+                                )),
+                            }
+                        }
+                    }
+                    _ => errors.push(format!(
+                        "etapa '{label}': campo 'fallback' deve ser um array"
+                    )),
+                }
             }
-            if next.is_none() {
-                errors.push(format!(
-                    "etapa '{label}': etapa sem verdict_gate exige 'next'"
-                ));
+
+            let mut escalate = Vec::new();
+            if let Some(esc_val) = st.get("escalate") {
+                match esc_val {
+                    toml::Value::Array(arr) => {
+                        let mut seen_cycles = BTreeSet::new();
+                        for (esc_idx, item) in arr.iter().enumerate() {
+                            match item.clone().try_into::<CycleEscalation>() {
+                                Ok(esc) => {
+                                    if !(2..=LIMIT_MAX_CYCLES as u32).contains(&esc.from_cycle) {
+                                        errors.push(format!(
+                                            "etapa '{label}': escalate[{esc_idx}].from_cycle deve estar entre 2 e {LIMIT_MAX_CYCLES} (recebido {})",
+                                            esc.from_cycle
+                                        ));
+                                    } else if !seen_cycles.insert(esc.from_cycle) {
+                                        errors.push(format!(
+                                            "etapa '{label}': escalate tem from_cycle={} duplicado",
+                                            esc.from_cycle
+                                        ));
+                                    } else {
+                                        escalate.push(esc);
+                                    }
+                                }
+                                Err(e) => errors.push(format!(
+                                    "etapa '{label}': escalate[{esc_idx}] inválido: {}",
+                                    e.message()
+                                )),
+                            }
+                        }
+                        escalate.sort_by_key(|e| e.from_cycle);
+                    }
+                    _ => errors.push(format!(
+                        "etapa '{label}': campo 'escalate' deve ser um array"
+                    )),
+                }
             }
-        }
+
+            let mut reads = Vec::new();
+            let mut valid_reads = Vec::new();
+            match st.get("reads") {
+                None => {}
+                Some(toml::Value::Array(arr)) => {
+                    for item in arr {
+                        match item {
+                            toml::Value::String(s) => {
+                                if check_artifact_name(s, false, &label, &mut errors) {
+                                    valid_reads.push(s.clone());
+                                }
+                                reads.push(s.clone());
+                            }
+                            _ => errors.push(format!(
+                                "etapa '{label}': itens de 'reads' devem ser strings"
+                            )),
+                        }
+                    }
+                }
+                Some(_) => errors.push(format!("etapa '{label}': campo 'reads' deve ser um array")),
+            }
+
+            let verdict_gate = match st.get("verdict_gate") {
+                None => false,
+                Some(toml::Value::Boolean(b)) => *b,
+                Some(_) => {
+                    errors.push(format!(
+                        "etapa '{label}': campo 'verdict_gate' deve ser booleano"
+                    ));
+                    false
+                }
+            };
+
+            let next = read_opt_str("next", &mut errors);
+            let on_pass = read_opt_str("on_pass", &mut errors);
+            let on_retry = read_opt_str("on_retry", &mut errors);
+
+            if verdict_gate {
+                if writes.is_none() {
+                    errors.push(format!(
+                        "etapa '{label}': etapa com verdict_gate exige 'writes'"
+                    ));
+                }
+                if next.is_some() {
+                    errors.push(format!(
+                        "etapa '{label}': etapa com verdict_gate não pode definir 'next'"
+                    ));
+                }
+                if on_pass.is_none() {
+                    errors.push(format!(
+                        "etapa '{label}': etapa com verdict_gate exige 'on_pass'"
+                    ));
+                }
+                if on_retry.is_none() {
+                    errors.push(format!(
+                        "etapa '{label}': etapa com verdict_gate exige 'on_retry'"
+                    ));
+                }
+            } else {
+                if on_pass.is_some() {
+                    errors.push(format!(
+                        "etapa '{label}': etapa sem verdict_gate não pode definir 'on_pass'"
+                    ));
+                }
+                if on_retry.is_some() {
+                    errors.push(format!(
+                        "etapa '{label}': etapa sem verdict_gate não pode definir 'on_retry'"
+                    ));
+                }
+                if next.is_none() {
+                    errors.push(format!(
+                        "etapa '{label}': etapa sem verdict_gate exige 'next'"
+                    ));
+                }
+            }
+
+            (
+                role,
+                provider,
+                model,
+                reads,
+                valid_reads,
+                next,
+                verdict_gate,
+                on_pass,
+                on_retry,
+                None,
+                fallback,
+                escalate,
+            )
+        };
 
         parsed_stages.push(ParsedStageMeta {
             stage: UnresolvedStage {
@@ -721,6 +1120,8 @@ fn parse_workflow_inner(
                 role,
                 provider,
                 model,
+                command,
+                timeout_secs,
                 reads,
                 writes,
                 edits,
@@ -728,6 +1129,9 @@ fn parse_workflow_inner(
                 verdict_gate,
                 on_pass,
                 on_retry,
+                on_fail,
+                fallback,
+                escalate,
             },
             valid_id: id_valid,
             valid_reads,
@@ -763,11 +1167,12 @@ fn parse_workflow_inner(
             ("next", st.next.as_deref()),
             ("on_pass", st.on_pass.as_deref()),
             ("on_retry", st.on_retry.as_deref()),
+            ("on_fail", st.on_fail.as_deref()),
         ] {
             if let Some(t) = target {
                 if t == "done" && field != "on_pass" {
                     errors.push(format!(
-                        "etapa '{}': '{field}' não pode ir para 'done'; só 'on_pass' de uma etapa com verdict_gate encerra o loop",
+                        "etapa '{}': '{field}' não pode ir para 'done'; só 'on_pass' de uma etapa com verdict_gate ou command encerra o loop",
                         st.id
                     ));
                 } else if t != "done" && !valid_stage_ids.contains(t) {
@@ -801,6 +1206,7 @@ fn parse_workflow_inner(
                         st.next.as_deref(),
                         st.on_pass.as_deref(),
                         st.on_retry.as_deref(),
+                        st.on_fail.as_deref(),
                     ]
                     .into_iter()
                     .flatten()
@@ -832,6 +1238,7 @@ fn parse_workflow_inner(
                 st.next.as_deref(),
                 st.on_pass.as_deref(),
                 st.on_retry.as_deref(),
+                st.on_fail.as_deref(),
             ]
             .into_iter()
             .flatten()
@@ -872,7 +1279,7 @@ fn parse_workflow_inner(
             }
         }
 
-        // Only RETRY counts as a cycle, so the graph without `on_retry` edges must be acyclic.
+        // Only RETRY/FAIL counts as a cycle, so the graph without `on_retry`/`on_fail` edges must be acyclic.
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Color {
             Visiting,
@@ -904,7 +1311,7 @@ fn parse_workflow_inner(
                 cur_opt = stage_by_id
                     .get(cur)
                     .and_then(|st| {
-                        if st.verdict_gate {
+                        if st.command.is_some() || st.verdict_gate {
                             st.on_pass.as_deref()
                         } else {
                             st.next.as_deref()
@@ -996,6 +1403,8 @@ mod tests {
                 RoleDefault {
                     provider: Provider::Claude,
                     model: Some("test-model".to_string()),
+                    fallback: Vec::new(),
+                    escalate: Vec::new(),
                 },
             );
         }
@@ -1053,18 +1462,18 @@ on_retry = "implement"
         assert_eq!(wf.stages.len(), 3);
 
         assert_eq!(wf.stages[0].id, "implement");
-        assert_eq!(wf.stages[0].provider, Provider::Opencode);
+        assert_eq!(wf.stages[0].provider, Some(Provider::Opencode));
         assert_eq!(wf.stages[0].model.as_deref(), Some("zai/glm-5.3-flash"));
         assert!(wf.stages[0].edits);
         assert_eq!(wf.stages[0].next.as_deref(), Some("review"));
 
         assert_eq!(wf.stages[1].id, "review");
-        assert_eq!(wf.stages[1].provider, Provider::Agy);
+        assert_eq!(wf.stages[1].provider, Some(Provider::Agy));
         assert_eq!(wf.stages[1].writes.as_deref(), Some("review.md"));
         assert!(!wf.stages[1].edits);
 
         assert_eq!(wf.stages[2].id, "audit");
-        assert_eq!(wf.stages[2].provider, Provider::Claude);
+        assert_eq!(wf.stages[2].provider, Some(Provider::Claude));
         assert_eq!(wf.stages[2].model, None);
         assert!(wf.stages[2].verdict_gate);
         assert_eq!(wf.stages[2].on_pass.as_deref(), Some("done"));
@@ -1800,5 +2209,282 @@ on_pass = "done"
 on_retry = "a"
 "#;
         assert!(parse_workflow_unresolved(raw).is_err());
+    }
+
+    #[test]
+    fn parse_model_choice_accepts_valid_and_rejects_invalid() {
+        assert_eq!(
+            parse_model_choice("claude"),
+            Ok(ModelChoice {
+                provider: Provider::Claude,
+                model: None
+            })
+        );
+        assert_eq!(
+            parse_model_choice("agy:gemini-4-hydrogen"),
+            Ok(ModelChoice {
+                provider: Provider::Agy,
+                model: Some("gemini-4-hydrogen".into())
+            })
+        );
+        assert_eq!(
+            parse_model_choice("pi:opencode-go/glm-5.3:high"),
+            Ok(ModelChoice {
+                provider: Provider::Pi,
+                model: Some("opencode-go/glm-5.3:high".into())
+            })
+        );
+        for bad in [
+            "",
+            ":model",
+            "unknown",
+            "claude:",
+            "claude:-bad",
+            "pi",
+            "pi:glm-5.3",
+        ] {
+            assert!(parse_model_choice(bad).is_err(), "expected err for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn role_default_and_cycle_escalation_roundtrip_toml_and_json() {
+        let raw = r#"
+provider = "claude"
+model = "claude-sonnet-4"
+fallback = ["agy:gemini-4-hydrogen", "opencode"]
+escalate = [
+  { from_cycle = 2, use = "pi:opencode-go/glm-5.3:high" },
+]
+"#;
+        let def: RoleDefault = toml::from_str(raw).unwrap();
+        assert_eq!(def.fallback.len(), 2);
+        assert_eq!(def.escalate.len(), 1);
+        assert_eq!(def.escalate[0].from_cycle, 2);
+        let json = serde_json::to_string(&def).unwrap();
+        let back: RoleDefault = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, def);
+
+        let bad_esc: Result<CycleEscalation, _> =
+            toml::from_str(r#"from_cycle = 2, use = "claude", extra = 1"#);
+        assert!(bad_esc.is_err());
+    }
+
+    #[test]
+    fn command_stage_parses_and_allows_reads_from_command_writes() {
+        let raw = r#"
+name = "w"
+[[stages]]
+id = "implement"
+role = "worker"
+provider = "claude"
+reads = ["input.md", "gate.log"]
+edits = true
+next = "gate"
+
+[[stages]]
+id = "gate"
+command = "cargo test"
+timeout_secs = 1500
+writes = "gate.log"
+edits = false
+on_pass = "done"
+on_fail = "implement"
+"#;
+        let wf = parse_workflow(raw, &RoleDefaults::new()).expect("valid command stage");
+        assert!(!wf.stages[0].is_command());
+        assert!(wf.stages[1].is_command());
+        assert_eq!(wf.stages[1].role, "");
+        assert_eq!(wf.stages[1].provider, None);
+        assert_eq!(wf.stages[1].command.as_deref(), Some("cargo test"));
+        assert_eq!(wf.stages[1].timeout_secs, Some(1500));
+        assert_eq!(wf.stages[1].writes.as_deref(), Some("gate.log"));
+        assert_eq!(wf.stages[1].on_pass.as_deref(), Some("done"));
+        assert_eq!(wf.stages[1].on_fail.as_deref(), Some("implement"));
+    }
+
+    #[test]
+    fn command_stage_and_timeout_and_on_fail_rules() {
+        let too_long = "x".repeat(MAX_COMMAND_BYTES + 1);
+        let long_cmd = format!(
+            "name = \"w\"\n[[stages]]\nid = \"g\"\ncommand = \"{too_long}\"\non_pass = \"done\"\non_fail = \"g\"\n"
+        );
+        assert!(errors(&long_cmd).contains("4096"));
+
+        let cases: &[(&str, &str)] = &[
+            (
+                "empty command",
+                "name = \"w\"\n[[stages]]\nid = \"g\"\ncommand = \"   \"\non_pass = \"done\"\non_fail = \"g\"\n",
+            ),
+            (
+                "command with role",
+                "name = \"w\"\n[[stages]]\nid = \"g\"\ncommand = \"true\"\nrole = \"worker\"\non_pass = \"done\"\non_fail = \"g\"\n",
+            ),
+            (
+                "command with provider",
+                "name = \"w\"\n[[stages]]\nid = \"g\"\ncommand = \"true\"\nprovider = \"claude\"\non_pass = \"done\"\non_fail = \"g\"\n",
+            ),
+            (
+                "command with next",
+                "name = \"w\"\n[[stages]]\nid = \"g\"\ncommand = \"true\"\nnext = \"done\"\non_pass = \"done\"\non_fail = \"g\"\n",
+            ),
+            (
+                "command with fallback",
+                "name = \"w\"\n[[stages]]\nid = \"g\"\ncommand = \"true\"\nfallback = [\"claude\"]\non_pass = \"done\"\non_fail = \"g\"\n",
+            ),
+            (
+                "command with escalate",
+                "name = \"w\"\n[[stages]]\nid = \"g\"\ncommand = \"true\"\nescalate = [{ from_cycle = 2, use = \"claude\" }]\non_pass = \"done\"\non_fail = \"g\"\n",
+            ),
+            (
+                "command missing on_pass",
+                "name = \"w\"\n[[stages]]\nid = \"g\"\ncommand = \"true\"\non_fail = \"g\"\n",
+            ),
+            (
+                "command missing on_fail",
+                "name = \"w\"\n[[stages]]\nid = \"g\"\ncommand = \"true\"\non_pass = \"done\"\n",
+            ),
+            (
+                "command on_fail = done",
+                "name = \"w\"\n[[stages]]\nid = \"g\"\ncommand = \"true\"\non_pass = \"done\"\non_fail = \"done\"\n",
+            ),
+            (
+                "llm stage with on_fail",
+                "name = \"w\"\n[[stages]]\nid = \"a\"\nrole = \"worker\"\nprovider = \"claude\"\nnext = \"done\"\non_fail = \"a\"\n",
+            ),
+            (
+                "timeout_secs zero",
+                "name = \"w\"\n[[stages]]\nid = \"g\"\ncommand = \"true\"\ntimeout_secs = 0\non_pass = \"done\"\non_fail = \"g\"\n",
+            ),
+            (
+                "timeout_secs over limit",
+                "name = \"w\"\n[[stages]]\nid = \"g\"\ncommand = \"true\"\ntimeout_secs = 604801\non_pass = \"done\"\non_fail = \"g\"\n",
+            ),
+            (
+                "cycle via command on_pass without on_fail",
+                "name = \"w\"\n[[stages]]\nid = \"a\"\ncommand = \"true\"\non_pass = \"b\"\non_fail = \"done_gate\"\n[[stages]]\nid = \"b\"\nrole = \"worker\"\nprovider = \"claude\"\nnext = \"a\"\n[[stages]]\nid = \"done_gate\"\ncommand = \"true\"\non_pass = \"done\"\non_fail = \"a\"\n",
+            ),
+        ];
+        for (label, raw) in cases {
+            assert!(
+                parse_workflow(raw, &RoleDefaults::new()).is_err(),
+                "expected '{label}' to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn workflow_fallback_and_escalate_rules_and_helpers() {
+        let valid = r#"
+name = "w"
+[[stages]]
+id = "implement"
+role = "worker"
+escalate = [
+  { from_cycle = 3, use = "claude:claude-sonnet-5-5" },
+  { from_cycle = 2, use = "agy:gemini-4-hydrogen-medium" },
+]
+edits = true
+next = "audit"
+
+[[stages]]
+id = "audit"
+role = "critic"
+provider = "claude"
+fallback = ["agy:gemini-4-hydrogen", "pi:opencode-go/glm-5.3:high"]
+writes = "critic.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
+"#;
+        let unres = parse_workflow_unresolved(valid).expect("escalate without provider is valid");
+        assert_eq!(unres.stages[0].escalate[0].from_cycle, 2);
+        assert_eq!(unres.stages[0].escalate[1].from_cycle, 3);
+        assert_eq!(unres.stages[1].fallback.len(), 2);
+
+        let wf = parse_workflow(valid, &full_defaults()).unwrap();
+        let audit_choices = wf.stages[1].primary_and_escalate_choices();
+        assert_eq!(audit_choices.len(), 1);
+        assert_eq!(audit_choices[0].provider, Provider::Claude);
+        assert_eq!(wf.stages[1].fallback_choices().len(), 2);
+
+        // fallback without provider in workflow is rejected
+        let fb_no_prov = r#"
+name = "w"
+[[stages]]
+id = "a"
+role = "worker"
+fallback = ["claude"]
+next = "b"
+[[stages]]
+id = "b"
+role = "critic"
+provider = "claude"
+writes = "c.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "a"
+"#;
+        assert!(parse_workflow(fb_no_prov, &full_defaults()).is_err());
+
+        // > 5 fallbacks rejected
+        let too_many_fb = r#"
+name = "w"
+[[stages]]
+id = "a"
+role = "worker"
+provider = "claude"
+fallback = ["claude", "agy", "opencode", "claude:a", "agy:b", "opencode:c"]
+next = "b"
+[[stages]]
+id = "b"
+role = "critic"
+provider = "claude"
+writes = "c.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "a"
+"#;
+        assert!(parse_workflow_unresolved(too_many_fb).is_err());
+
+        // from_cycle < 2 and duplicate from_cycle rejected
+        let bad_cycle = r#"
+name = "w"
+[[stages]]
+id = "a"
+role = "worker"
+escalate = [{ from_cycle = 1, use = "claude" }]
+next = "b"
+[[stages]]
+id = "b"
+role = "critic"
+provider = "claude"
+writes = "c.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "a"
+"#;
+        assert!(parse_workflow_unresolved(bad_cycle).is_err());
+
+        let dup_cycle = r#"
+name = "w"
+[[stages]]
+id = "a"
+role = "worker"
+escalate = [
+  { from_cycle = 2, use = "claude" },
+  { from_cycle = 2, use = "agy" },
+]
+next = "b"
+[[stages]]
+id = "b"
+role = "critic"
+provider = "claude"
+writes = "c.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "a"
+"#;
+        assert!(parse_workflow_unresolved(dup_cycle).is_err());
     }
 }

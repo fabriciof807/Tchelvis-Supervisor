@@ -134,7 +134,10 @@ pub fn probe_targets(workflow: &Workflow) -> Vec<ProbeTarget> {
     let mut targets: Vec<ProbeTarget> = Vec::new();
     let mut index_by_pair: BTreeMap<(&'static str, Option<&str>), usize> = BTreeMap::new();
     for st in ordered {
-        let key = (st.provider.as_str(), st.model.as_deref());
+        let Some(provider) = st.provider else {
+            continue;
+        };
+        let key = (provider.as_str(), st.model.as_deref());
         if let Some(&idx) = index_by_pair.get(&key) {
             targets[idx].stage_ids.push(st.id.clone());
         } else {
@@ -142,7 +145,7 @@ pub fn probe_targets(workflow: &Workflow) -> Vec<ProbeTarget> {
             index_by_pair.insert(key, idx);
             targets.push(ProbeTarget {
                 choice: ModelChoice {
-                    provider: st.provider,
+                    provider,
                     model: st.model.clone(),
                 },
                 stage_ids: vec![st.id.clone()],
@@ -419,8 +422,10 @@ mod tests {
         Stage {
             id: id.to_string(),
             role: "worker".to_string(),
-            provider,
+            provider: Some(provider),
             model: model.map(str::to_string),
+            command: None,
+            timeout_secs: None,
             reads: Vec::new(),
             writes: None,
             edits: true,
@@ -428,6 +433,9 @@ mod tests {
             verdict_gate: false,
             on_pass: None,
             on_retry: None,
+            on_fail: None,
+            fallback: Vec::new(),
+            escalate: Vec::new(),
         }
     }
 

@@ -911,7 +911,7 @@ fn opencode_key_for(workflow: &Workflow) -> Option<String> {
     workflow
         .stages
         .iter()
-        .any(|s| s.provider == Provider::Opencode)
+        .any(|s| s.provider == Some(Provider::Opencode))
         .then(resolve_opencode_api_key)
         .flatten()
 }
@@ -979,7 +979,11 @@ pub fn pi_check_notes(
     install: &Result<PiInstall, String>,
     sandbox_kind: &str,
 ) -> Result<Vec<String>, String> {
-    if !workflow.stages.iter().any(|s| s.provider == Provider::Pi) {
+    if !workflow
+        .stages
+        .iter()
+        .any(|s| s.provider == Some(Provider::Pi))
+    {
         return Ok(Vec::new());
     }
     // Only `bwrap` mounts the managed install; `inherited` and `none` run the user's real pi.
@@ -2072,12 +2076,13 @@ fn cmd_models(
             println!("Confirmação registrada para '{workflow}':");
             for st in &resolution.stages {
                 if st.from_repo {
+                    let choice_disp = st
+                        .choice
+                        .as_ref()
+                        .map_or_else(|| "command".to_string(), ModelChoice::display);
                     println!(
                         "  {} ({}): {} [{}]",
-                        st.stage_id,
-                        st.role,
-                        st.choice.display(),
-                        st.source
+                        st.stage_id, st.role, choice_disp, st.source
                     );
                 }
             }
@@ -2109,13 +2114,13 @@ fn cmd_models(
             println!("Modelos efetivos de '{wf_name}':");
             for st in &resolution.stages {
                 let repo_mark = if st.from_repo { " [repositório]" } else { "" };
+                let choice_disp = st
+                    .choice
+                    .as_ref()
+                    .map_or_else(|| "command".to_string(), ModelChoice::display);
                 println!(
                     "  {} ({}): {} — origem: {}{}",
-                    st.stage_id,
-                    st.role,
-                    st.choice.display(),
-                    st.source,
-                    repo_mark
+                    st.stage_id, st.role, choice_disp, st.source, repo_mark
                 );
             }
             if resolution.needs_confirmation() {
@@ -2671,12 +2676,13 @@ fn cmd_check(
     }
     println!("Modelos resolvidos:");
     for st in &resolution.stages {
+        let choice_disp = st
+            .choice
+            .as_ref()
+            .map_or_else(|| "command".to_string(), ModelChoice::display);
         println!(
             "  {} ({}): {} [{}]",
-            st.stage_id,
-            st.role,
-            st.choice.display(),
-            st.source
+            st.stage_id, st.role, choice_disp, st.source
         );
     }
     println!(
@@ -2948,12 +2954,13 @@ async fn cmd_run(
         }
         eprintln!("Modelos escolhidos para '{workflow_name}':");
         for st in &to_confirm.stages {
+            let choice_disp = st
+                .choice
+                .as_ref()
+                .map_or_else(|| "command".to_string(), ModelChoice::display);
             eprintln!(
                 "  {} ({}): {} [{}]",
-                st.stage_id,
-                st.role,
-                st.choice.display(),
-                st.source
+                st.stage_id, st.role, choice_disp, st.source
             );
         }
         eprint!("Confirmar execução com esses modelos do repositório? [y/N]: ");
@@ -3919,6 +3926,8 @@ mod tests {
                 RoleDefault {
                     provider: Provider::Claude,
                     model: Some("sonnet".to_string()),
+                    fallback: Vec::new(),
+                    escalate: Vec::new(),
                 },
             );
         }
@@ -4423,8 +4432,10 @@ mod tests {
         let stage = |provider: Provider| crate::loops::workflow::Stage {
             id: "s1".to_string(),
             role: "worker".to_string(),
-            provider,
+            provider: Some(provider),
             model: Some("opencode-go/glm-5.3".to_string()),
+            command: None,
+            timeout_secs: None,
             reads: Vec::new(),
             writes: Some("out.md".to_string()),
             edits: false,
@@ -4432,6 +4443,9 @@ mod tests {
             verdict_gate: false,
             on_pass: None,
             on_retry: None,
+            on_fail: None,
+            fallback: Vec::new(),
+            escalate: Vec::new(),
         };
         let wf = |provider: Provider| crate::loops::workflow::Workflow {
             name: "wf".to_string(),
@@ -4535,8 +4549,10 @@ mod tests {
         let stage = crate::loops::workflow::Stage {
             id: "s1".to_string(),
             role: "worker".to_string(),
-            provider: Provider::Pi,
+            provider: Some(Provider::Pi),
             model: Some("opencode-go/glm-5.3".to_string()),
+            command: None,
+            timeout_secs: None,
             reads: Vec::new(),
             writes: Some("out.md".to_string()),
             edits: false,
@@ -4544,6 +4560,9 @@ mod tests {
             verdict_gate: false,
             on_pass: None,
             on_retry: None,
+            on_fail: None,
+            fallback: Vec::new(),
+            escalate: Vec::new(),
         };
         let wf = crate::loops::workflow::Workflow {
             name: "wf".to_string(),
@@ -4585,8 +4604,10 @@ mod tests {
         let stage = crate::loops::workflow::Stage {
             id: "s1".to_string(),
             role: "worker".to_string(),
-            provider: Provider::Pi,
+            provider: Some(Provider::Pi),
             model: Some("opencode-go/glm-5.3".to_string()),
+            command: None,
+            timeout_secs: None,
             reads: Vec::new(),
             writes: Some("out.md".to_string()),
             edits: false,
@@ -4594,6 +4615,9 @@ mod tests {
             verdict_gate: false,
             on_pass: None,
             on_retry: None,
+            on_fail: None,
+            fallback: Vec::new(),
+            escalate: Vec::new(),
         };
         let wf = crate::loops::workflow::Workflow {
             name: "wf".to_string(),

@@ -1,8 +1,9 @@
 use crate::loops::config::parse_loops_config;
 use crate::loops::workflow::{
-    line_at, toml_error_reason, validate_model_name, validate_pi_model, Provider, RoleDefault,
-    RoleDefaults, Stage, UnresolvedWorkflow, Workflow,
+    line_at, toml_error_reason, validate_fallback_and_escalate, validate_model_name,
+    validate_pi_model, Provider, RoleDefault, RoleDefaults, Stage, UnresolvedWorkflow, Workflow,
 };
+pub use crate::loops::workflow::{parse_model_choice, CycleEscalation, ModelChoice};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,23 +19,6 @@ use std::str::FromStr;
 
 const MAX_MODELS_TOML_BYTES: usize = 256 * 1024;
 const MAX_CONFIRMED_JSON_BYTES: usize = 1024 * 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ModelChoice {
-    pub provider: Provider,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-}
-
-impl ModelChoice {
-    pub fn display(&self) -> String {
-        match &self.model {
-            Some(m) => format!("{}:{m}", self.provider),
-            None => self.provider.to_string(),
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -79,10 +63,27 @@ pub enum WorkflowOrigin {
     Preset,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageModelConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "crate::loops::workflow::serde_model_choice_vec"
+    )]
+    pub fallback: Vec<ModelChoice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub escalate: Vec<CycleEscalation>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ProjectModels {
     pub defaults: RoleDefaults,
-    pub stages: BTreeMap<String, BTreeMap<String, ModelChoice>>,
+    pub stages: BTreeMap<String, BTreeMap<String, StageModelConfig>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -91,16 +92,22 @@ struct RawProjectModels {
     #[serde(default)]
     defaults: RoleDefaults,
     #[serde(default)]
-    stages: BTreeMap<String, BTreeMap<String, ModelChoice>>,
+    stages: BTreeMap<String, BTreeMap<String, StageModelConfig>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StageResolution {
     pub stage_id: String,
     pub role: String,
-    pub choice: ModelChoice,
+    pub command: Option<String>,
+    pub choice: Option<ModelChoice>,
     pub source: ModelSource,
     pub from_repo: bool,
+    pub command_from_repo: bool,
+    pub fallback: Vec<ModelChoice>,
+    pub fallback_from_repo: bool,
+    pub escalate: Vec<CycleEscalation>,
+    pub escalate_from_repo: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,7 +125,9 @@ impl WorkflowResolution {
     }
 
     pub fn needs_confirmation(&self) -> bool {
-        self.stages.iter().any(|s| s.from_repo)
+        self.stages.iter().any(|s| {
+            s.from_repo || s.command_from_repo || s.fallback_from_repo || s.escalate_from_repo
+        })
     }
 }
 
@@ -136,28 +145,42 @@ fn validate_key_segment(name: &str, label: &str) -> Result<()> {
 }
 
 pub fn parse_project_models(raw: &str) -> Result<ProjectModels> {
-    let parsed: RawProjectModels = toml::from_str(raw).map_err(|e| {
+    let mut parsed: RawProjectModels = toml::from_str(raw).map_err(|e| {
         anyhow::anyhow!(
             "configuração .loops/models.toml inválida ({})",
             toml_error_reason(raw, &e)
         )
     })?;
 
-    for (role, def) in &parsed.defaults {
+    for (role, def) in &mut parsed.defaults {
         validate_key_segment(role, &format!("[defaults.{role}]"))?;
         if let Some(model) = &def.model {
             validate_model_name(model).map_err(|e| anyhow::anyhow!("[defaults.{role}]: {e}"))?;
         }
+        validate_fallback_and_escalate(
+            &format!("[defaults.{role}]"),
+            &def.fallback,
+            &mut def.escalate,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
 
-    for (wf, stage_map) in &parsed.stages {
+    for (wf, stage_map) in &mut parsed.stages {
         validate_key_segment(wf, &format!("[stages.{wf}]"))?;
-        for (stage, choice) in stage_map {
-            validate_key_segment(stage, &format!("[stages.{wf}.{stage}]"))?;
-            if let Some(model) = &choice.model {
-                validate_model_name(model)
-                    .map_err(|e| anyhow::anyhow!("[stages.{wf}.{stage}]: {e}"))?;
+        for (stage, cfg) in stage_map {
+            let label = format!("[stages.{wf}.{stage}]");
+            validate_key_segment(stage, &label)?;
+            if cfg.provider.is_none() && (cfg.model.is_some() || !cfg.fallback.is_empty()) {
+                bail!("{label}: 'provider' é obrigatório quando 'model' ou 'fallback' é informado");
             }
+            if cfg.provider.is_none() && cfg.escalate.is_empty() {
+                bail!("{label}: informe 'provider' ou 'escalate'");
+            }
+            if let Some(model) = &cfg.model {
+                validate_model_name(model).map_err(|e| anyhow::anyhow!("{label}: {e}"))?;
+            }
+            validate_fallback_and_escalate(&label, &cfg.fallback, &mut cfg.escalate)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
     }
 
@@ -330,33 +353,90 @@ pub fn resolve_workflow(
     let mut resolutions = Vec::with_capacity(unresolved.stages.len());
 
     for st in unresolved.stages {
-        // Provider and model always come together from the highest winning level:
-        // 1. --use stage=provider[:model]
-        // 2. [stages.<workflow>.<stage>] in .loops/models.toml
+        if st.command.is_some() {
+            if use_map.contains_key(st.id.as_str()) {
+                errors.push(format!(
+                    "etapa '{}' é do tipo 'command' e não aceita --use",
+                    st.id
+                ));
+                continue;
+            }
+            let command_from_repo = workflow_origin == WorkflowOrigin::Repo;
+            resolutions.push(StageResolution {
+                stage_id: st.id.clone(),
+                role: st.role.clone(),
+                command: st.command.clone(),
+                choice: None,
+                source: ModelSource::Workflow,
+                from_repo: false,
+                command_from_repo,
+                fallback: Vec::new(),
+                fallback_from_repo: false,
+                escalate: Vec::new(),
+                escalate_from_repo: false,
+            });
+            resolved_stages.push(Stage {
+                id: st.id,
+                role: st.role,
+                provider: None,
+                model: None,
+                command: st.command,
+                timeout_secs: st.timeout_secs,
+                reads: st.reads,
+                writes: st.writes,
+                edits: st.edits,
+                next: st.next,
+                verdict_gate: st.verdict_gate,
+                on_pass: st.on_pass,
+                on_retry: st.on_retry,
+                on_fail: st.on_fail,
+                fallback: Vec::new(),
+                escalate: Vec::new(),
+            });
+            continue;
+        }
+
+        // Provider, model, and fallback always come together from the highest winning level:
+        // 1. --use stage=provider[:model] (clears fallback and escalate)
+        // 2. [stages.<workflow>.<stage>] in .loops/models.toml (when provider is set)
         // 3. stage in workflow TOML
         // 4. [defaults.<role>] in .loops/models.toml
         // 5. [defaults.<role>] in loops.toml
-        let chosen: Option<(ModelChoice, ModelSource)> =
+        let project_stage_cfg = project_stages.and_then(|m| m.get(&st.id));
+        let chosen: Option<(ModelChoice, Vec<ModelChoice>, ModelSource)> =
             if let Some(choice) = use_map.get(st.id.as_str()) {
-                Some(((*choice).clone(), ModelSource::RunFlag))
-            } else if let Some(choice) = project_stages.and_then(|m| m.get(&st.id)) {
-                Some((choice.clone(), ModelSource::ProjectStage))
+                Some(((*choice).clone(), Vec::new(), ModelSource::RunFlag))
+            } else if let Some(cfg) = project_stage_cfg.filter(|c| c.provider.is_some()) {
+                Some((
+                    ModelChoice {
+                        provider: cfg.provider.expect("filtered is_some"),
+                        model: cfg.model.clone(),
+                    },
+                    cfg.fallback.clone(),
+                    ModelSource::ProjectStage,
+                ))
             } else if let Some(provider) = st.provider {
                 Some((
                     ModelChoice {
                         provider,
                         model: st.model.clone(),
                     },
+                    st.fallback.clone(),
                     ModelSource::Workflow,
                 ))
-            } else if let Some(RoleDefault { provider, model }) =
-                project.and_then(|p| p.defaults.get(&st.role))
+            } else if let Some(RoleDefault {
+                provider,
+                model,
+                fallback,
+                ..
+            }) = project.and_then(|p| p.defaults.get(&st.role))
             {
                 Some((
                     ModelChoice {
                         provider: *provider,
                         model: model.clone(),
                     },
+                    fallback.clone(),
                     ModelSource::ProjectDefault,
                 ))
             } else {
@@ -366,12 +446,13 @@ pub fn resolve_workflow(
                             provider: def.provider,
                             model: def.model.clone(),
                         },
+                        def.fallback.clone(),
                         ModelSource::GlobalDefault,
                     )
                 })
             };
 
-        let Some((choice, source)) = chosen else {
+        let Some((choice, fallback, source)) = chosen else {
             errors.push(format!(
                 "etapa '{}': provider ausente e sem padrão em [defaults.{}] para o role '{}'",
                 st.id, st.role, st.role
@@ -387,19 +468,49 @@ pub fn resolve_workflow(
             continue;
         }
 
+        // `escalate` follows its own 5-level precedence (first non-empty wins); `--use` disables it.
+        let (escalate, escalate_from_repo) = if use_map.contains_key(st.id.as_str()) {
+            (Vec::new(), false)
+        } else if let Some(cfg) = project_stage_cfg.filter(|c| !c.escalate.is_empty()) {
+            (cfg.escalate.clone(), true)
+        } else if !st.escalate.is_empty() {
+            (st.escalate.clone(), workflow_origin == WorkflowOrigin::Repo)
+        } else if let Some(def) = project
+            .and_then(|p| p.defaults.get(&st.role))
+            .filter(|d| !d.escalate.is_empty())
+        {
+            (def.escalate.clone(), true)
+        } else if let Some(def) = global_defaults
+            .get(&st.role)
+            .filter(|d| !d.escalate.is_empty())
+        {
+            (def.escalate.clone(), false)
+        } else {
+            (Vec::new(), false)
+        };
+
         let from_repo = source.is_from_repo(workflow_origin);
+        let fallback_from_repo = !fallback.is_empty() && from_repo;
         resolutions.push(StageResolution {
             stage_id: st.id.clone(),
             role: st.role.clone(),
-            choice: choice.clone(),
+            command: None,
+            choice: Some(choice.clone()),
             source,
             from_repo,
+            command_from_repo: false,
+            fallback: fallback.clone(),
+            fallback_from_repo,
+            escalate: escalate.clone(),
+            escalate_from_repo,
         });
         resolved_stages.push(Stage {
             id: st.id,
             role: st.role,
-            provider: choice.provider,
+            provider: Some(choice.provider),
             model: choice.model,
+            command: None,
+            timeout_secs: st.timeout_secs,
             reads: st.reads,
             writes: st.writes,
             edits: st.edits,
@@ -407,6 +518,9 @@ pub fn resolve_workflow(
             verdict_gate: st.verdict_gate,
             on_pass: st.on_pass,
             on_retry: st.on_retry,
+            on_fail: None,
+            fallback,
+            escalate,
         });
     }
 
@@ -624,8 +738,13 @@ pub fn write_default_in_toml_file(
 }
 
 pub fn repo_choices_digest(resolution: &WorkflowResolution) -> Option<String> {
-    let mut repo_stages: Vec<&StageResolution> =
-        resolution.stages.iter().filter(|s| s.from_repo).collect();
+    let mut repo_stages: Vec<&StageResolution> = resolution
+        .stages
+        .iter()
+        .filter(|s| {
+            s.from_repo || s.command_from_repo || s.fallback_from_repo || s.escalate_from_repo
+        })
+        .collect();
     if repo_stages.is_empty() {
         return None;
     }
@@ -637,10 +756,47 @@ pub fn repo_choices_digest(resolution: &WorkflowResolution) -> Option<String> {
     for st in repo_stages {
         hasher.update(st.stage_id.as_bytes());
         hasher.update(b"\0");
-        hasher.update(st.choice.provider.as_str().as_bytes());
-        hasher.update(b"\0");
-        if let Some(m) = &st.choice.model {
-            hasher.update(m.as_bytes());
+        if st.command_from_repo {
+            if let Some(cmd) = &st.command {
+                hasher.update(b"cmd\0");
+                hasher.update(cmd.as_bytes());
+                hasher.update(b"\0");
+            }
+        }
+        if st.from_repo {
+            if let Some(choice) = &st.choice {
+                hasher.update(b"pri\0");
+                hasher.update(choice.provider.as_str().as_bytes());
+                hasher.update(b"\0");
+                if let Some(m) = &choice.model {
+                    hasher.update(m.as_bytes());
+                }
+                hasher.update(b"\0");
+            }
+        }
+        if st.fallback_from_repo {
+            hasher.update(b"fb\0");
+            for fb in &st.fallback {
+                hasher.update(fb.provider.as_str().as_bytes());
+                hasher.update(b"\0");
+                if let Some(m) = &fb.model {
+                    hasher.update(m.as_bytes());
+                }
+                hasher.update(b"\0");
+            }
+        }
+        if st.escalate_from_repo {
+            hasher.update(b"esc\0");
+            for esc in &st.escalate {
+                hasher.update(esc.from_cycle.to_string().as_bytes());
+                hasher.update(b"\0");
+                hasher.update(esc.choice.provider.as_str().as_bytes());
+                hasher.update(b"\0");
+                if let Some(m) = &esc.choice.model {
+                    hasher.update(m.as_bytes());
+                }
+                hasher.update(b"\0");
+            }
         }
         hasher.update(b"\n");
     }
@@ -799,9 +955,11 @@ model = "zai/glm-5.3-flash"
         assert_eq!(parsed.defaults["worker"].provider, Provider::Claude);
         assert_eq!(
             parsed.stages["w"]["implement"],
-            ModelChoice {
-                provider: Provider::Opencode,
+            StageModelConfig {
+                provider: Some(Provider::Opencode),
                 model: Some("zai/glm-5.3-flash".to_string()),
+                fallback: Vec::new(),
+                escalate: Vec::new(),
             }
         );
 
@@ -848,6 +1006,8 @@ model = "only-model"
             RoleDefault {
                 provider: Provider::Agy,
                 model: Some("global-model".into()),
+                fallback: Vec::new(),
+                escalate: Vec::new(),
             },
         );
         global.insert(
@@ -855,13 +1015,15 @@ model = "only-model"
             RoleDefault {
                 provider: Provider::Claude,
                 model: Some("global-critic".into()),
+                fallback: Vec::new(),
+                escalate: Vec::new(),
             },
         );
 
         // Level 5 (GlobalDefault) alone when nothing above is set.
         let unres = parse_workflow_unresolved(&wf_two_stage(None, None, None)).unwrap();
         let res = resolve_workflow(unres, WorkflowOrigin::Preset, &[], None, &global).unwrap();
-        assert_eq!(res.workflow.stages[0].provider, Provider::Agy);
+        assert_eq!(res.workflow.stages[0].provider, Some(Provider::Agy));
         assert_eq!(
             res.workflow.stages[0].model.as_deref(),
             Some("global-model")
@@ -880,7 +1042,7 @@ provider = "claude"
         let unres = parse_workflow_unresolved(&wf_two_stage(None, None, None)).unwrap();
         let res =
             resolve_workflow(unres, WorkflowOrigin::Preset, &[], Some(&proj_def), &global).unwrap();
-        assert_eq!(res.workflow.stages[0].provider, Provider::Claude);
+        assert_eq!(res.workflow.stages[0].provider, Some(Provider::Claude));
         assert_eq!(res.workflow.stages[0].model, None);
         assert_eq!(res.stages[0].source, ModelSource::ProjectDefault);
 
@@ -902,7 +1064,7 @@ model = "proj-def-model"
             &global,
         )
         .unwrap();
-        assert_eq!(res.workflow.stages[0].provider, Provider::Opencode);
+        assert_eq!(res.workflow.stages[0].provider, Some(Provider::Opencode));
         assert_eq!(res.workflow.stages[0].model, None);
         assert_eq!(res.stages[0].source, ModelSource::Workflow);
 
@@ -919,7 +1081,7 @@ provider = "agy"
                 .unwrap();
         let res =
             resolve_workflow(unres, WorkflowOrigin::Repo, &[], Some(&proj_stage), &global).unwrap();
-        assert_eq!(res.workflow.stages[0].provider, Provider::Agy);
+        assert_eq!(res.workflow.stages[0].provider, Some(Provider::Agy));
         assert_eq!(res.workflow.stages[0].model, None);
         assert_eq!(res.stages[0].source, ModelSource::ProjectStage);
 
@@ -944,7 +1106,7 @@ model = "stage-model"
             &global,
         )
         .unwrap();
-        assert_eq!(res.workflow.stages[0].provider, Provider::Opencode);
+        assert_eq!(res.workflow.stages[0].provider, Some(Provider::Opencode));
         assert_eq!(res.workflow.stages[0].model, None);
         assert_eq!(res.stages[0].source, ModelSource::RunFlag);
     }
@@ -1007,7 +1169,7 @@ model = "stage-model"
             &RoleDefaults::new(),
         )
         .unwrap();
-        assert_eq!(res.workflow.stages[0].provider, Provider::Pi);
+        assert_eq!(res.workflow.stages[0].provider, Some(Provider::Pi));
         assert_eq!(
             res.workflow.stages[0].model.as_deref(),
             Some("opencode-go/glm-5.3:high")
@@ -1149,6 +1311,8 @@ provider = "opencode"
             RoleDefault {
                 provider: Provider::Claude,
                 model: None,
+                fallback: Vec::new(),
+                escalate: Vec::new(),
             },
         );
         global.insert(
@@ -1156,6 +1320,8 @@ provider = "opencode"
             RoleDefault {
                 provider: Provider::Claude,
                 model: None,
+                fallback: Vec::new(),
+                escalate: Vec::new(),
             },
         );
 
@@ -1311,5 +1477,150 @@ mode = "free"
 valid_hours = 1
 "#;
         assert!(parse_project_models(raw).is_err());
+    }
+
+    #[test]
+    fn project_models_accepts_fallback_and_escalate_only_stage() {
+        let raw = r#"
+[defaults.worker]
+provider = "opencode"
+fallback = ["claude"]
+escalate = [{ from_cycle = 2, use = "agy:gemini-4-hydrogen" }]
+
+[stages.w.implement]
+escalate = [{ from_cycle = 2, use = "claude:claude-sonnet-5-5" }]
+
+[stages.w.audit]
+provider = "claude"
+fallback = ["pi:opencode-go/glm-5.3:high"]
+"#;
+        let parsed = parse_project_models(raw).expect("valid project models");
+        assert_eq!(parsed.stages["w"]["implement"].provider, None);
+        assert_eq!(parsed.stages["w"]["implement"].escalate.len(), 1);
+        assert_eq!(parsed.stages["w"]["audit"].fallback.len(), 1);
+
+        let fb_no_prov = r#"
+[stages.w.implement]
+fallback = ["claude"]
+"#;
+        assert!(parse_project_models(fb_no_prov).is_err());
+
+        let empty_stage = r#"
+[stages.w.implement]
+"#;
+        assert!(parse_project_models(empty_stage).is_err());
+    }
+
+    #[test]
+    fn resolve_workflow_handles_command_fallback_escalate_and_use_clearing() {
+        let wf_raw = r#"
+name = "w"
+[[stages]]
+id = "implement"
+role = "worker"
+provider = "opencode"
+fallback = ["agy"]
+escalate = [{ from_cycle = 2, use = "claude" }]
+edits = true
+next = "gate"
+
+[[stages]]
+id = "gate"
+command = "cargo test"
+on_pass = "done"
+on_fail = "implement"
+"#;
+        let mut global = RoleDefaults::new();
+        global.insert(
+            "worker".into(),
+            RoleDefault {
+                provider: Provider::Claude,
+                model: None,
+                fallback: vec![parse_model_choice("agy").unwrap()],
+                escalate: vec![CycleEscalation {
+                    from_cycle: 3,
+                    choice: parse_model_choice("pi:opencode-go/glm-5.3:high").unwrap(),
+                }],
+            },
+        );
+
+        // 1. Repo workflow with command stage + fallback + escalate -> needs confirmation
+        let unres = parse_workflow_unresolved(wf_raw).unwrap();
+        let res = resolve_workflow(unres, WorkflowOrigin::Repo, &[], None, &global).unwrap();
+        assert_eq!(res.workflow.stages[1].provider, None);
+        assert_eq!(
+            res.workflow.stages[1].command.as_deref(),
+            Some("cargo test")
+        );
+        assert!(res.stages[1].command_from_repo);
+        assert!(res.stages[0].fallback_from_repo);
+        assert!(res.stages[0].escalate_from_repo);
+        assert!(res.needs_confirmation());
+        let d1 = repo_choices_digest(&res).unwrap();
+
+        // Changing command invalidates digest
+        let wf_raw_cmd2 = wf_raw.replace("cargo test", "cargo test --locked");
+        let res_cmd2 = resolve_workflow(
+            parse_workflow_unresolved(&wf_raw_cmd2).unwrap(),
+            WorkflowOrigin::Repo,
+            &[],
+            None,
+            &global,
+        )
+        .unwrap();
+        assert_ne!(d1, repo_choices_digest(&res_cmd2).unwrap());
+
+        // 2. --use on command stage is rejected
+        let err_use_cmd = resolve_workflow(
+            parse_workflow_unresolved(wf_raw).unwrap(),
+            WorkflowOrigin::Preset,
+            &[parse_use_flag("gate=claude").unwrap()],
+            None,
+            &global,
+        )
+        .unwrap_err();
+        assert!(err_use_cmd.join("\n").contains("command"));
+
+        // 3. --use on LLM stage clears fallback and escalate
+        let res_use = resolve_workflow(
+            parse_workflow_unresolved(wf_raw).unwrap(),
+            WorkflowOrigin::Preset,
+            &[parse_use_flag("implement=claude").unwrap()],
+            None,
+            &global,
+        )
+        .unwrap();
+        assert!(res_use.workflow.stages[0].fallback.is_empty());
+        assert!(res_use.workflow.stages[0].escalate.is_empty());
+        assert!(!res_use.needs_confirmation());
+
+        // 4. Independent escalate precedence: ProjectStage with only escalate overrides Workflow escalate
+        let proj = parse_project_models(
+            r#"
+[stages.w.implement]
+escalate = [{ from_cycle = 2, use = "pi:opencode-go/glm-5.3:high" }]
+"#,
+        )
+        .unwrap();
+        let res_esc = resolve_workflow(
+            parse_workflow_unresolved(wf_raw).unwrap(),
+            WorkflowOrigin::Preset,
+            &[],
+            Some(&proj),
+            &global,
+        )
+        .unwrap();
+        assert_eq!(
+            res_esc.workflow.stages[0].provider,
+            Some(Provider::Opencode)
+        );
+        assert_eq!(res_esc.workflow.stages[0].fallback.len(), 1);
+        assert!(!res_esc.stages[0].fallback_from_repo);
+        assert!(res_esc.stages[0].escalate_from_repo);
+        assert_eq!(
+            res_esc.workflow.stages[0].escalate[0].choice.provider,
+            Provider::Pi
+        );
+        assert!(res_esc.needs_confirmation());
     }
 }
