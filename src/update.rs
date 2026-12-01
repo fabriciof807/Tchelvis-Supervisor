@@ -65,6 +65,7 @@ pub struct ReleaseInfo {
     pub tag: String,
     pub version: String,
     pub commit: Option<String>,
+    pub body: Option<String>,
     pub asset_url: String,
     pub sha_url: String,
 }
@@ -94,10 +95,15 @@ pub fn parse_release(json: &Value, channel: Channel, arch: &str) -> Result<Relea
         Channel::Nightly => "nightly".to_string(),
     };
 
+    let body = json
+        .get("body")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     let commit = if channel == Channel::Nightly {
-        json.get("body")
-            .and_then(Value::as_str)
-            .and_then(extract_commit_from_body)
+        body.as_deref().and_then(extract_commit_from_body)
     } else {
         None
     };
@@ -137,6 +143,7 @@ pub fn parse_release(json: &Value, channel: Channel, arch: &str) -> Result<Relea
         tag,
         version,
         commit,
+        body,
         asset_url,
         sha_url,
     })
@@ -337,6 +344,151 @@ pub fn release_url_for(channel: Channel) -> String {
     }
 }
 
+const CHANGELOG_MAX_ITEMS: usize = 10;
+const CHANGELOG_MAX_LINE_CHARS: usize = 100;
+
+pub fn compare_url_for(base: &str, head: &str) -> String {
+    format!("https://api.github.com/repos/{REPO}/compare/{base}...{head}")
+}
+
+pub fn compare_refs_for(
+    channel: Channel,
+    rel: &ReleaseInfo,
+    cur_version: &str,
+    cur_channel: Option<&str>,
+    cur_commit: Option<&str>,
+) -> Option<(String, String)> {
+    match channel {
+        Channel::Nightly => {
+            let base = cur_commit.map(str::trim).filter(|s| !s.is_empty())?;
+            let head = rel.commit.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+            if base == head {
+                return None;
+            }
+            Some((base.to_string(), head.to_string()))
+        }
+        Channel::Stable => {
+            if cur_channel == Some("nightly") {
+                if let Some(base) = cur_commit.map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some((base.to_string(), rel.tag.clone()));
+                }
+            }
+            if rel.version != cur_version {
+                return Some((format!("v{cur_version}"), rel.tag.clone()));
+            }
+            None
+        }
+    }
+}
+
+fn truncate_changelog_line(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let prefix: String = trimmed.chars().take(max_chars.saturating_sub(3)).collect();
+    format!("{prefix}...")
+}
+
+pub fn format_compare_commits(json: &Value, max_items: usize) -> Vec<String> {
+    let Some(commits) = json.get("commits").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let messages: Vec<String> = commits
+        .iter()
+        .rev()
+        .filter_map(|c| {
+            c.get("commit")
+                .and_then(|cm| cm.get("message"))
+                .and_then(Value::as_str)
+        })
+        .map(|msg| msg.lines().next().unwrap_or("").trim())
+        .filter(|line| !line.is_empty() && !line.starts_with("Merge "))
+        .map(|line| truncate_changelog_line(line, CHANGELOG_MAX_LINE_CHARS))
+        .collect();
+
+    if messages.is_empty() {
+        return Vec::new();
+    }
+    let cap = max_items.max(1);
+    let total = messages.len();
+    let mut out: Vec<String> = messages
+        .into_iter()
+        .take(cap)
+        .map(|m| format!("- {m}"))
+        .collect();
+    if total > cap {
+        out.push(format!("... (+{} more)", total - cap));
+    }
+    out
+}
+
+pub fn format_release_body_changelog(body: &str, max_items: usize) -> Vec<String> {
+    let commit_line_re = Regex::new(r"^commit [0-9a-f]{7,40}\b").ok();
+    let mut items = Vec::new();
+    for raw_line in body.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed == "Automated nightly" {
+            continue;
+        }
+        if commit_line_re
+            .as_ref()
+            .is_some_and(|re| re.is_match(trimmed))
+        {
+            continue;
+        }
+        let stripped = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .unwrap_or(trimmed)
+            .replace("**", "");
+        let clean = stripped.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        items.push(truncate_changelog_line(clean, CHANGELOG_MAX_LINE_CHARS));
+    }
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let cap = max_items.max(1);
+    let total = items.len();
+    let mut out: Vec<String> = items
+        .into_iter()
+        .take(cap)
+        .map(|line| format!("- {line}"))
+        .collect();
+    if total > cap {
+        out.push(format!("... (+{} more)", total - cap));
+    }
+    out
+}
+
+fn fetch_short_changelog(
+    agent: &ureq::Agent,
+    channel: Channel,
+    rel: &ReleaseInfo,
+    cur_version: &str,
+    cur_channel: Option<&str>,
+    cur_commit: Option<&str>,
+) -> Vec<String> {
+    if let Some((base, head)) =
+        compare_refs_for(channel, rel, cur_version, cur_channel, cur_commit)
+    {
+        let url = compare_url_for(&base, &head);
+        if let Ok(json) = fetch_json(agent, &url, channel) {
+            let items = format_compare_commits(&json, CHANGELOG_MAX_ITEMS);
+            if !items.is_empty() {
+                return items;
+            }
+        }
+    }
+    rel.body
+        .as_deref()
+        .map(|b| format_release_body_changelog(b, CHANGELOG_MAX_ITEMS))
+        .unwrap_or_default()
+}
+
 pub fn host_arch() -> Result<&'static str> {
     match std::env::consts::ARCH {
         "x86_64" => Ok("x86_64"),
@@ -469,7 +621,6 @@ pub fn run_update(
     install_bytes(&exe_path, &archive_bytes, &sha_contents)?;
     write_remembered_channel(&cf, channel)?;
 
-    let mut restarted = Vec::new();
     if !no_setup {
         // SAFETY: geteuid() is always safe.
         let uid = unsafe { libc::geteuid() };
@@ -478,7 +629,7 @@ pub fn run_update(
 
         let setup_result = Command::new(&exe_path)
             .args(["setup", "--set-default-layout"])
-            .status();
+            .output();
 
         // Restart whatever we stopped even if setup failed, so an update never leaves the
         // daemons down.
@@ -492,34 +643,42 @@ pub fn run_update(
             });
         let restart_result = procs::restart(&running, &exe_path, &log_dir);
 
-        let setup_status = setup_result.with_context(|| {
+        let setup_out = setup_result.with_context(|| {
             format!(
                 "failed running `{} setup --set-default-layout`; retry with: tchelvis setup --set-default-layout",
                 exe_path.display()
             )
         })?;
-        if !setup_status.success() {
+        if !setup_out.status.success() {
+            let stderr = String::from_utf8_lossy(&setup_out.stderr);
+            let detail = stderr.trim();
+            if detail.is_empty() {
+                bail!(
+                    "`tchelvis setup --set-default-layout` exited with {}; binary is updated — retry with: tchelvis setup --set-default-layout",
+                    setup_out.status
+                );
+            }
             bail!(
-                "`tchelvis setup --set-default-layout` exited with {setup_status}; binary is updated — retry with: tchelvis setup --set-default-layout"
+                "`tchelvis setup --set-default-layout` exited with {} ({detail}); binary is updated — retry with: tchelvis setup --set-default-layout",
+                setup_out.status
             );
         }
-        restarted = restart_result?;
+        let _restarted = restart_result?;
     }
+
+    let changelog =
+        fetch_short_changelog(&agent, channel, &rel, cur_version, cur_channel, cur_commit);
 
     println!(
         "Updated tchelvis: {cur_label} → {avail_label} (channel: {})",
         channel.as_str()
     );
-    if !restarted.is_empty() {
-        println!("Restarted daemons:");
-        for item in &restarted {
-            println!("  - {item}");
+    if !changelog.is_empty() {
+        println!("Changelog:");
+        for line in &changelog {
+            println!("  {line}");
         }
-        println!(
-            "Note: restarted processes inherited this shell's environment (including any TCHELVIS_LLM_* / GPU variables)."
-        );
     }
-    println!("Restart Herdr Desktop to reload the mod.");
     Ok(())
 }
 
@@ -620,6 +779,7 @@ mod tests {
             tag: "v0.2.0".into(),
             version: "0.2.0".into(),
             commit: None,
+            body: None,
             asset_url: String::new(),
             sha_url: String::new(),
         };
@@ -627,6 +787,7 @@ mod tests {
             tag: "v0.3.0".into(),
             version: "0.3.0".into(),
             commit: None,
+            body: None,
             asset_url: String::new(),
             sha_url: String::new(),
         };
@@ -651,6 +812,7 @@ mod tests {
             tag: "nightly".into(),
             version: "nightly".into(),
             commit: Some("deadbeef".into()),
+            body: None,
             asset_url: String::new(),
             sha_url: String::new(),
         };
@@ -957,5 +1119,82 @@ mod tests {
             .and_then(Value::as_str)
             .unwrap()
             .contains("connection refused"));
+    }
+
+    #[test]
+    fn compare_refs_for_nightly_and_stable() {
+        let nightly = ReleaseInfo {
+            tag: "nightly".into(),
+            version: "nightly".into(),
+            commit: Some("2222222".into()),
+            body: None,
+            asset_url: String::new(),
+            sha_url: String::new(),
+        };
+        assert_eq!(
+            compare_refs_for(
+                Channel::Nightly,
+                &nightly,
+                "0.2.0",
+                Some("nightly"),
+                Some("1111111")
+            ),
+            Some(("1111111".into(), "2222222".into()))
+        );
+        assert_eq!(
+            compare_refs_for(
+                Channel::Nightly,
+                &nightly,
+                "0.2.0",
+                Some("nightly"),
+                Some("2222222")
+            ),
+            None
+        );
+
+        let stable = ReleaseInfo {
+            tag: "v0.3.0".into(),
+            version: "0.3.0".into(),
+            commit: None,
+            body: None,
+            asset_url: String::new(),
+            sha_url: String::new(),
+        };
+        assert_eq!(
+            compare_refs_for(Channel::Stable, &stable, "0.2.0", Some("stable"), None),
+            Some(("v0.2.0".into(), "v0.3.0".into()))
+        );
+    }
+
+    #[test]
+    fn format_compare_commits_skips_merges_and_caps() {
+        let json = serde_json::json!({
+            "commits": [
+                { "commit": { "message": "feat: first change\n\ndetails" } },
+                { "commit": { "message": "Merge pull request #1 from foo/bar" } },
+                { "commit": { "message": "fix: second change" } },
+                { "commit": { "message": "chore: third change" } },
+            ]
+        });
+        assert_eq!(
+            format_compare_commits(&json, 2),
+            vec![
+                "- chore: third change",
+                "- fix: second change",
+                "... (+1 more)",
+            ]
+        );
+    }
+
+    #[test]
+    fn format_release_body_changelog_extracts_bullets_and_skips_nightly_boilerplate() {
+        let nightly_body = "Automated nightly\ncommit a1b2c3d · 2026-12-01";
+        assert!(format_release_body_changelog(nightly_body, 10).is_empty());
+
+        let stable_body = "### Added\n- **Feature A.** Details here.\n* Feature B\n";
+        assert_eq!(
+            format_release_body_changelog(stable_body, 10),
+            vec!["- Feature A. Details here.", "- Feature B"]
+        );
     }
 }
