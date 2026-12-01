@@ -483,10 +483,9 @@ mod tests {
         assert!(HERDR_TABS_MOD_MAIN_JS.contains("export default class"));
         assert!(HERDR_TABS_MOD_MAIN_JS.contains("tchelvis-inspector"));
         assert!(!HERDR_TABS_MOD_MAIN_JS.contains("localStorage"));
-        assert!(HERDR_TABS_MOD_MAIN_JS.contains("mods/tabs/win-min.svg"));
-        assert!(HERDR_TABS_MOD_MAIN_JS.contains("mods/tabs/win-restore.svg"));
-        assert!(HERDR_TABS_MOD_MAIN_JS.contains("mods/tabs/win-max.svg"));
-        assert!(HERDR_TABS_MOD_MAIN_JS.contains("mods/tabs/win-close.svg"));
+        assert!(HERDR_TABS_MOD_MAIN_JS.contains("pane.focus"));
+        assert!(!HERDR_TABS_MOD_MAIN_JS.contains("tab.focus"));
+        assert!(!HERDR_TABS_MOD_MAIN_JS.contains("window.minimize"));
     }
 
     #[test]

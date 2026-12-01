@@ -1,6 +1,31 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings } from "herdr";
+import { spaces, panes, terminals, run, theme, window, layout } from "herdr";
+
+export function paneKey(p) {
+  return p?.pane ?? p?.id ?? null;
+}
+
+export function knownAgentGlyph(name) {
+  const key = String(name ?? "").trim().toLowerCase();
+  const compact = key.replace(/[_-]+/g, "");
+  if (key.includes("claude")) return "✦";
+  if (key.includes("codex")) return "◎";
+  if (key === "pi" || key.includes("π")) return "π";
+  if (compact.includes("opencode")) return "</>";
+  if (key.includes("antigravity") || key.includes("agy")) return "✧";
+  return null;
+}
+
+export function resolveTabLead(tab, allPanes, allTerms) {
+  const paneId = tab?.active_pane ?? tab?.panes?.[0] ?? null;
+  const pane = (allPanes ?? []).find((p) => paneKey(p) === paneId) ?? null;
+  const term = pane?.terminal ? (allTerms ?? []).find((t) => t.address === pane.terminal) ?? null : null;
+  const rawProg = pane?.program ?? term?.program ?? null;
+  const program = typeof rawProg === "string" ? { name: rawProg } : rawProg ?? null;
+  const programName = program?.name ?? program?.key ?? term?.foreground?.name ?? null;
+  return { paneId, pane, program, programName };
+}
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -63,11 +88,14 @@ export default class TchelvisTabsMod extends View {
     const { tab, lead } = c;
     const active = Boolean(tab.active);
     const prog = lead?.program;
+    const glyph = !prog?.icon ? knownAgentGlyph(c.programName ?? tab.name) : null;
     const iconEl = prog?.icon
-      ? prog.icon.endsWith(".svg")
+      ? prog.icon.endsWith(".svg") || prog.tint
         ? svg(prog.icon).size(13).flex_none().text_color(active ? t.foreground : t.muted)
         : image(prog.icon).w(13).h(13).flex_none()
-      : div().text_size(11).text_color(active ? t.foreground : t.muted).child(">_");
+      : glyph
+        ? div().text_size(11.5).text_color(active ? t.foreground : t.muted).flex_none().child(glyph)
+        : div().text_size(11).text_color(active ? t.foreground : t.muted).child(">_");
 
     return h_flex()
       .id(`tab-${tab.id ?? i}`)
@@ -92,23 +120,9 @@ export default class TchelvisTabsMod extends View {
           .text_ellipsis()
           .child(label(tab, lead))
       )
-      .when(active, (el) =>
-        el.child(
-          div()
-            .id(`tab-close-${tab.id ?? i}`)
-            .px(4)
-            .rounded(4)
-            .text_size(11)
-            .text_color(t.dim)
-            .hover((s) => s.text_color(t.foreground).bg(t.border))
-            .on_click((e) => {
-              e?.stop_propagation?.();
-              run("tab.close", { tab: tab.id });
-            })
-            .child("×")
-        )
-      )
-      .on_click(() => run("tab.focus", { tab: tab.id }));
+      .on_click(() => {
+        if (c.paneId) run("pane.focus", { pane: c.paneId });
+      });
   }
 
   panelButton(id, title, iconPath) {
@@ -151,33 +165,21 @@ export default class TchelvisTabsMod extends View {
   render() {
     this.syncPanel();
     const t = theme();
-    const w = window?.();
     const activeSpace = spaces().find((s) => s.active);
     const tabs = activeSpace?.tabs ?? [];
     const allPanes = panes() ?? [];
-    const paneById = new Map(allPanes.map((p) => [p.id, p]));
+    const allTerms = terminals() ?? [];
     const padLeft = this.lightsPadding();
-    const showWinButtons = w?.platform !== "macos";
 
     const items = tabs.map((tab) => {
-      const leadId = tab.active_pane ?? tab.panes?.[0] ?? null;
-      const lead = leadId ? paneById.get(leadId) ?? null : null;
-      return { tab, lead };
+      const resolved = resolveTabLead(tab, allPanes, allTerms);
+      return {
+        tab,
+        lead: resolved.pane ? { ...resolved.pane, program: resolved.program } : null,
+        paneId: resolved.paneId,
+        programName: resolved.programName,
+      };
     });
-
-    const winBtn = (id, iconPath, action) =>
-      div()
-        .id(id)
-        .w(28)
-        .h(26)
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(5)
-        .cursor_pointer()
-        .hover((s) => s.bg(t.surface))
-        .on_click(() => run(action))
-        .child(svg(iconPath).size(12).text_color(t.muted));
 
     return h_flex()
       .id("tchelvis-tabs-bar")
@@ -225,23 +227,6 @@ export default class TchelvisTabsMod extends View {
           )
           .child(this.panelButton("files", "Files"))
           .child(this.panelButton("changes", "Changes"))
-      )
-      .when(showWinButtons, (el) =>
-        el.child(
-          h_flex()
-            .gap(2)
-            .items_center()
-            .flex_none()
-            .child(winBtn("minimize", "mods/tabs/win-min.svg", "window.minimize"))
-            .child(
-              winBtn(
-                "maximize",
-                w?.maximized ? "mods/tabs/win-restore.svg" : "mods/tabs/win-max.svg",
-                "window.maximize"
-              )
-            )
-            .child(winBtn("close-window", "mods/tabs/win-close.svg", "window.close"))
-        )
       );
   }
 }
