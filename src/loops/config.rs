@@ -86,6 +86,13 @@ pub struct LoopsConfig {
     pub sandbox: SandboxConfig,
     pub defaults: RoleDefaults,
     pub preflight: PreflightConfig,
+    /// Ask before a run drives `agy` (see `loops::agy_notice`); `false` skips the question.
+    #[serde(default = "default_agy_warning")]
+    pub agy_warning: bool,
+}
+
+fn default_agy_warning() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -105,6 +112,8 @@ struct RawLoopsConfig {
     defaults: RoleDefaults,
     #[serde(default)]
     preflight: RawPreflightConfig,
+    #[serde(default = "default_agy_warning")]
+    agy_warning: bool,
 }
 
 fn default_preflight_valid_hours() -> u32 {
@@ -300,6 +309,7 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
             mode: preflight_mode,
             valid_hours: parsed.preflight.valid_hours,
         },
+        agy_warning: parsed.agy_warning,
     })
 }
 
@@ -604,6 +614,22 @@ model = "claude-sonnet-4"
 
         let inherited = parse_loops_config("[sandbox]\nkind = \"inherited\"\n").unwrap();
         assert_eq!(allow_unsandboxed_warning(&inherited), None);
+    }
+
+    #[test]
+    fn agy_warning_defaults_on_and_can_be_turned_off() {
+        assert!(parse_loops_config("").unwrap().agy_warning);
+        assert!(
+            parse_loops_config("agy_warning = true\n")
+                .unwrap()
+                .agy_warning
+        );
+        assert!(
+            !parse_loops_config("agy_warning = false\n")
+                .unwrap()
+                .agy_warning
+        );
+        assert!(parse_loops_config("agy_warning = \"no\"\n").is_err());
     }
 
     #[test]

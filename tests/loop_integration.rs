@@ -156,6 +156,7 @@ impl LoopHarness {
         let body = format!(
             "max_concurrent = {max_concurrent}\n\
              auto_approve_in_sandbox = {auto_approve}\n\
+             agy_warning = false\n\
              env_pass = [\"LOOP_TEST_TRACE_DIR\", \"LOOP_TEST_CLAUDE_FAIL\", \"LOOP_TEST_CLAUDE_FAIL_PROBE\", \"LOOP_TEST_PROBE_READY_FILE\", \"LOOP_TEST_PROBE_SLEEP_SECS\", \"LOOP_TEST_AGY_FAIL_PROBE\", \"LOOP_TEST_AGY_FAIL\", \"LOOP_TEST_AGY_MALFORMED_VERDICT\", \"LOOP_TEST_AGY_MISSING_OUT\", \"LOOP_TEST_AGY_MODELS_SLEEP_SECS\", \"LOOP_TEST_CLAUDE_AUTH_SLEEP_SECS\", \"LOOP_TEST_CLAUDE_NO_PROFILE\", \"LOOP_TEST_CHECK_EVIDENCE_PATH\", \"LOOP_TEST_CHECK_EVIDENCE_OUT\", \"LOOP_TEST_OPENCODE_FAIL_PROBE\", \"LOOP_TEST_GATE_VERDICT\", \"LOOP_TEST_EDIT_WORKSPACE\", \"LOOP_TEST_READY_FILE\", \"LOOP_TEST_SLEEP_SECS\", \"LOOP_TEST_LEAK_SECRET\", \"LOOP_TEST_ESCAPE_ANSI\", \"LOOP_TEST_SPAWN_SETSID_PIDFILE\"]\n\
              \n\
              [sandbox]\n\
@@ -2023,6 +2024,80 @@ fn confirmation_covers_the_repository_choices_whatever_use_overrides() {
     );
     assert_eq!(run(&["--use", &second]).0, Some(0));
     assert_eq!(run(&[]).0, Some(0));
+}
+
+#[test]
+fn agy_notice_refuses_without_a_terminal_unless_turned_off() {
+    let h = LoopHarness::new();
+    h.write_default_inherited_config(2, true);
+    h.write_accounts();
+    let cfg = h.config_dir.join("loops.toml");
+    let with_notice = fs::read_to_string(&cfg)
+        .unwrap()
+        .replace("agy_warning = false\n", "");
+    fs::write(&cfg, with_notice).unwrap();
+
+    // The reviewer default is agy and stdin is not a TTY: refuse before creating anything.
+    let out = h
+        .cmd()
+        .args(["loop", "run", "fast-worker-reviewer", "x"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        stderr.contains("Por que você está vendo isto"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("agy_warning = false"), "stderr: {stderr}");
+    assert!(
+        !h.repo.join(".loops/runs").exists()
+            || fs::read_dir(h.repo.join(".loops/runs"))
+                .unwrap()
+                .next()
+                .is_none()
+    );
+
+    // A workflow without agy never sees the notice.
+    let out = h
+        .cmd()
+        .args([
+            "loop",
+            "run",
+            "fast-worker-reviewer",
+            "--use",
+            "review=claude:haiku",
+            "x",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("Por que você está vendo isto"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+
+    // agy_warning = false goes straight to the loop.
+    fs::write(
+        &cfg,
+        format!("agy_warning = false\n{}", fs::read_to_string(&cfg).unwrap()),
+    )
+    .unwrap();
+    let out = h
+        .cmd()
+        .args(["loop", "run", "fast-worker-reviewer", "x"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("Por que você está vendo isto"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
 }
 
 #[test]

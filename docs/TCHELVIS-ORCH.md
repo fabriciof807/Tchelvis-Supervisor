@@ -184,6 +184,10 @@ anything.
 - **`auto_approve_in_sandbox` is for you to set.** `~/.config/tchelvis/loops.toml`
   ships with it `false`, and `loop run` refuses to start until you review the
   sandbox and set it to `true`. An agent must not change this setting for you.
+- **Workflows with `agy` ask first.** `tchelvis loop run` asks `[y/N]` before
+  any stage that can run `agy`, because Google's consumer terms do not support
+  wrapping `agy` in third-party tools. It refuses under `--detach`; only the
+  user may turn the notice off with `agy_warning = false` in `loops.toml`.
 - **`bwrap` shares the network.** `bwrap` is the default sandbox. It makes `/`
   read-only and leaves only the run workspace writable. But network access,
   `localhost` services and abstract sockets stay reachable.

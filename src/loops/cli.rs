@@ -1,5 +1,6 @@
 use crate::config::CockpitPaths;
 use crate::herdr::HerdrClient;
+use crate::loops::agy_notice::{agy_gate, is_yes, workflow_uses_agy, AgyGate, AGY_NOTICE};
 use crate::loops::config::{
     allow_unsandboxed_warning, check_home_ro_does_not_reach, parse_loops_config, LoopsConfig,
     PreflightConfig, PreflightMode, SandboxConfig, DEFAULT_MAX_CONCURRENT,
@@ -1730,6 +1731,8 @@ fn default_loops_toml_template() -> &'static str {
      # Defina true após revisar que os CLIs rodam com aprovação automática apenas dentro do sandbox.\n\
      auto_approve_in_sandbox = false\n\
      env_pass = []\n\
+     # Pergunta antes de rodar etapas com 'agy' (risco nos termos do Google). false pula a pergunta.\n\
+     agy_warning = true\n\
      \n\
      [sandbox]\n\
      kind = \"bwrap\"\n\
@@ -2248,6 +2251,7 @@ fn auth_loops_config(paths: &CockpitPaths) -> Result<LoopsConfig, LoopError> {
             },
             defaults: RoleDefaults::default(),
             preflight: PreflightConfig::default(),
+            agy_warning: true,
         }),
         Err(e) => Err(LoopError::usage(format!("{e:#}"))),
     }
@@ -3071,7 +3075,33 @@ async fn cmd_run(
     })?;
     drop(sandbox_probe_dir);
 
-    // 2. Model confirmation
+    // 2a. agy consumer-ToS notice, before anything (preflight probes included) runs agy.
+    match agy_gate(
+        workflow_uses_agy(&resolution.workflow),
+        cfg.agy_warning,
+        !detach && std::io::stdin().is_terminal(),
+    ) {
+        AgyGate::Proceed => {}
+        AgyGate::Refuse => {
+            return Err(LoopError::err(format!(
+                "{AGY_NOTICE}\n\nSem terminal interativo para confirmar (--detach ou stdin não é TTY): \
+                 execução recusada. Rode em primeiro plano ou defina agy_warning = false."
+            )));
+        }
+        AgyGate::Ask => {
+            eprintln!("{AGY_NOTICE}\n");
+            eprint!("Continuar o loop usando agy? [y/N]: ");
+            let _ = std::io::stderr().flush();
+            let mut answer = String::new();
+            if std::io::stdin().read_line(&mut answer).is_err() || !is_yes(&answer) {
+                return Err(LoopError::err(
+                    "execução cancelada: uso do agy não confirmado",
+                ));
+            }
+        }
+    }
+
+    // 2b. Model confirmation
     let confirm_file = paths.state_dir.join("loops/confirmed.json");
     if resolution.needs_confirmation()
         && !is_confirmed(&confirm_file, &repo, to_confirm)

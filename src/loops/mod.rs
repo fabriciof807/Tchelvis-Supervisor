@@ -1,4 +1,5 @@
 pub mod adapters;
+pub mod agy_notice;
 pub mod artifacts;
 pub mod cli;
 pub mod config;

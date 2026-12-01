@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **`agy` consumer-ToS notice in `tchelvis loop run`.** When any stage can run `agy` (primary, `fallback`, `escalate`, or a `--use` override), the run explains that Google's Antigravity FAQ does not support wrapping `agy` in third-party tools on consumer plans and asks `[y/N]` before the preflight or anything else touches `agy`. With `--detach` or without a TTY the run is refused with the same explanation. Set `agy_warning = false` in `~/.config/tchelvis/loops.toml` to skip the question (default `true`; see issue #1).
 - **Loop `command` stages, `fallback`, `escalate`, and per-stage `timeout_secs`.**
   - Deterministic `command` stages run `/bin/sh -c <command>` inside the sandbox without LLM credentials or `OPENCODE_API_KEY`, support `on_pass` / `on_fail` transitions and optional `writes` capture (`.log`/`.txt`, redacted and truncated to 64 KiB), skip role `.md` and model probes, and require `loop models confirm` (invalidated on command edits) when defined in the repository.
   - Per-stage/role `fallback` (up to 5 `"<provider>[:<model>]"` entries) automatically retries on infrastructure, quota, auth, or initial-stall errors—never on verdicts or contract violations—while level-2/3 preflight skips `fallback_only` models and level-1 warnings never block `loop run`.
