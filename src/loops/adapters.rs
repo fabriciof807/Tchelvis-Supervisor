@@ -1,5 +1,5 @@
 use crate::logging::redact_secrets;
-use crate::loops::state::{sanitize_single_line, Usage};
+use crate::loops::state::{redact_loop_text, sanitize_single_line, Usage};
 use crate::loops::workflow::{Provider, Stage};
 use anyhow::{bail, Result};
 use std::ffi::OsString;
@@ -748,7 +748,20 @@ impl EventParser {
     }
 }
 
-pub fn build_prompt(role: &str, stage: &Stage, available_reads: &[String]) -> String {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PassedGate {
+    pub stage_id: String,
+    pub command: String,
+}
+
+const MAX_PASSED_GATE_CMD_CHARS: usize = 120;
+
+pub fn build_prompt(
+    role: &str,
+    stage: &Stage,
+    available_reads: &[String],
+    passed_gates: &[PassedGate],
+) -> String {
     let mut out = String::new();
     let trimmed_role = role.trim();
     if !trimmed_role.is_empty() {
@@ -775,6 +788,26 @@ pub fn build_prompt(role: &str, stage: &Stage, available_reads: &[String]) -> St
         for name in available_reads {
             let _ = writeln!(out, "- `.tchelvis-loop/in/{name}`");
         }
+    }
+
+    if !stage.edits && !passed_gates.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n## Verificações determinísticas já aprovadas (exit 0)"
+        );
+        let _ = writeln!(
+            out,
+            "As seguintes etapas `command` já passaram para o estado atual do código:"
+        );
+        for gate in passed_gates {
+            let redacted = redact_loop_text(&gate.command, &[]);
+            let cmd = sanitize_single_line(&redacted, Some(MAX_PASSED_GATE_CMD_CHARS));
+            let _ = writeln!(out, "- `{}`: `{cmd}`", gate.stage_id);
+        }
+        let _ = writeln!(
+            out,
+            "\nNão re-execute build, testes ou linters já cobertos acima. Foque sua análise em bugs lógicos, edge cases, segurança, concorrência e aderência aos requisitos de `input.md`."
+        );
     }
 
     if let Some(output_name) = &stage.writes {
@@ -1252,6 +1285,8 @@ mod tests {
             model: None,
             command: None,
             timeout_secs: None,
+            max_output_bytes: None,
+            gate_retries: 0,
             reads: vec!["input.md".into(), "review.md".into(), "current.diff".into()],
             writes: Some("critic.md".into()),
             edits: false,
@@ -1267,6 +1302,7 @@ mod tests {
             "Voce e o critic.",
             &stage,
             &["input.md".into(), "current.diff".into()],
+            &[],
         );
         assert!(prompt.contains("Voce e o critic."));
         assert!(prompt.contains(".tchelvis-loop/in/input.md"));
@@ -1275,6 +1311,69 @@ mod tests {
         assert!(prompt.contains(".tchelvis-loop/out/critic.md"));
         assert!(prompt.contains("VERDICT: PASS"));
         assert!(prompt.contains("VERDICT: RETRY"));
+        assert!(!prompt.contains("Verificações determinísticas já aprovadas"));
+    }
+
+    #[test]
+    fn build_prompt_includes_passed_gates_only_for_readonly_and_sanitizes() {
+        let mut stage = Stage {
+            id: "review".into(),
+            role: "reviewer".into(),
+            provider: Some(Provider::Claude),
+            model: None,
+            command: None,
+            timeout_secs: None,
+            max_output_bytes: None,
+            gate_retries: 0,
+            reads: vec!["input.md".into()],
+            writes: Some("review.md".into()),
+            edits: false,
+            next: None,
+            verdict_gate: true,
+            on_pass: Some("done".into()),
+            on_retry: Some("implement".into()),
+            on_fail: None,
+            fallback: Vec::new(),
+            escalate: Vec::new(),
+        };
+        let long_tail = "x".repeat(200);
+        let gates = vec![
+            PassedGate {
+                stage_id: "gate-test".into(),
+                command: format!(
+                    "\x1b[32mcargo test\x1b[0m\nTOKEN=ghp_1234567890abcdef1234 {long_tail}"
+                ),
+            },
+            PassedGate {
+                stage_id: "gate-lint".into(),
+                command: "cargo clippy --all-targets".into(),
+            },
+        ];
+
+        let ro_prompt = build_prompt("Reviewer.", &stage, &["input.md".into()], &gates);
+        assert!(ro_prompt.contains("## Verificações determinísticas já aprovadas (exit 0)"));
+        assert!(ro_prompt.contains("- `gate-test`: `"));
+        assert!(ro_prompt.contains("- `gate-lint`: `cargo clippy --all-targets`"));
+        assert!(ro_prompt.contains("Não re-execute build, testes ou linters já cobertos acima."));
+        assert!(!ro_prompt.contains("\x1b[32m"));
+        assert!(!ro_prompt.contains("ghp_1234567890abcdef1234"));
+        assert!(ro_prompt.contains("[REDACTED]"));
+
+        // Verify 120-char command truncation on the gate-test line
+        let gate_line = ro_prompt
+            .lines()
+            .find(|l| l.starts_with("- `gate-test`: "))
+            .expect("gate-test line");
+        let cmd_part = gate_line
+            .strip_prefix("- `gate-test`: `")
+            .and_then(|s| s.strip_suffix('`'))
+            .expect("backtick-wrapped command");
+        assert!(cmd_part.chars().count() <= 120, "cmd len = {}", cmd_part.chars().count());
+
+        // edits = true must NOT include passed_gates
+        stage.edits = true;
+        let rw_prompt = build_prompt("Worker.", &stage, &["input.md".into()], &gates);
+        assert!(!rw_prompt.contains("Verificações determinísticas já aprovadas"));
     }
 
     fn interrupted_after(provider: Provider, name: &str, lines: usize) -> StreamState {

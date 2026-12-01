@@ -10,6 +10,10 @@ pub const DEFAULT_TOOL_STALL_SECS: u64 = 1200;
 pub const DEFAULT_MAX_DURATION_SECS: u64 = 7200;
 pub const MAX_FALLBACKS: usize = 5;
 pub const MAX_COMMAND_BYTES: usize = 4096;
+pub const DEFAULT_COMMAND_ARTIFACT_BYTES: usize = 16 * 1024;
+pub const MIN_COMMAND_OUTPUT_BYTES: usize = 1024;
+pub const MAX_COMMAND_OUTPUT_BYTES: usize = 64 * 1024;
+pub const MAX_GATE_RETRIES: u32 = 10;
 const LIMIT_MAX_CYCLES: u64 = 20;
 const LIMIT_SECS: u64 = 7 * 24 * 3600;
 
@@ -68,6 +72,8 @@ const STAGE_KEYS: &[&str] = &[
     "model",
     "command",
     "timeout_secs",
+    "max_output_bytes",
+    "gate_retries",
     "reads",
     "writes",
     "edits",
@@ -234,6 +240,10 @@ pub struct RoleDefault {
 
 pub type RoleDefaults = BTreeMap<String, RoleDefault>;
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stage {
     pub id: String,
@@ -245,6 +255,10 @@ pub struct Stage {
     pub command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub gate_retries: u32,
     pub reads: Vec<String>,
     pub writes: Option<String>,
     pub edits: bool,
@@ -311,6 +325,8 @@ pub struct UnresolvedStage {
     pub model: Option<String>,
     pub command: Option<String>,
     pub timeout_secs: Option<u64>,
+    pub max_output_bytes: Option<usize>,
+    pub gate_retries: u32,
     pub reads: Vec<String>,
     pub writes: Option<String>,
     pub edits: bool,
@@ -556,6 +572,8 @@ pub fn parse_workflow(raw: &str, defaults: &RoleDefaults) -> Result<Workflow, Ve
                 model: s.model,
                 command: s.command,
                 timeout_secs: s.timeout_secs,
+                max_output_bytes: s.max_output_bytes,
+                gate_retries: s.gate_retries,
                 reads: s.reads,
                 writes: s.writes,
                 edits: s.edits,
@@ -770,6 +788,59 @@ fn parse_workflow_inner(
         };
 
         let is_command = st.contains_key("command");
+        let max_output_bytes = match st.get("max_output_bytes") {
+            None => None,
+            Some(_) if !is_command => {
+                errors.push(format!(
+                    "etapa '{label}': 'max_output_bytes' só é permitido em etapas com 'command'"
+                ));
+                None
+            }
+            Some(toml::Value::Integer(v)) => {
+                if *v < (MIN_COMMAND_OUTPUT_BYTES as i64) || *v > (MAX_COMMAND_OUTPUT_BYTES as i64)
+                {
+                    errors.push(format!(
+                        "etapa '{label}': 'max_output_bytes' deve estar entre {MIN_COMMAND_OUTPUT_BYTES} e {MAX_COMMAND_OUTPUT_BYTES} (recebido {v})"
+                    ));
+                    None
+                } else {
+                    Some(*v as usize)
+                }
+            }
+            Some(_) => {
+                errors.push(format!(
+                    "etapa '{label}': campo 'max_output_bytes' deve ser um número inteiro"
+                ));
+                None
+            }
+        };
+
+        let gate_retries = match st.get("gate_retries") {
+            None => 0,
+            Some(_) if !is_command => {
+                errors.push(format!(
+                    "etapa '{label}': 'gate_retries' só é permitido em etapas com 'command'"
+                ));
+                0
+            }
+            Some(toml::Value::Integer(v)) => {
+                if *v < 0 || *v > (MAX_GATE_RETRIES as i64) {
+                    errors.push(format!(
+                        "etapa '{label}': 'gate_retries' deve estar entre 0 e {MAX_GATE_RETRIES} (recebido {v})"
+                    ));
+                    0
+                } else {
+                    *v as u32
+                }
+            }
+            Some(_) => {
+                errors.push(format!(
+                    "etapa '{label}': campo 'gate_retries' deve ser um número inteiro"
+                ));
+                0
+            }
+        };
+
         let command = match st.get("command") {
             None => None,
             Some(toml::Value::String(s)) => {
@@ -1122,6 +1193,8 @@ fn parse_workflow_inner(
                 model,
                 command,
                 timeout_secs,
+                max_output_bytes,
+                gate_retries,
                 reads,
                 writes,
                 edits,
@@ -2486,5 +2559,100 @@ on_pass = "done"
 on_retry = "a"
 "#;
         assert!(parse_workflow_unresolved(dup_cycle).is_err());
+    }
+
+    #[test]
+    fn command_stage_max_output_bytes_and_gate_retries_rules() {
+        let valid = r#"
+name = "w"
+[[stages]]
+id = "implement"
+role = "worker"
+provider = "claude"
+edits = true
+next = "gate"
+
+[[stages]]
+id = "gate"
+command = "cargo test"
+max_output_bytes = 1024
+gate_retries = 0
+on_pass = "gate2"
+on_fail = "implement"
+
+[[stages]]
+id = "gate2"
+command = "cargo clippy"
+max_output_bytes = 65536
+gate_retries = 10
+on_pass = "done"
+on_fail = "implement"
+"#;
+        let wf = parse_workflow(valid, &RoleDefaults::new()).expect("valid bounds should parse");
+        assert_eq!(wf.stages[0].max_output_bytes, None);
+        assert_eq!(wf.stages[0].gate_retries, 0);
+        assert_eq!(wf.stages[1].max_output_bytes, Some(1024));
+        assert_eq!(wf.stages[1].gate_retries, 0);
+        assert_eq!(wf.stages[2].max_output_bytes, Some(65536));
+        assert_eq!(wf.stages[2].gate_retries, 10);
+
+        let default_cmd = r#"
+name = "w"
+[[stages]]
+id = "gate"
+command = "true"
+on_pass = "done"
+on_fail = "gate"
+"#;
+        let wf_def = parse_workflow(default_cmd, &RoleDefaults::new()).unwrap();
+        assert_eq!(wf_def.stages[0].max_output_bytes, None);
+        assert_eq!(wf_def.stages[0].gate_retries, 0);
+
+        // Serialization skips default values (None / 0)
+        let json = serde_json::to_string(&wf_def.stages[0]).unwrap();
+        assert!(!json.contains("max_output_bytes"));
+        assert!(!json.contains("gate_retries"));
+
+        let invalid_cases: &[(&str, &str)] = &[
+            (
+                "max_output_bytes on llm stage",
+                "name = \"w\"\n[[stages]]\nid = \"a\"\nrole = \"worker\"\nprovider = \"claude\"\nmax_output_bytes = 4096\nnext = \"done\"\n",
+            ),
+            (
+                "gate_retries on llm stage",
+                "name = \"w\"\n[[stages]]\nid = \"a\"\nrole = \"worker\"\nprovider = \"claude\"\ngate_retries = 2\nnext = \"done\"\n",
+            ),
+            (
+                "max_output_bytes below 1024",
+                "name = \"w\"\n[[stages]]\nid = \"g\"\ncommand = \"true\"\nmax_output_bytes = 1023\non_pass = \"done\"\non_fail = \"g\"\n",
+            ),
+            (
+                "max_output_bytes above 65536",
+                "name = \"w\"\n[[stages]]\nid = \"g\"\ncommand = \"true\"\nmax_output_bytes = 65537\non_pass = \"done\"\non_fail = \"g\"\n",
+            ),
+            (
+                "max_output_bytes wrong type",
+                "name = \"w\"\n[[stages]]\nid = \"g\"\ncommand = \"true\"\nmax_output_bytes = \"4096\"\non_pass = \"done\"\non_fail = \"g\"\n",
+            ),
+            (
+                "gate_retries negative",
+                "name = \"w\"\n[[stages]]\nid = \"g\"\ncommand = \"true\"\ngate_retries = -1\non_pass = \"done\"\non_fail = \"g\"\n",
+            ),
+            (
+                "gate_retries above 10",
+                "name = \"w\"\n[[stages]]\nid = \"g\"\ncommand = \"true\"\ngate_retries = 11\non_pass = \"done\"\non_fail = \"g\"\n",
+            ),
+            (
+                "gate_retries wrong type",
+                "name = \"w\"\n[[stages]]\nid = \"g\"\ncommand = \"true\"\ngate_retries = \"2\"\non_pass = \"done\"\non_fail = \"g\"\n",
+            ),
+        ];
+
+        for (label, raw) in invalid_cases {
+            assert!(
+                parse_workflow(raw, &RoleDefaults::new()).is_err(),
+                "expected '{label}' to fail"
+            );
+        }
     }
 }

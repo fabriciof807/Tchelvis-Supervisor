@@ -71,6 +71,8 @@ mod tests {
             model: None,
             command: None,
             timeout_secs: None,
+            max_output_bytes: None,
+            gate_retries: 0,
             reads: Vec::new(),
             writes: None,
             edits: false,

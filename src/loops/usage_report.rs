@@ -1,0 +1,973 @@
+use crate::loops::report::{escape_table_cell, format_duration_ms, sanitize_line};
+use crate::loops::state::{sum_usage, CostTotal, Execution, RunState, Total};
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::Write as _;
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+
+pub const USAGE_REPORT_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageReportJson {
+    pub schema_version: u32,
+    pub summary: UsageSummaryJson,
+    pub executions: Vec<UsageExecutionJson>,
+    pub totals: UsageTotalsJson,
+    pub by_role: Vec<UsageGroupJson>,
+    pub by_provider_model: Vec<UsageGroupJson>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelSwitchJson {
+    pub cycle: u32,
+    pub stage_id: String,
+    pub target_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalated_from_cycle: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_from: Option<String>,
+    pub outcome: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageSummaryJson {
+    pub run_id: String,
+    pub workflow: String,
+    pub status: String,
+    pub current_cycle: u32,
+    pub max_cycles: u32,
+    pub gate_retries_used: usize,
+    pub escalate_count: usize,
+    pub fallback_count: usize,
+    pub model_switches: Vec<ModelSwitchJson>,
+    pub total_duration_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageExecutionJson {
+    pub cycle: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_retry: Option<u32>,
+    pub cycle_label: String,
+    pub stage_id: String,
+    pub role: String,
+    pub provider_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_hit_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    pub duration_ms: u64,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalated_from_cycle: Option<u32>,
+    pub result_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageTotalsJson {
+    pub executions: usize,
+    pub turns: u64,
+    pub turns_partial: bool,
+    pub input_tokens: u64,
+    pub input_tokens_partial: bool,
+    pub output_tokens: u64,
+    pub output_tokens_partial: bool,
+    pub cache_read_tokens: u64,
+    pub cache_read_tokens_partial: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_hit_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    pub cost_usd_partial: bool,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageGroupJson {
+    pub key: String,
+    pub totals: UsageTotalsJson,
+}
+
+/// Computes `cache_read / (input + cache_read) * 100.0`, returning `None` when the denominator is 0.
+pub(crate) fn compute_cache_hit_pct(input: u64, cache_read: u64) -> Option<f64> {
+    let denom = input.saturating_add(cache_read);
+    if denom == 0 {
+        None
+    } else {
+        Some((cache_read as f64 / denom as f64) * 100.0)
+    }
+}
+
+fn format_cache_hit_pct(pct: Option<f64>) -> String {
+    match pct {
+        Some(v) if v.is_finite() => format!("{v:.1}%"),
+        _ => "N/A".to_string(),
+    }
+}
+
+fn effective_role(exec: &Execution, extra_secrets: &[&str]) -> String {
+    let r = sanitize_line(&exec.role, None, extra_secrets);
+    if r.is_empty() || (exec.provider.is_none() && r == "command") {
+        "command".to_string()
+    } else {
+        r
+    }
+}
+
+fn effective_provider_model(exec: &Execution, extra_secrets: &[&str]) -> String {
+    match (exec.provider, exec.model.as_deref()) {
+        (Some(p), Some(m)) => {
+            let clean_m = sanitize_line(m, None, extra_secrets);
+            if clean_m.is_empty() {
+                p.as_str().to_string()
+            } else {
+                format!("{p}:{clean_m}")
+            }
+        }
+        (Some(p), None) => p.as_str().to_string(),
+        (None, _) => "command".to_string(),
+    }
+}
+
+fn format_cycle_label(cycle: u32, gate_retry: Option<u32>) -> String {
+    match gate_retry {
+        Some(r) => format!("c{cycle} (g{r})"),
+        None => format!("c{cycle}"),
+    }
+}
+
+fn build_totals(executions: &[&Execution]) -> UsageTotalsJson {
+    let owned: Vec<Execution> = executions.iter().map(|e| (*e).clone()).collect();
+    let summed = sum_usage(&owned);
+    let duration_ms: u64 = executions.iter().map(|e| e.duration_ms).sum();
+    let cache_hit_pct = compute_cache_hit_pct(summed.input_tokens.value, summed.cache_read_tokens.value);
+    UsageTotalsJson {
+        executions: executions.len(),
+        turns: summed.turns.value,
+        turns_partial: summed.turns.partial,
+        input_tokens: summed.input_tokens.value,
+        input_tokens_partial: summed.input_tokens.partial,
+        output_tokens: summed.output_tokens.value,
+        output_tokens_partial: summed.output_tokens.partial,
+        cache_read_tokens: summed.cache_read_tokens.value,
+        cache_read_tokens_partial: summed.cache_read_tokens.partial,
+        cache_hit_pct,
+        cost_usd: summed.cost_usd.map(|c| c.value),
+        cost_usd_partial: summed.cost_usd.is_some_and(|c| c.partial),
+        duration_ms,
+    }
+}
+
+fn build_groups<'a>(
+    executions: &'a [Execution],
+    key_fn: impl Fn(&Execution) -> String,
+) -> Vec<UsageGroupJson> {
+    let mut map: BTreeMap<String, Vec<&'a Execution>> = BTreeMap::new();
+    for exec in executions {
+        map.entry(key_fn(exec)).or_default().push(exec);
+    }
+    map.into_iter()
+        .map(|(key, group)| UsageGroupJson {
+            key,
+            totals: build_totals(&group),
+        })
+        .collect()
+}
+
+fn build_result_label(
+    outcome: &str,
+    verdict: Option<&str>,
+    escalated_from_cycle: Option<u32>,
+    fallback_from: Option<&str>,
+) -> String {
+    let mut label = outcome.to_string();
+    if let Some(v) = verdict {
+        if !label.contains(v) {
+            label = format!("{label} ({v})");
+        }
+    }
+    let mut notes = Vec::new();
+    if let Some(from_cycle) = escalated_from_cycle {
+        notes.push(format!("escalate c{from_cycle}"));
+    }
+    if let Some(prev) = fallback_from {
+        notes.push(format!("fallback de {prev}"));
+    }
+    if !notes.is_empty() {
+        label = format!("{label}; {}", notes.join(", "));
+    }
+    label
+}
+
+/// Builds the structured, sanitized, and secret-redacted usage report for JSON serialization.
+pub fn build_usage_json(state: &RunState, extra_secrets: &[&str]) -> UsageReportJson {
+    let run_id = sanitize_line(&state.run_id, None, extra_secrets);
+    let workflow = sanitize_line(&state.workflow, None, extra_secrets);
+    let total_duration_ms = match state.finished_at_ms {
+        Some(fin) if fin >= state.started_at_ms => (fin - state.started_at_ms) as u64,
+        _ => state.executions.iter().map(|e| e.duration_ms).sum(),
+    };
+
+    let gate_retries_used = state
+        .executions
+        .iter()
+        .filter(|e| e.gate_retry.is_some())
+        .count();
+    let escalate_count = state
+        .executions
+        .iter()
+        .filter(|e| e.escalated_from_cycle.is_some())
+        .count();
+    let fallback_count = state
+        .executions
+        .iter()
+        .filter(|e| e.fallback_from.is_some())
+        .count();
+
+    let model_switches = state
+        .executions
+        .iter()
+        .filter(|e| e.fallback_from.is_some() || e.escalated_from_cycle.is_some())
+        .map(|e| ModelSwitchJson {
+            cycle: e.cycle,
+            stage_id: sanitize_line(&e.stage_id, None, extra_secrets),
+            target_model: effective_provider_model(e, extra_secrets),
+            escalated_from_cycle: e.escalated_from_cycle,
+            fallback_from: e
+                .fallback_from
+                .as_deref()
+                .map(|f| sanitize_line(f, None, extra_secrets)),
+            outcome: sanitize_line(&e.outcome, None, extra_secrets),
+        })
+        .collect();
+
+    let summary = UsageSummaryJson {
+        run_id,
+        workflow,
+        status: state.status.as_str().to_string(),
+        current_cycle: state.current_cycle,
+        max_cycles: state.max_cycles,
+        gate_retries_used,
+        escalate_count,
+        fallback_count,
+        model_switches,
+        total_duration_ms,
+    };
+
+    let executions = state
+        .executions
+        .iter()
+        .map(|exec| {
+            let cycle_label = format_cycle_label(exec.cycle, exec.gate_retry);
+            let stage_id = sanitize_line(&exec.stage_id, None, extra_secrets);
+            let role = effective_role(exec, extra_secrets);
+            let provider_model = effective_provider_model(exec, extra_secrets);
+            let cache_hit_pct = match (exec.usage.input_tokens, exec.usage.cache_read_tokens) {
+                (Some(input), Some(cache)) => compute_cache_hit_pct(input, cache),
+                _ => None,
+            };
+            let outcome = sanitize_line(&exec.outcome, None, extra_secrets);
+            let verdict = exec.verdict.map(|v| v.as_str().to_string());
+            let fallback_from = exec
+                .fallback_from
+                .as_deref()
+                .map(|f| sanitize_line(f, None, extra_secrets))
+                .filter(|f| !f.is_empty());
+            let result_label = build_result_label(
+                &outcome,
+                verdict.as_deref(),
+                exec.escalated_from_cycle,
+                fallback_from.as_deref(),
+            );
+            UsageExecutionJson {
+                cycle: exec.cycle,
+                gate_retry: exec.gate_retry,
+                cycle_label,
+                stage_id,
+                role,
+                provider_model,
+                turns: exec.usage.turns,
+                input_tokens: exec.usage.input_tokens,
+                output_tokens: exec.usage.output_tokens,
+                cache_read_tokens: exec.usage.cache_read_tokens,
+                cache_hit_pct,
+                cost_usd: exec.usage.cost_usd.filter(|c| c.is_finite()),
+                duration_ms: exec.duration_ms,
+                outcome,
+                verdict,
+                fallback_from,
+                escalated_from_cycle: exec.escalated_from_cycle,
+                result_label,
+            }
+        })
+        .collect();
+
+    let all_refs: Vec<&Execution> = state.executions.iter().collect();
+    let totals = build_totals(&all_refs);
+    let by_role = build_groups(&state.executions, |e| effective_role(e, extra_secrets));
+    let by_provider_model = build_groups(&state.executions, |e| {
+        effective_provider_model(e, extra_secrets)
+    });
+
+    UsageReportJson {
+        schema_version: USAGE_REPORT_SCHEMA_VERSION,
+        summary,
+        executions,
+        totals,
+        by_role,
+        by_provider_model,
+    }
+}
+
+fn format_total(value: u64, partial: bool) -> String {
+    Total { value, partial }.format_pt()
+}
+
+fn format_cost_total(cost: Option<f64>, partial: bool) -> String {
+    match cost {
+        Some(v) if v.is_finite() => CostTotal { value: v, partial }.format_usd(),
+        _ => "N/A".to_string(),
+    }
+}
+
+fn format_opt_u64(v: Option<u64>) -> String {
+    v.map(|n| n.to_string()).unwrap_or_else(|| "N/A".to_string())
+}
+
+fn render_group_table(out: &mut String, heading: &str, col_header: &str, groups: &[UsageGroupJson]) {
+    let _ = writeln!(out, "\n### {heading}\n");
+    if groups.is_empty() {
+        let _ = writeln!(out, "(nenhum dado)");
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "| {col_header} | Execuções | Turnos | Tokens (In / Out / Cache) | % Cache Hit | Custo | Duração |"
+    );
+    let _ = writeln!(out, "|---|---|---|---|---|---|---|");
+    for group in groups {
+        let t = &group.totals;
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} | {} / {} / {} | {} | {} | {} |",
+            escape_table_cell(&group.key),
+            t.executions,
+            format_total(t.turns, t.turns_partial),
+            format_total(t.input_tokens, t.input_tokens_partial),
+            format_total(t.output_tokens, t.output_tokens_partial),
+            format_total(t.cache_read_tokens, t.cache_read_tokens_partial),
+            format_cache_hit_pct(t.cache_hit_pct),
+            format_cost_total(t.cost_usd, t.cost_usd_partial),
+            format_duration_ms(t.duration_ms),
+        );
+    }
+}
+
+/// Renders the dedicated token usage report in Markdown, sanitizing and redacting all text fields.
+pub fn render_usage_markdown(state: &RunState, extra_secrets: &[&str]) -> String {
+    let report = build_usage_json(state, extra_secrets);
+    let s = &report.summary;
+    let mut out = String::new();
+
+    let _ = writeln!(out, "# Relatório de Consumo — {}\n", s.workflow);
+    let _ = writeln!(out, "## Resumo da Run\n");
+    let _ = writeln!(out, "- **Run ID:** `{}`", s.run_id);
+    let _ = writeln!(out, "- **Workflow:** `{}`", s.workflow);
+    let _ = writeln!(out, "- **Status:** {}", s.status);
+    let _ = writeln!(out, "- **Ciclos:** {}/{}", s.current_cycle, s.max_cycles);
+    let _ = writeln!(out, "- **Gate retries usados:** {}", s.gate_retries_used);
+    let _ = writeln!(
+        out,
+        "- **Trocas de modelo:** {} escalate, {} fallback",
+        s.escalate_count, s.fallback_count
+    );
+    let _ = writeln!(
+        out,
+        "- **Duração total:** {}",
+        format_duration_ms(s.total_duration_ms)
+    );
+
+    if !s.model_switches.is_empty() {
+        let _ = writeln!(out, "\n### Detalhes das trocas de modelo\n");
+        for sw in &s.model_switches {
+            let mut details = Vec::new();
+            if let Some(from_cycle) = sw.escalated_from_cycle {
+                details.push(format!("escalate a partir do ciclo {from_cycle}"));
+            }
+            if let Some(prev) = sw.fallback_from.as_deref() {
+                details.push(format!("fallback de `{prev}`"));
+            }
+            let _ = writeln!(
+                out,
+                "- Ciclo {} · `{}` → `{}` ({}; resultado: {})",
+                sw.cycle,
+                sw.stage_id,
+                sw.target_model,
+                details.join(", "),
+                sw.outcome
+            );
+        }
+    }
+
+    let _ = writeln!(out, "\n## Execuções (passo a passo)\n");
+    if report.executions.is_empty() {
+        let _ = writeln!(out, "(nenhuma etapa executada)");
+    } else {
+        let _ = writeln!(
+            out,
+            "| Ciclo | Estágio | Role | Provider:Modelo | Turnos | Tokens (In / Out / Cache) | % Cache Hit | Custo | Duração | Resultado |"
+        );
+        let _ = writeln!(out, "|---|---|---|---|---|---|---|---|---|---|");
+        for exec in &report.executions {
+            let cost = exec
+                .cost_usd
+                .map(|c| format!("${c:.4}"))
+                .unwrap_or_else(|| "N/A".to_string());
+            let _ = writeln!(
+                out,
+                "| {} | `{}` | {} | {} | {} | {} / {} / {} | {} | {} | {} | {} |",
+                escape_table_cell(&exec.cycle_label),
+                escape_table_cell(&exec.stage_id),
+                escape_table_cell(&exec.role),
+                escape_table_cell(&exec.provider_model),
+                format_opt_u64(exec.turns),
+                format_opt_u64(exec.input_tokens),
+                format_opt_u64(exec.output_tokens),
+                format_opt_u64(exec.cache_read_tokens),
+                format_cache_hit_pct(exec.cache_hit_pct),
+                cost,
+                format_duration_ms(exec.duration_ms),
+                escape_table_cell(&exec.result_label),
+            );
+        }
+    }
+
+    let t = &report.totals;
+    let _ = writeln!(out, "\n## Totais Agregados\n");
+    let _ = writeln!(out, "### Geral\n");
+    let _ = writeln!(out, "- **Execuções:** {}", t.executions);
+    let _ = writeln!(out, "- **Turnos:** {}", format_total(t.turns, t.turns_partial));
+    let _ = writeln!(
+        out,
+        "- **Tokens de entrada:** {}",
+        format_total(t.input_tokens, t.input_tokens_partial)
+    );
+    let _ = writeln!(
+        out,
+        "- **Tokens de saída:** {}",
+        format_total(t.output_tokens, t.output_tokens_partial)
+    );
+    let _ = writeln!(
+        out,
+        "- **Tokens de cache (leitura):** {}",
+        format_total(t.cache_read_tokens, t.cache_read_tokens_partial)
+    );
+    let _ = writeln!(
+        out,
+        "- **% Cache Hit:** {}",
+        format_cache_hit_pct(t.cache_hit_pct)
+    );
+    let _ = writeln!(
+        out,
+        "- **Custo estimado:** {}",
+        format_cost_total(t.cost_usd, t.cost_usd_partial)
+    );
+    let _ = writeln!(
+        out,
+        "- **Duração total:** {}",
+        format_duration_ms(t.duration_ms)
+    );
+
+    render_group_table(&mut out, "Por `role`", "Role", &report.by_role);
+    render_group_table(
+        &mut out,
+        "Por `provider:model`",
+        "Provider:Modelo",
+        &report.by_provider_model,
+    );
+
+    out
+}
+
+fn validate_run_id(run_id: &str) -> Result<()> {
+    if run_id.is_empty()
+        || run_id == "."
+        || run_id.contains("..")
+        || run_id.contains('/')
+        || run_id.contains('\\')
+        || run_id.contains('\0')
+    {
+        bail!("run_id inválido para relatório de uso: '{run_id}'");
+    }
+    Ok(())
+}
+
+fn ensure_usage_dir_nofollow(usage_dir: &Path) -> Result<OwnedFd> {
+    let mut missing: Vec<PathBuf> = Vec::new();
+    let mut cur = usage_dir.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!("'{}' é um link simbólico e foi recusado", cur.display());
+                }
+                if !meta.file_type().is_dir() {
+                    bail!("'{}' já existe e não é um diretório", cur.display());
+                }
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(file_name) = cur.file_name().map(PathBuf::from) else {
+                    bail!("caminho inválido para usage_dir: {}", usage_dir.display());
+                };
+                missing.push(file_name);
+                let Some(parent) = cur.parent() else {
+                    bail!("caminho inválido para usage_dir: {}", usage_dir.display());
+                };
+                if parent.as_os_str().is_empty() {
+                    break;
+                }
+                cur = parent.to_path_buf();
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("falha ao verificar {}", cur.display()));
+            }
+        }
+    }
+
+    for seg in missing.into_iter().rev() {
+        cur.push(seg);
+        match fs::create_dir(&cur) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(&cur)
+                    .with_context(|| format!("falha ao verificar {}", cur.display()))?;
+                if meta.file_type().is_symlink() {
+                    bail!("'{}' é um link simbólico e foi recusado", cur.display());
+                }
+                if !meta.file_type().is_dir() {
+                    bail!("'{}' já existe e não é um diretório", cur.display());
+                }
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("falha ao criar diretório {}", cur.display()));
+            }
+        }
+    }
+
+    let raw_dir = usage_dir
+        .to_str()
+        .with_context(|| format!("caminho não UTF-8 para usage_dir: {}", usage_dir.display()))?;
+    let c_dir = CString::new(raw_dir)
+        .with_context(|| format!("caminho inválido (NUL) para usage_dir: {}", usage_dir.display()))?;
+    // SAFETY: c_dir is NUL-terminated; O_DIRECTORY | O_NOFOLLOW refuses symlinks and non-directories.
+    let fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            bail!(
+                "'{}' é um link simbólico e foi recusado",
+                usage_dir.display()
+            );
+        }
+        return Err(err).with_context(|| format!("falha ao abrir {}", usage_dir.display()));
+    }
+    // SAFETY: fd is a newly opened descriptor owned by us.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn write_file_nofollow(dir_fd: BorrowedFd<'_>, filename: &str, bytes: &[u8]) -> Result<()> {
+    let c_name = CString::new(filename)
+        .with_context(|| format!("nome de arquivo inválido: {filename}"))?;
+    // SAFETY: dir_fd is an open directory fd, c_name is NUL-terminated, O_NOFOLLOW refuses symlinks.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o644,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            bail!("arquivo '{filename}' é um link simbólico e foi recusado");
+        }
+        return Err(err).with_context(|| format!("falha ao abrir '{filename}'"));
+    }
+    // SAFETY: fd is a newly opened descriptor owned by us.
+    let owned_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: owned_fd is a valid open file descriptor.
+    if unsafe { libc::fstat(owned_fd.as_raw_fd(), &mut st) } < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("falha ao inspecionar '{filename}'"));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        bail!("arquivo '{filename}' não é um arquivo regular");
+    }
+    let mut file = File::from(owned_fd);
+    file.write_all(bytes)
+        .with_context(|| format!("falha ao gravar '{filename}'"))?;
+    file.sync_all()
+        .with_context(|| format!("falha ao sincronizar '{filename}'"))?;
+    Ok(())
+}
+
+/// Writes `<run_id>.md` and `<run_id>.json` inside `usage_dir`, creating `usage_dir` if absent
+/// and refusing symlinks on both the directory and the target files.
+pub fn write_usage_report(usage_dir: &Path, state: &RunState, extra_secrets: &[&str]) -> Result<()> {
+    validate_run_id(&state.run_id)?;
+    let dir_fd = ensure_usage_dir_nofollow(usage_dir)?;
+
+    let md = render_usage_markdown(state, extra_secrets);
+    let json_report = build_usage_json(state, extra_secrets);
+    let json_bytes =
+        serde_json::to_vec_pretty(&json_report).context("falha ao serializar usage report JSON")?;
+
+    let md_name = format!("{}.md", state.run_id);
+    let json_name = format!("{}.json", state.run_id);
+
+    write_file_nofollow(
+        unsafe { BorrowedFd::borrow_raw(dir_fd.as_raw_fd()) },
+        &md_name,
+        md.as_bytes(),
+    )?;
+    write_file_nofollow(
+        unsafe { BorrowedFd::borrow_raw(dir_fd.as_raw_fd()) },
+        &json_name,
+        &json_bytes,
+    )?;
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::loops::state::{RunStatus, Usage, LOOP_STATE_SCHEMA_VERSION};
+    use crate::loops::verdict::Verdict;
+    use crate::loops::workflow::Provider;
+    use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
+
+    fn sample_state() -> RunState {
+        RunState {
+            schema_version: LOOP_STATE_SCHEMA_VERSION,
+            run_id: "20261201-120000-abcd".to_string(),
+            workflow: "code-review".to_string(),
+            status: RunStatus::Pass,
+            reason: None,
+            sandbox: "ai-jail".to_string(),
+            sandbox_exposures: Vec::new(),
+            preflight: Vec::new(),
+            current_cycle: 2,
+            max_cycles: 3,
+            branch: Some("feat/loop".to_string()),
+            base_commit: Some("abc1234".to_string()),
+            engine_pid: None,
+            engine_start_ticks: None,
+            caller: None,
+            heartbeat_at_ms: 20_000,
+            last_activity_at_ms: 20_000,
+            started_at_ms: 10_000,
+            finished_at_ms: Some(25_000),
+            executions: vec![
+                Execution {
+                    cycle: 1,
+                    stage_id: "implement".to_string(),
+                    role: "worker".to_string(),
+                    provider: Some(Provider::Opencode),
+                    model: Some("gpt-5.4".to_string()),
+                    model_source: None,
+                    command: None,
+                    fallback_from: None,
+                    escalated_from_cycle: None,
+                    started_at_ms: 10_000,
+                    finished_at_ms: Some(15_000),
+                    duration_ms: 5_000,
+                    usage: Usage {
+                        turns: Some(4),
+                        input_tokens: Some(1_000),
+                        output_tokens: Some(500),
+                        cache_read_tokens: Some(1_000),
+                        cost_usd: Some(0.12),
+                    },
+                    verdict: None,
+                    outcome: "OK".to_string(),
+                    error: None,
+                    log_file: None,
+                    stop: None,
+                    tool_silence: None,
+                    gate_retry: None,
+                },
+                Execution {
+                    cycle: 1,
+                    stage_id: "gate".to_string(),
+                    role: "command".to_string(),
+                    provider: None,
+                    model: None,
+                    model_source: None,
+                    command: Some("cargo test".to_string()),
+                    fallback_from: None,
+                    escalated_from_cycle: None,
+                    started_at_ms: 15_000,
+                    finished_at_ms: Some(16_500),
+                    duration_ms: 1_500,
+                    usage: Usage::default(),
+                    verdict: None,
+                    outcome: "FAIL".to_string(),
+                    error: Some("comando retornou código 1".to_string()),
+                    log_file: None,
+                    stop: None,
+                    tool_silence: None,
+                    gate_retry: Some(1),
+                },
+                Execution {
+                    cycle: 2,
+                    stage_id: "review".to_string(),
+                    role: "reviewer".to_string(),
+                    provider: Some(Provider::Claude),
+                    model: Some("claude-sonnet-4-5".to_string()),
+                    model_source: None,
+                    command: None,
+                    fallback_from: Some("codex:gpt-5.4".to_string()),
+                    escalated_from_cycle: Some(2),
+                    started_at_ms: 17_000,
+                    finished_at_ms: Some(25_000),
+                    duration_ms: 8_000,
+                    usage: Usage {
+                        turns: Some(2),
+                        input_tokens: Some(3_000),
+                        output_tokens: Some(200),
+                        cache_read_tokens: Some(1_000),
+                        cost_usd: Some(0.08),
+                    },
+                    verdict: Some(Verdict::Pass),
+                    outcome: "OK".to_string(),
+                    error: None,
+                    log_file: None,
+                    stop: None,
+                    tool_silence: None,
+                    gate_retry: None,
+                },
+            ],
+            files: Vec::new(),
+            summary: "ok".to_string(),
+            active_stage: None,
+        }
+    }
+
+    #[test]
+    fn renders_markdown_and_builds_json_with_schema_v1() {
+        let state = sample_state();
+        let json = build_usage_json(&state, &[]);
+        assert_eq!(json.schema_version, 1);
+        assert_eq!(json.summary.run_id, "20261201-120000-abcd");
+        assert_eq!(json.summary.status, "PASS");
+        assert_eq!(json.summary.current_cycle, 2);
+        assert_eq!(json.summary.max_cycles, 3);
+        assert_eq!(json.summary.gate_retries_used, 1);
+        assert_eq!(json.summary.escalate_count, 1);
+        assert_eq!(json.summary.fallback_count, 1);
+        assert_eq!(json.summary.total_duration_ms, 15_000);
+        assert_eq!(json.executions.len(), 3);
+        assert_eq!(json.executions[1].cycle_label, "c1 (g1)");
+        assert_eq!(json.executions[1].provider_model, "command");
+
+        let md = render_usage_markdown(&state, &[]);
+        assert!(md.contains("# Relatório de Consumo — code-review"), "{md}");
+        assert!(md.contains("- **Gate retries usados:** 1"), "{md}");
+        assert!(
+            md.contains("- **Trocas de modelo:** 1 escalate, 1 fallback"),
+            "{md}"
+        );
+        assert!(md.contains("| c1 | `implement` | worker | opencode:gpt-5.4 | 4 | 1000 / 500 / 1000 | 50.0% | $0.1200 | 5.0s | OK |"), "{md}");
+        assert!(md.contains("| c1 (g1) | `gate` | command | command | N/A | N/A / N/A / N/A | N/A | N/A | 1.5s | FAIL |"), "{md}");
+        assert!(md.contains("| c2 | `review` | reviewer | claude:claude-sonnet-4-5 | 2 | 3000 / 200 / 1000 | 25.0% | $0.0800 | 8.0s | OK (PASS); escalate c2, fallback de codex:gpt-5.4 |"), "{md}");
+    }
+
+    #[test]
+    fn cache_hit_pct_handles_normal_zero_and_missing_fields() {
+        assert_eq!(compute_cache_hit_pct(1000, 1000), Some(50.0));
+        assert_eq!(compute_cache_hit_pct(0, 0), None);
+        assert_eq!(format_cache_hit_pct(Some(42.54)), "42.5%");
+        assert_eq!(format_cache_hit_pct(None), "N/A");
+
+        let mut state = sample_state();
+        // Missing cache_read_tokens -> N/A
+        state.executions[0].usage.cache_read_tokens = None;
+        // Zero denominator -> N/A
+        state.executions[2].usage.input_tokens = Some(0);
+        state.executions[2].usage.cache_read_tokens = Some(0);
+
+        let json = build_usage_json(&state, &[]);
+        assert_eq!(json.executions[0].cache_hit_pct, None);
+        assert_eq!(json.executions[2].cache_hit_pct, None);
+    }
+
+    #[test]
+    fn aggregates_by_role_and_provider_model() {
+        let mut state = sample_state();
+        state.executions.push(Execution {
+            cycle: 2,
+            stage_id: "implement_2".to_string(),
+            role: "worker".to_string(),
+            provider: Some(Provider::Opencode),
+            model: Some("gpt-5.4".to_string()),
+            model_source: None,
+            command: None,
+            fallback_from: None,
+            escalated_from_cycle: None,
+            started_at_ms: 20_000,
+            finished_at_ms: Some(22_000),
+            duration_ms: 2_000,
+            usage: Usage {
+                turns: Some(2),
+                input_tokens: Some(1_000),
+                output_tokens: Some(300),
+                cache_read_tokens: Some(1_000),
+                cost_usd: Some(0.05),
+            },
+            verdict: None,
+            outcome: "OK".to_string(),
+            error: None,
+            log_file: None,
+            stop: None,
+            tool_silence: None,
+            gate_retry: None,
+        });
+
+        let json = build_usage_json(&state, &[]);
+        // Global totals: input = 1000 + 3000 + 1000 = 5000, cache = 1000 + 1000 + 1000 = 3000 -> 37.5%
+        assert_eq!(json.totals.executions, 4);
+        assert_eq!(json.totals.input_tokens, 5_000);
+        assert_eq!(json.totals.cache_read_tokens, 3_000);
+        assert!((json.totals.cache_hit_pct.unwrap() - 37.5).abs() < 1e-9);
+
+        // by_role: command, reviewer, worker
+        let worker_role = json.by_role.iter().find(|g| g.key == "worker").unwrap();
+        assert_eq!(worker_role.totals.executions, 2);
+        assert_eq!(worker_role.totals.turns, 6);
+        assert_eq!(worker_role.totals.input_tokens, 2_000);
+        assert_eq!(worker_role.totals.cache_read_tokens, 2_000);
+        assert!((worker_role.totals.cache_hit_pct.unwrap() - 50.0).abs() < 1e-9);
+
+        let cmd_role = json.by_role.iter().find(|g| g.key == "command").unwrap();
+        assert_eq!(cmd_role.totals.executions, 1);
+        assert_eq!(cmd_role.totals.cache_hit_pct, None);
+
+        // by_provider_model: claude:claude-sonnet-4-5, codex:gpt-5.4, command
+        let codex = json
+            .by_provider_model
+            .iter()
+            .find(|g| g.key == "opencode:gpt-5.4")
+            .unwrap();
+        assert_eq!(codex.totals.executions, 2);
+        assert_eq!(codex.totals.duration_ms, 7_000);
+    }
+
+    #[test]
+    fn redacts_secrets_and_sanitizes_ansi_in_all_outputs() {
+        let mut state = sample_state();
+        state.workflow = "wf-\x1b[31mred\x1b[0m-super_secret_val".to_string();
+        state.executions[0].stage_id = "stage\n|pipe".to_string();
+        state.executions[2].fallback_from = Some("Authorization: Bearer tok_abc_123".to_string());
+
+        let md = render_usage_markdown(&state, &["super_secret_val"]);
+        assert!(!md.contains("super_secret_val"), "{md}");
+        assert!(!md.contains("tok_abc_123"), "{md}");
+        assert!(!md.contains("\x1b["), "{md}");
+        assert!(md.contains("[REDACTED]"), "{md}");
+        assert!(md.contains("stage \\|pipe"), "{md}");
+
+        let json = build_usage_json(&state, &["super_secret_val"]);
+        assert!(!json.summary.workflow.contains("super_secret_val"));
+        assert!(!json.summary.workflow.contains("\x1b["));
+        assert!(!json.executions[2]
+            .fallback_from
+            .as_deref()
+            .unwrap()
+            .contains("tok_abc_123"));
+    }
+
+    #[test]
+    fn write_usage_report_creates_files_and_refuses_symlinks_and_bad_run_ids() {
+        let tmp = TempDir::new().unwrap();
+        let state = sample_state();
+        let usage_dir = tmp.path().join(".loops").join("loop-usage");
+
+        write_usage_report(&usage_dir, &state, &[]).expect("should write usage report");
+        let md_path = usage_dir.join(format!("{}.md", state.run_id));
+        let json_path = usage_dir.join(format!("{}.json", state.run_id));
+        assert!(md_path.is_file());
+        assert!(json_path.is_file());
+
+        let parsed: UsageReportJson =
+            serde_json::from_slice(&fs::read(&json_path).unwrap()).unwrap();
+        assert_eq!(parsed.schema_version, 1);
+
+        // Refuse symlink on usage_dir
+        let real_dir = tmp.path().join("real_dir");
+        fs::create_dir(&real_dir).unwrap();
+        let sym_dir = tmp.path().join("sym_dir");
+        symlink(&real_dir, &sym_dir).unwrap();
+        let err = write_usage_report(&sym_dir, &state, &[]).unwrap_err();
+        assert!(err.to_string().contains("link simbólico"), "{err}");
+
+        // Refuse symlink on target .md file
+        let target_file = tmp.path().join("victim.md");
+        fs::write(&target_file, "keep").unwrap();
+        let bad_md_dir = tmp.path().join("bad_md");
+        fs::create_dir(&bad_md_dir).unwrap();
+        symlink(&target_file, bad_md_dir.join(format!("{}.md", state.run_id))).unwrap();
+        let err = write_usage_report(&bad_md_dir, &state, &[]).unwrap_err();
+        assert!(err.to_string().contains("link simbólico"), "{err}");
+        assert_eq!(fs::read_to_string(&target_file).unwrap(), "keep");
+
+        // Refuse symlink on target .json file
+        let bad_json_dir = tmp.path().join("bad_json");
+        fs::create_dir(&bad_json_dir).unwrap();
+        symlink(
+            &target_file,
+            bad_json_dir.join(format!("{}.json", state.run_id)),
+        )
+        .unwrap();
+        let err = write_usage_report(&bad_json_dir, &state, &[]).unwrap_err();
+        assert!(err.to_string().contains("link simbólico"), "{err}");
+        assert_eq!(fs::read_to_string(&target_file).unwrap(), "keep");
+
+        // Refuse path traversal in run_id
+        for bad_id in ["../evil", "a/b", "a\\b", ".", "..", ""] {
+            let mut bad_state = sample_state();
+            bad_state.run_id = bad_id.to_string();
+            assert!(
+                write_usage_report(&usage_dir, &bad_state, &[]).is_err(),
+                "expected error for run_id={bad_id:?}"
+            );
+        }
+    }
+}

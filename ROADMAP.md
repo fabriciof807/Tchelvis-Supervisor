@@ -4,7 +4,7 @@ Direction, milestone order, and dependencies. Behavior details and acceptance cr
 milestone belong in its own spec/plan when the milestone starts. Session-level status lives in
 [`HANDOFF.md`](HANDOFF.md).
 
-_Last updated: 2026-11-24_
+_Last updated: 2026-12-01_
 
 ## Dependency graph
 
@@ -183,7 +183,11 @@ Design: [guardrails config spec](docs/superpowers/specs/2026-11-22-supervisor-gu
 - **Fleet stage label and quieter end notices (implemented 2026-11-26; host validation pending):** the loop's Fleet card and the parent's active-children line show the active stage and cycle (`worker: pi · 1/3`, then the final status) ([spec](docs/superpowers/specs/2026-11-26-loop-fleet-stage-label-design.md)); `loop status|result|report` from the caller terminal acknowledge the end notice, the notice waits 30 s before its pointer, a late pointer shows its age, and `loop run` no longer prints the pi credentials note ([spec](docs/superpowers/specs/2026-11-26-loop-notify-noise-design.md)).
 - **Phase B — `pi` as a stage provider (implemented; host validation pending):** only the managed install (`~/.pi/agent`) is accepted; stages run `pi -p --mode json` with the prompt on `stdin` and report turns, tokens, cache, and cost from the event stream. Credentials are narrowed to `auth.json`, `models-store.json`, and `models.json` (bwrap mounts or symlinks in a scratch `PI_CODING_AGENT_DIR`), each provider is a separate account identity, and `check` warns that a pi stage sees every credential in the agent's `auth.json`.
 - **Phase B — `command` stage, `fallback`, `escalate`, and per-stage `timeout_secs` ([design](docs/superpowers/specs/2026-11-30-loop-command-fallback-escalate-design.md)):** deterministic sandboxed `command` stages (no LLM, no LLM credentials, repo confirmation required), provider/model `fallback` on infra/quota/auth/zero-output-stall errors, cycle-based model ladder (`escalate`), and optional per-stage `timeout_secs`.
-- **Phase B — remaining planned items (updated 2026-11-30 from 40-run telemetry):**
+- **Phase B — loop efficiency, token optimization & usage report ([design](docs/superpowers/specs/2026-12-01-loop-efficiency-top3-design.md)):** passed `command` gates injected into read-only stage prompts + anti-rework `reviewer` prompt, ANSI-stripped and tighter `command` artifact capture (`16 KiB` default, configurable `max_output_bytes`), local `gate_retries` on `command` stages without burning `current_cycle` or triggering `escalate` prematurely, and dedicated `.loops/loop-usage/<run-id>.{md,json}` token usage reports (preserved across `loop clean`, outside the Context Firewall, feeding future `loop stats`).
+- **Phase B — remaining planned items (updated 2026-12-01):**
+  - Diff noise filtering for `current.diff`: exclude or `--stat`-summarize lockfiles and generated files (`Cargo.lock`, `package-lock.json`, snapshots) to avoid wasting reviewer tokens.
+  - Compact structured receipt for `loop result` (`--json` / `--yaml`): lean Context Firewall output (~10–15 lines) with per-gate status, `report.md` path, and full changed-file list (far smaller than `loop status --json`).
+  - Preset/template and coordinator `SKILL.md` alignment: recommend `implement -> command gate -> single adversarial reviewer` (same cheap model + cycle-2 `escalate`) and make the final `tchelvis orch launch` review optional when loop gates + review already passed.
   - `loop resume <run-id>` (resume interrupted run in-place) and `loop run --continue <run-id> [--note <file>] [--max-cycles <n>]` (new chained run via `parent_run_id`).
   - Early startup stall detection (`startup_stall_secs` when zero output was emitted from start, with 1 safe retry/fallback).
   - `tchelvis loop stats [--since <date>] [--by provider|model|workflow]` (including `stall` vs `tool_stall` vs `zero_output` breakdown).

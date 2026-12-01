@@ -1750,6 +1750,16 @@ fn default_loops_toml_template() -> &'static str {
      # model = \"sonnet\"\n"
 }
 
+fn init_usage_dir(repo: &Path) -> Result<PathBuf, LoopError> {
+    let _ = ensure_dir_no_symlink(repo, &[".loops"])
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let usage_dir = ensure_dir_no_symlink(repo, &[".loops", "loop-usage"])
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let _ = write_if_absent_nofollow(&usage_dir.join(".gitignore"), "*\n", 0o644)
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    Ok(usage_dir)
+}
+
 fn cmd_init(paths: &CockpitPaths) -> Result<(), LoopError> {
     fs::create_dir_all(&paths.config_dir).map_err(|e| {
         LoopError::err(format!(
@@ -1783,6 +1793,8 @@ fn cmd_init(paths: &CockpitPaths) -> Result<(), LoopError> {
         let gitignore = runs_dir.join(".gitignore");
         let _ = write_if_absent_nofollow(&gitignore, "*\n", 0o644)
             .map_err(|e| LoopError::err(format!("{e:#}")))?;
+
+        let _ = init_usage_dir(&repo)?;
 
         for (name, content) in PRESET_WORKFLOWS {
             let p = wf_dir.join(format!("{name}.toml"));
@@ -3310,6 +3322,7 @@ async fn cmd_run(
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
     let _ = write_if_absent_nofollow(&runs_root.join(".gitignore"), "*\n", 0o644)
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let _ = init_usage_dir(&repo)?;
 
     if detach {
         // Without the daemon the caller would never be woken.
@@ -3537,6 +3550,10 @@ async fn run_frozen_engine_with_cancel(
     }
 
     let run_dir_owned = run_dir.to_path_buf();
+    let usage_dir_owned = run_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|loops_dir| loops_dir.join("loop-usage"));
     let cancel_for_thread = cancel.clone();
     let secrets_for_thread = extra_secrets.clone();
     let orch_db_path = paths.orch_db_file();
@@ -3555,6 +3572,7 @@ async fn run_frozen_engine_with_cancel(
             workflow: frozen.workflow,
             roles: frozen.roles,
             run_dir: run_dir_owned,
+            usage_dir: usage_dir_owned,
             input_prompt: frozen.input_prompt,
             sandbox_kind: frozen.sandbox_kind,
             sandbox_exposures: frozen.sandbox_exposures,
@@ -4618,6 +4636,8 @@ mod tests {
             model: Some("opencode-go/glm-5.3".to_string()),
             command: None,
             timeout_secs: None,
+            max_output_bytes: None,
+            gate_retries: 0,
             reads: Vec::new(),
             writes: Some("out.md".to_string()),
             edits: false,
@@ -4735,6 +4755,8 @@ mod tests {
             model: Some("opencode-go/glm-5.3".to_string()),
             command: None,
             timeout_secs: None,
+            max_output_bytes: None,
+            gate_retries: 0,
             reads: Vec::new(),
             writes: Some("out.md".to_string()),
             edits: false,
@@ -4790,6 +4812,8 @@ mod tests {
             model: Some("opencode-go/glm-5.3".to_string()),
             command: None,
             timeout_secs: None,
+            max_output_bytes: None,
+            gate_retries: 0,
             reads: Vec::new(),
             writes: Some("out.md".to_string()),
             edits: false,
@@ -5066,6 +5090,8 @@ mod tests {
                     role: "worker".to_string(),
                     command: None,
                     timeout_secs: None,
+                    max_output_bytes: None,
+                    gate_retries: 0,
                     provider: Some(Provider::Claude),
                     model: Some("sonnet".to_string()),
                     reads: Vec::new(),
@@ -5084,6 +5110,8 @@ mod tests {
                     role: String::new(),
                     command: Some("cargo test".to_string()),
                     timeout_secs: Some(300),
+                    max_output_bytes: None,
+                    gate_retries: 0,
                     provider: None,
                     model: None,
                     reads: Vec::new(),
@@ -5123,6 +5151,8 @@ mod tests {
                     role: "worker".to_string(),
                     command: None,
                     timeout_secs: None,
+                    max_output_bytes: None,
+                    gate_retries: 0,
                     provider: Some(Provider::Claude),
                     model: Some("haiku".to_string()),
                     reads: Vec::new(),
@@ -5150,6 +5180,8 @@ mod tests {
                     role: String::new(),
                     command: Some("cargo test".to_string()),
                     timeout_secs: Some(300),
+                    max_output_bytes: None,
+                    gate_retries: 0,
                     provider: None,
                     model: None,
                     reads: Vec::new(),
@@ -5194,6 +5226,8 @@ mod tests {
                     role: "worker".to_string(),
                     command: None,
                     timeout_secs: Some(900),
+                    max_output_bytes: None,
+                    gate_retries: 0,
                     provider: Some(Provider::Claude),
                     model: Some("haiku".to_string()),
                     reads: Vec::new(),
@@ -5221,6 +5255,8 @@ mod tests {
                     role: String::new(),
                     command: Some("cargo test".to_string()),
                     timeout_secs: Some(1500),
+                    max_output_bytes: None,
+                    gate_retries: 0,
                     provider: None,
                     model: None,
                     reads: Vec::new(),
@@ -5270,5 +5306,102 @@ mod tests {
         let json = serde_json::to_string(&frozen).unwrap();
         let decoded: FrozenRunConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.workflow, wf);
+    }
+
+    #[test]
+    fn init_usage_dir_creates_directory_and_gitignore_and_refuses_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let usage_dir = init_usage_dir(&repo)
+            .map_err(|e| e.message)
+            .expect("init_usage_dir");
+        assert!(usage_dir.is_dir());
+        assert_eq!(usage_dir, repo.join(".loops/loop-usage"));
+        assert_eq!(
+            fs::read_to_string(usage_dir.join(".gitignore")).unwrap(),
+            "*\n"
+        );
+
+        // Symlinked .loops/loop-usage must be rejected
+        let sym_repo = tmp.path().join("sym-repo");
+        fs::create_dir_all(sym_repo.join(".loops")).unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, sym_repo.join(".loops/loop-usage")).unwrap();
+        assert!(init_usage_dir(&sym_repo).is_err());
+    }
+
+    #[test]
+    fn cmd_clean_removes_run_dir_while_preserving_loop_usage_reports() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let run_id = "20261201-150000-ab12";
+        let run_dir = repo.join(".loops/runs").join(run_id);
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(run_dir.join("report.md"), "report").unwrap();
+
+        let usage_dir = init_usage_dir(&repo)
+            .map_err(|e| e.message)
+            .expect("init_usage_dir");
+        let md_path = usage_dir.join(format!("{run_id}.md"));
+        let json_path = usage_dir.join(format!("{run_id}.json"));
+        fs::write(&md_path, "# Usage\n").unwrap();
+        fs::write(&json_path, "{\"schema_version\":1}\n").unwrap();
+
+        let paths = CockpitPaths {
+            home_dir: tmp.path().to_path_buf(),
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            state_dir: tmp.path().join("state"),
+            runtime_dir: tmp.path().join("runtime"),
+        };
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        let store = OrchStore::open(&paths.orch_db_file()).unwrap();
+        let mut reg = sample_registered_loop(run_id);
+        reg.dir = run_dir.display().to_string();
+        store.register_loop(&reg).unwrap();
+        store.record_loop_final(run_id, "PASS", 2_000).unwrap();
+
+        cmd_clean(&paths, Some(run_id), true)
+            .map_err(|e| e.message)
+            .expect("cmd_clean");
+        assert!(!run_dir.exists(), "run_dir should be removed by clean");
+        assert!(md_path.is_file(), "loop-usage .md must be preserved");
+        assert!(json_path.is_file(), "loop-usage .json must be preserved");
+    }
+
+    #[test]
+    fn loop_result_format_remains_five_lines_preserving_context_firewall() {
+        let state = crate::loops::state::RunState {
+            schema_version: crate::loops::state::LOOP_STATE_SCHEMA_VERSION,
+            run_id: "20261201-150000-cd34".to_string(),
+            workflow: "wf".to_string(),
+            status: crate::loops::state::RunStatus::Pass,
+            reason: None,
+            sandbox: "bwrap".to_string(),
+            sandbox_exposures: Vec::new(),
+            preflight: Vec::new(),
+            current_cycle: 1,
+            max_cycles: 3,
+            branch: Some("loop/wf-20261201-150000-cd34".to_string()),
+            base_commit: Some("abc1234".to_string()),
+            engine_pid: None,
+            engine_start_ticks: None,
+            caller: None,
+            heartbeat_at_ms: 2000,
+            last_activity_at_ms: 2000,
+            started_at_ms: 1000,
+            finished_at_ms: Some(2000),
+            executions: Vec::new(),
+            files: Vec::new(),
+            summary: "tudo certo".to_string(),
+            active_stage: None,
+        };
+        let output = format_result(&state);
+        let lines: Vec<&str> = output.lines().collect();
+        assert_eq!(lines.len(), 5, "expected 5 lines, got: {output}");
+        assert!(!output.contains("loop-usage"));
     }
 }

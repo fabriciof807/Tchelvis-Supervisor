@@ -12,6 +12,7 @@ pub mod process;
 pub mod report;
 pub mod sandbox;
 pub mod state;
+pub mod usage_report;
 pub mod verdict;
 pub mod watch;
 pub mod workflow;

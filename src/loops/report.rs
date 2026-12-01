@@ -17,7 +17,7 @@ static ANSI_CSI_RE: LazyLock<Regex> =
 static ANSI_OSC_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)").expect("valid OSC regex"));
 
-fn sanitize_line(raw: &str, max_chars: Option<usize>, extra_secrets: &[&str]) -> String {
+pub(crate) fn sanitize_line(raw: &str, max_chars: Option<usize>, extra_secrets: &[&str]) -> String {
     let single = sanitize_single_line(raw, max_chars);
     let redacted = redact_loop_text(&single, extra_secrets);
     match max_chars {
@@ -50,11 +50,11 @@ pub(crate) fn sanitize_multiline(raw: &str, extra_secrets: &[&str]) -> String {
     redact_loop_text(&clean, extra_secrets).trim().to_string()
 }
 
-fn escape_table_cell(raw: &str) -> String {
+pub(crate) fn escape_table_cell(raw: &str) -> String {
     raw.replace('|', "\\|")
 }
 
-fn format_duration_ms(ms: u64) -> String {
+pub(crate) fn format_duration_ms(ms: u64) -> String {
     if ms < 1000 {
         format!("{ms}ms")
     } else if ms < 60_000 {
@@ -105,6 +105,25 @@ fn read_artifact_safe(dir: &Path, name: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
+fn parse_cycle_artifact(name: &str) -> Option<(u32, u32, &str)> {
+    let rest = name.strip_prefix('c')?;
+    let (cycle_str, after_cycle) = rest.split_once('-')?;
+    let cycle: u32 = cycle_str.parse().ok()?;
+    if cycle == 0 {
+        return None;
+    }
+    if let Some(g_rest) = after_cycle.strip_prefix('g') {
+        if let Some((g_str, writes)) = g_rest.split_once('-') {
+            if !g_str.is_empty() && g_str.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(gate_retry) = g_str.parse::<u32>() {
+                    return Some((cycle, gate_retry, writes));
+                }
+            }
+        }
+    }
+    Some((cycle, u32::MAX, after_cycle))
+}
+
 /// Every text artifact of the run: `input.md` first, then the current ones, then each cycle's copy,
 /// which tells why an earlier cycle was rejected.
 fn artifact_names(dir: &Path) -> Vec<String> {
@@ -120,21 +139,23 @@ fn artifact_names(dir: &Path) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default();
-    let cycle = |n: &str| -> u32 {
-        n.strip_prefix('c')
-            .and_then(|r| r.split_once('-'))
-            .and_then(|(digits, _)| digits.parse().ok())
-            .unwrap_or(0)
+    let sort_key = |n: &String| -> (bool, u32, u32, String) {
+        match parse_cycle_artifact(n) {
+            Some((cycle, gate_retry, _)) => (true, cycle, gate_retry, n.clone()),
+            None => (n != "input.md", 0, 0, n.clone()),
+        }
     };
-    names.sort_by_key(|n| (n != "input.md", cycle(n), n.clone()));
+    names.sort_by_key(sort_key);
     // The last copy of each artifact equals the current file.
     let text = |n: &str| std::fs::read(dir.join(n)).ok();
-    let current: Vec<String> = names.iter().filter(|n| cycle(n) == 0).cloned().collect();
-    names.retain(|n| {
-        cycle(n) == 0
-            || !current
-                .iter()
-                .any(|c| n.ends_with(&format!("-{c}")) && text(n) == text(c))
+    let current: Vec<String> = names
+        .iter()
+        .filter(|n| parse_cycle_artifact(n).is_none())
+        .cloned()
+        .collect();
+    names.retain(|n| match parse_cycle_artifact(n) {
+        None => true,
+        Some((_, _, writes)) => !current.iter().any(|c| c == writes && text(n) == text(c)),
     });
     names
 }
@@ -386,10 +407,14 @@ pub fn render_report_with_secrets(state: &RunState, dir: &Path, extra_secrets: &
                     outcome = format!("{outcome}: {clean_err}");
                 }
             }
+            let cycle_label = match exec.gate_retry {
+                Some(n) => format!("{} (g{n})", exec.cycle),
+                None => exec.cycle.to_string(),
+            };
             let _ = writeln!(
                 out,
                 "| {} | `{}` | {} | {} | {} | {} | {} | {} / {} / {} | {} | {} | {} |",
-                exec.cycle,
+                cycle_label,
                 stage_id,
                 role,
                 provider,
@@ -808,6 +833,7 @@ mod tests {
                 log_file: None,
                 stop: None,
                 tool_silence: None,
+                gate_retry: None,
             }],
             files: vec![],
             summary: "ok".to_string(),
@@ -941,6 +967,7 @@ mod tests {
                     log_file: Some("logs/c1-01-implement.log".to_string()),
                     stop: None,
                     tool_silence: None,
+                    gate_retry: None,
                 },
                 Execution {
                     cycle: 1,
@@ -968,6 +995,7 @@ mod tests {
                     log_file: Some("logs/c1-02-audit.log".to_string()),
                     stop: None,
                     tool_silence: None,
+                    gate_retry: None,
                 },
                 Execution {
                     cycle: 2,
@@ -995,6 +1023,7 @@ mod tests {
                     log_file: Some("logs/c2-03-audit.log".to_string()),
                     stop: None,
                     tool_silence: None,
+                    gate_retry: None,
                 },
             ],
             files: vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
@@ -1116,6 +1145,7 @@ mod tests {
             log_file: Some("logs/c2-04-gate.log".to_string()),
             stop: None,
             tool_silence: None,
+            gate_retry: None,
         });
 
         let md = render_report(&state, dir);
@@ -1141,5 +1171,61 @@ mod tests {
         let clean = rich_state();
         let clean_md = render_report(&clean, dir);
         assert!(!clean_md.contains("## Trocas de modelo"), "{clean_md}");
+    }
+
+    #[test]
+    fn report_renders_gate_retry_timeline_and_orders_and_dedups_gate_artifacts() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("input.md"), "tarefa\n").unwrap();
+        std::fs::write(dir.join("gate.log"), "pass\n").unwrap();
+        std::fs::write(dir.join("c1-g1-gate.log"), "erro 1\n").unwrap();
+        std::fs::write(dir.join("c1-g2-gate.log"), "erro 2\n").unwrap();
+        std::fs::write(dir.join("c1-g10-gate.log"), "erro 10\n").unwrap();
+        // Identical to current `gate.log` -> should be deduplicated.
+        std::fs::write(dir.join("c1-gate.log"), "pass\n").unwrap();
+        std::fs::write(dir.join("c1-review.md"), "reprovado\n").unwrap();
+
+        let mut state = rich_state();
+        state.executions[0].gate_retry = Some(1);
+        state.executions.push(Execution {
+            cycle: 1,
+            stage_id: "gate".to_string(),
+            role: "command".to_string(),
+            provider: None,
+            model: None,
+            model_source: None,
+            command: Some("cargo test".to_string()),
+            fallback_from: None,
+            escalated_from_cycle: None,
+            started_at_ms: 1_500,
+            finished_at_ms: Some(2_000),
+            duration_ms: 500,
+            usage: Usage::default(),
+            verdict: None,
+            outcome: "FAIL".to_string(),
+            error: Some("comando retornou código 1".to_string()),
+            log_file: Some("logs/c1-g2-gate.log".to_string()),
+            stop: None,
+            tool_silence: None,
+            gate_retry: Some(2),
+        });
+
+        let md = render_report(&state, dir);
+        assert!(md.contains("| 1 (g1) | `implement` |"), "{md}");
+        assert!(md.contains("| 1 (g2) | `gate` | command | command | cargo test |"), "{md}");
+
+        let names = artifact_names(dir);
+        assert_eq!(
+            names,
+            vec![
+                "input.md",
+                "gate.log",
+                "c1-g1-gate.log",
+                "c1-g2-gate.log",
+                "c1-g10-gate.log",
+                "c1-review.md",
+            ]
+        );
     }
 }

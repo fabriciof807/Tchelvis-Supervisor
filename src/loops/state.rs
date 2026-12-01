@@ -285,6 +285,8 @@ pub struct Execution {
     pub stop: Option<StopDiagnostic>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_silence: Option<ToolSilence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_retry: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -664,6 +666,7 @@ mod tests {
                 log_file: None,
                 stop: None,
                 tool_silence: None,
+                gate_retry: None,
             },
             Execution {
                 cycle: 1,
@@ -691,6 +694,7 @@ mod tests {
                 log_file: None,
                 stop: None,
                 tool_silence: None,
+                gate_retry: None,
             },
         ];
 
@@ -785,6 +789,7 @@ mod tests {
         assert!(legacy.preflight.is_empty());
         assert_eq!(legacy.executions[0].model_source, None);
         assert_eq!(legacy.executions[0].stop, None);
+        assert_eq!(legacy.executions[0].gate_retry, None);
 
         let mut modern = sample_state(RunStatus::Pass);
         modern.preflight.push(ProbeRecord {
@@ -820,6 +825,7 @@ mod tests {
             log_file: None,
             stop: None,
             tool_silence: None,
+            gate_retry: None,
         });
         let dir = tempfile::tempdir().unwrap();
         save_state(dir.path(), &modern).unwrap();
@@ -945,6 +951,7 @@ mod tests {
             log_file: Some("implement.log".into()),
             stop: Some(wedged_stop()),
             tool_silence: None,
+            gate_retry: None,
         });
 
         let json = serde_json::to_string(&state).unwrap();
@@ -1018,6 +1025,7 @@ mod tests {
                 longest_ms: 700_000,
                 source: ToolSource::Events,
             }),
+            gate_retry: None,
         });
 
         let json = serde_json::to_string(&state).unwrap();
@@ -1176,9 +1184,44 @@ mod tests {
         assert_eq!(parsed.executions[0].command, None);
         assert_eq!(parsed.executions[0].fallback_from, None);
         assert_eq!(parsed.executions[0].escalated_from_cycle, None);
+        assert_eq!(parsed.executions[0].gate_retry, None);
         assert_eq!(
             parsed.active_stage.as_ref().and_then(|s| s.provider),
             Some(Provider::Claude)
         );
+    }
+
+    #[test]
+    fn execution_gate_retry_round_trips_and_is_absent_when_none() {
+        let mut state = sample_state(RunStatus::Running);
+        state.executions.push(Execution {
+            cycle: 1,
+            stage_id: "gate".into(),
+            role: String::new(),
+            provider: None,
+            model: None,
+            model_source: None,
+            command: Some("cargo test".into()),
+            fallback_from: None,
+            escalated_from_cycle: None,
+            started_at_ms: 100,
+            finished_at_ms: Some(200),
+            duration_ms: 100,
+            usage: Usage::default(),
+            verdict: None,
+            outcome: "FAIL".into(),
+            error: Some("comando retornou código 101".into()),
+            log_file: Some("gate.log".into()),
+            stop: None,
+            tool_silence: None,
+            gate_retry: Some(2),
+        });
+        let json = serde_json::to_string(&state).unwrap();
+        assert!(json.contains("\"gate_retry\":2"), "{json}");
+        assert_eq!(parse_state(&json).unwrap(), state);
+
+        state.executions[0].gate_retry = None;
+        let json_none = serde_json::to_string(&state).unwrap();
+        assert!(!json_none.contains("gate_retry"), "{json_none}");
     }
 }
