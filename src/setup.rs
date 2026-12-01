@@ -1,8 +1,8 @@
 use crate::assets::{
     asset_sha256, bytes_sha256, CLAUDE_HOOK_MARKER, CLAUDE_HOOK_SH, FENCE_END, FENCE_START,
-    HERDR_LAYOUT_JSON, HERDR_MOD_ICONS, HERDR_MOD_JSON, HERDR_MOD_MAIN_JS, OPENCODE_TCHELVIS_JS,
-    PI_TCHELVIS_JS, SHELL_FISH, SHELL_NU, SHELL_SH, SYSTEMD_UNIT_TEMPLATE, TO_TICKETS_SKILL,
-    TO_TICKETS_SKILL_NAME,
+    HERDR_LAYOUT_JSON, HERDR_MOD_ICONS, HERDR_MOD_JSON, HERDR_MOD_MAIN_JS, HERDR_TABS_MOD_JSON,
+    HERDR_TABS_MOD_MAIN_JS, OPENCODE_TCHELVIS_JS, PI_TCHELVIS_JS, SHELL_FISH, SHELL_NU, SHELL_SH,
+    SYSTEMD_UNIT_TEMPLATE, TO_TICKETS_SKILL, TO_TICKETS_SKILL_NAME,
 };
 use crate::config::CockpitPaths;
 use crate::orch::preamble::{
@@ -369,6 +369,8 @@ pub fn run_setup_with(
         let had_herdr_dir = herdr_dir.exists();
         let mod_path = herdr_dir.join("mods/tchelvis/main.js");
         let mod_json_path = herdr_dir.join("mods/tchelvis/mod.json");
+        let tabs_mod_path = herdr_dir.join("mods/tchelvis-tabs/main.js");
+        let tabs_mod_json_path = herdr_dir.join("mods/tchelvis-tabs/mod.json");
         let layout_path = herdr_dir.join("layouts/tchelvis.json");
         apply_created_file(
             &mod_path,
@@ -381,6 +383,22 @@ pub fn run_setup_with(
         apply_created_file(
             &mod_json_path,
             HERDR_MOD_JSON,
+            0o644,
+            opts.dry_run,
+            &mut manifest,
+            &mut actions,
+        )?;
+        apply_created_file(
+            &tabs_mod_path,
+            HERDR_TABS_MOD_MAIN_JS,
+            0o644,
+            opts.dry_run,
+            &mut manifest,
+            &mut actions,
+        )?;
+        apply_created_file(
+            &tabs_mod_json_path,
+            HERDR_TABS_MOD_JSON,
             0o644,
             opts.dry_run,
             &mut manifest,
@@ -589,6 +607,12 @@ pub fn run_uninstall(
             paths
                 .home_dir
                 .join(".config/herdr-app/mods/tchelvis/mod.json"),
+            paths
+                .home_dir
+                .join(".config/herdr-app/mods/tchelvis-tabs/main.js"),
+            paths
+                .home_dir
+                .join(".config/herdr-app/mods/tchelvis-tabs/mod.json"),
             paths.home_dir.join(".pi/agent/extensions/tchelvis.js"),
             paths.home_dir.join(".config/opencode/plugins/tchelvis.js"),
             paths.home_dir.join(".config/systemd/user/tchelvis.service"),
@@ -663,11 +687,15 @@ pub fn run_uninstall(
             }
         }
 
-        let herdr_mod_dir = paths.home_dir.join(".config/herdr-app/mods/tchelvis");
-        if herdr_mod_dir.exists() {
-            actions.push(format!("remove directory {}", herdr_mod_dir.display()));
-            if !dry_run {
-                let _ = fs::remove_dir_all(&herdr_mod_dir);
+        for herdr_mod_dir in [
+            paths.home_dir.join(".config/herdr-app/mods/tchelvis"),
+            paths.home_dir.join(".config/herdr-app/mods/tchelvis-tabs"),
+        ] {
+            if herdr_mod_dir.exists() {
+                actions.push(format!("remove directory {}", herdr_mod_dir.display()));
+                if !dry_run {
+                    let _ = fs::remove_dir_all(&herdr_mod_dir);
+                }
             }
         }
 
@@ -744,6 +772,14 @@ pub fn verify_installation(paths: &CockpitPaths) -> Result<SetupReport> {
     for (rel_path, expected_content) in [
         (".config/herdr-app/mods/tchelvis/main.js", HERDR_MOD_MAIN_JS),
         (".config/herdr-app/mods/tchelvis/mod.json", HERDR_MOD_JSON),
+        (
+            ".config/herdr-app/mods/tchelvis-tabs/main.js",
+            HERDR_TABS_MOD_MAIN_JS,
+        ),
+        (
+            ".config/herdr-app/mods/tchelvis-tabs/mod.json",
+            HERDR_TABS_MOD_JSON,
+        ),
         (".config/herdr-app/layouts/tchelvis.json", HERDR_LAYOUT_JSON),
     ] {
         let p = paths.home_dir.join(rel_path);
@@ -1504,6 +1540,42 @@ mod tests {
                 "missing OK verification line for {expected_path}"
             );
         }
+    }
+
+    #[test]
+    fn setup_installs_verifies_and_uninstalls_tchelvis_tabs_mod() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let paths = test_paths(home);
+
+        let opts = SetupOptions {
+            only: Some("herdr-mod".into()),
+            ..Default::default()
+        };
+        let rep = run_setup(&paths, &opts).unwrap();
+        assert!(rep.verified_ok);
+
+        let tabs_main = home.join(".config/herdr-app/mods/tchelvis-tabs/main.js");
+        let tabs_json = home.join(".config/herdr-app/mods/tchelvis-tabs/mod.json");
+        assert_eq!(fs::read_to_string(&tabs_main).unwrap(), HERDR_TABS_MOD_MAIN_JS);
+        assert_eq!(fs::read_to_string(&tabs_json).unwrap(), HERDR_TABS_MOD_JSON);
+
+        let v_rep = verify_installation(&paths).unwrap();
+        for p in [&tabs_main, &tabs_json] {
+            let expected_path = p.display().to_string();
+            assert!(
+                v_rep
+                    .planned_or_applied
+                    .iter()
+                    .any(|line| line.starts_with("OK:") && line.contains(&expected_path)),
+                "missing OK verification line for {expected_path}"
+            );
+        }
+
+        run_uninstall(&paths, false, true, None).unwrap();
+        assert!(!tabs_main.exists());
+        assert!(!tabs_json.exists());
+        assert!(!home.join(".config/herdr-app/mods/tchelvis-tabs").exists());
     }
 
     fn test_paths(home: &Path) -> CockpitPaths {

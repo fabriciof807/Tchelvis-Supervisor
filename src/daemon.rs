@@ -38,6 +38,7 @@ struct DaemonPublishCtx<'a> {
     cfg: &'a CockpitConfig,
     paths: &'a CockpitPaths,
     store: &'a CacheStore,
+    orch_store: &'a OrchStore,
     coord: &'a ProviderCoordinator,
     shared_snap: &'a Arc<RwLock<CockpitSnapshot>>,
     tx: &'a broadcast::Sender<CockpitSnapshot>,
@@ -240,12 +241,41 @@ pub async fn materialize_snapshot(
     force_refresh: bool,
     now_ms: i64,
 ) -> CockpitSnapshot {
+    let orch = OrchStore::open(&paths.orch_db_file()).ok();
+    materialize_snapshot_with_orch(
+        tracker,
+        cfg,
+        paths,
+        store,
+        coord,
+        orch.as_ref(),
+        herdr_connected,
+        daemon_pid,
+        include_all,
+        force_refresh,
+        now_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn materialize_snapshot_with_orch(
+    tracker: &mut FleetTracker,
+    cfg: &CockpitConfig,
+    paths: &CockpitPaths,
+    store: &CacheStore,
+    coord: &ProviderCoordinator,
+    orch: Option<&OrchStore>,
+    herdr_connected: bool,
+    daemon_pid: Option<u32>,
+    include_all: bool,
+    force_refresh: bool,
+    now_ms: i64,
+) -> CockpitSnapshot {
     let now_sec = now_ms / 1000;
     let ttl_cutoff_ms = now_ms - (cfg.retention.finished_ttl_hours as i64) * 3600 * 1000;
     let blocked_children_map = tracker.blocked_children_map(now_ms);
-    let orch = OrchStore::open(&paths.orch_db_file()).ok();
     let active_orch_children = orch
-        .as_ref()
         .and_then(|s| s.active_dispatches_by_parent().ok())
         .unwrap_or_default();
     let active_children_map = tracker.active_children_map(&active_orch_children, now_ms);
@@ -271,7 +301,7 @@ pub async fn materialize_snapshot(
         let mut row = build_initial_agent_row(&term, att, blocked_children, now_sec);
         row.active_children = active_children_map.get(&addr).cloned().unwrap_or_default();
         if let Some(run_id) = term.loop_run_id() {
-            row.loop_progress = loop_progress_for(orch.as_ref(), run_id);
+            row.loop_progress = loop_progress_for(orch, run_id);
         }
         agents.push(row);
     }
@@ -299,6 +329,7 @@ pub async fn materialize_snapshot(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn refresh_and_publish_snapshot(
     ctx: &DaemonPublishCtx<'_>,
     tracker: &mut FleetTracker,
@@ -307,13 +338,15 @@ async fn refresh_and_publish_snapshot(
     herdr_connected: bool,
     force_refresh: bool,
     ts_ms: i64,
+    last_published_doc: &mut Option<serde_json::Value>,
 ) -> CockpitSnapshot {
-    let updated = materialize_snapshot(
+    let updated = materialize_snapshot_with_orch(
         tracker,
         ctx.cfg,
         ctx.paths,
         ctx.store,
         ctx.coord,
+        Some(ctx.orch_store),
         herdr_connected,
         Some(ctx.pid),
         false,
@@ -323,10 +356,16 @@ async fn refresh_and_publish_snapshot(
     .await;
     if herdr_connected {
         let proj = FleetSummaryProjection::from_snapshot(&updated);
-        if let Err(err) = herdr.publish_doc_snapshot(rpc, &proj).await {
+        if let Err(err) = herdr
+            .publish_doc_snapshot_cached(rpc, &proj, last_published_doc)
+            .await
+        {
             tracing::warn!("failed publishing doc snapshot to herdr: {err:#}");
             *rpc = None;
+            *last_published_doc = None;
         }
+    } else {
+        *last_published_doc = None;
     }
     *ctx.shared_snap.write().await = updated.clone();
     let _ = ctx.tx.send(updated.clone());
@@ -477,12 +516,13 @@ pub async fn run_daemon(
         }
     };
 
-    let initial_snap = materialize_snapshot(
+    let initial_snap = materialize_snapshot_with_orch(
         &mut tracker,
         &cfg,
         &paths,
         &store,
         &coord,
+        Some(&orch_store),
         herdr_connected,
         Some(pid),
         false,
@@ -491,11 +531,16 @@ pub async fn run_daemon(
     )
     .await;
 
+    let mut last_published_doc: Option<serde_json::Value> = None;
     if herdr_connected {
         let proj = FleetSummaryProjection::from_snapshot(&initial_snap);
-        if let Err(err) = herdr.publish_doc_snapshot(&mut rpc, &proj).await {
+        if let Err(err) = herdr
+            .publish_doc_snapshot_cached(&mut rpc, &proj, &mut last_published_doc)
+            .await
+        {
             tracing::warn!("failed publishing initial doc snapshot to herdr: {err:#}");
             rpc = None;
+            last_published_doc = None;
         }
     }
 
@@ -508,6 +553,7 @@ pub async fn run_daemon(
         cfg: &cfg,
         paths: &paths,
         store: &store,
+        orch_store: &orch_store,
         coord: &coord,
         shared_snap: &shared_snap,
         tx: &tx,
@@ -520,7 +566,7 @@ pub async fn run_daemon(
     let mut git_head_cache: BTreeMap<String, String> = BTreeMap::new();
 
     let mut orch_tick = tokio::time::interval(Duration::from_millis(500));
-    let mut worktree_tick = tokio::time::interval(Duration::from_secs(2));
+    let mut worktree_tick = tokio::time::interval(Duration::from_secs(5));
     let mut reconcile_tick = tokio::time::interval(Duration::from_secs(5));
     let mut delivery_scheduler = DeliveryScheduler::new(herdr.clone());
 
@@ -568,6 +614,7 @@ pub async fn run_daemon(
                         tracing::warn!("herdr list_terminals_full failed during refresh: {err:#}");
                         rpc = None;
                         herdr_connected = false;
+                        last_published_doc = None;
                     }
                 }
                 let updated = refresh_and_publish_snapshot(
@@ -578,6 +625,7 @@ pub async fn run_daemon(
                     herdr_connected,
                     req.force,
                     ts_ms,
+                    &mut last_published_doc,
                 )
                 .await;
                 let _ = req.reply.send(updated);
@@ -612,6 +660,7 @@ pub async fn run_daemon(
                         herdr_connected,
                         false,
                         ts_ms,
+                        &mut last_published_doc,
                     )
                     .await;
                 }
@@ -629,6 +678,7 @@ pub async fn run_daemon(
                             herdr_connected,
                             false,
                             ts_ms,
+                            &mut last_published_doc,
                         )
                         .await;
                     }
@@ -685,6 +735,7 @@ pub async fn run_daemon(
                     event_buf.clear();
                     if rpc.is_none() {
                         herdr_connected = false;
+                        last_published_doc = None;
                     }
                 }
 
@@ -706,6 +757,7 @@ pub async fn run_daemon(
                         herdr_connected,
                         false,
                         ts_ms,
+                        &mut last_published_doc,
                     )
                     .await;
                 }
@@ -730,24 +782,38 @@ pub async fn run_daemon(
                         herdr_connected,
                         false,
                         ts_ms,
+                        &mut last_published_doc,
                     )
                     .await;
                 }
             }
             _ = worktree_tick.tick() => {
-                // Poll resolved <gitdir>/HEAD for live agent directories
+                // Poll resolved <gitdir>/HEAD for live agent directories off the async executor.
+                let live_cwds: Vec<(String, String)> = tracker
+                    .terminals
+                    .iter()
+                    .filter(|(_, term)| term.state != "finished")
+                    .map(|(addr, term)| (addr.clone(), term.effective_cwd()))
+                    .collect();
                 let mut head_changed = false;
-                for (addr, term) in &tracker.terminals {
-                    if term.state == "finished" {
-                        continue;
-                    }
-                    let cwd = term.effective_cwd();
-                    if let Some(head_file) = resolve_git_head_file(&cwd) {
-                        if let Ok(contents) = fs::read_to_string(&head_file) {
-                            let prev = git_head_cache.insert(addr.clone(), contents.clone());
-                            if prev.is_some() && prev.as_deref() != Some(contents.as_str()) {
-                                head_changed = true;
+                if !live_cwds.is_empty() {
+                    let heads = tokio::task::spawn_blocking(move || {
+                        let mut results = Vec::with_capacity(live_cwds.len());
+                        for (addr, cwd) in live_cwds {
+                            if let Some(head_file) = resolve_git_head_file(&cwd) {
+                                if let Ok(contents) = fs::read_to_string(&head_file) {
+                                    results.push((addr, contents));
+                                }
                             }
+                        }
+                        results
+                    })
+                    .await
+                    .unwrap_or_default();
+                    for (addr, contents) in heads {
+                        let prev = git_head_cache.insert(addr, contents.clone());
+                        if prev.is_some() && prev.as_deref() != Some(contents.as_str()) {
+                            head_changed = true;
                         }
                     }
                 }
@@ -761,6 +827,7 @@ pub async fn run_daemon(
                         herdr_connected,
                         false,
                         ts_ms,
+                        &mut last_published_doc,
                     )
                     .await;
                 }
@@ -802,6 +869,7 @@ pub async fn run_daemon(
                             herdr_connected,
                             false,
                             ts_ms,
+                            &mut last_published_doc,
                         )
                         .await;
                     }
@@ -809,6 +877,7 @@ pub async fn run_daemon(
                         tracing::warn!("herdr list_terminals_full failed during reconcile: {err:#}");
                         rpc = None;
                         herdr_connected = false;
+                        last_published_doc = None;
                         if prev_connected {
                             let _ = refresh_and_publish_snapshot(
                                 &pub_ctx,
@@ -818,6 +887,7 @@ pub async fn run_daemon(
                                 herdr_connected,
                                 false,
                                 ts_ms,
+                                &mut last_published_doc,
                             )
                             .await;
                         }
@@ -833,7 +903,9 @@ pub async fn run_daemon(
         let mut final_snap = shared_snap.read().await.clone();
         final_snap.daemon_pid = None;
         let proj = FleetSummaryProjection::from_snapshot(&final_snap);
-        let _ = herdr.publish_doc_snapshot(&mut rpc, &proj).await;
+        let _ = herdr
+            .publish_doc_snapshot_cached(&mut rpc, &proj, &mut last_published_doc)
+            .await;
     }
     let _ = fs::remove_file(&sock_path);
     Ok(())
@@ -1596,17 +1668,20 @@ mod tests {
         let paths = make_test_paths(tmp.path());
         let cfg = CockpitConfig::default();
         let store = CacheStore::open(&paths.db_file()).unwrap();
+        let orch_store = OrchStore::open(&paths.orch_db_file()).unwrap();
         let herdr = HerdrClient::new("/nonexistent-hc");
         let coord = ProviderCoordinator::new();
         let shared_snap = Arc::new(RwLock::new(CockpitSnapshot::default()));
         let (tx, mut rx) = broadcast::channel::<CockpitSnapshot>(8);
         let mut tracker = FleetTracker::new();
         let mut rpc: Option<HcRpcSession> = None;
+        let mut last_published_doc: Option<serde_json::Value> = None;
 
         let pub_ctx = DaemonPublishCtx {
             cfg: &cfg,
             paths: &paths,
             store: &store,
+            orch_store: &orch_store,
             coord: &coord,
             shared_snap: &shared_snap,
             tx: &tx,
@@ -1621,6 +1696,7 @@ mod tests {
             false,
             false,
             12_000,
+            &mut last_published_doc,
         )
         .await;
         assert_eq!(out.daemon_pid, Some(777));

@@ -2,6 +2,10 @@ use sha2::{Digest, Sha256};
 
 pub const HERDR_MOD_MAIN_JS: &str = include_str!("../assets/herdr-app/mods/tchelvis/main.js");
 pub const HERDR_MOD_JSON: &str = include_str!("../assets/herdr-app/mods/tchelvis/mod.json");
+pub const HERDR_TABS_MOD_MAIN_JS: &str =
+    include_str!("../assets/herdr-app/mods/tchelvis-tabs/main.js");
+pub const HERDR_TABS_MOD_JSON: &str =
+    include_str!("../assets/herdr-app/mods/tchelvis-tabs/mod.json");
 pub const HERDR_LAYOUT_JSON: &str = include_str!("../assets/herdr-app/layouts/tchelvis.json");
 pub const TO_TICKETS_SKILL_NAME: &str = "to-tickets";
 pub const TO_TICKETS_SKILL: &str = include_str!("../assets/skills/to-tickets/SKILL.md");
@@ -33,6 +37,10 @@ pub const HERDR_MOD_ICONS: &[(&str, &str)] = &[
     (
         "key-round.svg",
         include_str!("../assets/herdr-app/mods/tchelvis/icons/key-round.svg"),
+    ),
+    (
+        "layout-panel-left.svg",
+        include_str!("../assets/herdr-app/mods/tchelvis/icons/layout-panel-left.svg"),
     ),
     (
         "message-square.svg",
@@ -424,9 +432,61 @@ mod tests {
             children[0].get("id").and_then(|v| v.as_str()),
             Some("tchelvis-pill")
         );
+        assert_eq!(
+            children[0].pointer("/size/px").and_then(|v| v.as_u64()),
+            Some(40)
+        );
+
+        fn find_node<'a>(node: &'a serde_json::Value, id: &str) -> Option<&'a serde_json::Value> {
+            if node.get("id").and_then(|v| v.as_str()) == Some(id) {
+                return Some(node);
+            }
+            for child in node.get("children").and_then(|c| c.as_array())? {
+                if let Some(found) = find_node(child, id) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+
+        let tabs = find_node(&val, "tabs").expect("tabs node");
+        assert_eq!(
+            tabs.pointer("/content/mod").and_then(|v| v.as_str()),
+            Some("tchelvis-tabs")
+        );
+
+        let inspector = find_node(&val, "tchelvis-inspector").expect("tchelvis-inspector node");
+        assert_eq!(
+            inspector.pointer("/size/px").and_then(|v| v.as_u64()),
+            Some(340)
+        );
+        assert_eq!(inspector.get("min").and_then(|v| v.as_u64()), Some(280));
+        assert_eq!(
+            inspector.get("hidden").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        let status = find_node(&val, "status").expect("status node");
+        assert_eq!(
+            status.pointer("/size/px").and_then(|v| v.as_u64()),
+            Some(30)
+        );
 
         let mod_json: serde_json::Value = serde_json::from_str(HERDR_MOD_JSON).unwrap();
         assert_eq!(mod_json.get("place").and_then(|v| v.as_str()), Some("none"));
+
+        let tabs_mod_json: serde_json::Value = serde_json::from_str(HERDR_TABS_MOD_JSON).unwrap();
+        assert_eq!(
+            tabs_mod_json.get("place").and_then(|v| v.as_str()),
+            Some("none")
+        );
+        assert!(HERDR_TABS_MOD_MAIN_JS.contains("export default class"));
+        assert!(HERDR_TABS_MOD_MAIN_JS.contains("tchelvis-inspector"));
+        assert!(!HERDR_TABS_MOD_MAIN_JS.contains("localStorage"));
+        assert!(HERDR_TABS_MOD_MAIN_JS.contains("mods/tabs/win-min.svg"));
+        assert!(HERDR_TABS_MOD_MAIN_JS.contains("mods/tabs/win-restore.svg"));
+        assert!(HERDR_TABS_MOD_MAIN_JS.contains("mods/tabs/win-max.svg"));
+        assert!(HERDR_TABS_MOD_MAIN_JS.contains("mods/tabs/win-close.svg"));
     }
 
     #[test]
@@ -452,7 +512,7 @@ mod tests {
             .iter()
             .map(|(name, _)| (*name).to_string())
             .collect();
-        assert_eq!(HERDR_MOD_ICONS.len(), 17);
+        assert_eq!(HERDR_MOD_ICONS.len(), 18);
         assert_eq!(embedded, on_disk);
     }
 

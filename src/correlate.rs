@@ -346,7 +346,7 @@ pub fn build_initial_agent_row(
     term: &HcTerminal,
     attention_state: AttentionState,
     blocked_children: Vec<String>,
-    now_sec: i64,
+    _now_sec: i64,
 ) -> AgentRow {
     let agent_kind = classify_agent_kind(term);
     let workspace = resolve_git_workspace(&term.effective_cwd());
@@ -516,7 +516,7 @@ pub fn build_initial_agent_row(
             .or(term.finished_ms)
             .or(term.created_ms)
             .map(|ms| ms / 1000)
-            .unwrap_or(now_sec),
+            .unwrap_or(0),
     }
 }
 
@@ -782,5 +782,20 @@ mod tests {
             attach_term.raw_attention_state(1_000),
             AttentionState::Idle
         ));
+    }
+
+    #[test]
+    fn test_build_initial_agent_row_updated_at_deterministic_without_timestamps() {
+        let term = HcTerminal {
+            address: "t-no-ts".into(),
+            status_ms: None,
+            finished_ms: None,
+            created_ms: None,
+            ..Default::default()
+        };
+        let row_early = build_initial_agent_row(&term, AttentionState::Idle, Vec::new(), 1_000);
+        let row_later = build_initial_agent_row(&term, AttentionState::Idle, Vec::new(), 9_999);
+        assert_eq!(row_early.updated_at, 0);
+        assert_eq!(row_later.updated_at, 0);
     }
 }

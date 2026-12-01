@@ -28,6 +28,7 @@ import {
   window as win,
   layout,
   keys,
+  settings,
 } from "herdr";
 
 export const id = "tchelvis";
@@ -52,11 +53,33 @@ export const ICONS = {
   antigravity: "sparkles",
   deepseek: "fish",
   log: "clipboard-list",
+  layout: "layout-panel-left",
 };
 
 export function iconPath(name) {
   if (!name || !Object.hasOwn(ICONS, name)) return null;
   return `mods/tchelvis/icons/${ICONS[name]}.svg`;
+}
+
+export function formatTerminalPreviewLines(rawText, maxLines = 40) {
+  if (rawText == null || rawText === "") return [];
+  const lines = String(rawText)
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd());
+  const collapsed = [];
+  let prevBlank = true;
+  for (const line of lines) {
+    const isBlank = line.length === 0;
+    if (isBlank && prevBlank) continue;
+    collapsed.push(line);
+    prevBlank = isBlank;
+  }
+  while (collapsed.length > 0 && collapsed[collapsed.length - 1].length === 0) {
+    collapsed.pop();
+  }
+  if (collapsed.length === 0) return [];
+  const cap = Math.max(1, Number(maxLines) || 40);
+  return collapsed.slice(-cap).map((line) => line.replace(/ /g, "\u00A0"));
 }
 
 function icon(name, size, color) {
@@ -476,6 +499,43 @@ function findNode(node, nodeId) {
     if (found) return found;
   }
   return null;
+}
+
+function windowHidden() {
+  return typeof win === "function" ? win()?.visible === false : win?.visible === false;
+}
+
+function nodeHidden(id) {
+  return Boolean(findNode(typeof layout === "function" ? layout() : layout, id)?.hidden);
+}
+
+const _sharedSerializedCache = new Map();
+
+export function setSharedIfChanged(key, value) {
+  let serialized;
+  try {
+    serialized = JSON.stringify(value);
+  } catch {
+    setShared(key, value);
+    return true;
+  }
+  let prevSerialized = _sharedSerializedCache.get(key);
+  if (prevSerialized === undefined && !_sharedSerializedCache.has(key)) {
+    try {
+      const existing = shared(key);
+      if (existing !== undefined) {
+        prevSerialized = JSON.stringify(existing);
+      }
+    } catch {
+      prevSerialized = undefined;
+    }
+  }
+  if (serialized === prevSerialized) {
+    return false;
+  }
+  _sharedSerializedCache.set(key, serialized);
+  setShared(key, value);
+  return true;
 }
 
 function openExternalUrl(url) {
@@ -2141,6 +2201,75 @@ export function mergeFleetRows(liveAgents, allTerminals, snap, supSnap = null) {
   return rows;
 }
 
+function fingerprintMergeFleetInputs(
+  liveAgents,
+  allTerminals,
+  snap,
+  supSnap,
+  allPanes
+) {
+  const live = Array.isArray(liveAgents) ? liveAgents : [];
+  const terms = Array.isArray(allTerminals) ? allTerminals : [];
+  const snapAgents = Array.isArray(snap?.agents) ? snap.agents : [];
+  const supAgents = Array.isArray(supSnap?.agents) ? supSnap.agents : [];
+  const paneList = Array.isArray(allPanes) ? allPanes : [];
+
+  let fp = `L${live.length}:`;
+  for (let i = 0; i < live.length; i++) {
+    const a = live[i];
+    fp += `${a.address ?? ""}|${a.status ?? ""}|${a.focused ? 1 : 0}|${a.pinned ? 1 : 0}|${a.seq ?? 0}|${a.tab_name ?? a.title ?? ""}|${a.pane ?? ""};`;
+  }
+  fp += `T${terms.length}:`;
+  for (let i = 0; i < terms.length; i++) {
+    const t = terms[i];
+    const lp = t.labels?.["cockpit.loop_run"] ?? "";
+    const lstate = t.labels?.["cockpit.state"] ?? "";
+    const msg = t.report?.msg ?? t.status?.msg ?? "";
+    fp += `${t.address ?? ""}|${t.state ?? ""}|${t.name ?? ""}|${lp}|${lstate}|${msg};`;
+  }
+  fp += `S${snap?.generated_at ?? snap?.updated_at ?? ""}:${snapAgents.length}:`;
+  for (let i = 0; i < snapAgents.length; i++) {
+    const sa = snapAgents[i];
+    const lp = sa.loop_progress;
+    const lpKey = lp
+      ? `${lp.status ?? ""}/${lp.cycle ?? ""}/${lp.max_cycles ?? ""}/${lp.role ?? ""}/${lp.provider ?? ""}/${lp.stage ?? ""}/${lp.label ?? ""}/${lp.current ?? ""}/${lp.total ?? ""}/${lp.turn ?? ""}`
+      : "";
+    fp += `${sa.address ?? ""}|${sa.attention_state?.state ?? ""}|${sa.attention_state?.message ?? ""}|${sa.lifecycle?.state ?? ""}|${lpKey}|${sa.blocked_children?.length ?? 0}|${sa.active_children?.length ?? 0};`;
+  }
+  fp += `U${supSnap?.published_at ?? supSnap?.updated_at ?? ""}:${supAgents.length}:`;
+  for (let i = 0; i < supAgents.length; i++) {
+    const su = supAgents[i];
+    fp += `${su.agent_id ?? ""}|${su.lifecycle_state ?? ""}|${su.action_card?.reason_for_operator ?? ""}|${su.rolling_summary ?? ""}|${su.audit_badge ?? ""};`;
+  }
+  fp += `P${paneList.length}:`;
+  for (let i = 0; i < paneList.length; i++) {
+    const p = paneList[i];
+    fp += `${p.pane ?? ""}|${p.terminal ?? ""}|${p.branch ?? ""}|${p.cwd ?? ""};`;
+  }
+  return fp;
+}
+
+export function createMemoizedMergeFleetRows(getPanes = panes) {
+  let lastKey = null;
+  let lastRows = null;
+  return (liveAgents, allTerminals, snap, supSnap = null) => {
+    const allPanes = typeof getPanes === "function" ? (getPanes() ?? []) : [];
+    const key = fingerprintMergeFleetInputs(
+      liveAgents,
+      allTerminals,
+      snap,
+      supSnap,
+      allPanes
+    );
+    if (key === lastKey && lastRows !== null) {
+      return lastRows;
+    }
+    lastKey = key;
+    lastRows = mergeFleetRows(liveAgents, allTerminals, snap, supSnap);
+    return lastRows;
+  };
+}
+
 export default class CockpitMod extends View {
   init(_p, cx) {
     this.filterTab = "all";
@@ -2149,6 +2278,14 @@ export default class CockpitMod extends View {
     this.busy = false;
     this.pollingSupervisor = false;
     this.fetchingHome = false;
+    this._mergedFleet = createMemoizedMergeFleetRows();
+    this._lastCockpitStdout = null;
+    this._lastSupervisorStdout = null;
+    this._lastHomeStdout = null;
+    this._lastLogStdout = null;
+    this._lastInspectStdout = {};
+    this._lastScreenText = {};
+    this._lastAgentOrderKey = "";
     this.note = "";
     this.labelKey = "issue";
     this.commandDraftKey = "";
@@ -2156,6 +2293,7 @@ export default class CockpitMod extends View {
     this.fallbackHostPrefilled = "";
     this.editingField = null; // "prompt" | "label" | "command" | "task" | "fallbackHost" | "modelFilter" | "chat" | null
     this.inspectCache = {}; // address -> InspectResponse
+    this.screenCache = {}; // address -> raw screen text from hc read
     this.doctorReport = null;
     this.homeSnap = shared("cockpit.home") ?? null;
     this.usageSnap = shared("cockpit.usage") ?? null;
@@ -2308,47 +2446,77 @@ export default class CockpitMod extends View {
     if (role === "fleet") {
       this.refreshCockpit(cx, false);
       this.fetchSupervisorStatus(cx);
-      this.fetchHomeSnapshot(cx);
-      cx.timer.every(5000, (cx) => this.refreshCockpit(cx, false));
-      cx.timer.every(12000, (cx) => this.tickSupervisor(cx));
+      if (!nodeHidden("tchelvis-home") && !shared("cockpit.home")) {
+        this.fetchHomeSnapshot(cx);
+      }
+      cx.timer.every(15000, (cx) => {
+        if (!windowHidden()) this.refreshCockpit(cx, false);
+      });
+      cx.timer.every(30000, (cx) => {
+        if (!windowHidden()) this.tickSupervisor(cx);
+      });
+      cx.timer.every(1500, (cx) => {
+        if (!windowHidden()) this.syncFocusedSelection(cx);
+      });
     } else if (role === "home") {
-      this.fetchHomeSnapshot(cx);
+      if (!nodeHidden("tchelvis-home") && !shared("cockpit.home")) {
+        this.fetchHomeSnapshot(cx);
+      }
       if (!shared("supervisor.snapshot")) {
         this.fetchSupervisorStatus(cx);
       }
-      cx.timer.every(8000, (cx) => this.fetchHomeSnapshot(cx));
+      cx.timer.every(20000, (cx) => {
+        if (!windowHidden() && !nodeHidden("tchelvis-home")) {
+          this.fetchHomeSnapshot(cx);
+        }
+      });
     } else if (role === "inspector") {
-      this.refreshInspector(cx);
-      this.fetchHomeSnapshot(cx);
-      this.fetchUsageSnapshot(cx, false, false);
-      this.runDoctorCheckSilent(cx);
-      this.fetchBenchLast(cx);
-      if ((shared("cockpit.viewMode") || this.inspectorTab) === "doctor") {
-        this.checkForUpdate(cx);
+      if (!nodeHidden("tchelvis-inspector")) {
+        this.refreshInspector(cx);
+        if (!shared("cockpit.home")) {
+          this.fetchHomeSnapshot(cx);
+        }
+        if (Boolean(shared("cockpit.usageOpen"))) {
+          this.fetchUsageSnapshot(cx, false, false);
+        }
+        if ((shared("cockpit.viewMode") || this.inspectorTab) === "doctor") {
+          this.runDoctorCheckSilent(cx);
+          this.fetchBenchLast(cx);
+          this.checkForUpdate(cx);
+        }
       }
       if (!shared("supervisor.snapshot")) {
         this.fetchSupervisorStatus(cx);
       }
       cx.timer.every(1000, (cx) => {
-        if (this.benchRunning) this.pollBenchProgress(cx);
-      });
-      cx.timer.every(6000, (cx) => this.refreshInspector(cx));
-      cx.timer.every(5000, (cx) => {
-        const inspectorHidden = Boolean(
-          findNode(layout(), "tchelvis-inspector")?.hidden
-        );
         if (
-          !inspectorHidden &&
+          this.benchRunning &&
+          !windowHidden() &&
+          !nodeHidden("tchelvis-inspector")
+        ) {
+          this.pollBenchProgress(cx);
+        }
+      });
+      cx.timer.every(15000, (cx) => {
+        if (!windowHidden() && !nodeHidden("tchelvis-inspector")) {
+          this.refreshInspector(cx);
+        }
+      });
+      cx.timer.every(15000, (cx) => {
+        if (
+          !windowHidden() &&
+          !nodeHidden("tchelvis-inspector") &&
           (shared("cockpit.viewMode") || this.inspectorTab) === "log"
         ) {
           this.fetchSupervisorLog(cx);
         }
       });
       cx.timer.every(60000, (cx) => {
-        const inspectorHidden = Boolean(
-          findNode(layout(), "tchelvis-inspector")?.hidden
-        );
-        if (Boolean(shared("cockpit.usageOpen")) && !inspectorHidden) {
+        if (
+          !windowHidden() &&
+          !nodeHidden("tchelvis-inspector") &&
+          Boolean(shared("cockpit.usageOpen"))
+        ) {
           this.fetchUsageSnapshot(cx, false, false);
         }
       });
@@ -2357,6 +2525,32 @@ export default class CockpitMod extends View {
         this.fetchSupervisorStatus(cx);
       }
     }
+  }
+
+  getMergedFleet(liveAgents, allTerminals, snap, supSnap = null) {
+    if (!this._mergedFleet) {
+      this._mergedFleet = createMemoizedMergeFleetRows();
+    }
+    return this._mergedFleet(liveAgents, allTerminals, snap, supSnap);
+  }
+
+  syncFocusedSelection(cx = null) {
+    const rawFTerm = focused()?.terminal ?? null;
+    if (!rawFTerm) return false;
+    const fTerm = resolveAttachedTargetAddress(
+      rawFTerm,
+      terminals() ?? [],
+      shared("cockpit.snapshot")?.agents ?? []
+    );
+    if (!fTerm) return false;
+    const lastFocus = shared("cockpit.lastFocusedTerminal") ?? null;
+    if (fTerm === lastFocus) return false;
+    const changedFocus = setSharedIfChanged("cockpit.lastFocusedTerminal", fTerm);
+    const changedSel = setSharedIfChanged("cockpit.selected", fTerm);
+    if ((changedFocus || changedSel) && cx) {
+      cx.notify();
+    }
+    return changedFocus || changedSel;
   }
 
   selectedAddress() {
@@ -2371,8 +2565,6 @@ export default class CockpitMod extends View {
       : null;
     const lastFocus = shared("cockpit.lastFocusedTerminal") ?? null;
     if (fTerm && fTerm !== lastFocus) {
-      setShared("cockpit.lastFocusedTerminal", fTerm);
-      setShared("cockpit.selected", fTerm);
       return fTerm;
     }
     const sharedSel = shared("cockpit.selected");
@@ -2481,22 +2673,26 @@ export default class CockpitMod extends View {
     if (this.pollingSupervisor) return;
     this.pollingSupervisor = true;
     cx.spawn(async (cx) => {
+      let changed = false;
       try {
         const res = await exec("tchelvis", ["supervisor", "status", "--json"], {
           timeout: 8000,
         });
         if (res.code === 0 && res.stdout) {
-          const snap = parseSnapshotOutput(res.stdout);
-          if (snap) {
-            setShared("supervisor.snapshot", snap);
-            setShared("supervisor.lastError", "");
+          if (res.stdout !== this._lastSupervisorStdout) {
+            this._lastSupervisorStdout = res.stdout;
+            const snap = parseSnapshotOutput(res.stdout);
+            if (snap) {
+              changed = setSharedIfChanged("supervisor.snapshot", snap) || changed;
+              changed = setSharedIfChanged("supervisor.lastError", "") || changed;
+            }
           }
         }
       } catch (_e) {
         // Ignore if supervisor is unavailable
       } finally {
         this.pollingSupervisor = false;
-        cx.notify();
+        if (changed) cx.notify();
       }
     });
   }
@@ -2505,34 +2701,50 @@ export default class CockpitMod extends View {
     if (this.logPolling) return;
     this.logPolling = true;
     cx.spawn(async (cx) => {
+      let changed = false;
       try {
         const res = await exec(
           "tchelvis",
-          ["supervisor", "log", "--json", "--limit", "200"],
+          ["supervisor", "log", "--json", "--limit", "50"],
           { timeout: 8000 }
         );
         if (res.code === 0 && res.stdout) {
-          const parsed = JSON.parse(res.stdout);
-          if (Array.isArray(parsed)) {
-            this.logEvents = parsed;
-            this.logFetchedAtMs = Date.now();
-            this.logError = "";
+          if (res.stdout !== this._lastLogStdout) {
+            this._lastLogStdout = res.stdout;
+            const parsed = JSON.parse(res.stdout);
+            if (Array.isArray(parsed)) {
+              this.logEvents = parsed;
+              this.logFetchedAtMs = Date.now();
+              this.logError = "";
+              changed = true;
+            }
           }
         } else if (res.stderr) {
-          this.logError = res.stderr.trim();
+          const err = res.stderr.trim();
+          if (err !== this.logError) {
+            this.logError = err;
+            changed = true;
+          }
         }
       } catch (e) {
         this.logError = String(e);
+        changed = true;
       } finally {
         this.logPolling = false;
-        cx.notify();
+        if (changed) cx.notify();
       }
     });
   }
 
+  showInspectorPanel() {
+    if (!nodeHidden("tchelvis-inspector")) return;
+    if (!nodeHidden("panel")) run("layout.hide", { id: "panel" });
+    run("layout.toggle", { id: "tchelvis-inspector" });
+  }
+
   selectLogAgent(cx, agentId) {
     if (!agentId) return;
-    const merged = mergeFleetRows(
+    const merged = this.getMergedFleet(
       agents(),
       terminals(),
       shared("cockpit.snapshot"),
@@ -2540,20 +2752,18 @@ export default class CockpitMod extends View {
     );
     const live = merged.some((r) => r.address === agentId && !isRowFinished(r));
     if (!live) return;
-    setShared("cockpit.selected", agentId);
+    setSharedIfChanged("cockpit.selected", agentId);
     setShared("cockpit.viewMode", "inspector");
     setShared("cockpit.usageOnlyDrawer", false);
     this.inspectorTab = "inspector";
-    if (findNode(layout(), "tchelvis-inspector")?.hidden) {
-      run("layout.toggle", { id: "tchelvis-inspector" });
-    }
+    this.showInspectorPanel();
     this.refreshInspector(cx);
     cx?.notify();
   }
 
   tickSupervisor(cx, force = false) {
     if (this.pollingSupervisor) return;
-    const merged = mergeFleetRows(
+    const merged = this.getMergedFleet(
       agents(),
       terminals(),
       shared("cockpit.snapshot"),
@@ -2576,34 +2786,39 @@ export default class CockpitMod extends View {
 
     this.pollingSupervisor = true;
     if (force) {
-      setShared("supervisor.forceEvaluating", true);
-    }
-    if (force || liveMerged.length > 0) {
-      setShared("supervisor.evaluating", true);
+      setSharedIfChanged("supervisor.forceEvaluating", true);
+      setSharedIfChanged("supervisor.evaluating", true);
       cx.notify();
     }
 
     cx.spawn(async (cx) => {
+      let changed = false;
       try {
         const res = await exec("tchelvis", ["supervisor", "tick", "--json"], {
           timeout: 60000,
         });
         if (res.code === 0 && res.stdout) {
-          const snap = parseSnapshotOutput(res.stdout);
-          if (snap) {
-            setShared("supervisor.snapshot", snap);
-            setShared("supervisor.lastError", "");
+          if (res.stdout !== this._lastSupervisorStdout) {
+            this._lastSupervisorStdout = res.stdout;
+            const snap = parseSnapshotOutput(res.stdout);
+            if (snap) {
+              changed = setSharedIfChanged("supervisor.snapshot", snap) || changed;
+              changed = setSharedIfChanged("supervisor.lastError", "") || changed;
+            }
           }
         } else if (res.stderr) {
-          setShared("supervisor.lastError", res.stderr.trim());
+          changed =
+            setSharedIfChanged("supervisor.lastError", res.stderr.trim()) ||
+            changed;
         }
       } catch (e) {
-        setShared("supervisor.lastError", String(e));
+        changed = setSharedIfChanged("supervisor.lastError", String(e)) || changed;
       } finally {
         this.pollingSupervisor = false;
-        setShared("supervisor.evaluating", false);
-        setShared("supervisor.forceEvaluating", false);
-        cx.notify();
+        changed = setSharedIfChanged("supervisor.evaluating", false) || changed;
+        changed =
+          setSharedIfChanged("supervisor.forceEvaluating", false) || changed;
+        if (changed) cx.notify();
       }
     });
   }
@@ -2619,8 +2834,8 @@ export default class CockpitMod extends View {
         if (res.code === 0 && res.stdout) {
           const snap = parseSnapshotOutput(res.stdout);
           if (snap) {
-            setShared("supervisor.snapshot", snap);
-            setShared("supervisor.lastError", "");
+            setSharedIfChanged("supervisor.snapshot", snap);
+            setSharedIfChanged("supervisor.lastError", "");
           }
           if (successNote) this.note = successNote;
         } else {
@@ -2649,8 +2864,8 @@ export default class CockpitMod extends View {
         if (res.code === 0 && res.stdout) {
           const snap = parseSnapshotOutput(res.stdout);
           if (snap) {
-            setShared("supervisor.snapshot", snap);
-            setShared("supervisor.lastError", "");
+            setSharedIfChanged("supervisor.snapshot", snap);
+            setSharedIfChanged("supervisor.lastError", "");
           }
           this.note = "LLM carregada";
           if (onLoaded) onLoaded(cx);
@@ -2683,8 +2898,8 @@ export default class CockpitMod extends View {
           if (res.stdout) {
             const snap = parseSnapshotOutput(res.stdout);
             if (snap) {
-              setShared("supervisor.snapshot", snap);
-              setShared("supervisor.lastError", "");
+              setSharedIfChanged("supervisor.snapshot", snap);
+              setSharedIfChanged("supervisor.lastError", "");
             }
           }
           this.fallbackReturnError = "";
@@ -2862,8 +3077,8 @@ export default class CockpitMod extends View {
         if (res.code === 0 && res.stdout) {
           const snap = parseSnapshotOutput(res.stdout);
           if (snap) {
-            setShared("supervisor.snapshot", snap);
-            setShared("supervisor.lastError", "");
+            setSharedIfChanged("supervisor.snapshot", snap);
+            setSharedIfChanged("supervisor.lastError", "");
           }
           this.note =
             action === "approve"
@@ -2886,42 +3101,87 @@ export default class CockpitMod extends View {
     if (this.fetchingSnap) return;
     this.fetchingSnap = true;
     cx.spawn(async (cx) => {
+      let changed = false;
       try {
         const args = ["status", "--json", "--no-spawn"];
         if (forceRefresh) args.push("--refresh");
         const res = await exec("tchelvis", args, { timeout: 8000 });
         if (res.code === 0 && res.stdout) {
-          const parsed = JSON.parse(res.stdout);
-          setShared("cockpit.snapshot", parsed);
-          this.note = "";
+          if (res.stdout !== this._lastCockpitStdout) {
+            this._lastCockpitStdout = res.stdout;
+            const parsed = JSON.parse(res.stdout);
+            changed = setSharedIfChanged("cockpit.snapshot", parsed) || changed;
+          }
+          if (this.note) {
+            this.note = "";
+            changed = true;
+          }
         }
       } catch (_e) {
         // Fallback smoothly to live Herdr `agents()` / `terminals()`
       } finally {
         this.fetchingSnap = false;
-        cx.notify();
+        if (changed) cx.notify();
       }
     });
   }
 
   refreshInspector(cx) {
+    if (windowHidden() || nodeHidden("tchelvis-inspector")) return;
+    this.syncFocusedSelection();
     const addr = this.selectedAddress();
     if (!addr || this.fetchingInspect) return;
     this.fetchingInspect = true;
+    if (!this._lastInspectStdout) this._lastInspectStdout = {};
+    if (!this.screenCache) this.screenCache = {};
+    if (!this._lastScreenText) this._lastScreenText = {};
+    const isInspectorView =
+      (shared("cockpit.viewMode") || this.inspectorTab || "inspector") ===
+      "inspector";
     cx.spawn(async (cx) => {
+      let changed = false;
       try {
         const res = await exec("tchelvis", ["inspect", addr, "--json"], {
           timeout: 8000,
         });
         if (res.code === 0 && res.stdout) {
-          this.inspectCache[addr] = JSON.parse(res.stdout);
+          if (res.stdout !== this._lastInspectStdout[addr]) {
+            this._lastInspectStdout[addr] = res.stdout;
+            this.inspectCache[addr] = JSON.parse(res.stdout);
+            changed = true;
+          }
         }
       } catch (_e) {
         // Ignore if terminal is plain shell or tchelvis binary is absent
-      } finally {
-        this.fetchingInspect = false;
-        cx.notify();
       }
+      if (isInspectorView) {
+        try {
+          const screenRes = await hc(["read", addr, "--lines", "60"]);
+          const raw =
+            typeof screenRes === "string"
+              ? screenRes
+              : screenRes?.stdout ?? screenRes?.output ?? "";
+          if (typeof raw === "string" && raw.trim().length > 0) {
+            this.screenCache[addr] = raw;
+            if (raw !== this._lastScreenText[addr]) {
+              this._lastScreenText[addr] = raw;
+              changed = true;
+            }
+          } else if (addr in this.screenCache) {
+            delete this.screenCache[addr];
+            delete this._lastScreenText[addr];
+            changed = true;
+          }
+        } catch (_e) {
+          if (addr in this.screenCache) {
+            delete this.screenCache[addr];
+            delete this._lastScreenText[addr];
+            changed = true;
+          }
+        }
+      }
+      this.fetchingInspect = false;
+      if (changed) cx.notify();
     });
   }
 
@@ -3221,27 +3481,32 @@ export default class CockpitMod extends View {
     if (this.fetchingHome) return;
     this.fetchingHome = true;
     cx.spawn(async (cx) => {
+      let changed = false;
       try {
         const res = await exec("tchelvis", ["home", "--json"], {
           timeout: 8000,
         });
         if (res.code === 0 && res.stdout) {
-          const parsed = JSON.parse(res.stdout);
-          this.homeSnap = parsed;
-          setShared("cockpit.home", parsed);
-          if (
-            this.taskEditorPrevIds &&
-            hasNewTask(this.taskEditorPrevIds, parsed.tasks ?? [])
-          ) {
-            this.clearField("task");
-            this.taskEditorPrevIds = null;
+          if (res.stdout !== this._lastHomeStdout) {
+            this._lastHomeStdout = res.stdout;
+            const parsed = JSON.parse(res.stdout);
+            this.homeSnap = parsed;
+            changed = setSharedIfChanged("cockpit.home", parsed) || changed;
+            if (
+              this.taskEditorPrevIds &&
+              hasNewTask(this.taskEditorPrevIds, parsed.tasks ?? [])
+            ) {
+              this.clearField("task");
+              this.taskEditorPrevIds = null;
+              changed = true;
+            }
           }
         }
       } catch (_e) {
         // Fallback smoothly to live Herdr spaces() / agents()
       } finally {
         this.fetchingHome = false;
-        cx.notify();
+        if (changed) cx.notify();
       }
     });
   }
@@ -3372,7 +3637,7 @@ export default class CockpitMod extends View {
         if (res.code === 0 && res.stdout) {
           const parsed = JSON.parse(res.stdout);
           this.homeSnap = parsed;
-          setShared("cockpit.home", parsed);
+          setSharedIfChanged("cockpit.home", parsed);
           if (
             this.taskEditorPrevIds &&
             hasNewTask(this.taskEditorPrevIds, parsed.tasks ?? [])
@@ -3501,7 +3766,7 @@ export default class CockpitMod extends View {
       .when(subtitleOrCount !== null && subtitleOrCount !== undefined, (el) =>
         el.child(
           div()
-            .text_size(11)
+            .text_size(11.5)
             .text_color(t.muted)
             .child(String(subtitleOrCount))
         )
@@ -3527,7 +3792,7 @@ export default class CockpitMod extends View {
       .border(1)
       .border_color(withAlpha(fgColor, borderAlpha, t.border))
       .bg(withAlpha(fgColor, bgAlpha, t.raised))
-      .text_size(10.5)
+      .text_size(11.5)
       .font_semibold()
       .text_color(fgColor)
       .child(text);
@@ -3542,7 +3807,7 @@ export default class CockpitMod extends View {
       .border(1)
       .border_color(withAlpha(fg, "48", t.border))
       .bg(bg ?? withAlpha(fg, "1F", t.raised))
-      .text_size(10.5)
+      .text_size(11.5)
       .font_semibold()
       .text_color(fg)
       .child(text);
@@ -3574,7 +3839,7 @@ export default class CockpitMod extends View {
         isActive ? withAlpha(accentCol, "66", accentCol) : t.background
       )
       .bg(isActive ? t.selected : t.background)
-      .text_size(11)
+      .text_size(11.5)
       .font_semibold()
       .text_color(isActive ? accentCol : t.muted)
       .cursor_pointer()
@@ -3584,6 +3849,12 @@ export default class CockpitMod extends View {
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click(onClick)
       .child(label);
+  }
+
+  ghostBtn(t, id, label, onClick) {
+    return this.actionBtn(t, id, label, onClick)
+      .border_color("#00000000")
+      .bg("#00000000");
   }
 
   toggleUsagePopup(cx) {
@@ -3605,7 +3876,7 @@ export default class CockpitMod extends View {
     if (inspectorHidden) {
       this.usageOnlyDrawer = true;
       setShared("cockpit.usageOnlyDrawer", true);
-      run("layout.toggle", { id: "tchelvis-inspector" });
+      this.showInspectorPanel();
     } else {
       this.usageOnlyDrawer = false;
       setShared("cockpit.usageOnlyDrawer", false);
@@ -3661,7 +3932,7 @@ export default class CockpitMod extends View {
     if (inspectorHidden) {
       this.modelPickerOnlyDrawer = true;
       setShared("cockpit.modelPickerOnlyDrawer", true);
-      run("layout.toggle", { id: "tchelvis-inspector" });
+      this.showInspectorPanel();
     } else {
       this.modelPickerOnlyDrawer = false;
       setShared("cockpit.modelPickerOnlyDrawer", false);
@@ -3774,8 +4045,8 @@ export default class CockpitMod extends View {
         if (res.code === 0 && res.stdout) {
           const snap = parseSnapshotOutput(res.stdout);
           if (snap) {
-            setShared("supervisor.snapshot", snap);
-            setShared("supervisor.lastError", "");
+            setSharedIfChanged("supervisor.snapshot", snap);
+            setSharedIfChanged("supervisor.lastError", "");
           }
           ok = true;
         } else {
@@ -3928,6 +4199,9 @@ export default class CockpitMod extends View {
     }
     setShared("cockpit.viewMode", normalizedTab);
     this.inspectorTab = normalizedTab;
+    if (inspectorHidden) {
+      this.showInspectorPanel();
+    }
     if (normalizedTab === "home") this.fetchHomeSnapshot(cx);
     else if (normalizedTab === "doctor") {
       if (!this.doctorReport) this.runDoctorCheck(cx);
@@ -3943,9 +4217,6 @@ export default class CockpitMod extends View {
       }
     } else if (normalizedTab === "log") {
       this.fetchSupervisorLog(cx);
-    }
-    if (inspectorHidden) {
-      run("layout.toggle", { id: "tchelvis-inspector" });
     }
     cx?.notify();
   }
@@ -3981,6 +4252,12 @@ export default class CockpitMod extends View {
       .child(label);
   }
 
+  ghostBtn(t, id, label, onClick) {
+    return this.actionBtn(t, id, label, onClick)
+      .border_color("#00000000")
+      .bg("#00000000");
+  }
+
   lifecycleColors(t, state) {
     switch (state) {
       case "WAITING_CONFIRMATION":
@@ -4000,7 +4277,7 @@ export default class CockpitMod extends View {
     const t = theme();
     const supSnap = shared("supervisor.snapshot");
     const live = agents();
-    const merged = mergeFleetRows(
+    const merged = this.getMergedFleet(
       live,
       terminals(),
       shared("cockpit.snapshot"),
@@ -4156,7 +4433,7 @@ export default class CockpitMod extends View {
               )
               .child(
                 div()
-                  .text_size(11)
+                  .text_size(11.5)
                   .font_semibold()
                   .text_color(statusPillColor)
                   .child(statusPillText)
@@ -4238,7 +4515,7 @@ export default class CockpitMod extends View {
             )
           )
           .child(
-            this.actionBtn(
+            this.ghostBtn(
               t,
               "ck-pill-poll",
               iconLabel("poll", "Poll Now", { size: 11.5, color: t.muted }),
@@ -4271,7 +4548,7 @@ export default class CockpitMod extends View {
                   : showLoadBtn
                     ? "▶ Load LLM"
                     : "⏻ Unload LLM";
-              return this.actionBtn(
+              return this.ghostBtn(
                 t,
                 "ck-pill-unload",
                 unloadLabel,
@@ -4304,90 +4581,35 @@ export default class CockpitMod extends View {
           .gap(6)
           .items_center()
           .child(
-            this.segmentedTrack(t)
-              .child(
-                (() => {
-                  const active = rightView === "home" && !inspectorHidden && !onlyUsage;
-                  return this.segmentBtn(
-                    t,
-                    "ck-pill-view-home",
-                    iconLabel("home", "Home", {
-                      size: 11,
-                      color: active ? t.accent : t.muted,
-                    }),
-                    active,
-                    (_e, cx) => this.openDrawerView(cx, "home", true)
-                  );
-                })()
-              )
-              .child(
-                (() => {
-                  const active =
-                    rightView === "inspector" && !inspectorHidden && !onlyUsage;
-                  return this.segmentBtn(
-                    t,
-                    "ck-pill-view-inspector",
-                    iconLabel("inspector", "Inspector", {
-                      size: 11,
-                      color: active ? t.accent : t.muted,
-                    }),
-                    active,
-                    (_e, cx) => this.openDrawerView(cx, "inspector", true)
-                  );
-                })()
-              )
-              .child(
-                (() => {
-                  const active =
-                    rightView === "doctor" && !inspectorHidden && !onlyUsage;
-                  return this.segmentBtn(
-                    t,
-                    "ck-pill-view-doctor",
-                    iconLabel("doctor", "Doctor", {
-                      size: 11,
-                      color: active ? t.accent : t.muted,
-                    }),
-                    active,
-                    (_e, cx) => this.openDrawerView(cx, "doctor", true)
-                  );
-                })()
-              )
-              .child(
-                (() => {
-                  const active =
-                    rightView === "chat" && !inspectorHidden && !onlyUsage;
-                  return this.segmentBtn(
-                    t,
-                    "ck-pill-view-chat",
-                    iconLabel("chat", "Chat", {
-                      size: 11,
-                      color: active ? t.accent : t.muted,
-                    }),
-                    active,
-                    (_e, cx) => this.openDrawerView(cx, "chat", true)
-                  );
-                })()
-              )
-              .child(
-                (() => {
-                  const active =
-                    rightView === "log" && !inspectorHidden && !onlyUsage;
-                  return this.segmentBtn(
-                    t,
-                    "ck-pill-view-log",
-                    iconLabel("log", "Log", {
-                      size: 11,
-                      color: active ? t.accent : t.muted,
-                    }),
-                    active,
-                    (_e, cx) => this.openDrawerView(cx, "log", true)
-                  );
-                })()
-              )
+            this.segmentedTrack(t).children(
+              [
+                ["home", "Home"],
+                ["inspector", "Inspector"],
+                ["doctor", "Doctor"],
+                ["chat", "Chat"],
+                ["log", "Log"],
+              ].map(([viewKey, label]) => {
+                const active =
+                  rightView === viewKey && !inspectorHidden && !onlyUsage;
+                const content = active
+                  ? iconLabel(viewKey, label, { size: 12, color: t.accent })
+                  : icon(viewKey, 12, t.muted);
+                return this.segmentBtn(
+                  t,
+                  `ck-pill-view-${viewKey}`,
+                  content,
+                  active,
+                  (_e, cx) => this.openDrawerView(cx, viewKey, true)
+                );
+              })
+            )
           )
           .child(
-            this.actionBtn(t, "ck-pill-layout", "Switch Layout", () =>
-              run("layout.switch")
+            this.ghostBtn(
+              t,
+              "ck-pill-layout",
+              icon("layout", 13, t.muted) ?? "Layout",
+              () => run("layout.switch")
             )
           )
       );
@@ -4399,7 +4621,7 @@ export default class CockpitMod extends View {
     const supSnap = shared("supervisor.snapshot");
     const live = agents();
     const allTerms = terminals();
-    const merged = mergeFleetRows(live, allTerms, snap, supSnap);
+    const merged = this.getMergedFleet(live, allTerms, snap, supSnap);
     const duplicates = duplicateFleetAddresses(merged);
     const parts = partitionFleetGroups(groupFleetRows(merged));
     const countRows = (groups) =>
@@ -4418,7 +4640,11 @@ export default class CockpitMod extends View {
       ...flattenGroupAddrs(parts.blocked),
       ...flattenGroupAddrs(parts.active),
     ];
-    if (orderedAddrs.length) setAgentOrder(orderedAddrs);
+    const orderKey = orderedAddrs.join("\0");
+    if (orderedAddrs.length && orderKey !== this._lastAgentOrderKey) {
+      this._lastAgentOrderKey = orderKey;
+      setAgentOrder(orderedAddrs);
+    }
 
     const selAddr = this.selectedAddress();
 
@@ -4503,16 +4729,10 @@ export default class CockpitMod extends View {
                 shared("cockpit.snapshot")?.agents ?? []
               )
             : null;
-          setShared("cockpit.lastFocusedTerminal", resolvedCurFocus);
-          setShared("cockpit.selected", a.address);
-          setShared("cockpit.viewMode", "inspector");
-          setShared("cockpit.usageOnlyDrawer", false);
-          this.inspectorTab = "inspector";
-          if (findNode(layout(), "tchelvis-inspector")?.hidden) {
-            run("layout.toggle", { id: "tchelvis-inspector" });
-          }
+          setSharedIfChanged("cockpit.lastFocusedTerminal", resolvedCurFocus);
+          setSharedIfChanged("cockpit.selected", a.address);
           void this.focusOrAttachTerminal(cx, a, false);
-          this.refreshInspector(cx);
+          if (!nodeHidden("tchelvis-inspector")) this.refreshInspector(cx);
           cx.notify();
         })
         // Row 1: state, agent icon, project and status
@@ -4541,7 +4761,7 @@ export default class CockpitMod extends View {
               el.child(
                 div()
                   .flex_none()
-                  .text_size(11)
+                  .text_size(11.5)
                   .text_color(t.muted)
                   .child(view.agentName ?? "")
               )
@@ -4569,7 +4789,7 @@ export default class CockpitMod extends View {
         .when(Boolean(blockedBadge), (el) =>
           el.child(
             div()
-              .text_size(11)
+              .text_size(11.5)
               .font_semibold()
               .text_color(t.blocked)
               .child(
@@ -4584,7 +4804,7 @@ export default class CockpitMod extends View {
         .when(!blockedBadge && a.blocked_children?.length > 0, (el) =>
           el.child(
             div()
-              .text_size(11)
+              .text_size(11.5)
               .text_color(t.blocked)
               .child(
                 ellipsize(
@@ -4601,7 +4821,7 @@ export default class CockpitMod extends View {
           (el) =>
             el.child(
               div()
-                .text_size(11)
+                .text_size(11.5)
                 .text_color(t.accent)
                 .child(
                   ellipsize(
@@ -4620,16 +4840,16 @@ export default class CockpitMod extends View {
               div()
                 .flex_1()
                 .min_w(0)
-                .text_size(11)
-                .text_color(a.branch ? t.accent : t.dim)
+                .text_size(11.5)
+                .text_color(a.branch ? t.accent : t.muted)
                 .child(view.detail)
             )
             .when(Boolean(view.address), (el) =>
               el.child(
                 div()
                   .flex_none()
-                  .text_size(10.5)
-                  .text_color(t.dim)
+                  .text_size(11.5)
+                  .text_color(t.muted)
                   .child(view.address ?? "")
               )
             )
@@ -4841,8 +5061,8 @@ export default class CockpitMod extends View {
                   .items_center()
                   .justify_between()
                   .rounded(5)
-                  .text_size(11)
-                  .text_color(t.dim)
+                  .text_size(11.5)
+                  .text_color(t.muted)
                   .cursor_pointer()
                   .hover((s) => s.bg(t.hover).text_color(t.muted))
                   .on_click((_e, cx) => {
@@ -4864,8 +5084,8 @@ export default class CockpitMod extends View {
                   .justify_between()
                   .child(
                     div()
-                      .text_size(11)
-                      .text_color(t.dim)
+                      .text_size(11.5)
+                      .text_color(t.muted)
                       .child(`Finished (${finishedCount})`)
                   )
                   .child(
@@ -4896,9 +5116,9 @@ export default class CockpitMod extends View {
           .bg(t.chrome)
           .child(
             div()
-              .text_size(10.5)
+              .text_size(11.5)
               .font_semibold()
-              .text_color(t.dim)
+              .text_color(t.muted)
               .child("+ AGENT QUICK-LAUNCHER")
           )
           .child(
@@ -4929,7 +5149,7 @@ export default class CockpitMod extends View {
     const liveSpaces = spaces();
     const allTerms = terminals();
     const liveAgents = agents();
-    const mergedFleet = mergeFleetRows(liveAgents, allTerms, snap, supSnap);
+    const mergedFleet = this.getMergedFleet(liveAgents, allTerms, snap, supSnap);
     const liveMergedFleet = mergedFleet.filter(
       (a) => a.lifecycle?.state !== "finished" && a.state !== "finished"
     );
@@ -4989,7 +5209,7 @@ export default class CockpitMod extends View {
         .bg(t.surface)
         .child(
           div()
-            .text_size(10.5)
+            .text_size(11.5)
             .font_semibold()
             .text_color(t.muted)
             .child(label)
@@ -5004,7 +5224,7 @@ export default class CockpitMod extends View {
         .when(Boolean(sub), (el) =>
           el.child(
             div()
-              .text_size(11)
+              .text_size(11.5)
               .text_color(t.muted)
               .child(ellipsize(sub, 32))
           )
@@ -5191,7 +5411,7 @@ export default class CockpitMod extends View {
                   .border(1)
                   .border_color(this.taskTagMenuOpen ? t.accent : t.border)
                   .bg(this.taskTagMenuOpen ? t.selected : t.background)
-                  .text_size(11)
+                  .text_size(11.5)
                   .text_color(t.accent)
                   .cursor_pointer()
                   .hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -5327,7 +5547,7 @@ export default class CockpitMod extends View {
                     .bg(tk.done ? withAlpha(t.done, "24", t.raised) : t.surface)
                     .border(1)
                     .border_color(tk.done ? t.done : t.border)
-                    .text_size(11)
+                    .text_size(11.5)
                     .font_semibold()
                     .text_color(tk.done ? t.done : t.muted)
                     .cursor_pointer()
@@ -5443,7 +5663,7 @@ export default class CockpitMod extends View {
                 .child(div().flex_1())
                 .child(
                   div()
-                    .text_size(11)
+                    .text_size(11.5)
                     .text_color(t.muted)
                     .child(
                       `${proj.dirtyCount} dirty · ${proj.activeAgents} active`
@@ -5459,8 +5679,8 @@ export default class CockpitMod extends View {
             .when(Boolean(proj.lastCommit || proj.path), (el) =>
               el.child(
                 div()
-                  .text_size(11)
-                  .text_color(t.dim)
+                  .text_size(11.5)
+                  .text_color(t.muted)
                   .child(ellipsize(proj.lastCommit || proj.path, 54))
               )
             )
@@ -5579,14 +5799,12 @@ export default class CockpitMod extends View {
                     `ck-home-inspect-${a.address}`,
                     "Inspector →",
                     (_e, cx) => {
-                      setShared("cockpit.selected", a.address);
+                      setSharedIfChanged("cockpit.selected", a.address);
                       setShared("cockpit.viewMode", "inspector");
                       setShared("cockpit.usageOnlyDrawer", false);
                       this.inspectorTab = "inspector";
+                      this.showInspectorPanel();
                       this.refreshInspector(cx);
-                      if (findNode(layout(), "tchelvis-inspector")?.hidden) {
-                        run("layout.toggle", { id: "tchelvis-inspector" });
-                      }
                       cx.notify();
                     },
                     true
@@ -5667,7 +5885,10 @@ export default class CockpitMod extends View {
               t,
               "ck-home-inspector",
               inspectorHidden ? "Inspector ◁" : "Inspector ▷",
-              () => run("layout.toggle", { id: "tchelvis-inspector" }),
+              () =>
+                nodeHidden("tchelvis-inspector")
+                  ? this.showInspectorPanel()
+                  : run("layout.toggle", { id: "tchelvis-inspector" }),
               !inspectorHidden
             )
           )
@@ -5893,7 +6114,7 @@ export default class CockpitMod extends View {
                 .when(Boolean(chk.detail), (el) =>
                   el.child(
                     div()
-                      .text_size(11)
+                      .text_size(11.5)
                       .text_color(t.muted)
                       .child(ellipsize(chk.detail, 72))
                   )
@@ -5916,7 +6137,7 @@ export default class CockpitMod extends View {
             .child(
               div()
                 .text_size(11.5)
-                .text_color(t.dim)
+                .text_color(t.muted)
                 .child(
                   "Local-First Read-Only · Click 'Run Doctor' to probe configured providers."
                 )
@@ -5958,7 +6179,7 @@ export default class CockpitMod extends View {
             .when(Boolean(ph?.detail || ph?.message), (el) =>
               el.child(
                 div()
-                  .text_size(11)
+                  .text_size(11.5)
                   .text_color(t.muted)
                   .child(ellipsize(ph.detail || ph.message, 72))
               )
@@ -6042,8 +6263,8 @@ export default class CockpitMod extends View {
           .when(Boolean(card.latestLabel), (el) =>
             el.child(
               div()
-                .text_size(11)
-                .text_color(t.dim)
+                .text_size(11.5)
+                .text_color(t.muted)
                 .child(`Última versão: ${card.latestLabel}`)
             )
           )
@@ -6067,7 +6288,7 @@ export default class CockpitMod extends View {
                       .border_color(t.border)
                       .bg(t.raised)
                       .text_size(11.5)
-                      .text_color(t.dim)
+                      .text_color(t.muted)
                       .child(btn.label)
                   : this.actionBtn(
                       t,
@@ -6099,7 +6320,7 @@ export default class CockpitMod extends View {
             .when(Boolean(card.successVersion), (el2) =>
               el2.child(
                 div()
-                  .text_size(11)
+                  .text_size(11.5)
                   .font_semibold()
                   .text_color(t.done)
                   .child(`Atualizado: ${card.successVersion}`)
@@ -6107,7 +6328,7 @@ export default class CockpitMod extends View {
             )
             .child(
               div()
-                .text_size(11)
+                .text_size(11.5)
                 .text_color(t.foreground)
                 .child(card.successNote)
             )
@@ -6121,7 +6342,7 @@ export default class CockpitMod extends View {
             .border(1)
             .border_color(withAlpha(t.blocked, "66", t.border))
             .bg(withAlpha(t.blocked, "18", t.background))
-            .text_size(11)
+            .text_size(11.5)
             .text_color(t.blocked)
             .child(ellipsize(card.errorText, 260))
         )
@@ -6171,7 +6392,7 @@ export default class CockpitMod extends View {
           .border_color(t.border)
           .bg(t.raised)
           .text_size(11.5)
-          .text_color(t.dim)
+          .text_color(t.muted)
           .child("Running benchmark…")
       : this.actionBtn(
           t,
@@ -6193,7 +6414,7 @@ export default class CockpitMod extends View {
           div()
             .w(110)
             .flex_none()
-            .text_size(11)
+            .text_size(11.5)
             .font_semibold()
             .text_color(t.foreground)
             .child(label)
@@ -6202,7 +6423,7 @@ export default class CockpitMod extends View {
           el.child(
             div()
               .flex_1()
-              .text_size(11)
+              .text_size(11.5)
               .text_color(t.blocked)
               .child(ellipsize(modeRes.error, 120))
           )
@@ -6212,14 +6433,14 @@ export default class CockpitMod extends View {
             .child(
               div()
                 .flex_1()
-                .text_size(11)
+                .text_size(11.5)
                 .text_color(t.foreground)
                 .child(fmtTps(modeRes?.prompt_tps))
             )
             .child(
               div()
                 .flex_1()
-                .text_size(11)
+                .text_size(11.5)
                 .text_color(t.foreground)
                 .child(fmtTps(modeRes?.gen_tps))
             )
@@ -6227,7 +6448,7 @@ export default class CockpitMod extends View {
               div()
                 .w(64)
                 .flex_none()
-                .text_size(11)
+                .text_size(11.5)
                 .text_color(t.foreground)
                 .child(fmtSecs(modeRes?.eval_secs))
             )
@@ -6257,8 +6478,8 @@ export default class CockpitMod extends View {
       )
       .child(
         div()
-          .text_size(10.5)
-          .text_color(t.dim)
+          .text_size(11.5)
+          .text_color(t.muted)
           .child("Takes 1–5 min; the first GPU run may download the GPU image.")
       )
       .when(this.benchRunning, (el) =>
@@ -6274,13 +6495,13 @@ export default class CockpitMod extends View {
             .bg(t.background)
             .child(
               div()
-                .text_size(11)
+                .text_size(11.5)
                 .text_color(t.accent)
                 .child(progressText)
             )
             .child(
               div()
-                .text_size(11)
+                .text_size(11.5)
                 .text_color(t.muted)
                 .child(`${elapsedSecs}s`)
             )
@@ -6294,7 +6515,7 @@ export default class CockpitMod extends View {
             .border(1)
             .border_color(withAlpha(t.blocked, "66", t.border))
             .bg(withAlpha(t.blocked, "18", t.background))
-            .text_size(11)
+            .text_size(11.5)
             .text_color(t.blocked)
             .child(ellipsize(this.benchError, 240))
         )
@@ -6313,7 +6534,7 @@ export default class CockpitMod extends View {
             .gap(6)
             .child(
               div()
-                .text_size(11)
+                .text_size(11.5)
                 .text_color(t.muted)
                 .child(
                   `${res.model || "unknown"}${res.quant ? ` (${res.quant})` : ""} · ${formatTimestamp(res.at)}`
@@ -6337,7 +6558,7 @@ export default class CockpitMod extends View {
                       div()
                         .w(110)
                         .flex_none()
-                        .text_size(10.5)
+                        .text_size(11.5)
                         .font_semibold()
                         .text_color(t.muted)
                         .child("Mode")
@@ -6345,7 +6566,7 @@ export default class CockpitMod extends View {
                     .child(
                       div()
                         .flex_1()
-                        .text_size(10.5)
+                        .text_size(11.5)
                         .font_semibold()
                         .text_color(t.muted)
                         .child("Prompt tok/s")
@@ -6353,7 +6574,7 @@ export default class CockpitMod extends View {
                     .child(
                       div()
                         .flex_1()
-                        .text_size(10.5)
+                        .text_size(11.5)
                         .font_semibold()
                         .text_color(t.muted)
                         .child("Gen tok/s")
@@ -6362,7 +6583,7 @@ export default class CockpitMod extends View {
                       div()
                         .w(64)
                         .flex_none()
-                        .text_size(10.5)
+                        .text_size(11.5)
                         .font_semibold()
                         .text_color(t.muted)
                         .child("Eval (s)")
@@ -6515,7 +6736,7 @@ export default class CockpitMod extends View {
     const headerLabel = chatHeaderLabel(supSnap) || "Chat";
     const isFallback = Boolean(supSnap?.fallback_active);
     const messages = Array.isArray(this.chatMessages) ? this.chatMessages : [];
-    const fleetRows = mergeFleetRows(
+    const fleetRows = this.getMergedFleet(
       agents(),
       terminals(),
       shared("cockpit.snapshot"),
@@ -6637,7 +6858,7 @@ export default class CockpitMod extends View {
                   .bg(t.selected)
                   .child(
                     div()
-                      .text_size(10)
+                      .text_size(11.5)
                       .font_semibold()
                       .text_color(t.accent)
                       .child("VOCÊ")
@@ -6726,7 +6947,7 @@ export default class CockpitMod extends View {
                     .justify_between()
                     .child(
                       div()
-                        .text_size(10)
+                        .text_size(11.5)
                         .font_semibold()
                         .text_color(t.muted)
                         .child(
@@ -6736,7 +6957,7 @@ export default class CockpitMod extends View {
                     .when(Boolean(fbMark), (el) =>
                       el.child(
                         div()
-                          .text_size(10.5)
+                          .text_size(11.5)
                           .font_semibold()
                           .text_color(t.working)
                           .child(fbMark)
@@ -6781,7 +7002,7 @@ export default class CockpitMod extends View {
                           `ck-chat-open-${idx}-${aIdx}`,
                           `↗ Abrir ${agentLabel}`,
                           (_e, clickCx) => {
-                            setShared("cockpit.selected", row.address);
+                            setSharedIfChanged("cockpit.selected", row.address);
                             void this.focusOrAttachTerminal(
                               clickCx ?? cx,
                               row,
@@ -6874,7 +7095,7 @@ export default class CockpitMod extends View {
   renderLogBody(cx, themeArg = null) {
     const t = themeArg ?? theme();
     const events = this.logEvents ?? [];
-    const merged = mergeFleetRows(
+    const merged = this.getMergedFleet(
       agents(),
       terminals(),
       shared("cockpit.snapshot"),
@@ -6982,7 +7203,7 @@ export default class CockpitMod extends View {
                     .child(
                       div()
                         .flex_none()
-                        .text_size(10.5)
+                        .text_size(11.5)
                         .text_color(t.muted)
                         .child(row.time || "—")
                     )
@@ -6995,7 +7216,7 @@ export default class CockpitMod extends View {
                         .child(
                           row.nameLabel
                             ? div()
-                                .text_size(10.5)
+                                .text_size(11.5)
                                 .font_semibold()
                                 .text_color(isLive ? t.accent : t.muted)
                                 .cursor_pointer()
@@ -7018,7 +7239,7 @@ export default class CockpitMod extends View {
                     .child(
                       div()
                         .flex_none()
-                        .text_size(10)
+                        .text_size(11.5)
                         .text_color(t.muted)
                         .child(row.detail ? (expanded ? "▾" : "▸") : "")
                     )
@@ -7033,7 +7254,7 @@ export default class CockpitMod extends View {
                       .border(1)
                       .border_color(t.border)
                       .bg(t.background)
-                      .text_size(11)
+                      .text_size(11.5)
                       .text_color(t.foreground)
                       .child(row.detail)
                   )
@@ -7188,7 +7409,7 @@ export default class CockpitMod extends View {
             .items_center()
             .child(
               div()
-                .text_size(10)
+                .text_size(11.5)
                 .font_semibold()
                 .text_color(t.muted)
                 .child("PRINCIPAL (local)")
@@ -7205,7 +7426,7 @@ export default class CockpitMod extends View {
             .border(1)
             .border_color(withAlpha(t.working, "66", t.working))
             .bg(withAlpha(t.working, "1A", t.surface))
-            .text_size(11)
+            .text_size(11.5)
             .text_color(t.working)
             .child(
               `${envWarning} is set in the environment and ignored in container mode`
@@ -7221,7 +7442,7 @@ export default class CockpitMod extends View {
             .border(1)
             .border_color(withAlpha(t.blocked, "66", t.blocked))
             .bg(withAlpha(t.blocked, "1A", t.surface))
-            .text_size(11)
+            .text_size(11.5)
             .text_color(t.blocked)
             .child(listError)
         )
@@ -7377,7 +7598,7 @@ export default class CockpitMod extends View {
                       .child(
                         div()
                           .pl(17)
-                          .text_size(10.5)
+                          .text_size(11.5)
                           .text_color(metaColor)
                           .child(metaText)
                       )
@@ -7401,7 +7622,7 @@ export default class CockpitMod extends View {
                                 t.border
                               )
                             )
-                            .text_size(10)
+                            .text_size(11.5)
                             .font_semibold()
                             .text_color(isFailedRow ? t.blocked : t.accent)
                             .child(rowBadge)
@@ -7463,7 +7684,7 @@ export default class CockpitMod extends View {
             (hiddenCount > 0 || userHiddenCount > 0) && !showAll
               ? div()
                   .id("ck-model-show-hidden")
-                  .text_size(11)
+                  .text_size(11.5)
                   .text_color(t.muted)
                   .cursor_pointer()
                   .hover((s) => s.text_color(t.foreground))
@@ -7509,7 +7730,7 @@ export default class CockpitMod extends View {
                 .items_center()
                 .child(
                   div()
-                    .text_size(10)
+                    .text_size(11.5)
                     .font_semibold()
                     .text_color(t.muted)
                     .child("FALLBACK (API)")
@@ -7519,7 +7740,7 @@ export default class CockpitMod extends View {
             .when(fb.state === "no_key", (fbEl) =>
               fbEl.child(
                 div()
-                  .text_size(11)
+                  .text_size(11.5)
                   .text_color(t.muted)
                   .child(
                     'Sem chave: rode "tchelvis supervisor fallback key" e cole a chave (stdin).'
@@ -7551,7 +7772,7 @@ export default class CockpitMod extends View {
                               : t.border
                           )
                           .bg(t.background)
-                          .text_size(11)
+                          .text_size(11.5)
                           .text_color(t.foreground)
                       )
                       .child(
@@ -7581,8 +7802,8 @@ export default class CockpitMod extends View {
                   )
                   .child(
                     div()
-                      .text_size(10.5)
-                      .text_color(t.dim)
+                      .text_size(11.5)
+                      .text_color(t.muted)
                       .child(
                         "Ex: https://opencode.ai/inference/go/openai/v1 · https://openrouter.ai/api"
                       )
@@ -7633,7 +7854,7 @@ export default class CockpitMod extends View {
                           div()
                             .flex_1()
                             .min_w(0)
-                            .text_size(11)
+                            .text_size(11.5)
                             .font_semibold()
                             .text_color(
                               fb.state === "active" ? t.working : t.muted
@@ -7668,7 +7889,7 @@ export default class CockpitMod extends View {
                   .border(1)
                   .border_color(withAlpha(t.blocked, "66", t.blocked))
                   .bg(withAlpha(t.blocked, "1A", t.surface))
-                  .text_size(10.5)
+                  .text_size(11.5)
                   .text_color(t.blocked)
                   .child(ellipsize(this.fallbackReturnError, 120))
               )
@@ -7680,7 +7901,7 @@ export default class CockpitMod extends View {
               (fbEl) =>
                 fbEl.child(
                   div()
-                    .text_size(10.5)
+                    .text_size(11.5)
                     .text_color(t.muted)
                     .child(ellipsize(String(supSnap.fallback_detail), 80))
                 )
@@ -7715,7 +7936,7 @@ export default class CockpitMod extends View {
                               : t.border
                           )
                           .bg(t.background)
-                          .text_size(11)
+                          .text_size(11.5)
                           .text_color(t.foreground)
                       )
                       .child(
@@ -7735,7 +7956,7 @@ export default class CockpitMod extends View {
                     el2.child(
                       div()
                         .py(4)
-                        .text_size(11)
+                        .text_size(11.5)
                         .text_color(t.muted)
                         .child("Buscando modelos…")
                     )
@@ -7744,7 +7965,7 @@ export default class CockpitMod extends View {
                     el2.child(
                       div()
                         .py(4)
-                        .text_size(11)
+                        .text_size(11.5)
                         .text_color(t.blocked)
                         .child(ellipsize(this.fallbackModelsError, 120))
                     )
@@ -7758,7 +7979,7 @@ export default class CockpitMod extends View {
                       el2.child(
                         div()
                           .py(4)
-                          .text_size(11)
+                          .text_size(11.5)
                           .text_color(t.muted)
                           .child("Nenhum modelo encontrado.")
                       )
@@ -7808,7 +8029,7 @@ export default class CockpitMod extends View {
                                   div()
                                     .flex_1()
                                     .min_w(0)
-                                    .text_size(11)
+                                    .text_size(11.5)
                                     .font_semibold()
                                     .text_color(t.foreground)
                                     .child(ellipsize(fbLabel(modelId), 44))
@@ -7816,7 +8037,7 @@ export default class CockpitMod extends View {
                                 .child(
                                   div()
                                     .flex_none()
-                                    .text_size(10)
+                                    .text_size(11.5)
                                     .text_color(
                                       isPicking ? t.accent : t.muted
                                     )
@@ -8190,7 +8411,7 @@ export default class CockpitMod extends View {
                     isSel ? withAlpha(t.accent, "99", t.accent) : t.border
                   )
                   .bg(isSel ? t.selected : t.surface)
-                  .text_size(11)
+                  .text_size(11.5)
                   .font_semibold()
                   .text_color(tabColor)
                   .cursor_pointer()
@@ -8234,7 +8455,7 @@ export default class CockpitMod extends View {
             )
             .child(
               div()
-                .text_size(10.5)
+                .text_size(11.5)
                 .text_color(t.muted)
                 .child(
                   ellipsize(
@@ -8358,7 +8579,7 @@ export default class CockpitMod extends View {
                   .gap(6)
                   .child(
                     div()
-                      .text_size(11)
+                      .text_size(11.5)
                       .text_color(t.blocked)
                       .child(ellipsize(selectedEntry.error, 140))
                   )
@@ -8449,7 +8670,7 @@ export default class CockpitMod extends View {
                           .justify_between()
                           .child(
                             div()
-                              .text_size(10.5)
+                              .text_size(11.5)
                               .text_color(t.muted)
                               .child(
                                 resetText
@@ -8464,7 +8685,7 @@ export default class CockpitMod extends View {
                           .child(
                             div()
                               .flex_none()
-                              .text_size(10.5)
+                              .text_size(11.5)
                               .text_color(isOver ? t.working : t.muted)
                               .child(
                                 pacingText
@@ -8500,13 +8721,13 @@ export default class CockpitMod extends View {
                       .justify_between()
                       .child(
                         div()
-                          .text_size(11)
+                          .text_size(11.5)
                           .text_color(t.muted)
                           .child(ellipsize(sec?.label || "Info", 22))
                       )
                       .child(
                         div()
-                          .text_size(11)
+                          .text_size(11.5)
                           .font_semibold()
                           .text_color(t.foreground)
                           .child(ellipsize(sec?.value ?? "", 34))
@@ -8521,7 +8742,7 @@ export default class CockpitMod extends View {
               (el2) =>
                 el2.child(
                   div()
-                    .text_size(11)
+                    .text_size(11.5)
                     .text_color(t.muted)
                     .child("Sem métricas reportadas para esta conta.")
                 )
@@ -8536,7 +8757,7 @@ export default class CockpitMod extends View {
     const supSnap = shared("supervisor.snapshot");
     const live = agents();
     const allTerms = terminals();
-    const merged = mergeFleetRows(live, allTerms, snap, supSnap);
+    const merged = this.getMergedFleet(live, allTerms, snap, supSnap);
     const addr = this.selectedAddress();
     if (addr && this.lastInspectedAddr !== addr) {
       this.lastInspectedAddr = addr;
@@ -8617,6 +8838,11 @@ export default class CockpitMod extends View {
     const auditBadge = supAgent?.audit_badge ?? agent?.audit_badge ?? null;
     const rollingSummary =
       supAgent?.rolling_summary ?? agent?.rolling_summary ?? null;
+    const screenRaw = agent?.address ? this.screenCache?.[agent.address] : null;
+    const screenPreviewLines = screenRaw
+      ? formatTerminalPreviewLines(screenRaw, 40)
+      : [];
+    const useScreenPreview = screenPreviewLines.length > 0;
     const outputPreview =
       supAgent?.last_output_preview ?? agent?.last_output_preview ?? "";
     const cleanedPreviewLines = String(outputPreview ?? "")
@@ -8645,6 +8871,16 @@ export default class CockpitMod extends View {
         return true;
       })
       .slice(-25);
+    const previewLines = useScreenPreview
+      ? screenPreviewLines
+      : cleanedPreviewLines;
+    const previewTitle = useScreenPreview
+      ? "TERMINAL · LAST 40 LINES"
+      : "OUTPUT PREVIEW · LAST 25 LINES · SANITIZED";
+    const previewFontFamily =
+      (typeof settings === "function"
+        ? settings()?.font_family
+        : settings?.font_family) ?? "JetBrains Mono";
 
     const sectionTitle = (title, subtitle = null) =>
       this.sectionTitle(t, title, subtitle);
@@ -8783,7 +9019,7 @@ export default class CockpitMod extends View {
                 el.child(
                   div()
                     .min_w(0)
-                    .text_size(11)
+                    .text_size(11.5)
                     .text_color(t.muted)
                     .child(ellipsize(headerMeta.subtitle, 28))
                 )
@@ -8948,7 +9184,7 @@ export default class CockpitMod extends View {
                       h_flex()
                         .gap(8)
                         .items_center()
-                        .text_size(11)
+                        .text_size(11.5)
                         .text_color(t.muted)
                         .child(`branch: ⎇ ${ellipsize(agent.branch ?? "none", 22)}`)
                         .child("·")
@@ -9075,7 +9311,7 @@ export default class CockpitMod extends View {
                       const paneLabel = dbg.paneAfter ?? dbg.livePane ?? "none";
                       return el.child(
                         div()
-                          .text_size(10.5)
+                          .text_size(11.5)
                           .text_color(t.muted)
                           .child(
                             `attach: ${dbg.action ?? "none"} · focused=${focusedLabel} · pane=${paneLabel}`
@@ -9154,7 +9390,7 @@ export default class CockpitMod extends View {
                     )
                     .child(
                       div()
-                        .text_size(11)
+                        .text_size(11.5)
                         .text_color(t.muted)
                         .child(
                           ellipsize(
@@ -9167,7 +9403,7 @@ export default class CockpitMod extends View {
                     .when(Boolean(evalError), (el3) =>
                       el3.child(
                         div()
-                          .text_size(11)
+                          .text_size(11.5)
                           .text_color(t.working)
                           .child(
                             iconLabel(
@@ -9202,7 +9438,7 @@ export default class CockpitMod extends View {
                           )
                           .child(
                             div()
-                              .text_size(10.5)
+                              .text_size(11.5)
                               .text_color(t.muted)
                               .child("Action Card")
                           )
@@ -9227,9 +9463,9 @@ export default class CockpitMod extends View {
                       )
                       .child(
                         div()
-                          .text_size(10.5)
+                          .text_size(11.5)
                           .font_semibold()
-                          .text_color(t.dim)
+                          .text_color(t.muted)
                           .child("hc_command_payload (editável):")
                       )
                       .child(
@@ -9331,7 +9567,7 @@ export default class CockpitMod extends View {
                             )
                             .child(
                               div()
-                                .text_size(10.5)
+                                .text_size(11.5)
                                 .text_color(t.muted)
                                 .child("Pending prompt")
                             )
@@ -9458,27 +9694,28 @@ export default class CockpitMod extends View {
                   )
                 )
                 // 3. Output Preview (always visible when an agent is selected)
-                .child(sectionTitle("OUTPUT PREVIEW · LAST 25 LINES · SANITIZED"))
+                .child(sectionTitle(previewTitle))
                 .child(
                   v_flex()
                     .p(10)
-                    .gap(3)
+                    .gap(2)
                     .rounded(8)
                     .border(1)
                     .border_color(t.border)
                     .bg(t.background)
-                    .when(cleanedPreviewLines.length === 0, (el3) =>
+                    .overflow_x_scrollbar()
+                    .when(previewLines.length === 0, (el3) =>
                       el3.child(
                         div()
                           .text_size(11.5)
-                          .text_color(t.dim)
+                          .text_color(t.muted)
                           .child(
                             "Nenhuma saída recente capturada para este terminal."
                           )
                       )
                     )
                     .children(
-                      cleanedPreviewLines.map((line, idx) => {
+                      previewLines.map((line, idx) => {
                         const isCmd = line.trim().startsWith("$");
                         const isWarn =
                           line.includes("\u26a0") || line.includes("Interceptado");
@@ -9490,26 +9727,14 @@ export default class CockpitMod extends View {
                             : isCmd
                               ? t.foreground
                               : t.muted;
-                        return h_flex()
+                        return div()
                           .id(`ck-preview-line-${idx}`)
-                          .gap(8)
-                          .items_start()
-                          .child(
-                            div()
-                              .w(20)
-                              .flex_none()
-                              .text_size(10.5)
-                              .text_color(t.dim)
-                              .child(String(idx + 1))
-                          )
-                          .child(
-                            div()
-                              .flex_1()
-                              .min_w(0)
-                              .text_size(11)
-                              .text_color(lineCol)
-                              .child(ellipsize(line, 92))
-                          );
+                          .font_family(previewFontFamily)
+                          .text_size(11.5)
+                          .line_height(17)
+                          .whitespace_nowrap()
+                          .text_color(lineCol)
+                          .child(line);
                       })
                     )
                 )
@@ -9532,7 +9757,7 @@ export default class CockpitMod extends View {
                       el3.child(
                         div()
                           .text_size(11.5)
-                          .text_color(t.dim)
+                          .text_color(t.muted)
                           .child(
                             "Nenhuma auto-resposta registrada para este agente."
                           )
@@ -9564,7 +9789,7 @@ export default class CockpitMod extends View {
                               .gap(6)
                               .child(
                                 div()
-                                  .text_size(11)
+                                  .text_size(11.5)
                                   .font_semibold()
                                   .text_color(t.accent)
                                   .child(
@@ -9574,14 +9799,14 @@ export default class CockpitMod extends View {
                               .child(this.pillBadge(t, dec, decCol))
                               .child(
                                 div()
-                                  .text_size(10.5)
-                                  .text_color(t.dim)
+                                  .text_size(11.5)
+                                  .text_color(t.muted)
                                   .child(formatTimestamp(entry.timestamp))
                               )
                           )
                           .child(
                             div()
-                              .text_size(11)
+                              .text_size(11.5)
                               .text_color(t.foreground)
                               .child(
                                 ellipsize(
@@ -9595,7 +9820,7 @@ export default class CockpitMod extends View {
                             (el3) =>
                               el3.child(
                                 div()
-                                  .text_size(10.5)
+                                  .text_size(11.5)
                                   .text_color(t.muted)
                                   .child(
                                     ellipsize(
@@ -9704,7 +9929,7 @@ export default class CockpitMod extends View {
                                   .id(`ck-chk-${idx}`)
                                   .justify_between()
                                   .items_center()
-                                  .text_size(11)
+                                  .text_size(11.5)
                                   .child(
                                     div()
                                       .flex_1()
@@ -9740,7 +9965,7 @@ export default class CockpitMod extends View {
                             .border_color(t.border)
                             .bg(t.background)
                             .text_size(11.5)
-                            .text_color(t.dim)
+                            .text_color(t.muted)
                             .child(
                               "No open Pull/Merge Request linked to this branch."
                             )
@@ -9874,14 +10099,14 @@ export default class CockpitMod extends View {
                                 )
                                 .child(
                                   div()
-                                    .text_size(10.5)
-                                    .text_color(t.dim)
+                                    .text_size(11.5)
+                                    .text_color(t.muted)
                                     .child(rb.matchReason ?? "")
                                 )
                             )
                             .child(
                               div()
-                                .text_size(11)
+                                .text_size(11.5)
                                 .text_color(t.muted)
                                 .child(ellipsize(rb.path, 52))
                             )
@@ -9920,7 +10145,7 @@ export default class CockpitMod extends View {
                                         .bg(t.surface)
                                         .border(1)
                                         .border_color(t.border)
-                                        .text_size(10.5)
+                                        .text_size(11.5)
                                         .child(
                                           `${k.replace("cockpit.", "")}=${v}`
                                         )
@@ -9928,7 +10153,7 @@ export default class CockpitMod extends View {
                                           div()
                                             .id(`ck-lbl-del-${k}`)
                                             .cursor_pointer()
-                                            .text_color(t.dim)
+                                            .text_color(t.muted)
                                             .hover((s) =>
                                               s.text_color(t.blocked)
                                             )
@@ -10026,7 +10251,7 @@ export default class CockpitMod extends View {
     const allTerms = terminals();
     const snap = shared("cockpit.snapshot");
     const supSnap = shared("supervisor.snapshot");
-    const merged = mergeFleetRows(list, allTerms, snap, supSnap);
+    const merged = this.getMergedFleet(list, allTerms, snap, supSnap);
     const liveMerged = merged.filter(
       (a) => a.lifecycle?.state !== "finished" && a.state !== "finished"
     );
@@ -10061,7 +10286,7 @@ export default class CockpitMod extends View {
       .bg(t.chrome)
       .border_t(1)
       .border_color(t.border)
-      .text_size(11)
+      .text_size(11.5)
       .text_color(t.muted)
       // Left side
       .child(
@@ -10148,7 +10373,7 @@ export default class CockpitMod extends View {
         div()
           .id("ck-status-palette")
           .cursor_pointer()
-          .text_color(t.dim)
+          .text_color(t.muted)
           .hover((s) => s.text_color(t.foreground))
           .on_click(() => run("app.palette"))
           .child(`${paletteHint} commands`)

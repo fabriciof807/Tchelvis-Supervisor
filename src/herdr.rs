@@ -492,6 +492,15 @@ pub fn doc_needs_publish(current: &Value, new: &Value) -> bool {
     now - old >= DOC_REPUBLISH_SECS || without_stamp(current) != without_stamp(new)
 }
 
+/// Returns `true` when the in-memory `last_published` cache does not cover `new_val`
+/// (nothing cached yet, content changed, or `DOC_REPUBLISH_SECS` elapsed).
+pub fn should_publish_doc_cached(last_published: Option<&Value>, new_val: &Value) -> bool {
+    match last_published {
+        Some(prev) => doc_needs_publish(prev, new_val),
+        None => true,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocGetResult {
     #[serde(default)]
@@ -623,14 +632,15 @@ impl FleetTracker {
             HcStreamItem::Event {
                 terminal,
                 event_type,
-                name,
+                name: _,
                 data,
                 ..
             } => {
                 let Some(addr) = terminal else {
-                    // The daemon's own `doc.set` of the snapshot comes back as a `doc` event; treating
-                    // it as a change makes the daemon publish again, in a loop.
-                    return event_type == "doc" && name.as_deref() != Some(SNAPSHOT_DOC);
+                    // The daemon does not consume third-party docs (such as `herdr-app`) or its
+                    // own `cockpit.snapshot` echo; ignore all terminal-less events so they do not
+                    // trigger unnecessary refresh/publish cycles.
+                    return false;
                 };
                 match event_type.as_str() {
                     "created" | "restarted" => {
@@ -1025,14 +1035,44 @@ impl HerdrClient {
         rpc: &mut Option<HcRpcSession>,
         projection: &FleetSummaryProjection,
     ) -> Result<u64> {
+        let mut unused_cache = None;
+        Ok(self
+            .publish_doc_snapshot_cached(rpc, projection, &mut unused_cache)
+            .await?
+            .unwrap_or(0))
+    }
+
+    pub async fn publish_doc_snapshot_cached(
+        &self,
+        rpc: &mut Option<HcRpcSession>,
+        projection: &FleetSummaryProjection,
+        last_published: &mut Option<Value>,
+    ) -> Result<Option<u64>> {
         let val = serde_json::to_value(projection)?;
+        if !should_publish_doc_cached(last_published.as_ref(), &val) {
+            return Ok(None);
+        }
         for attempt in 0..2 {
-            let get_res = self
+            let get_res = match self
                 .rpc_call(rpc, "doc.get", json!({"name": SNAPSHOT_DOC}))
-                .await?;
-            let current: DocGetResult = serde_json::from_value(get_res)?;
+                .await
+            {
+                Ok(res) => res,
+                Err(e) => {
+                    *last_published = None;
+                    return Err(e);
+                }
+            };
+            let current: DocGetResult = match serde_json::from_value(get_res) {
+                Ok(c) => c,
+                Err(e) => {
+                    *last_published = None;
+                    return Err(e.into());
+                }
+            };
             if !doc_needs_publish(&current.value, &val) {
-                return Ok(current.version);
+                *last_published = Some(current.value);
+                return Ok(Some(current.version));
             }
             match self
                 .rpc_call(
@@ -1047,15 +1087,26 @@ impl HerdrClient {
                 .await
             {
                 Ok(set_res) => {
-                    let out: DocSetResult = serde_json::from_value(set_res)?;
-                    return Ok(out.version);
+                    let out: DocSetResult = match serde_json::from_value(set_res) {
+                        Ok(o) => o,
+                        Err(e) => {
+                            *last_published = None;
+                            return Err(e.into());
+                        }
+                    };
+                    *last_published = Some(val);
+                    return Ok(Some(out.version));
                 }
                 Err(e) if attempt == 0 && e.to_string().contains("conflict") => {
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    *last_published = None;
+                    return Err(e);
+                }
             }
         }
+        *last_published = None;
         bail!("doc.set conflict after retry")
     }
 
@@ -1616,20 +1667,20 @@ mod tests {
             r#"{"jsonrpc":"2.0","method":"event","params":{"seq":5,"type":"doc","name":"cockpit.snapshot"}}"#,
         )
         .unwrap();
-        // Our own `doc.set` would otherwise trigger a refresh that publishes again, forever.
+        // Terminal-less `doc` events (our own snapshot or third-party docs) do not change fleet state.
         assert!(!tracker.apply_stream_item(own, 1_000));
 
         let other = parse_hc_event_line(
             r#"{"jsonrpc":"2.0","method":"event","params":{"seq":6,"type":"doc","name":"herdr-app"}}"#,
         )
         .unwrap();
-        assert!(tracker.apply_stream_item(other, 1_000));
+        assert!(!tracker.apply_stream_item(other, 1_000));
 
         let unnamed = parse_hc_event_line(
             r#"{"jsonrpc":"2.0","method":"event","params":{"seq":7,"type":"doc"}}"#,
         )
         .unwrap();
-        assert!(tracker.apply_stream_item(unnamed, 1_000));
+        assert!(!tracker.apply_stream_item(unnamed, 1_000));
     }
 
     #[test]
@@ -1645,6 +1696,24 @@ mod tests {
         assert!(doc_needs_publish(&current, &same_much_later));
         // A doc that was never published has no `published_at`.
         assert!(doc_needs_publish(&Value::Null, &same_later));
+    }
+
+    #[test]
+    fn should_publish_doc_cached_covers_hit_change_and_expiry() {
+        let cached = json!({"published_at": 1_000, "agents": [], "summary": {"live": 1}});
+        let same_within_ttl = json!({"published_at": 1_005, "agents": [], "summary": {"live": 1}});
+        let changed = json!({"published_at": 1_005, "agents": [], "summary": {"live": 2}});
+        let expired =
+            json!({"published_at": 1_000 + DOC_REPUBLISH_SECS, "agents": [], "summary": {"live": 1}});
+
+        // Empty cache always requires publish.
+        assert!(should_publish_doc_cached(None, &same_within_ttl));
+        // Cache hit: same content within DOC_REPUBLISH_SECS skips RPCs.
+        assert!(!should_publish_doc_cached(Some(&cached), &same_within_ttl));
+        // Content change invalidates cache hit.
+        assert!(should_publish_doc_cached(Some(&cached), &changed));
+        // DOC_REPUBLISH_SECS expiry triggers republish.
+        assert!(should_publish_doc_cached(Some(&cached), &expired));
     }
 
     #[test]

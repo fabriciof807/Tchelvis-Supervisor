@@ -20,7 +20,7 @@
       "id": "tchelvis-pill",
       "type": "block",
       "size": {
-        "px": 36
+        "px": 40
       },
       "window_drag": true,
       "content": {
@@ -116,7 +116,7 @@
           },
           "window_drag": true,
           "content": {
-            "mod": "tabs"
+            "mod": "tchelvis-tabs"
           }
         },
         {
@@ -173,10 +173,11 @@
             {
               "id": "tchelvis-inspector",
               "type": "block",
+              "hidden": true,
               "size": {
-                "px": 420
+                "px": 340
               },
-              "min": 310,
+              "min": 280,
               "max": 680,
               "resizable": true,
               "content": {
@@ -225,7 +226,7 @@
           "id": "status",
           "type": "block",
           "size": {
-            "px": 28
+            "px": 30
           },
           "content": {
             "mod": "tchelvis",

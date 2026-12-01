@@ -10,6 +10,7 @@ const STUBS = {
     export const run = () => {}, exec = async () => ({ code: 0, stdout: "" });
     export const hc = async () => null, shared = () => null, setShared = () => {};
     export const setAgentOrder = () => {}, window = {}, layout = {}, keys = {};
+    export const settings = () => ({});
   `,
   "gpui-kit": `export class View {}; export const div = () => ({}), svg = () => ({}), image = () => ({});`,
   "gpui-base": `
