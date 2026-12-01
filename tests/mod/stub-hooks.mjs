@@ -9,10 +9,15 @@ const STUBS = {
     export const focused = () => null, props = () => ({}), theme = () => ({});
     export const run = () => {}, exec = async () => ({ code: 0, stdout: "" });
     export const hc = async () => null, shared = () => null, setShared = () => {};
-    export const setAgentOrder = () => {}, window = {}, layout = {}, keys = {};
+    export const setAgentOrder = () => {}, openOverlay = () => {};
+    export const window = () => ({}), layout = () => ({}), keys = {};
     export const settings = () => ({});
   `,
-  "gpui-kit": `export class View {}; export const div = () => ({}), svg = () => ({}), image = () => ({});`,
+  "gpui-kit": `
+    const chain = () => new Proxy(() => {}, { get: () => chain, apply: () => chain() });
+    export class View {};
+    export const div = chain, svg = chain, image = chain;
+  `,
   "gpui-base": `
     const noop = () => {};
     const chain = () => new Proxy(() => {}, { get: () => chain, apply: () => chain() });
@@ -32,7 +37,8 @@ const STUBS = {
         replace: noop,
       };
     };
-    export const v_flex = () => ({}), h_flex = () => ({});
+    export const v_flex = chain, h_flex = chain;
+    export const ScrollHandle = undefined;
     export const InputState = { new: makeState };
     export const TextareaState = { new: makeState };
     export const Input = { new: chain };

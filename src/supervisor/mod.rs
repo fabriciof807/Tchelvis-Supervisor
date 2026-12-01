@@ -58,6 +58,16 @@ pub fn read_supervisor_log_from(
     read_events(&events_log_path_for_state(state_file_path), query)
 }
 
+/// Clears the supervisor activity log (active and rotated `.1`) in the active state directory.
+pub fn clear_supervisor_log() -> Result<()> {
+    events::clear_events(&events_log_path())
+}
+
+/// Clears the supervisor activity log (active and rotated `.1`) in the state directory of `state_file_path`.
+pub fn clear_supervisor_log_from(state_file_path: &Path) -> Result<()> {
+    events::clear_events(&events_log_path_for_state(state_file_path))
+}
+
 /// Combined output for single-tick / `--once` supervisor invocations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OnceOutput {

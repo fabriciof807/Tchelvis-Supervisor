@@ -61,27 +61,6 @@ export function iconPath(name) {
   return `mods/tchelvis/icons/${ICONS[name]}.svg`;
 }
 
-export function formatTerminalPreviewLines(rawText, maxLines = 40) {
-  if (rawText == null || rawText === "") return [];
-  const lines = String(rawText)
-    .split(/\r?\n/)
-    .map((line) => line.trimEnd());
-  const collapsed = [];
-  let prevBlank = true;
-  for (const line of lines) {
-    const isBlank = line.length === 0;
-    if (isBlank && prevBlank) continue;
-    collapsed.push(line);
-    prevBlank = isBlank;
-  }
-  while (collapsed.length > 0 && collapsed[collapsed.length - 1].length === 0) {
-    collapsed.pop();
-  }
-  if (collapsed.length === 0) return [];
-  const cap = Math.max(1, Number(maxLines) || 40);
-  return collapsed.slice(-cap).map((line) => line.replace(/ /g, "\u00A0"));
-}
-
 function icon(name, size, color) {
   const path = iconPath(name);
   if (!path) return null;
@@ -2284,7 +2263,6 @@ export default class CockpitMod extends View {
     this._lastHomeStdout = null;
     this._lastLogStdout = null;
     this._lastInspectStdout = {};
-    this._lastScreenText = {};
     this._lastAgentOrderKey = "";
     this.note = "";
     this.labelKey = "issue";
@@ -2293,7 +2271,6 @@ export default class CockpitMod extends View {
     this.fallbackHostPrefilled = "";
     this.editingField = null; // "prompt" | "label" | "command" | "task" | "fallbackHost" | "modelFilter" | "chat" | null
     this.inspectCache = {}; // address -> InspectResponse
-    this.screenCache = {}; // address -> raw screen text from hc read
     this.doctorReport = null;
     this.homeSnap = shared("cockpit.home") ?? null;
     this.usageSnap = shared("cockpit.usage") ?? null;
@@ -2350,6 +2327,7 @@ export default class CockpitMod extends View {
     this.logEvents = [];
     this.logFilter = "all";
     this.logPolling = false;
+    this.logClearing = false;
     this.logFetchedAtMs = 0;
     this.logError = "";
     this.logExpandedIdx = null;
@@ -2736,6 +2714,36 @@ export default class CockpitMod extends View {
     });
   }
 
+  clearSupervisorLog(cx) {
+    if (this.logClearing) return;
+    this.logClearing = true;
+    cx?.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await exec(
+          "tchelvis",
+          ["supervisor", "log", "--clear", "--json"],
+          { timeout: 8000 }
+        );
+        if (res.code === 0) {
+          this.logEvents = [];
+          this._lastLogStdout = "[]";
+          this.logExpandedIdx = null;
+          this.logError = "";
+          this.note = "Log limpo";
+        } else {
+          this.logError =
+            res.stderr?.trim() || `Falha ao limpar log (${res.code})`;
+        }
+      } catch (e) {
+        this.logError = String(e);
+      } finally {
+        this.logClearing = false;
+        cx.notify();
+      }
+    });
+  }
+
   showInspectorPanel() {
     if (!nodeHidden("tchelvis-inspector")) return;
     if (!nodeHidden("panel")) run("layout.hide", { id: "panel" });
@@ -2753,8 +2761,8 @@ export default class CockpitMod extends View {
     const live = merged.some((r) => r.address === agentId && !isRowFinished(r));
     if (!live) return;
     setSharedIfChanged("cockpit.selected", agentId);
+    this.dismissPanelOverlays(true);
     setShared("cockpit.viewMode", "inspector");
-    setShared("cockpit.usageOnlyDrawer", false);
     this.inspectorTab = "inspector";
     this.showInspectorPanel();
     this.refreshInspector(cx);
@@ -3133,11 +3141,6 @@ export default class CockpitMod extends View {
     if (!addr || this.fetchingInspect) return;
     this.fetchingInspect = true;
     if (!this._lastInspectStdout) this._lastInspectStdout = {};
-    if (!this.screenCache) this.screenCache = {};
-    if (!this._lastScreenText) this._lastScreenText = {};
-    const isInspectorView =
-      (shared("cockpit.viewMode") || this.inspectorTab || "inspector") ===
-      "inspector";
     cx.spawn(async (cx) => {
       let changed = false;
       try {
@@ -3153,32 +3156,6 @@ export default class CockpitMod extends View {
         }
       } catch (_e) {
         // Ignore if terminal is plain shell or tchelvis binary is absent
-      }
-      if (isInspectorView) {
-        try {
-          const screenRes = await hc(["read", addr, "--lines", "60"]);
-          const raw =
-            typeof screenRes === "string"
-              ? screenRes
-              : screenRes?.stdout ?? screenRes?.output ?? "";
-          if (typeof raw === "string" && raw.trim().length > 0) {
-            this.screenCache[addr] = raw;
-            if (raw !== this._lastScreenText[addr]) {
-              this._lastScreenText[addr] = raw;
-              changed = true;
-            }
-          } else if (addr in this.screenCache) {
-            delete this.screenCache[addr];
-            delete this._lastScreenText[addr];
-            changed = true;
-          }
-        } catch (_e) {
-          if (addr in this.screenCache) {
-            delete this.screenCache[addr];
-            delete this._lastScreenText[addr];
-            changed = true;
-          }
-        }
       }
       this.fetchingInspect = false;
       if (changed) cx.notify();
@@ -3870,6 +3847,7 @@ export default class CockpitMod extends View {
     this.modelPickerOnlyDrawer = false;
     setShared("cockpit.modelPickerOpen", false);
     setShared("cockpit.modelPickerOnlyDrawer", false);
+    this.note = "";
     this.usageOpen = true;
     this.usageMenuOpen = false;
     setShared("cockpit.usageOpen", true);
@@ -3923,6 +3901,7 @@ export default class CockpitMod extends View {
     setShared("cockpit.usageOpen", false);
     setShared("cockpit.usageOnlyDrawer", false);
 
+    this.note = "";
     this.modelPickerOpen = true;
     this.modelListShowAll = false;
     this.modelDeletePending = null;
@@ -4155,6 +4134,33 @@ export default class CockpitMod extends View {
     });
   }
 
+  dismissPanelOverlays(clearNote = false) {
+    this.usageOpen = false;
+    this.usageOnlyDrawer = false;
+    this.usageMenuOpen = false;
+    this.modelPickerOpen = false;
+    this.modelPickerOnlyDrawer = false;
+    this.modelListShowAll = false;
+    this.modelDeletePending = null;
+    this.fallbackModelsOpen = false;
+    setShared("cockpit.usageOpen", false);
+    setShared("cockpit.usageOnlyDrawer", false);
+    setShared("cockpit.modelPickerOpen", false);
+    setShared("cockpit.modelPickerOnlyDrawer", false);
+    setShared("cockpit.modelListShowAll", false);
+    setShared("cockpit.modelDeletePending", null);
+    if (
+      this.editingField === "fallbackHost" ||
+      this.editingField === "modelFilter"
+    ) {
+      this.clearField("modelFilter");
+      this.setEditingField(null);
+    }
+    if (clearNote) {
+      this.note = "";
+    }
+  }
+
   openDrawerView(cx, tab, toggleIfActive = false) {
     const normalizedTab = tab === "usage" ? "inspector" : tab;
     const inspectorHidden = Boolean(
@@ -4176,27 +4182,12 @@ export default class CockpitMod extends View {
       !onlyModel &&
       currentView === normalizedTab
     ) {
-      this.usageOpen = false;
-      this.usageOnlyDrawer = false;
-      this.usageMenuOpen = false;
-      this.modelPickerOpen = false;
-      this.modelPickerOnlyDrawer = false;
-      setShared("cockpit.usageOpen", false);
-      setShared("cockpit.usageOnlyDrawer", false);
-      setShared("cockpit.modelPickerOpen", false);
-      setShared("cockpit.modelPickerOnlyDrawer", false);
+      this.dismissPanelOverlays(true);
       run("layout.toggle", { id: "tchelvis-inspector" });
       cx?.notify();
       return;
     }
-    if (onlyUsage) {
-      this.usageOnlyDrawer = false;
-      setShared("cockpit.usageOnlyDrawer", false);
-    }
-    if (onlyModel) {
-      this.modelPickerOnlyDrawer = false;
-      setShared("cockpit.modelPickerOnlyDrawer", false);
-    }
+    this.dismissPanelOverlays(true);
     setShared("cockpit.viewMode", normalizedTab);
     this.inspectorTab = normalizedTab;
     if (inspectorHidden) {
@@ -7139,6 +7130,25 @@ export default class CockpitMod extends View {
               )
             )
           )
+          .child(div().flex_1())
+          .child(
+            (() => {
+              const clearDisabled = events.length === 0 || this.logClearing;
+              const btn = this.actionBtn(
+                t,
+                "ck-log-clear",
+                this.logClearing ? "Limpando..." : "Limpar",
+                (_e, cx) => {
+                  if (events.length > 0 && !this.logClearing) {
+                    this.clearSupervisorLog(cx);
+                  }
+                }
+              );
+              return clearDisabled
+                ? btn.text_color(t.muted).bg(t.background)
+                : btn;
+            })()
+          )
       )
       .when(Boolean(this.logError), (el) =>
         el.child(
@@ -8838,49 +8848,6 @@ export default class CockpitMod extends View {
     const auditBadge = supAgent?.audit_badge ?? agent?.audit_badge ?? null;
     const rollingSummary =
       supAgent?.rolling_summary ?? agent?.rolling_summary ?? null;
-    const screenRaw = agent?.address ? this.screenCache?.[agent.address] : null;
-    const screenPreviewLines = screenRaw
-      ? formatTerminalPreviewLines(screenRaw, 40)
-      : [];
-    const useScreenPreview = screenPreviewLines.length > 0;
-    const outputPreview =
-      supAgent?.last_output_preview ?? agent?.last_output_preview ?? "";
-    const cleanedPreviewLines = String(outputPreview ?? "")
-      .split(/\r?\n/)
-      .map((line) => {
-        const trimmed = line.trim();
-        if (trimmed.startsWith("│") || trimmed.endsWith("│")) {
-          return trimmed.replace(/^│+|│+$/g, "").trim();
-        }
-        return line.trimEnd();
-      })
-      .filter((line) => {
-        const trimmed = line.trim();
-        if (trimmed.length === 0) return false;
-        if (/^[\s│┃╎╏¦|─━╭╮╯╰┌┐┘└├┤┬┴┼═║╔╗╚╝]+$/.test(line)) return false;
-        if (
-          trimmed.includes("Monitorando sessão ativa do agente.") ||
-          trimmed.includes("Nenhuma auto-resposta registrada") ||
-          trimmed.includes("OUTPUT PREVIEW (LAST 25 LINES)") ||
-          trimmed.includes("AUTO-REPLY AUDIT LOG") ||
-          trimmed.includes("DURABLE SUPERVISOR") ||
-          /^t\w+\s+\(.+\)\s+\[(WORKING|BLOCKED|IDLE|COMPLETED)\]$/i.test(trimmed)
-        ) {
-          return false;
-        }
-        return true;
-      })
-      .slice(-25);
-    const previewLines = useScreenPreview
-      ? screenPreviewLines
-      : cleanedPreviewLines;
-    const previewTitle = useScreenPreview
-      ? "TERMINAL · LAST 40 LINES"
-      : "OUTPUT PREVIEW · LAST 25 LINES · SANITIZED";
-    const previewFontFamily =
-      (typeof settings === "function"
-        ? settings()?.font_family
-        : settings?.font_family) ?? "JetBrains Mono";
 
     const sectionTitle = (title, subtitle = null) =>
       this.sectionTitle(t, title, subtitle);
@@ -9052,15 +9019,7 @@ export default class CockpitMod extends View {
               )
               .child(
                 this.actionBtn(t, "ck-ins-close", "×", () => {
-                  this.usageOpen = false;
-                  this.usageOnlyDrawer = false;
-                  this.usageMenuOpen = false;
-                  this.modelPickerOpen = false;
-                  this.modelPickerOnlyDrawer = false;
-                  setShared("cockpit.usageOpen", false);
-                  setShared("cockpit.usageOnlyDrawer", false);
-                  setShared("cockpit.modelPickerOpen", false);
-                  setShared("cockpit.modelPickerOnlyDrawer", false);
+                  this.dismissPanelOverlays(true);
                   run("layout.hide", { id: "tchelvis-inspector" });
                 })
               )
@@ -9693,52 +9652,7 @@ export default class CockpitMod extends View {
                       )
                   )
                 )
-                // 3. Output Preview (always visible when an agent is selected)
-                .child(sectionTitle(previewTitle))
-                .child(
-                  v_flex()
-                    .p(10)
-                    .gap(2)
-                    .rounded(8)
-                    .border(1)
-                    .border_color(t.border)
-                    .bg(t.background)
-                    .overflow_x_scrollbar()
-                    .when(previewLines.length === 0, (el3) =>
-                      el3.child(
-                        div()
-                          .text_size(11.5)
-                          .text_color(t.muted)
-                          .child(
-                            "Nenhuma saída recente capturada para este terminal."
-                          )
-                      )
-                    )
-                    .children(
-                      previewLines.map((line, idx) => {
-                        const isCmd = line.trim().startsWith("$");
-                        const isWarn =
-                          line.includes("\u26a0") || line.includes("Interceptado");
-                        const isOk = line.includes("✓");
-                        const lineCol = isWarn
-                          ? t.blocked
-                          : isOk
-                            ? t.done
-                            : isCmd
-                              ? t.foreground
-                              : t.muted;
-                        return div()
-                          .id(`ck-preview-line-${idx}`)
-                          .font_family(previewFontFamily)
-                          .text_size(11.5)
-                          .line_height(17)
-                          .whitespace_nowrap()
-                          .text_color(lineCol)
-                          .child(line);
-                      })
-                    )
-                )
-                // 4. Auto-Reply Audit Log
+                // 3. Auto-Reply Audit Log
                 .child(
                   sectionTitle(
                     "AUTO-REPLY AUDIT LOG",

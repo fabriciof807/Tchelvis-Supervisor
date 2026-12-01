@@ -360,6 +360,9 @@ enum SupervisorCommands {
         /// Filter by agent / terminal ID
         #[arg(long)]
         agent: Option<String>,
+        /// Clear the supervisor activity log (removes active and rotated log files)
+        #[arg(long)]
+        clear: bool,
     },
     /// Inspect effective [guardrails] rules or dry-run a command/screen against them
     Rules {
@@ -1165,7 +1168,19 @@ async fn main() -> Result<()> {
                 limit,
                 kind,
                 agent,
+                clear,
             } => {
+                if clear {
+                    tokio::task::spawn_blocking(tchelvis::supervisor::clear_supervisor_log)
+                        .await
+                        .context("supervisor log clear task panicked")??;
+                    if json {
+                        println!("{{\"cleared\":true}}");
+                    } else {
+                        println!("Log do supervisor limpo.");
+                    }
+                    return Ok(());
+                }
                 let mut kinds = Vec::new();
                 for item in kind {
                     for part in item.split(',') {

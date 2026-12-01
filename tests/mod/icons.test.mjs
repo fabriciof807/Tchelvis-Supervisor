@@ -34,3 +34,10 @@ test("iconPath returns null for unknown names", () => {
   assert.equal(iconPath(undefined), null);
   assert.equal(iconPath(""), null);
 });
+
+test('iconPath("layout") resolves to layout-panel-left.svg', () => {
+  assert.equal(
+    iconPath("layout"),
+    "mods/tchelvis/icons/layout-panel-left.svg"
+  );
+});

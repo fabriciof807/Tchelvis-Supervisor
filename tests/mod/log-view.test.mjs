@@ -153,3 +153,16 @@ test("logEventRow shows the rule that decided", () => {
   assert.equal(row({ detail: "d" }).detail, "d");
   assert.equal(row({}).detail, null);
 });
+
+test("renderLogBody includes ck-log-clear and clearSupervisorLog invokes supervisor log --clear --json", async () => {
+  const fs = await import("node:fs");
+  const src = fs.readFileSync(
+    new URL("../../assets/herdr-app/mods/tchelvis/main.js", import.meta.url),
+    "utf8"
+  );
+  assert.ok(src.includes('"ck-log-clear"'));
+  assert.ok(src.includes("clearSupervisorLog("));
+  assert.ok(
+    src.includes('["supervisor", "log", "--clear", "--json"]')
+  );
+});

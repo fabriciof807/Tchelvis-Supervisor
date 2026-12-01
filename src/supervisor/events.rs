@@ -511,6 +511,21 @@ pub fn read_events(path: &Path, query: &EventLogQuery) -> Result<Vec<SupervisorE
     Ok(filtered.into_iter().map(|(_, ev)| ev).collect())
 }
 
+/// Removes both the active `supervisor_events.jsonl` and its rotated `.1` backup.
+pub fn clear_events(path: &Path) -> Result<()> {
+    for target in [path.to_path_buf(), rotated_events_path(path)] {
+        match fs::remove_file(&target) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("Failed to remove events log {:?}", target));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Formats one event as a concise human-readable line for `tchelvis supervisor log`.
 pub fn format_event_line(ev: &SupervisorEvent) -> String {
     let ts_str = DateTime::from_timestamp_millis(ev.ts_ms as i64)
@@ -754,5 +769,48 @@ mod tests {
         assert_eq!(ev.rule_id, None);
         let serialized = serde_json::to_string(&ev).unwrap();
         assert!(!serialized.contains("rule_id"));
+    }
+
+    #[test]
+    fn clear_events_removes_active_and_rotated_files() {
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("supervisor_events.jsonl");
+
+        for i in 1..=6u64 {
+            let ev = SupervisorEvent::mode_change(
+                i * 1000,
+                "SemiAuto",
+                "AlertOnly",
+                &format!("evento-{i}"),
+            );
+            append_jsonl_record(&log_path, &ev, Some(260)).unwrap();
+        }
+
+        let rotated = rotated_events_path(&log_path);
+        assert!(rotated.exists(), "rotated .1 file must exist before clear");
+        assert!(log_path.exists(), "active log file must exist before clear");
+
+        clear_events(&log_path).unwrap();
+
+        assert!(!log_path.exists(), "active log file must be removed");
+        assert!(!rotated.exists(), "rotated .1 file must be removed");
+
+        let events = read_events(
+            &log_path,
+            &EventLogQuery {
+                limit: 100,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn clear_events_succeeds_when_no_files_exist() {
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("supervisor_events.jsonl");
+
+        clear_events(&log_path).unwrap();
     }
 }
