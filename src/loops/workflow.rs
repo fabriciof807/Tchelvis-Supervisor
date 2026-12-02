@@ -71,6 +71,9 @@ const STAGE_KEYS: &[&str] = &[
     "provider",
     "model",
     "command",
+    "checks",
+    "gate_mode",
+    "expect_fail",
     "timeout_secs",
     "max_output_bytes",
     "gate_retries",
@@ -244,6 +247,51 @@ fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateMode {
+    #[default]
+    FailFast,
+    CollectAll,
+}
+
+impl GateMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::FailFast => "fail_fast",
+            Self::CollectAll => "collect_all",
+        }
+    }
+}
+
+impl fmt::Display for GateMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for GateMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "fail_fast" => Ok(Self::FailFast),
+            "collect_all" => Ok(Self::CollectAll),
+            other => Err(format!(
+                "gate_mode inválido '{other}' (esperado 'fail_fast' ou 'collect_all')"
+            )),
+        }
+    }
+}
+
+fn is_default_gate_mode(m: &GateMode) -> bool {
+    *m == GateMode::FailFast
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stage {
     pub id: String,
@@ -253,6 +301,12 @@ pub struct Stage {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_default_gate_mode")]
+    pub gate_mode: GateMode,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub expect_fail: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -276,7 +330,15 @@ pub struct Stage {
 
 impl Stage {
     pub fn is_command(&self) -> bool {
-        self.command.is_some()
+        self.command.is_some() || !self.checks.is_empty()
+    }
+
+    pub fn effective_checks(&self) -> Vec<&str> {
+        if let Some(cmd) = self.command.as_deref() {
+            vec![cmd]
+        } else {
+            self.checks.iter().map(String::as_str).collect()
+        }
     }
 
     pub fn primary_and_escalate_choices(&self) -> Vec<ModelChoice> {
@@ -324,6 +386,9 @@ pub struct UnresolvedStage {
     pub provider: Option<Provider>,
     pub model: Option<String>,
     pub command: Option<String>,
+    pub checks: Vec<String>,
+    pub gate_mode: GateMode,
+    pub expect_fail: bool,
     pub timeout_secs: Option<u64>,
     pub max_output_bytes: Option<usize>,
     pub gate_retries: u32,
@@ -339,6 +404,12 @@ pub struct UnresolvedStage {
     pub escalate: Vec<CycleEscalation>,
 }
 
+impl UnresolvedStage {
+    pub fn is_command(&self) -> bool {
+        self.command.is_some() || !self.checks.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnresolvedWorkflow {
     pub name: String,
@@ -349,6 +420,43 @@ pub struct UnresolvedWorkflow {
     pub tool_stall_secs: u64,
     pub max_duration_secs: u64,
     pub stages: Vec<UnresolvedStage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GateTemplate {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "is_default_gate_mode")]
+    pub gate_mode: GateMode,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub expect_fail: bool,
+    pub checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writes: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidationIssue {
+    pub code: String,
+    pub stage_id: Option<String>,
+    pub field: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoopValidationReport {
+    pub errors: Vec<ValidationIssue>,
+    pub warnings: Vec<ValidationIssue>,
+}
+
+impl LoopValidationReport {
+    pub fn is_ok(&self) -> bool {
+        self.errors.is_empty()
+    }
 }
 
 pub(crate) fn line_at(raw: &str, offset: usize) -> usize {
@@ -571,6 +679,9 @@ pub fn parse_workflow(raw: &str, defaults: &RoleDefaults) -> Result<Workflow, Ve
                 provider: s.provider,
                 model: s.model,
                 command: s.command,
+                checks: s.checks,
+                gate_mode: s.gate_mode,
+                expect_fail: s.expect_fail,
                 timeout_secs: s.timeout_secs,
                 max_output_bytes: s.max_output_bytes,
                 gate_retries: s.gate_retries,
@@ -776,7 +887,13 @@ fn parse_workflow_inner(
                     ));
                     None
                 } else {
-                    Some(*v as u64)
+                    let secs = *v as u64;
+                    if max_duration_secs > 0 && secs > max_duration_secs {
+                        errors.push(format!(
+                            "etapa '{label}': 'timeout_secs' ({secs}) não pode ser maior que 'max_duration_secs' ({max_duration_secs})"
+                        ));
+                    }
+                    Some(secs)
                 }
             }
             Some(_) => {
@@ -787,12 +904,20 @@ fn parse_workflow_inner(
             }
         };
 
-        let is_command = st.contains_key("command");
+        let has_command = st.contains_key("command");
+        let has_checks = st.contains_key("checks");
+        if has_command && has_checks {
+            errors.push(format!(
+                "etapa '{label}': 'command' e 'checks' são mutuamente exclusivos"
+            ));
+        }
+        let is_gate = has_command || has_checks;
+
         let max_output_bytes = match st.get("max_output_bytes") {
             None => None,
-            Some(_) if !is_command => {
+            Some(_) if !is_gate => {
                 errors.push(format!(
-                    "etapa '{label}': 'max_output_bytes' só é permitido em etapas com 'command'"
+                    "etapa '{label}': 'max_output_bytes' só é permitido em etapas com 'command' ou 'checks'"
                 ));
                 None
             }
@@ -817,9 +942,9 @@ fn parse_workflow_inner(
 
         let gate_retries = match st.get("gate_retries") {
             None => 0,
-            Some(_) if !is_command => {
+            Some(_) if !is_gate => {
                 errors.push(format!(
-                    "etapa '{label}': 'gate_retries' só é permitido em etapas com 'command'"
+                    "etapa '{label}': 'gate_retries' só é permitido em etapas com 'command' ou 'checks'"
                 ));
                 0
             }
@@ -865,6 +990,86 @@ fn parse_workflow_inner(
             }
         };
 
+        let checks = match st.get("checks") {
+            None => Vec::new(),
+            Some(toml::Value::Array(arr)) => {
+                if arr.is_empty() {
+                    errors.push(format!("etapa '{label}': 'checks' não pode ser vazio"));
+                }
+                let mut out = Vec::with_capacity(arr.len());
+                for (chk_idx, item) in arr.iter().enumerate() {
+                    match item {
+                        toml::Value::String(s) => {
+                            if s.trim().is_empty() {
+                                errors.push(format!(
+                                    "etapa '{label}': checks[{chk_idx}] não pode ser vazio"
+                                ));
+                            } else if s.contains('\0') {
+                                errors.push(format!(
+                                    "etapa '{label}': checks[{chk_idx}] não pode conter byte nulo"
+                                ));
+                            } else if s.len() > MAX_COMMAND_BYTES {
+                                errors.push(format!(
+                                    "etapa '{label}': checks[{chk_idx}] excede {MAX_COMMAND_BYTES} bytes"
+                                ));
+                            }
+                            out.push(s.clone());
+                        }
+                        _ => errors.push(format!(
+                            "etapa '{label}': itens de 'checks' devem ser strings"
+                        )),
+                    }
+                }
+                out
+            }
+            Some(_) => {
+                errors.push(format!(
+                    "etapa '{label}': campo 'checks' deve ser um array de strings"
+                ));
+                Vec::new()
+            }
+        };
+
+        let gate_mode = match st.get("gate_mode") {
+            None => GateMode::FailFast,
+            Some(_) if !is_gate => {
+                errors.push(format!(
+                    "etapa '{label}': 'gate_mode' só é permitido em etapas com 'command' ou 'checks'"
+                ));
+                GateMode::FailFast
+            }
+            Some(toml::Value::String(s)) => match GateMode::from_str(s) {
+                Ok(m) => m,
+                Err(msg) => {
+                    errors.push(format!("etapa '{label}': {msg}"));
+                    GateMode::FailFast
+                }
+            },
+            Some(_) => {
+                errors.push(format!(
+                    "etapa '{label}': campo 'gate_mode' deve ser uma string ('fail_fast' ou 'collect_all')"
+                ));
+                GateMode::FailFast
+            }
+        };
+
+        let expect_fail = match st.get("expect_fail") {
+            None => false,
+            Some(_) if !is_gate => {
+                errors.push(format!(
+                    "etapa '{label}': 'expect_fail' só é permitido em etapas com 'command' ou 'checks'"
+                ));
+                false
+            }
+            Some(toml::Value::Boolean(b)) => *b,
+            Some(_) => {
+                errors.push(format!(
+                    "etapa '{label}': campo 'expect_fail' deve ser booleano"
+                ));
+                false
+            }
+        };
+
         let writes = match st.get("writes") {
             None => None,
             Some(toml::Value::String(s)) => {
@@ -901,7 +1106,7 @@ fn parse_workflow_inner(
             on_fail,
             fallback,
             escalate,
-        ) = if is_command {
+        ) = if is_gate {
             for forbidden in [
                 "role",
                 "provider",
@@ -915,20 +1120,20 @@ fn parse_workflow_inner(
             ] {
                 if st.contains_key(forbidden) {
                     errors.push(format!(
-                        "etapa '{label}': etapa com 'command' não pode definir '{forbidden}'"
+                        "etapa '{label}': etapa de gate não pode definir '{forbidden}'"
                     ));
                 }
             }
             let on_pass = read_opt_str("on_pass", &mut errors);
             if on_pass.is_none() && !st.contains_key("on_pass") {
                 errors.push(format!(
-                    "etapa '{label}': etapa com 'command' exige 'on_pass'"
+                    "etapa '{label}': etapa de gate exige 'on_pass'"
                 ));
             }
             let on_fail = read_opt_str("on_fail", &mut errors);
             if on_fail.is_none() && !st.contains_key("on_fail") {
                 errors.push(format!(
-                    "etapa '{label}': etapa com 'command' exige 'on_fail'"
+                    "etapa '{label}': etapa de gate exige 'on_fail'"
                 ));
             }
             (
@@ -1192,6 +1397,9 @@ fn parse_workflow_inner(
                 provider,
                 model,
                 command,
+                checks,
+                gate_mode,
+                expect_fail,
                 timeout_secs,
                 max_output_bytes,
                 gate_retries,
@@ -1384,7 +1592,7 @@ fn parse_workflow_inner(
                 cur_opt = stage_by_id
                     .get(cur)
                     .and_then(|st| {
-                        if st.command.is_some() || st.verdict_gate {
+                        if st.is_command() || st.verdict_gate {
                             st.on_pass.as_deref()
                         } else {
                             st.next.as_deref()
@@ -1412,6 +1620,193 @@ fn parse_workflow_inner(
     } else {
         Err(errors)
     }
+}
+
+pub fn parse_gate_template(raw: &str) -> Result<GateTemplate, Vec<String>> {
+    let tpl: GateTemplate = match toml::from_str(raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(vec![format!(
+                "TOML inválido no template de gate ({})",
+                toml_error_reason(raw, &e)
+            )])
+        }
+    };
+
+    let mut errors = Vec::new();
+    if !is_valid_slug(&tpl.name, 48) {
+        errors.push(format!(
+            "campo 'name' do template inválido: {:?} (use [a-z0-9-], até 48 caracteres)",
+            tpl.name
+        ));
+    }
+    if tpl.checks.is_empty() {
+        errors.push("template de gate deve definir ao menos um comando em 'checks'".to_string());
+    }
+    for (idx, chk) in tpl.checks.iter().enumerate() {
+        if chk.trim().is_empty() {
+            errors.push(format!("checks[{idx}] não pode ser vazio"));
+        } else if chk.contains('\0') {
+            errors.push(format!("checks[{idx}] não pode conter byte nulo"));
+        } else if chk.len() > MAX_COMMAND_BYTES {
+            errors.push(format!(
+                "checks[{idx}] excede {MAX_COMMAND_BYTES} bytes"
+            ));
+        }
+    }
+    if let Some(secs) = tpl.timeout_secs {
+        if secs == 0 || secs > LIMIT_SECS {
+            errors.push(format!(
+                "'timeout_secs' deve estar entre 1 e {LIMIT_SECS} (recebido {secs})"
+            ));
+        }
+    }
+    if let Some(w) = &tpl.writes {
+        check_artifact_name(w, true, &tpl.name, &mut errors);
+    }
+
+    if errors.is_empty() {
+        Ok(tpl)
+    } else {
+        Err(errors)
+    }
+}
+
+pub fn serialize_gate_template(tpl: &GateTemplate) -> Result<String, String> {
+    let raw = toml::to_string_pretty(tpl)
+        .map_err(|e| format!("falha ao serializar template de gate '{}': {e}", tpl.name))?;
+    if let Err(errs) = parse_gate_template(&raw) {
+        return Err(errs.join("; "));
+    }
+    Ok(raw)
+}
+
+pub fn validate_loop_for_tui(
+    raw: &str,
+    roles: &BTreeMap<String, String>,
+    needs_confirmation: bool,
+) -> LoopValidationReport {
+    let mut report = LoopValidationReport::default();
+
+    let wf = match parse_workflow_unresolved(raw) {
+        Ok(wf) => wf,
+        Err(errs) => {
+            for msg in errs {
+                report.errors.push(ValidationIssue {
+                    code: "workflow_invalid".to_string(),
+                    stage_id: None,
+                    field: None,
+                    message: msg,
+                });
+            }
+            return report;
+        }
+    };
+
+    if wf.stall_secs > wf.stage_timeout_secs {
+        report.errors.push(ValidationIssue {
+            code: "incoherent_timeouts".to_string(),
+            stage_id: None,
+            field: Some("stall_secs".to_string()),
+            message: format!(
+                "limite 'stall_secs' ({}) não pode ser maior que 'stage_timeout_secs' ({})",
+                wf.stall_secs, wf.stage_timeout_secs
+            ),
+        });
+    }
+    if wf.stage_timeout_secs > wf.max_duration_secs {
+        report.errors.push(ValidationIssue {
+            code: "incoherent_timeouts".to_string(),
+            stage_id: None,
+            field: Some("stage_timeout_secs".to_string()),
+            message: format!(
+                "limite 'stage_timeout_secs' ({}) não pode ser maior que 'max_duration_secs' ({})",
+                wf.stage_timeout_secs, wf.max_duration_secs
+            ),
+        });
+    }
+
+    for (idx, st) in wf.stages.iter().enumerate() {
+        if !st.is_command() {
+            match roles.get(&st.role) {
+                None => {
+                    report.errors.push(ValidationIssue {
+                        code: "unknown_role".to_string(),
+                        stage_id: Some(st.id.clone()),
+                        field: Some("role".to_string()),
+                        message: format!("etapa '{}': role '{}' não encontrado", st.id, st.role),
+                    });
+                }
+                Some(role_md) => {
+                    if st.verdict_gate && !role_md.contains("VERDICT:") {
+                        report.warnings.push(ValidationIssue {
+                            code: "missing_verdict_marker".to_string(),
+                            stage_id: Some(st.id.clone()),
+                            field: Some("role".to_string()),
+                            message: format!(
+                                "etapa '{}': role '{}' com verdict_gate=true não documenta 'VERDICT:' no arquivo .md",
+                                st.id, st.role
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        for r in &st.reads {
+            if BUILTIN_READS.contains(&r.as_str()) {
+                continue;
+            }
+            let produced_before = wf.stages[..idx]
+                .iter()
+                .any(|prev| prev.writes.as_deref() == Some(r.as_str()));
+            let produced_later = wf.stages[idx + 1..]
+                .iter()
+                .any(|next| next.writes.as_deref() == Some(r.as_str()));
+            if !produced_before && produced_later {
+                report.warnings.push(ValidationIssue {
+                    code: "reads_future_artifact".to_string(),
+                    stage_id: Some(st.id.clone()),
+                    field: Some("reads".to_string()),
+                    message: format!(
+                        "etapa '{}': 'reads' referencia '{r}', que só é produzido em etapa posterior",
+                        st.id
+                    ),
+                });
+            }
+
+            if st.verdict_gate {
+                for producer in &wf.stages {
+                    if producer.writes.as_deref() == Some(r.as_str())
+                        && !producer.is_command()
+                        && (producer.edits || producer.role == "worker")
+                    {
+                        report.warnings.push(ValidationIssue {
+                            code: "reviewer_context_isolation".to_string(),
+                            stage_id: Some(st.id.clone()),
+                            field: Some("reads".to_string()),
+                            message: format!(
+                                "etapa '{}': verdict_gate lê artefato '{r}' produzido por etapa de escrita '{}'; prefira isolar o revisor com input.md, current.diff e evidências de gate",
+                                st.id, producer.id
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if needs_confirmation {
+        report.warnings.push(ValidationIssue {
+            code: "pending_repo_confirmation".to_string(),
+            stage_id: None,
+            field: None,
+            message: "workflow do repositório possui comandos ou modelos pendentes de confirmação"
+                .to_string(),
+        });
+    }
+
+    report
 }
 
 #[cfg(test)]
@@ -2654,5 +3049,151 @@ on_fail = "gate"
                 "expected '{label}' to fail"
             );
         }
+    }
+
+    #[test]
+    fn gate_checks_mode_expect_fail_and_template_roundtrip() {
+        let raw = r#"
+name = "multi-gate"
+[[stages]]
+id = "implement"
+role = "worker"
+edits = true
+next = "checks"
+
+[[stages]]
+id = "checks"
+checks = ["cargo build", "cargo test"]
+gate_mode = "collect_all"
+expect_fail = true
+writes = "checks.log"
+on_pass = "done"
+on_fail = "implement"
+"#;
+        let wf = parse_workflow(raw, &full_defaults()).unwrap();
+        assert!(wf.stages[1].is_command());
+        assert_eq!(wf.stages[1].checks, vec!["cargo build", "cargo test"]);
+        assert_eq!(wf.stages[1].gate_mode, GateMode::CollectAll);
+        assert!(wf.stages[1].expect_fail);
+
+        // Mutual exclusivity and gate-only fields
+        for bad in [
+            "name = \"w\"\n[[stages]]\nid = \"g\"\ncommand = \"a\"\nchecks = [\"b\"]\non_pass = \"done\"\non_fail = \"g\"\n",
+            "name = \"w\"\n[[stages]]\nid = \"g\"\nchecks = []\non_pass = \"done\"\non_fail = \"g\"\n",
+            "name = \"w\"\n[[stages]]\nid = \"a\"\nrole = \"worker\"\ngate_mode = \"collect_all\"\nnext = \"done\"\n",
+            "name = \"w\"\n[[stages]]\nid = \"a\"\nrole = \"worker\"\nexpect_fail = true\nnext = \"done\"\n",
+        ] {
+            assert!(parse_workflow_unresolved(bad).is_err(), "should fail: {bad}");
+        }
+
+        // GateTemplate roundtrip
+        let tpl = GateTemplate {
+            name: "rust-standard-gate".into(),
+            description: "Build, testes e clippy".into(),
+            gate_mode: GateMode::CollectAll,
+            expect_fail: false,
+            checks: vec!["cargo build".into(), "cargo test".into()],
+            timeout_secs: Some(600),
+            writes: Some("gate.log".into()),
+        };
+        let serialized = serialize_gate_template(&tpl).unwrap();
+        let parsed = parse_gate_template(&serialized).unwrap();
+        assert_eq!(parsed, tpl);
+    }
+
+    #[test]
+    fn validate_loop_for_tui_distinguishes_errors_and_warnings() {
+        let mut roles = BTreeMap::new();
+        roles.insert("worker".into(), "You are worker.".into());
+        roles.insert("planner".into(), "You are planner.".into());
+        roles.insert("reviewer".into(), "You are reviewer.\nVERDICT: PASS / VERDICT: RETRY".into());
+        roles.insert("no-verdict".into(), "You are reviewer without marker.".into());
+
+        // Blocking errors
+        let blocking_cases = [
+            (
+                "unknown role",
+                "name = \"w\"\n[[stages]]\nid = \"a\"\nrole = \"ghost\"\nnext = \"b\"\n[[stages]]\nid = \"b\"\nrole = \"reviewer\"\nwrites = \"r.md\"\nverdict_gate = true\non_pass = \"done\"\non_retry = \"a\"\n",
+            ),
+            (
+                "invalid target",
+                "name = \"w\"\n[[stages]]\nid = \"a\"\nrole = \"worker\"\nnext = \"missing\"\n",
+            ),
+            (
+                "verdict_gate without on_retry",
+                "name = \"w\"\n[[stages]]\nid = \"a\"\nrole = \"reviewer\"\nwrites = \"r.md\"\nverdict_gate = true\non_pass = \"done\"\n",
+            ),
+            (
+                "no path to done",
+                "name = \"w\"\n[[stages]]\nid = \"a\"\nrole = \"worker\"\nnext = \"b\"\n[[stages]]\nid = \"b\"\nrole = \"worker\"\nnext = \"a\"\n",
+            ),
+            (
+                "max_cycles < 1",
+                "name = \"w\"\nmax_cycles = 0\n[[stages]]\nid = \"a\"\nrole = \"reviewer\"\nwrites = \"r.md\"\nverdict_gate = true\non_pass = \"done\"\non_retry = \"a\"\n",
+            ),
+            (
+                "stall_secs > stage_timeout_secs",
+                "name = \"w\"\nstage_timeout_secs = 60\nstall_secs = 120\n[[stages]]\nid = \"a\"\nrole = \"reviewer\"\nwrites = \"r.md\"\nverdict_gate = true\non_pass = \"done\"\non_retry = \"a\"\n",
+            ),
+            (
+                "stage.timeout_secs > max_duration_secs",
+                "name = \"w\"\nmax_duration_secs = 100\n[[stages]]\nid = \"a\"\nrole = \"reviewer\"\ntimeout_secs = 200\nwrites = \"r.md\"\nverdict_gate = true\non_pass = \"done\"\non_retry = \"a\"\n",
+            ),
+        ];
+        for (label, raw) in blocking_cases {
+            let rep = validate_loop_for_tui(raw, &roles, false);
+            assert!(!rep.errors.is_empty(), "expected blocking error for '{label}'");
+        }
+
+        // Non-blocking warnings (with zero blocking errors)
+        let warn_raw = r#"
+name = "warn-loop"
+[[stages]]
+id = "plan"
+role = "planner"
+edits = false
+writes = "plan.md"
+next = "implement"
+
+[[stages]]
+id = "implement"
+role = "worker"
+edits = true
+reads = ["plan.md", "review.md"]
+writes = "notes.md"
+next = "gate"
+
+[[stages]]
+id = "gate"
+checks = ["cargo test"]
+writes = "gate.log"
+on_pass = "review"
+on_fail = "implement"
+
+[[stages]]
+id = "review"
+role = "no-verdict"
+reads = ["input.md", "current.diff", "plan.md", "gate.log", "notes.md"]
+writes = "review.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
+"#;
+        let rep = validate_loop_for_tui(warn_raw, &roles, true);
+        assert!(rep.errors.is_empty(), "unexpected errors: {:?}", rep.errors);
+        let codes: Vec<&str> = rep.warnings.iter().map(|w| w.code.as_str()).collect();
+        assert!(codes.contains(&"reads_future_artifact"), "codes: {codes:?}");
+        assert!(codes.contains(&"missing_verdict_marker"), "codes: {codes:?}");
+        assert!(codes.contains(&"reviewer_context_isolation"), "codes: {codes:?}");
+        assert!(codes.contains(&"pending_repo_confirmation"), "codes: {codes:?}");
+
+        // Only worker/edits=true artifact triggers reviewer_context_isolation, not plan.md or gate.log
+        let isolation_warnings: Vec<_> = rep
+            .warnings
+            .iter()
+            .filter(|w| w.code == "reviewer_context_isolation")
+            .collect();
+        assert_eq!(isolation_warnings.len(), 1);
+        assert!(isolation_warnings[0].message.contains("notes.md"));
     }
 }

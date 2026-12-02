@@ -1,4 +1,5 @@
 use crate::logging::redact_secrets;
+use crate::loops::report::sanitize_multiline;
 use crate::loops::state::{redact_loop_text, sanitize_single_line, Usage};
 use crate::loops::workflow::{Provider, Stage};
 use anyhow::{bail, Result};
@@ -752,9 +753,121 @@ impl EventParser {
 pub struct PassedGate {
     pub stage_id: String,
     pub command: String,
+    pub exit_code: i32,
+    pub expect_fail: bool,
+    pub output_summary: String,
 }
 
-const MAX_PASSED_GATE_CMD_CHARS: usize = 120;
+pub const MAX_PASSED_GATE_CMD_CHARS: usize = 240;
+pub const MAX_PASSED_GATE_SUMMARY_CHARS: usize = 300;
+pub const MAX_PASSED_GATES_PROMPT_BYTES: usize = 4096;
+const OMITTED_SUMMARY_MARKER: &str = "[... resumo omitido; ver artefato/log do gate ...]";
+
+fn truncate_chars_with_ellipsis(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for ch in text.chars().take(max_chars.saturating_sub(3)) {
+        out.push(ch);
+    }
+    out.push_str("...");
+    out
+}
+
+fn is_summary_metric_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("test result:")
+        || lower.contains("passed;")
+        || lower.contains("failed;")
+        || lower.contains("tests passed")
+        || lower.contains("warning:")
+        || lower.contains("error:")
+        || lower.contains("error[")
+        || lower.contains("finished in")
+        || lower.contains("assertions")
+}
+
+/// Extracts a deterministic, sanitized, bounded summary of gate output.
+pub fn summarize_gate_output(raw: &str, extra_secrets: &[&str]) -> String {
+    let clean = sanitize_multiline(raw, extra_secrets);
+    let non_empty: Vec<&str> = clean
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return String::new();
+    }
+    let matching: Vec<&str> = non_empty
+        .iter()
+        .copied()
+        .filter(|l| is_summary_metric_line(l))
+        .collect();
+    let selected = if !matching.is_empty() {
+        let start = matching.len().saturating_sub(3);
+        &matching[start..]
+    } else {
+        let start = non_empty.len().saturating_sub(3);
+        &non_empty[start..]
+    };
+    truncate_chars_with_ellipsis(&selected.join("\n"), MAX_PASSED_GATE_SUMMARY_CHARS)
+}
+
+fn format_passed_gate_entry(gate: &PassedGate, include_summary: bool) -> String {
+    let redacted_cmd = redact_loop_text(&gate.command, &[]);
+    let cmd = sanitize_single_line(&redacted_cmd, Some(MAX_PASSED_GATE_CMD_CHARS));
+    let status = if gate.expect_fail {
+        format!("[expect_fail: OK, exit {}]", gate.exit_code)
+    } else {
+        format!("exit {}", gate.exit_code)
+    };
+    let mut entry = format!("- `{}`: `{cmd}` ({status})", gate.stage_id);
+    if include_summary {
+        let summary = sanitize_multiline(&gate.output_summary, &[]);
+        let summary = truncate_chars_with_ellipsis(&summary, MAX_PASSED_GATE_SUMMARY_CHARS);
+        if !summary.is_empty() {
+            for line in summary.lines() {
+                let _ = write!(entry, "\n  {line}");
+            }
+        }
+    } else if !gate.output_summary.trim().is_empty() {
+        let _ = write!(entry, "\n  {OMITTED_SUMMARY_MARKER}");
+    }
+    entry.push('\n');
+    entry
+}
+
+fn render_passed_gates_section(passed_gates: &[PassedGate]) -> String {
+    let header = "\n## Verificações determinísticas já aprovadas\nAs seguintes etapas de gate já passaram para o estado atual do código:\n";
+    let footer = "\nNão re-execute build, testes ou linters já cobertos acima. Foque sua análise em bugs lógicos, edge cases, segurança, concorrência e aderência aos requisitos de `input.md`.\n";
+
+    let mut include_summary = vec![true; passed_gates.len()];
+    let build_section = |flags: &[bool]| -> String {
+        let mut s = String::from(header);
+        for (gate, &inc) in passed_gates.iter().zip(flags.iter()) {
+            s.push_str(&format_passed_gate_entry(gate, inc));
+        }
+        s.push_str(footer);
+        s
+    };
+
+    let mut section = build_section(&include_summary);
+    if section.len() > MAX_PASSED_GATES_PROMPT_BYTES {
+        for idx in 0..passed_gates.len() {
+            include_summary[idx] = false;
+            section = build_section(&include_summary);
+            if section.len() <= MAX_PASSED_GATES_PROMPT_BYTES {
+                break;
+            }
+        }
+    }
+    section
+}
 
 pub fn build_prompt(
     role: &str,
@@ -791,23 +904,7 @@ pub fn build_prompt(
     }
 
     if !stage.edits && !passed_gates.is_empty() {
-        let _ = writeln!(
-            out,
-            "\n## Verificações determinísticas já aprovadas (exit 0)"
-        );
-        let _ = writeln!(
-            out,
-            "As seguintes etapas `command` já passaram para o estado atual do código:"
-        );
-        for gate in passed_gates {
-            let redacted = redact_loop_text(&gate.command, &[]);
-            let cmd = sanitize_single_line(&redacted, Some(MAX_PASSED_GATE_CMD_CHARS));
-            let _ = writeln!(out, "- `{}`: `{cmd}`", gate.stage_id);
-        }
-        let _ = writeln!(
-            out,
-            "\nNão re-execute build, testes ou linters já cobertos acima. Foque sua análise em bugs lógicos, edge cases, segurança, concorrência e aderência aos requisitos de `input.md`."
-        );
+        out.push_str(&render_passed_gates_section(passed_gates));
     }
 
     if let Some(output_name) = &stage.writes {
@@ -1284,6 +1381,9 @@ mod tests {
             provider: Some(Provider::Claude),
             model: None,
             command: None,
+            checks: Vec::new(),
+            gate_mode: crate::loops::workflow::GateMode::FailFast,
+            expect_fail: false,
             timeout_secs: None,
             max_output_bytes: None,
             gate_retries: 0,
@@ -1322,6 +1422,9 @@ mod tests {
             provider: Some(Provider::Claude),
             model: None,
             command: None,
+            checks: Vec::new(),
+            gate_mode: crate::loops::workflow::GateMode::FailFast,
+            expect_fail: false,
             timeout_secs: None,
             max_output_bytes: None,
             gate_retries: 0,
@@ -1336,44 +1439,128 @@ mod tests {
             fallback: Vec::new(),
             escalate: Vec::new(),
         };
-        let long_tail = "x".repeat(200);
+        let long_tail = "x".repeat(300);
         let gates = vec![
             PassedGate {
                 stage_id: "gate-test".into(),
                 command: format!(
                     "\x1b[32mcargo test\x1b[0m\nTOKEN=ghp_1234567890abcdef1234 {long_tail}"
                 ),
+                exit_code: 0,
+                expect_fail: false,
+                output_summary: "test result: ok. 12 passed; 0 failed".into(),
             },
             PassedGate {
                 stage_id: "gate-lint".into(),
                 command: "cargo clippy --all-targets".into(),
+                exit_code: 0,
+                expect_fail: false,
+                output_summary: String::new(),
+            },
+            PassedGate {
+                stage_id: "repro-gate".into(),
+                command: "cargo test bug_repro".into(),
+                exit_code: 101,
+                expect_fail: true,
+                output_summary: "test result: FAILED. 0 passed; 1 failed".into(),
             },
         ];
 
         let ro_prompt = build_prompt("Reviewer.", &stage, &["input.md".into()], &gates);
-        assert!(ro_prompt.contains("## Verificações determinísticas já aprovadas (exit 0)"));
+        assert!(ro_prompt.contains("## Verificações determinísticas já aprovadas"));
         assert!(ro_prompt.contains("- `gate-test`: `"));
-        assert!(ro_prompt.contains("- `gate-lint`: `cargo clippy --all-targets`"));
+        assert!(ro_prompt.contains("` (exit 0)"));
+        assert!(ro_prompt.contains("test result: ok. 12 passed; 0 failed"));
+        assert!(ro_prompt.contains("- `gate-lint`: `cargo clippy --all-targets` (exit 0)"));
+        assert!(ro_prompt.contains("- `repro-gate`: `cargo test bug_repro` ([expect_fail: OK, exit 101])"));
         assert!(ro_prompt.contains("Não re-execute build, testes ou linters já cobertos acima."));
         assert!(!ro_prompt.contains("\x1b[32m"));
         assert!(!ro_prompt.contains("ghp_1234567890abcdef1234"));
         assert!(ro_prompt.contains("[REDACTED]"));
 
-        // Verify 120-char command truncation on the gate-test line
+        // Verify 240-char command truncation on the gate-test line
         let gate_line = ro_prompt
             .lines()
             .find(|l| l.starts_with("- `gate-test`: "))
             .expect("gate-test line");
         let cmd_part = gate_line
             .strip_prefix("- `gate-test`: `")
-            .and_then(|s| s.strip_suffix('`'))
+            .and_then(|s| s.strip_suffix("` (exit 0)"))
             .expect("backtick-wrapped command");
-        assert!(cmd_part.chars().count() <= 120, "cmd len = {}", cmd_part.chars().count());
+        assert!(
+            cmd_part.chars().count() <= MAX_PASSED_GATE_CMD_CHARS,
+            "cmd len = {}",
+            cmd_part.chars().count()
+        );
 
         // edits = true must NOT include passed_gates
         stage.edits = true;
         let rw_prompt = build_prompt("Worker.", &stage, &["input.md".into()], &gates);
         assert!(!rw_prompt.contains("Verificações determinísticas já aprovadas"));
+    }
+
+    #[test]
+    fn summarize_gate_output_extracts_metrics_and_sanitizes() {
+        let raw = "\x1b[31mCompiling foo\x1b[0m\nSECRET=ghp_1234567890abcdef1234\nrunning 5 tests\ntest result: ok. 5 passed; 0 failed; 0 ignored; finished in 0.12s\n";
+        let sum = summarize_gate_output(raw, &[]);
+        assert!(!sum.contains("\x1b[31m"));
+        assert!(!sum.contains("ghp_1234567890abcdef1234"));
+        assert!(sum.contains("test result: ok. 5 passed; 0 failed; 0 ignored; finished in 0.12s"));
+        assert!(sum.chars().count() <= MAX_PASSED_GATE_SUMMARY_CHARS);
+
+        // Fallback to last 3 non-empty lines when no metric keywords match
+        let plain = "line1\nline2\nline3\nline4\n\n";
+        assert_eq!(summarize_gate_output(plain, &[]), "line2\nline3\nline4");
+    }
+
+    #[test]
+    fn passed_gates_section_respects_4kib_budget_and_preserves_commands() {
+        let stage = Stage {
+            id: "review".into(),
+            role: "reviewer".into(),
+            provider: Some(Provider::Claude),
+            model: None,
+            command: None,
+            checks: Vec::new(),
+            gate_mode: crate::loops::workflow::GateMode::FailFast,
+            expect_fail: false,
+            timeout_secs: None,
+            max_output_bytes: None,
+            gate_retries: 0,
+            reads: vec!["input.md".into()],
+            writes: Some("review.md".into()),
+            edits: false,
+            next: None,
+            verdict_gate: true,
+            on_pass: Some("done".into()),
+            on_retry: Some("implement".into()),
+            on_fail: None,
+            fallback: Vec::new(),
+            escalate: Vec::new(),
+        };
+        let gates: Vec<PassedGate> = (0..18)
+            .map(|i| PassedGate {
+                stage_id: format!("gate-{i}"),
+                command: format!("cargo test --test suite_{i} -- --nocapture"),
+                exit_code: 0,
+                expect_fail: false,
+                output_summary: format!("summary-{i} {}", "z".repeat(250)),
+            })
+            .collect();
+
+        let section = render_passed_gates_section(&gates);
+        assert!(
+            section.len() <= MAX_PASSED_GATES_PROMPT_BYTES,
+            "section bytes = {}",
+            section.len()
+        );
+        let prompt = build_prompt("Reviewer.", &stage, &["input.md".into()], &gates);
+        assert!(prompt.contains(&section));
+        // Every exact command must still be preserved
+        for i in 0..18 {
+            assert!(section.contains(&format!("cargo test --test suite_{i} -- --nocapture")));
+        }
+        assert!(section.contains(OMITTED_SUMMARY_MARKER));
     }
 
     fn interrupted_after(provider: Provider, name: &str, lines: usize) -> StreamState {

@@ -1,7 +1,8 @@
 use crate::loops::config::parse_loops_config;
 use crate::loops::workflow::{
     line_at, toml_error_reason, validate_fallback_and_escalate, validate_model_name,
-    validate_pi_model, Provider, RoleDefault, RoleDefaults, Stage, UnresolvedWorkflow, Workflow,
+    validate_pi_model, GateMode, Provider, RoleDefault, RoleDefaults, Stage, UnresolvedWorkflow,
+    Workflow,
 };
 pub use crate::loops::workflow::{parse_model_choice, CycleEscalation, ModelChoice};
 use anyhow::{bail, Context, Result};
@@ -100,6 +101,9 @@ pub struct StageResolution {
     pub stage_id: String,
     pub role: String,
     pub command: Option<String>,
+    pub checks: Vec<String>,
+    pub gate_mode: GateMode,
+    pub expect_fail: bool,
     pub choice: Option<ModelChoice>,
     pub source: ModelSource,
     pub from_repo: bool,
@@ -353,10 +357,10 @@ pub fn resolve_workflow(
     let mut resolutions = Vec::with_capacity(unresolved.stages.len());
 
     for st in unresolved.stages {
-        if st.command.is_some() {
+        if st.is_command() {
             if use_map.contains_key(st.id.as_str()) {
                 errors.push(format!(
-                    "etapa '{}' é do tipo 'command' e não aceita --use",
+                    "etapa '{}' é do tipo gate ('command'/'checks') e não aceita --use",
                     st.id
                 ));
                 continue;
@@ -366,6 +370,9 @@ pub fn resolve_workflow(
                 stage_id: st.id.clone(),
                 role: st.role.clone(),
                 command: st.command.clone(),
+                checks: st.checks.clone(),
+                gate_mode: st.gate_mode,
+                expect_fail: st.expect_fail,
                 choice: None,
                 source: ModelSource::Workflow,
                 from_repo: false,
@@ -381,6 +388,9 @@ pub fn resolve_workflow(
                 provider: None,
                 model: None,
                 command: st.command,
+                checks: st.checks,
+                gate_mode: st.gate_mode,
+                expect_fail: st.expect_fail,
                 timeout_secs: st.timeout_secs,
                 max_output_bytes: st.max_output_bytes,
                 gate_retries: st.gate_retries,
@@ -497,6 +507,9 @@ pub fn resolve_workflow(
             stage_id: st.id.clone(),
             role: st.role.clone(),
             command: None,
+            checks: Vec::new(),
+            gate_mode: GateMode::FailFast,
+            expect_fail: false,
             choice: Some(choice.clone()),
             source,
             from_repo,
@@ -512,6 +525,9 @@ pub fn resolve_workflow(
             provider: Some(choice.provider),
             model: choice.model,
             command: None,
+            checks: Vec::new(),
+            gate_mode: GateMode::FailFast,
+            expect_fail: false,
             timeout_secs: st.timeout_secs,
             max_output_bytes: None,
             gate_retries: 0,
@@ -766,6 +782,19 @@ pub fn repo_choices_digest(resolution: &WorkflowResolution) -> Option<String> {
                 hasher.update(cmd.as_bytes());
                 hasher.update(b"\0");
             }
+            if !st.checks.is_empty() {
+                hasher.update(b"checks\0");
+                for chk in &st.checks {
+                    hasher.update(chk.as_bytes());
+                    hasher.update(b"\0");
+                }
+            }
+            hasher.update(b"gate_mode\0");
+            hasher.update(st.gate_mode.as_str().as_bytes());
+            hasher.update(b"\0");
+            hasher.update(b"expect_fail\0");
+            hasher.update(if st.expect_fail { b"1" } else { b"0" });
+            hasher.update(b"\0");
         }
         if st.from_repo {
             if let Some(choice) = &st.choice {
@@ -1626,5 +1655,79 @@ escalate = [{ from_cycle = 2, use = "pi:opencode-go/glm-5.3:high" }]
             Provider::Pi
         );
         assert!(res_esc.needs_confirmation());
+    }
+
+    #[test]
+    fn repo_choices_digest_tracks_checks_gate_mode_and_expect_fail() {
+        let mut global = RoleDefaults::new();
+        global.insert(
+            "worker".into(),
+            RoleDefault {
+                provider: Provider::Claude,
+                model: None,
+                fallback: Vec::new(),
+                escalate: Vec::new(),
+            },
+        );
+        let base_raw = r#"
+name = "repo-checks"
+[[stages]]
+id = "implement"
+role = "worker"
+edits = true
+next = "gate"
+
+[[stages]]
+id = "gate"
+checks = ["cargo build", "cargo test"]
+gate_mode = "fail_fast"
+expect_fail = false
+on_pass = "done"
+on_fail = "implement"
+"#;
+        let res1 = resolve_workflow(
+            parse_workflow_unresolved(base_raw).unwrap(),
+            WorkflowOrigin::Repo,
+            &[],
+            None,
+            &global,
+        )
+        .unwrap();
+        assert!(res1.needs_confirmation());
+        assert!(res1.stages[1].command_from_repo);
+        let d1 = repo_choices_digest(&res1).unwrap();
+
+        let changed_checks = base_raw.replace("cargo test", "cargo clippy");
+        let res2 = resolve_workflow(
+            parse_workflow_unresolved(&changed_checks).unwrap(),
+            WorkflowOrigin::Repo,
+            &[],
+            None,
+            &global,
+        )
+        .unwrap();
+        assert_ne!(d1, repo_choices_digest(&res2).unwrap());
+
+        let changed_mode = base_raw.replace("fail_fast", "collect_all");
+        let res3 = resolve_workflow(
+            parse_workflow_unresolved(&changed_mode).unwrap(),
+            WorkflowOrigin::Repo,
+            &[],
+            None,
+            &global,
+        )
+        .unwrap();
+        assert_ne!(d1, repo_choices_digest(&res3).unwrap());
+
+        let changed_expect = base_raw.replace("expect_fail = false", "expect_fail = true");
+        let res4 = resolve_workflow(
+            parse_workflow_unresolved(&changed_expect).unwrap(),
+            WorkflowOrigin::Repo,
+            &[],
+            None,
+            &global,
+        )
+        .unwrap();
+        assert_ne!(d1, repo_choices_digest(&res4).unwrap());
     }
 }
