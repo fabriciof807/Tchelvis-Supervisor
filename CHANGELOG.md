@@ -7,7 +7,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-02
+
 ### Added
+- **Workflows & Loops TUI tab and deterministic pipeline runner (PR #4, `3fe2468`).**
+  - Keyboard-first **Workflows & Loops** tab in the Ratatui TUI (`tchelvis tui`) for managing workflows and active loop runs.
+  - Deterministic pipeline runner with auto-commit and pause/resume support.
+  - Multi-check gates, `expect_fail`, rich `PassedGate`, loop validation, and updated default presets (`checks` gate, `worker-gate-review`, `spec-feature`).
+- **Loop diff noise filter, structured result, stats, and `implement-gate-review` preset (PR #2).**
 - **`agy` consumer-ToS notice in `tchelvis loop run`.** When any stage can run `agy` (primary, `fallback`, `escalate`, or a `--use` override), the run explains that Google's Antigravity FAQ does not support wrapping `agy` in third-party tools on consumer plans and asks `[y/N]` before the preflight or anything else touches `agy`. With `--detach` or without a TTY the run is refused with the same explanation. Set `agy_warning = false` in `~/.config/tchelvis/loops.toml` to skip the question (default `true`; see issue #1).
 - **Loop `command` stages, `fallback`, `escalate`, and per-stage `timeout_secs`.**
   - Deterministic `command` stages run `/bin/sh -c <command>` inside the sandbox without LLM credentials or `OPENCODE_API_KEY`, support `on_pass` / `on_fail` transitions and optional `writes` capture (`.log`/`.txt`, redacted and truncated to 64 KiB), skip role `.md` and model probes, and require `loop models confirm` (invalidated on command edits) when defined in the repository.
@@ -69,6 +76,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Herdr mod UI & navigation (M2).** Replaced emoji with theme-tinted Lucide icons, consolidated navigation to the single top-bar view switcher (with the drawer header showing the active view's icon, name, and subtitle), and switched text fields to native `Input`/`Textarea` with cursor-aware editing.
 
 ### Fixed
+- **Herdr `tchelvis-tabs` agent icons and tab click switching (PR #3).** Resolved agent icon rendering and tab click switching in `tchelvis-tabs`, removed redundant inspector preview, added log clear, and dismissed overlays on panel switch.
 - **Git LFS files in loop workspaces.** With the LFS filter configured only in the repository's .git/config, agents saw pointer files. The checkout now applies the validated LFS filter and reads objects only from the local LFS store; a run is refused before cloning, with a hint to run git lfs fetch, when an object is missing (or when a pointer is not canonical), and the repository's .lfsconfig no longer affects the checkout.
 - **The agent's .lfsconfig no longer steers the engine.** Snapshot and restore ran git-lfs outside the sandbox with the workspace's .lfsconfig, so an agent could make the engine contact an address of its choice or leave pointers; the engine now overrides those settings.
 - **Daemon no longer republishes `cockpit.snapshot` in a loop.** The `doc` event produced by its own `doc.set` counted as a change and triggered a new refresh and publish (about 13 writes per second, about 1 MB/s of disk writes in `herdr-core`). Events of that doc are now ignored, and a snapshot whose content is unchanged (apart from `published_at`) is written at most every 30 s.
@@ -231,6 +239,7 @@ Initial import (`1d2563c`).
   - State persisted in `~/.local/state/cockpit/supervisor_state.json`.
 - CLI commands `status`, `watch`, `inspect`, `label`, `daemon`, `supervisor …`, `setup`, `doctor`, and `uninstall [--purge]`.
 
-[Unreleased]: https://github.com/fabriciof807/Tchelvis-Supervisor/compare/v0.2.0...main
+[Unreleased]: https://github.com/fabriciof807/Tchelvis-Supervisor/compare/v0.3.0...main
+[0.3.0]: https://github.com/fabriciof807/Tchelvis-Supervisor/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/fabriciof807/Tchelvis-Supervisor/compare/1d2563c...v0.2.0
 [0.1.0]: https://github.com/fabriciof807/Tchelvis-Supervisor/tree/1d2563c

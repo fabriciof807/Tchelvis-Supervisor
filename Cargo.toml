@@ -1,6 +1,6 @@
 [package]
 name = "tchelvis"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 authors = ["notchelvis"]
 description = "Local-first, read-only dashboard and CLI for tracking coding agents running through Herdr (hc)"
