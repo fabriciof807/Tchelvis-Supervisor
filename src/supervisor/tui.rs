@@ -5,6 +5,7 @@ use super::state::{
     SupervisorMode, Urgency,
 };
 use super::watcher::{SupervisorRuntimeStatus, WatcherEngine};
+use super::workflow_tui::{launch_external_editor, InputMode, WorkflowTuiState};
 use anyhow::{Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
@@ -261,20 +262,35 @@ pub fn build_desktop_mod_snapshot_from_parts(
     }
 }
 
+/// Top-level navigation tabs in the Supervisor TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MainTab {
+    #[default]
+    Dashboard,
+    WorkflowsAndLoops,
+}
+
 /// Interactive state for the Ratatui Supervisor TUI.
 #[derive(Debug, Default)]
 pub struct SupervisorTuiApp {
+    pub active_tab: MainTab,
     pub selected_index: usize,
     pub show_audit_log: bool,
     pub editing_command: bool,
     pub command_draft: String,
     command_draft_agent_id: Option<String>,
     pub status_message: Option<String>,
+    pub workflow_tui: WorkflowTuiState,
 }
 
 impl SupervisorTuiApp {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_workflow_root(mut self, repo_root: std::path::PathBuf) -> Self {
+        self.workflow_tui = WorkflowTuiState::new(repo_root, None);
+        self
     }
 
     /// Ensures `selected_index` is in bounds and syncs `command_draft` with the selected agent's Action Card.
@@ -345,25 +361,45 @@ impl SupervisorTuiApp {
     pub fn render(&mut self, frame: &mut Frame, snapshot: &DesktopModSnapshot, allow_gpu: bool) {
         self.sync_with_snapshot(snapshot);
 
-        let root_chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3),
-                Constraint::Min(10),
-                Constraint::Length(3),
-            ])
-            .split(frame.area());
+        match self.active_tab {
+            MainTab::Dashboard => {
+                let root_chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Length(3),
+                        Constraint::Length(1),
+                        Constraint::Min(10),
+                        Constraint::Length(3),
+                    ])
+                    .split(frame.area());
 
-        render_header(frame, root_chunks[0], snapshot, allow_gpu);
+                render_header(frame, root_chunks[0], snapshot, allow_gpu);
+                render_tab_bar(frame, root_chunks[1], self.active_tab);
 
-        let body_chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
-            .split(root_chunks[1]);
+                let body_chunks = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+                    .split(root_chunks[2]);
 
-        self.render_agent_list(frame, body_chunks[0], snapshot);
-        self.render_detail_panel(frame, body_chunks[1], snapshot);
-        self.render_footer(frame, root_chunks[2]);
+                self.render_agent_list(frame, body_chunks[0], snapshot);
+                self.render_detail_panel(frame, body_chunks[1], snapshot);
+                self.render_footer(frame, root_chunks[3]);
+            }
+            MainTab::WorkflowsAndLoops => {
+                let root_chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Length(3),
+                        Constraint::Length(1),
+                        Constraint::Min(10),
+                    ])
+                    .split(frame.area());
+
+                render_header(frame, root_chunks[0], snapshot, allow_gpu);
+                render_tab_bar(frame, root_chunks[1], self.active_tab);
+                self.workflow_tui.render(frame, root_chunks[2]);
+            }
+        }
     }
 
     fn render_agent_list(&self, frame: &mut Frame, area: Rect, snapshot: &DesktopModSnapshot) {
@@ -630,6 +666,33 @@ impl SupervisorTuiApp {
     }
 }
 
+fn render_tab_bar(frame: &mut Frame, area: Rect, active_tab: MainTab) {
+    let tab_style = |active: bool| {
+        if active {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Green)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        }
+    };
+    let line = Line::from(vec![
+        Span::raw(" Abas: "),
+        Span::styled(" [1] Dashboard ", tab_style(active_tab == MainTab::Dashboard)),
+        Span::raw(" "),
+        Span::styled(
+            " [2] Workflows & Loops ",
+            tab_style(active_tab == MainTab::WorkflowsAndLoops),
+        ),
+        Span::styled(
+            "  (F1/F2 | Alt+1/Alt+2)",
+            Style::default().fg(Color::DarkGray),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
+}
+
 fn render_header(frame: &mut Frame, area: Rect, snapshot: &DesktopModSnapshot, allow_gpu: bool) {
     let pill_color = match snapshot.runtime_status {
         SupervisorRuntimeStatus::Idle => Color::DarkGray,
@@ -728,6 +791,10 @@ fn run_tui_loop<B: Backend, H: HcBackend, C: CognitiveBackend>(
                 if handle_key_event(key, &mut app, &snapshot, engine)? {
                     break;
                 }
+                if let Some(req) = app.workflow_tui.pending_editor.take() {
+                    let res = launch_external_editor(terminal, &req.path);
+                    app.workflow_tui.complete_editor_request(req, res);
+                }
             }
         }
 
@@ -748,8 +815,51 @@ fn handle_key_event<H: HcBackend, C: CognitiveBackend>(
     snapshot: &DesktopModSnapshot,
     engine: &mut WatcherEngine<H, C>,
 ) -> Result<bool> {
+    let in_text_input = app.editing_command
+        || (app.active_tab == MainTab::WorkflowsAndLoops
+            && app.workflow_tui.input_mode != InputMode::Normal);
+
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        if app.active_tab == MainTab::WorkflowsAndLoops
+            && app.workflow_tui.running_workflow_cancel.is_some()
+        {
+            return app.workflow_tui.handle_key(KeyEvent::from(KeyCode::Char('C')));
+        }
         return Ok(true);
+    }
+
+    if !in_text_input {
+        match key.code {
+            KeyCode::F(1) => {
+                app.active_tab = MainTab::Dashboard;
+                return Ok(false);
+            }
+            KeyCode::F(2) => {
+                app.active_tab = MainTab::WorkflowsAndLoops;
+                return Ok(false);
+            }
+            KeyCode::Char('1') if key.modifiers.contains(KeyModifiers::ALT) => {
+                app.active_tab = MainTab::Dashboard;
+                return Ok(false);
+            }
+            KeyCode::Char('2') if key.modifiers.contains(KeyModifiers::ALT) => {
+                app.active_tab = MainTab::WorkflowsAndLoops;
+                return Ok(false);
+            }
+            KeyCode::Char('1') if app.active_tab == MainTab::Dashboard => {
+                app.active_tab = MainTab::Dashboard;
+                return Ok(false);
+            }
+            KeyCode::Char('2') if app.active_tab == MainTab::Dashboard => {
+                app.active_tab = MainTab::WorkflowsAndLoops;
+                return Ok(false);
+            }
+            _ => {}
+        }
+    }
+
+    if app.active_tab == MainTab::WorkflowsAndLoops {
+        return app.workflow_tui.handle_key(key);
     }
 
     if app.editing_command {
@@ -1002,5 +1112,46 @@ mod tests {
         assert_eq!(snap.fallback_reason.as_deref(), Some("health"));
         let json = serde_json::to_string(&snap).unwrap();
         assert!(!json.contains("sk-very-secret"));
+    }
+
+    #[test]
+    fn test_main_tab_switching_between_dashboard_and_workflows_and_loops() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let snap = build_desktop_mod_snapshot_from_parts(
+            &SupervisorRuntimeStatus::Idle,
+            false,
+            &DurableStateStore::default(),
+        );
+
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = SupervisorTuiApp::new().with_workflow_root(tmp.path().to_path_buf());
+        assert_eq!(app.active_tab, MainTab::Dashboard);
+
+        terminal.draw(|frame| app.render(frame, &snap, false)).unwrap();
+        let dash = buffer_to_text(terminal.backend());
+        assert!(dash.contains("[1] Dashboard"));
+        assert!(dash.contains("[2] Workflows & Loops"));
+        assert!(dash.contains("Monitored Agents"));
+
+        // Switch via F2
+        let cfg = crate::supervisor::config::SupervisorConfig::default();
+        let store = DurableStateStore::default();
+        let hc = crate::supervisor::hc::HcCliAdapter::new(cfg.hc.clone());
+        let cog = crate::supervisor::ollama::OllamaClient::new(cfg.clone());
+        let mut engine = WatcherEngine::new(cfg, store, hc, cog);
+
+        assert!(!handle_key_event(KeyEvent::from(KeyCode::F(2)), &mut app, &snap, &mut engine).unwrap());
+        assert_eq!(app.active_tab, MainTab::WorkflowsAndLoops);
+
+        terminal.draw(|frame| app.render(frame, &snap, false)).unwrap();
+        let wf_text = buffer_to_text(terminal.backend());
+        assert!(wf_text.contains("[1] Workflows"));
+        assert!(wf_text.contains("[2] Loops"));
+        assert!(wf_text.contains("[3] Blocos (Roles & Gates)"));
+
+        // Switch back via F1
+        assert!(!handle_key_event(KeyEvent::from(KeyCode::F(1)), &mut app, &snap, &mut engine).unwrap());
+        assert_eq!(app.active_tab, MainTab::Dashboard);
     }
 }
