@@ -1,9 +1,82 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, terminals, run, theme, window, layout } from "herdr";
+import { spaces, panes, terminals, agents, shared, run, theme, window, layout } from "herdr";
 
 export function paneKey(p) {
   return p?.pane ?? p?.id ?? null;
+}
+
+export function paneIdFrom(v) {
+  if (typeof v === "string") return v.trim() ? v : null;
+  if (v && typeof v === "object") {
+    const id = v.pane ?? v.id ?? null;
+    return typeof id === "string" && id.trim() ? id : null;
+  }
+  return null;
+}
+
+function extractAttachFromTokens(tokens) {
+  if (!Array.isArray(tokens) || tokens.length === 0) return null;
+  const cmdBase = String(tokens[0] ?? "").trim().split("/").pop();
+  if (cmdBase === "sh" || cmdBase === "bash" || cmdBase === "zsh") {
+    for (let i = 1; i < tokens.length - 1; i += 1) {
+      if (tokens[i] === "-c" || tokens[i] === "-lc") {
+        const inner = extractAttachFromString(tokens[i + 1]);
+        if (inner) return inner;
+      }
+    }
+    return null;
+  }
+  if (cmdBase !== "hc" && cmdBase !== "herdr-core") return null;
+  let attachIdx = -1;
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = String(tokens[i] ?? "").trim();
+    if (tok === "--") break;
+    if (tok === "attach") {
+      attachIdx = i;
+      break;
+    }
+  }
+  if (attachIdx < 0) return null;
+  for (let i = attachIdx + 1; i < tokens.length; i += 1) {
+    const tok = String(tokens[i] ?? "").trim().replace(/^["']|["']$/g, "");
+    if (!tok || tok === "--" || tok.startsWith("-")) continue;
+    return tok;
+  }
+  return null;
+}
+
+function extractAttachFromString(str) {
+  if (typeof str !== "string") return null;
+  const trimmed = str.trim();
+  if (!trimmed) return null;
+  const parts = trimmed.split(/\s+/);
+  for (let i = 0; i < parts.length; i += 1) {
+    const base = parts[i].replace(/^["']|["']$/g, "").split("/").pop();
+    if (base === "hc" || base === "herdr-core") {
+      const target = extractAttachFromTokens(parts.slice(i));
+      if (target) return target;
+    }
+  }
+  return null;
+}
+
+export function extractAttachTarget(term) {
+  if (!term) return null;
+  const candidates = [
+    term?.foreground?.argv,
+    term?.argv,
+    term?.command,
+    term?.foreground?.command,
+    term?.title,
+  ];
+  for (const c of candidates) {
+    const found = Array.isArray(c)
+      ? extractAttachFromTokens(c)
+      : extractAttachFromString(c);
+    if (found) return found;
+  }
+  return null;
 }
 
 export function knownAgentGlyph(name) {
@@ -17,14 +90,252 @@ export function knownAgentGlyph(name) {
   return null;
 }
 
-export function resolveTabLead(tab, allPanes, allTerms) {
-  const paneId = tab?.active_pane ?? tab?.panes?.[0] ?? null;
-  const pane = (allPanes ?? []).find((p) => paneKey(p) === paneId) ?? null;
-  const term = pane?.terminal ? (allTerms ?? []).find((t) => t.address === pane.terminal) ?? null : null;
-  const rawProg = pane?.program ?? term?.program ?? null;
-  const program = typeof rawProg === "string" ? { name: rawProg } : rawProg ?? null;
-  const programName = program?.name ?? program?.key ?? term?.foreground?.name ?? null;
-  return { paneId, pane, program, programName };
+function findPaneForTab(panesList, tab, activeSpace) {
+  if (tab?.id != null && tab.id !== "") {
+    const byTabId = panesList.filter((p) => p?.tab === tab.id || p?.tab_id === tab.id);
+    if (byTabId.length > 0) {
+      return byTabId.find((p) => p.active) ?? byTabId[0];
+    }
+  }
+  if (tab?.name) {
+    const byTabName = panesList.filter(
+      (p) =>
+        (!activeSpace?.id || !p?.space || p.space === activeSpace.id) &&
+        p?.tab_name === tab.name
+    );
+    if (byTabName.length > 0) {
+      return byTabName.find((p) => p.active) ?? byTabName[0];
+    }
+  }
+  return null;
+}
+
+function findAgentForTab(agentsList, tab, activeSpace) {
+  const spaceMatches = (a) =>
+    !activeSpace?.name || !a?.space_name || a.space_name === activeSpace.name;
+  if (tab?.id != null && tab.id !== "") {
+    const byId = agentsList.find(
+      (a) => spaceMatches(a) && (a?.tab === tab.id || a?.tab_id === tab.id)
+    );
+    if (byId) return byId;
+  }
+  if (tab?.name) {
+    const byName = agentsList.find(
+      (a) => spaceMatches(a) && a?.tab_name === tab.name
+    );
+    if (byName) return byName;
+  }
+  return null;
+}
+
+function findTermForTab(termsList, tab, activeSpace) {
+  if (activeSpace?.name && tab?.name) {
+    const expectedWhere = `${activeSpace.name} / ${tab.name}`;
+    const byWhere = termsList.find((t) => t?.where === expectedWhere);
+    if (byWhere) return byWhere;
+  }
+  if (tab?.name) {
+    return termsList.find((t) => t?.name === tab.name) ?? null;
+  }
+  return null;
+}
+
+function findPaneByTerminal(panesList, termsList, address, name = null) {
+  if (!address && !name) return null;
+  if (address) {
+    const direct = panesList.find((p) => p?.terminal === address);
+    if (direct) return direct;
+  }
+  const matchesTarget = (target) => {
+    if (!target) return false;
+    const shortTarget = target.includes("/") ? target.split("/").pop() : target;
+    return (
+      (Boolean(address) && (target === address || shortTarget === address)) ||
+      (Boolean(name) && (target === name || shortTarget === name))
+    );
+  };
+  const wrapperAddrs = new Set(
+    termsList
+      .filter((t) => matchesTarget(extractAttachTarget(t)))
+      .map((t) => t?.address)
+      .filter(Boolean)
+  );
+  if (wrapperAddrs.size > 0) {
+    const wrapped = panesList.find((p) => wrapperAddrs.has(p?.terminal));
+    if (wrapped) return wrapped;
+  }
+  return null;
+}
+
+function derefAttachTarget(term, termsList, agentsList) {
+  const attachTarget = extractAttachTarget(term);
+  if (!attachTarget) return { attachTarget: null, shortTarget: null, targetTerm: null };
+  const shortTarget = attachTarget.includes("/") ? attachTarget.split("/").pop() : attachTarget;
+  const matches = (v) => v === attachTarget || v === shortTarget;
+  let targetTerm =
+    termsList.find((t) => matches(t?.address) || matches(t?.name)) ?? null;
+  if (!targetTerm) {
+    const attachedAgent = agentsList.find((a) => matches(a?.address) || matches(a?.name));
+    if (attachedAgent?.address) {
+      targetTerm = termsList.find((t) => t?.address === attachedAgent.address) ?? null;
+    }
+  }
+  return { attachTarget, shortTarget, targetTerm };
+}
+
+function resolveProgramName(candidates) {
+  let firstNonEmpty = null;
+  for (const raw of candidates) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (firstNonEmpty === null) firstNonEmpty = raw;
+    if (knownAgentGlyph(trimmed)) return raw;
+  }
+  return firstNonEmpty;
+}
+
+export function resolveTabLead(
+  tab,
+  allPanes,
+  allTerms,
+  allAgents = [],
+  activeSpace = null,
+  cockpitSnap = null
+) {
+  const panesList = Array.isArray(allPanes) ? allPanes : [];
+  const termsList = Array.isArray(allTerms) ? allTerms : [];
+  const agentsList = Array.isArray(allAgents) ? allAgents : [];
+  const snapAgents = Array.isArray(cockpitSnap?.agents) ? cockpitSnap.agents : [];
+
+  const directSource = [tab?.active_pane, tab?.pane, tab?.panes?.[0]].find(
+    (v) => paneIdFrom(v) !== null
+  );
+  let paneId = paneIdFrom(directSource);
+  let pane = paneId
+    ? panesList.find((p) => paneKey(p) === paneId) ??
+      (directSource && typeof directSource === "object" ? directSource : null)
+    : null;
+
+  let agentFromTab = null;
+  let termFromTab = null;
+
+  if (!paneId) {
+    pane = findPaneForTab(panesList, tab, activeSpace);
+    paneId = paneKey(pane);
+  }
+
+  if (!pane) {
+    agentFromTab = findAgentForTab(agentsList, tab, activeSpace);
+    if (agentFromTab) {
+      const agentPaneId = paneIdFrom(agentFromTab.pane);
+      if (agentPaneId) {
+        pane = panesList.find((p) => paneKey(p) === agentPaneId) ?? null;
+      }
+      if (!pane && agentFromTab.address) {
+        pane = findPaneByTerminal(
+          panesList,
+          termsList,
+          agentFromTab.address,
+          agentFromTab.name ?? tab?.name
+        );
+      }
+      paneId = paneKey(pane);
+    }
+  }
+
+  if (!pane) {
+    termFromTab = findTermForTab(termsList, tab, activeSpace);
+    if (termFromTab?.address) {
+      pane = findPaneByTerminal(
+        panesList,
+        termsList,
+        termFromTab.address,
+        termFromTab.name ?? tab?.name
+      );
+      paneId = paneKey(pane);
+    }
+  }
+
+  const term = pane?.terminal
+    ? termsList.find((t) => t?.address === pane.terminal) ?? null
+    : agentFromTab?.address
+      ? termsList.find((t) => t?.address === agentFromTab.address) ?? null
+      : termFromTab ?? null;
+
+  const { attachTarget, shortTarget, targetTerm } = derefAttachTarget(term, termsList, agentsList);
+
+  const agent =
+    (targetTerm?.address && agentsList.find((a) => a?.address === targetTerm.address)) ||
+    (attachTarget &&
+      agentsList.find(
+        (a) =>
+          a?.address === attachTarget ||
+          a?.address === shortTarget ||
+          a?.name === attachTarget ||
+          a?.name === shortTarget
+      )) ||
+    (term?.address && agentsList.find((a) => a?.address === term.address)) ||
+    (paneId && agentsList.find((a) => paneIdFrom(a?.pane) === paneId)) ||
+    agentFromTab ||
+    findAgentForTab(agentsList, tab, activeSpace) ||
+    null;
+
+  const snapAddrs = [
+    targetTerm?.address,
+    agent?.address,
+    term?.address,
+    pane?.terminal,
+    shortTarget,
+    attachTarget,
+  ].filter(Boolean);
+  let snapAgent = null;
+  for (const addr of snapAddrs) {
+    snapAgent = snapAgents.find((s) => s?.address === addr) ?? null;
+    if (snapAgent) break;
+  }
+
+  const rawProg =
+    pane?.program ?? agent?.program ?? targetTerm?.program ?? term?.program ?? null;
+  const program =
+    typeof rawProg === "string"
+      ? rawProg.trim()
+        ? { name: rawProg }
+        : null
+      : rawProg ?? null;
+
+  const fgName = (fg) => (typeof fg === "string" ? fg : fg?.name);
+  const programName = resolveProgramName([
+    program?.name,
+    program?.key,
+    typeof agent?.program === "string" ? agent.program : agent?.program?.name,
+    agent?.agent,
+    targetTerm?.labels?.["cockpit.agent"],
+    term?.labels?.["cockpit.agent"],
+    targetTerm?.agent,
+    term?.agent,
+    fgName(targetTerm?.foreground),
+    fgName(term?.foreground),
+    snapAgent?.agent_kind,
+    pane?.title,
+    tab?.name,
+  ]);
+
+  const agentAddress =
+    agent?.address ?? targetTerm?.address ?? term?.address ?? pane?.terminal ?? null;
+
+  return { paneId, pane, program, programName, agentAddress };
+}
+
+export function focusTabTarget(item, runFn) {
+  if (typeof runFn !== "function") return;
+  if (item?.paneId) {
+    runFn("pane.focus", { pane: item.paneId });
+  } else if (item?.agentAddress) {
+    runFn("agent.focus", { terminal: item.agentAddress });
+  } else if (item?.tab?.id) {
+    runFn("tab.select", { tab: item.tab.id });
+  }
 }
 
 function find(node, id) {
@@ -121,7 +432,7 @@ export default class TchelvisTabsMod extends View {
           .child(label(tab, lead))
       )
       .on_click(() => {
-        if (c.paneId) run("pane.focus", { pane: c.paneId });
+        focusTabTarget(c, run);
       });
   }
 
@@ -169,15 +480,29 @@ export default class TchelvisTabsMod extends View {
     const tabs = activeSpace?.tabs ?? [];
     const allPanes = panes() ?? [];
     const allTerms = terminals() ?? [];
+    const allAgents = agents() ?? [];
+    const cockpitSnap = shared("cockpit.snapshot");
     const padLeft = this.lightsPadding();
 
     const items = tabs.map((tab) => {
-      const resolved = resolveTabLead(tab, allPanes, allTerms);
+      const resolved = resolveTabLead(
+        tab,
+        allPanes,
+        allTerms,
+        allAgents,
+        activeSpace,
+        cockpitSnap
+      );
       return {
         tab,
-        lead: resolved.pane ? { ...resolved.pane, program: resolved.program } : null,
+        lead: resolved.pane
+          ? { ...resolved.pane, program: resolved.program }
+          : resolved.program
+            ? { program: resolved.program }
+            : null,
         paneId: resolved.paneId,
         programName: resolved.programName,
+        agentAddress: resolved.agentAddress,
       };
     });
 
