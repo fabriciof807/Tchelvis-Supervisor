@@ -608,7 +608,7 @@ fn unsandboxed_run_marks_line_one_keeps_five_lines_and_needs_both_gates() {
 
     let out = h
         .cmd()
-        .args(["loop", "run", "fast-worker-reviewer", "add feature"])
+        .args(["loop", "run", "worker-gate-review", "add feature"])
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -627,7 +627,7 @@ fn unsandboxed_run_marks_line_one_keeps_five_lines_and_needs_both_gates() {
     fs::write(&path, none.replace("allow_unsandboxed = true\n", "")).unwrap();
     let refused = h
         .cmd()
-        .args(["loop", "run", "fast-worker-reviewer", "add feature"])
+        .args(["loop", "run", "worker-gate-review", "add feature"])
         .output()
         .unwrap();
     assert_ne!(refused.status.code(), Some(0));
@@ -665,7 +665,7 @@ fn init_twice_keeps_edited_files_and_does_not_touch_repo_gitignore() {
     let custom_cfg =
         "# user customized\nauto_approve_in_sandbox = true\n[sandbox]\nkind = \"inherited\"\n";
     let role_path = h.repo.join(".loops/roles/worker.md");
-    let wf_path = h.repo.join(".loops/workflows/fast-worker-reviewer.toml");
+    let wf_path = h.repo.join(".loops/workflows/worker-gate-review.toml");
     fs::write(&cfg_path, custom_cfg).unwrap();
     fs::write(&role_path, "# customized worker\n").unwrap();
     fs::write(&wf_path, "# customized workflow\n").unwrap();
@@ -778,11 +778,11 @@ fn run_pass_error_escalate_and_cancel_outcomes_exit_codes_5line_stdout_and_branc
         .trim()
         .to_string();
 
-    // 1. PASS using preset `fast-worker-reviewer` + ANSI escape in stderr/summary (to verify sanitization)
+    // 1. PASS using preset `worker-gate-review` + ANSI escape in stderr/summary (to verify sanitization)
     let pass_out = h
         .cmd()
         .env("LOOP_TEST_ESCAPE_ANSI", "1")
-        .args(["loop", "run", "fast-worker-reviewer", "add feature"])
+        .args(["loop", "run", "worker-gate-review", "add feature"])
         .output()
         .unwrap();
     assert_eq!(
@@ -794,7 +794,7 @@ fn run_pass_error_escalate_and_cancel_outcomes_exit_codes_5line_stdout_and_branc
     let pass_stdout = String::from_utf8_lossy(&pass_out.stdout);
     let lines: Vec<&str> = pass_stdout.lines().collect();
     assert!(lines.len() <= 5 && !lines.is_empty(), "lines={:?}", lines);
-    assert!(lines[0].starts_with("STATUS: PASS | LOOP: fast-worker-reviewer"));
+    assert!(lines[0].starts_with("STATUS: PASS | LOOP: worker-gate-review"));
     assert!(!pass_stdout.contains('\x1b'), "ANSI leaked into stdout");
 
     let run_id = lines[1]
@@ -807,7 +807,7 @@ fn run_pass_error_escalate_and_cancel_outcomes_exit_codes_5line_stdout_and_branc
         .unwrap()
         .trim()
         .to_string();
-    assert!(branch.starts_with("loop/fast-worker-reviewer-"));
+    assert!(branch.starts_with("loop/worker-gate-review-"));
 
     // Checkout and HEAD untouched; branch created with agent work
     let head_after = String::from_utf8_lossy(&h.git(&["rev-parse", "HEAD"]).stdout)
@@ -844,7 +844,7 @@ fn run_pass_error_escalate_and_cancel_outcomes_exit_codes_5line_stdout_and_branc
     let err_out = h
         .cmd()
         .env("LOOP_TEST_CLAUDE_FAIL", "1")
-        .args(["loop", "run", "fast-worker-reviewer", "fail please"])
+        .args(["loop", "run", "worker-gate-review", "fail please"])
         .output()
         .unwrap();
     assert_eq!(err_out.status.code(), Some(1));
@@ -857,7 +857,7 @@ fn run_pass_error_escalate_and_cancel_outcomes_exit_codes_5line_stdout_and_branc
         .args([
             "loop",
             "run",
-            "fast-worker-reviewer",
+            "worker-gate-review",
             "--max-cycles",
             "1",
             "keep retrying",
@@ -877,7 +877,7 @@ fn run_pass_error_escalate_and_cancel_outcomes_exit_codes_5line_stdout_and_branc
         .env("LOOP_TEST_READY_FILE", &ready_file)
         .env("LOOP_TEST_SPAWN_SETSID_PIDFILE", &pid_file)
         .env("LOOP_TEST_SLEEP_SECS", "30")
-        .args(["loop", "run", "fast-worker-reviewer", "slow task"])
+        .args(["loop", "run", "worker-gate-review", "slow task"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -934,7 +934,7 @@ fn usage_errors_missing_bwrap_and_path_like_run_id_refused() {
     // auto_approve_in_sandbox = false -> exit 2
     let no_approve = h
         .cmd()
-        .args(["loop", "run", "fast-worker-reviewer", "hello"])
+        .args(["loop", "run", "worker-gate-review", "hello"])
         .output()
         .unwrap();
     assert_eq!(no_approve.status.code(), Some(2));
@@ -944,7 +944,7 @@ fn usage_errors_missing_bwrap_and_path_like_run_id_refused() {
     // --detach without Herdr -> exit 2
     let no_hc = h
         .cmd()
-        .args(["loop", "run", "fast-worker-reviewer", "hello", "--detach"])
+        .args(["loop", "run", "worker-gate-review", "hello", "--detach"])
         .output()
         .unwrap();
     assert_eq!(no_hc.status.code(), Some(2));
@@ -957,7 +957,7 @@ fn usage_errors_missing_bwrap_and_path_like_run_id_refused() {
         .args([
             "loop",
             "run",
-            "fast-worker-reviewer",
+            "worker-gate-review",
             "inline",
             "--input-file",
         ])
@@ -969,7 +969,7 @@ fn usage_errors_missing_bwrap_and_path_like_run_id_refused() {
     // neither prompt nor --input-file -> exit 2
     let missing_prompt = h
         .cmd()
-        .args(["loop", "run", "fast-worker-reviewer"])
+        .args(["loop", "run", "worker-gate-review"])
         .output()
         .unwrap();
     assert_eq!(missing_prompt.status.code(), Some(2));
@@ -980,7 +980,7 @@ fn usage_errors_missing_bwrap_and_path_like_run_id_refused() {
         .args([
             "loop",
             "run",
-            "fast-worker-reviewer",
+            "worker-gate-review",
             "hello",
             "--use",
             "ghost=claude",
@@ -995,7 +995,7 @@ fn usage_errors_missing_bwrap_and_path_like_run_id_refused() {
         .args([
             "loop",
             "run",
-            "fast-worker-reviewer",
+            "worker-gate-review",
             "hello",
             "--use",
             "worker=unknowncli",
@@ -1009,7 +1009,7 @@ fn usage_errors_missing_bwrap_and_path_like_run_id_refused() {
         .args([
             "loop",
             "run",
-            "fast-worker-reviewer",
+            "worker-gate-review",
             "hello",
             "--use",
             "missing_equals",
@@ -1042,7 +1042,7 @@ fn usage_errors_missing_bwrap_and_path_like_run_id_refused() {
     let bwrap_chk = h
         .cmd()
         .env("PATH", h.path_without_bwrap())
-        .args(["loop", "check", "fast-worker-reviewer"])
+        .args(["loop", "check", "worker-gate-review"])
         .output()
         .unwrap();
     assert_eq!(bwrap_chk.status.code(), Some(1));
@@ -1051,7 +1051,7 @@ fn usage_errors_missing_bwrap_and_path_like_run_id_refused() {
     let bwrap_run = h
         .cmd()
         .env("PATH", h.path_without_bwrap())
-        .args(["loop", "run", "fast-worker-reviewer", "hello"])
+        .args(["loop", "run", "worker-gate-review", "hello"])
         .output()
         .unwrap();
     assert_eq!(
@@ -1072,7 +1072,7 @@ fn max_concurrent_enforced_and_clean_behavior() {
     // Run 1 finishes cleanly so we have a branch + run_dir + workspace to clean
     let pass = h
         .cmd()
-        .args(["loop", "run", "fast-worker-reviewer", "task one"])
+        .args(["loop", "run", "worker-gate-review", "task one"])
         .output()
         .unwrap();
     assert_eq!(pass.status.code(), Some(0));
@@ -1095,7 +1095,7 @@ fn max_concurrent_enforced_and_clean_behavior() {
         .cmd()
         .env("LOOP_TEST_READY_FILE", &ready_file)
         .env("LOOP_TEST_SLEEP_SECS", "20")
-        .args(["loop", "run", "fast-worker-reviewer", "active task"])
+        .args(["loop", "run", "worker-gate-review", "active task"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1108,7 +1108,7 @@ fn max_concurrent_enforced_and_clean_behavior() {
 
     let second = h
         .cmd()
-        .args(["loop", "run", "fast-worker-reviewer", "overflow task"])
+        .args(["loop", "run", "worker-gate-review", "overflow task"])
         .output()
         .unwrap();
     assert_eq!(second.status.code(), Some(1));
@@ -1174,7 +1174,7 @@ fn detach_prints_only_run_id_spawns_engine_via_herdr_and_writes_single_wake_mess
         .args([
             "loop",
             "run",
-            "fast-worker-reviewer",
+            "worker-gate-review",
             "detached task",
             "--detach",
         ])
@@ -1253,7 +1253,7 @@ fn detach_prints_only_run_id_spawns_engine_via_herdr_and_writes_single_wake_mess
         .cmd()
         .env("HC_TERMINAL_ID", "t1")
         .env("LOOP_TEST_HC_FAIL", "1")
-        .args(["loop", "run", "fast-worker-reviewer", "hc fail", "--detach"])
+        .args(["loop", "run", "worker-gate-review", "hc fail", "--detach"])
         .output()
         .unwrap();
     assert_eq!(fail_det.status.code(), Some(1));
@@ -1567,7 +1567,7 @@ fn accounts_and_opencode_api_key_isolation_shell_fallback_and_redaction() {
     h.write_default_inherited_config(2, true);
     let no_cred = h
         .cmd()
-        .args(["loop", "run", "fast-worker-reviewer", "task"])
+        .args(["loop", "run", "worker-gate-review", "task"])
         .output()
         .unwrap();
     assert_eq!(no_cred.status.code(), Some(1));
@@ -1581,7 +1581,7 @@ fn accounts_and_opencode_api_key_isolation_shell_fallback_and_redaction() {
         .args([
             "loop",
             "run",
-            "fast-worker-reviewer",
+            "worker-gate-review",
             "task",
             "--use",
             "implement=opencode:opencode-go/glm-paid",
@@ -1597,7 +1597,7 @@ fn accounts_and_opencode_api_key_isolation_shell_fallback_and_redaction() {
         .args([
             "loop",
             "run",
-            "fast-worker-reviewer",
+            "worker-gate-review",
             "task",
             "--use",
             "implement=opencode:opencode/glm-4.7-free",
@@ -1634,7 +1634,7 @@ fn accounts_and_opencode_api_key_isolation_shell_fallback_and_redaction() {
         .args([
             "loop",
             "run",
-            "fast-worker-reviewer",
+            "worker-gate-review",
             "task",
             "--use",
             "implement=opencode:opencode-go/glm-paid",
@@ -1653,7 +1653,7 @@ fn accounts_and_opencode_api_key_isolation_shell_fallback_and_redaction() {
         .args([
             "loop",
             "run",
-            "fast-worker-reviewer",
+            "worker-gate-review",
             "task",
             "--use",
             "implement=opencode:opencode-go/glm-paid",
@@ -1706,7 +1706,7 @@ fn ctrl_c_during_preflight_exits_4_and_leaves_no_artifacts() {
         .cmd()
         .env("LOOP_TEST_PROBE_READY_FILE", &probe_ready)
         .env("LOOP_TEST_PROBE_SLEEP_SECS", "20")
-        .args(["loop", "run", "fast-worker-reviewer", "cancel during probe"])
+        .args(["loop", "run", "worker-gate-review", "cancel during probe"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1759,7 +1759,7 @@ fn workspace_models_toml_is_ignored_and_engine_refuses_duplicate_lock() {
         .args([
             "loop",
             "run",
-            "fast-worker-reviewer",
+            "worker-gate-review",
             "lock check",
             "--detach",
         ])
@@ -1841,14 +1841,14 @@ fn list_runs_auth_login_and_input_file_work_end_to_end() {
     // `loop list` shows presets
     let list_wf = h.cmd().args(["loop", "list"]).output().unwrap();
     assert_eq!(list_wf.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&list_wf.stdout).contains("fast-worker-reviewer"));
+    assert!(String::from_utf8_lossy(&list_wf.stdout).contains("worker-gate-review"));
 
     // `--input-file` happy path
     let task_file = h.tmp.path().join("task.md");
     fs::write(&task_file, "Implement feature from input file\n").unwrap();
     let run_out = h
         .cmd()
-        .args(["loop", "run", "fast-worker-reviewer", "--input-file"])
+        .args(["loop", "run", "worker-gate-review", "--input-file"])
         .arg(&task_file)
         .output()
         .unwrap();
@@ -1880,7 +1880,7 @@ fn register(h: &LoopHarness, id: &str, dir: &Path, status: &str, pid: Option<u32
         .register_loop(&tchelvis::orch::store::LoopRunRecord {
             run_id: id.to_string(),
             dir: dir.display().to_string(),
-            workflow: "fast-worker-reviewer".to_string(),
+            workflow: "worker-gate-review".to_string(),
             status: status.to_string(),
             caller_terminal: None,
             caller_created_ms: None,
@@ -1936,7 +1936,7 @@ fn engine_runs_only_a_registered_unfinished_run() {
     h.write_accounts();
     let out = h
         .cmd()
-        .args(["loop", "run", "fast-worker-reviewer", "x"])
+        .args(["loop", "run", "worker-gate-review", "x"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
@@ -1983,7 +1983,7 @@ fn confirmation_covers_the_repository_choices_whatever_use_overrides() {
     )
     .unwrap();
     let run = |extra: &[&str]| {
-        let mut args = vec!["loop", "run", "fast-worker-reviewer", "x"];
+        let mut args = vec!["loop", "run", "worker-gate-review", "x"];
         args.extend_from_slice(extra);
         let out = h.cmd().args(&args).stdin(Stdio::null()).output().unwrap();
         (
@@ -1994,11 +1994,12 @@ fn confirmation_covers_the_repository_choices_whatever_use_overrides() {
     let stages: Vec<String> = {
         let out = h
             .cmd()
-            .args(["loop", "models", "fast-worker-reviewer"])
+            .args(["loop", "models", "worker-gate-review"])
             .output()
             .unwrap();
         String::from_utf8_lossy(&out.stdout)
             .lines()
+            .filter(|l| !l.contains(" (command): "))
             .filter_map(|l| Some(l.trim().split_once(" (")?.0.to_string()))
             .collect()
     };
@@ -2012,7 +2013,7 @@ fn confirmation_covers_the_repository_choices_whatever_use_overrides() {
     assert_eq!(run(&["--use", &first]).0, Some(1));
     let ok = h
         .cmd()
-        .args(["loop", "models", "confirm", "fast-worker-reviewer"])
+        .args(["loop", "models", "confirm", "worker-gate-review"])
         .output()
         .unwrap();
     assert_eq!(ok.status.code(), Some(0));
@@ -2040,7 +2041,7 @@ fn agy_notice_refuses_without_a_terminal_unless_turned_off() {
     // The reviewer default is agy and stdin is not a TTY: refuse before creating anything.
     let out = h
         .cmd()
-        .args(["loop", "run", "fast-worker-reviewer", "x"])
+        .args(["loop", "run", "worker-gate-review", "x"])
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -2065,7 +2066,7 @@ fn agy_notice_refuses_without_a_terminal_unless_turned_off() {
         .args([
             "loop",
             "run",
-            "fast-worker-reviewer",
+            "worker-gate-review",
             "--use",
             "review=claude:haiku",
             "x",
@@ -2088,7 +2089,7 @@ fn agy_notice_refuses_without_a_terminal_unless_turned_off() {
     .unwrap();
     let out = h
         .cmd()
-        .args(["loop", "run", "fast-worker-reviewer", "x"])
+        .args(["loop", "run", "worker-gate-review", "x"])
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -2108,7 +2109,7 @@ fn foreground_run_inside_herdr_wakes_nobody() {
     let out = h
         .cmd()
         .env("HC_TERMINAL_ID", "t1")
-        .args(["loop", "run", "fast-worker-reviewer", "x"])
+        .args(["loop", "run", "worker-gate-review", "x"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
@@ -2126,7 +2127,7 @@ fn terminal_output_never_carries_escape_sequences() {
     h.write_default_inherited_config(2, true);
     h.write_accounts();
     h.cmd().args(["loop", "init"]).output().unwrap();
-    let wf = h.repo.join(".loops/workflows/fast-worker-reviewer.toml");
+    let wf = h.repo.join(".loops/workflows/worker-gate-review.toml");
     let raw = fs::read_to_string(&wf).unwrap();
     let start = raw.find("description").unwrap();
     let end = start + raw[start..].find('\n').unwrap();
@@ -2141,10 +2142,16 @@ fn terminal_output_never_carries_escape_sequences() {
     .unwrap();
     h.git(&["add", "-A"]);
     h.git(&["commit", "-m", "loops"]);
+    let confirm = h
+        .cmd()
+        .args(["loop", "models", "confirm", "worker-gate-review"])
+        .output()
+        .unwrap();
+    assert_eq!(confirm.status.code(), Some(0), "{confirm:?}");
     let run = h
         .cmd()
         .env("LOOP_TEST_ESCAPE_ANSI", "1")
-        .args(["loop", "run", "fast-worker-reviewer", "x"])
+        .args(["loop", "run", "worker-gate-review", "x"])
         .output()
         .unwrap();
     assert_eq!(run.status.code(), Some(0), "{run:?}");
@@ -2227,7 +2234,7 @@ fn result_of_a_run_that_never_started_still_has_five_lines() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert_eq!(text.lines().count(), 5, "{text}");
-    assert!(text.starts_with("STATUS: ERROR | LOOP: fast-worker-reviewer"));
+    assert!(text.starts_with("STATUS: ERROR | LOOP: worker-gate-review"));
 }
 
 #[test]
@@ -2237,7 +2244,7 @@ fn stop_never_signals_a_process_that_is_not_the_registered_engine() {
     h.write_accounts();
     let out = h
         .cmd()
-        .args(["loop", "run", "fast-worker-reviewer", "x"])
+        .args(["loop", "run", "worker-gate-review", "x"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
@@ -2272,7 +2279,7 @@ fn a_dead_engine_neither_blocks_new_loops_nor_clean() {
     register(&h, "r1", &dir, "RUNNING", Some(4_000_000));
     let out = h
         .cmd()
-        .args(["loop", "run", "fast-worker-reviewer", "x"])
+        .args(["loop", "run", "worker-gate-review", "x"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
@@ -2294,7 +2301,7 @@ fn detached_engine_is_the_same_binary_by_absolute_path() {
         .cmd()
         .env("HC_TERMINAL_ID", "t1")
         .env("LOOP_TEST_HC_SKIP_SPAWN", "1")
-        .args(["loop", "run", "fast-worker-reviewer", "x", "--detach"])
+        .args(["loop", "run", "worker-gate-review", "x", "--detach"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
@@ -2335,7 +2342,7 @@ fn preflight_auto_caches_evidence_discards_only_failed_stage_and_keeps_on_verdic
     h.clear_traces();
     let run1 = h
         .cmd()
-        .args(["loop", "run", "fast-worker-reviewer", "first auto run"])
+        .args(["loop", "run", "worker-gate-review", "first auto run"])
         .output()
         .unwrap();
     assert_eq!(
@@ -2364,7 +2371,7 @@ fn preflight_auto_caches_evidence_discards_only_failed_stage_and_keeps_on_verdic
     h.clear_traces();
     let run2 = h
         .cmd()
-        .args(["loop", "run", "fast-worker-reviewer", "second auto run"])
+        .args(["loop", "run", "worker-gate-review", "second auto run"])
         .output()
         .unwrap();
     assert_eq!(
@@ -2386,7 +2393,7 @@ fn preflight_auto_caches_evidence_discards_only_failed_stage_and_keeps_on_verdic
     let fail_agy = h
         .cmd()
         .env("LOOP_TEST_AGY_FAIL", "1")
-        .args(["loop", "run", "fast-worker-reviewer", "agy stage fails"])
+        .args(["loop", "run", "worker-gate-review", "agy stage fails"])
         .output()
         .unwrap();
     assert_eq!(
@@ -2403,7 +2410,7 @@ fn preflight_auto_caches_evidence_discards_only_failed_stage_and_keeps_on_verdic
     h.clear_traces();
     let recover = h
         .cmd()
-        .args(["loop", "run", "fast-worker-reviewer", "after agy fail"])
+        .args(["loop", "run", "worker-gate-review", "after agy fail"])
         .output()
         .unwrap();
     assert_eq!(
@@ -2434,7 +2441,7 @@ fn preflight_auto_caches_evidence_discards_only_failed_stage_and_keeps_on_verdic
         let bad_out = h
             .cmd()
             .env(env_flag, "1")
-            .args(["loop", "run", "fast-worker-reviewer", "bad reviewer output"])
+            .args(["loop", "run", "worker-gate-review", "bad reviewer output"])
             .output()
             .unwrap();
         assert_eq!(
@@ -2451,7 +2458,7 @@ fn preflight_auto_caches_evidence_discards_only_failed_stage_and_keeps_on_verdic
             .args([
                 "loop",
                 "run",
-                "fast-worker-reviewer",
+                "worker-gate-review",
                 "after non-stage error",
             ])
             .output()
@@ -2560,7 +2567,7 @@ fn preflight_free_and_always_modes_work_end_to_end() {
     );
     let seed = h
         .cmd()
-        .args(["loop", "run", "fast-worker-reviewer", "seed evidence"])
+        .args(["loop", "run", "worker-gate-review", "seed evidence"])
         .output()
         .unwrap();
     assert_eq!(seed.status.code(), Some(0));
@@ -2576,7 +2583,7 @@ fn preflight_free_and_always_modes_work_end_to_end() {
     h.clear_traces();
     let always_run = h
         .cmd()
-        .args(["loop", "run", "fast-worker-reviewer", "always probes"])
+        .args(["loop", "run", "worker-gate-review", "always probes"])
         .output()
         .unwrap();
     assert_eq!(always_run.status.code(), Some(0));
@@ -2619,7 +2626,7 @@ fn loop_check_live_and_auth_never_leak_secrets() {
     h.clear_traces();
     let chk1 = h
         .cmd()
-        .args(["loop", "check", "fast-worker-reviewer"])
+        .args(["loop", "check", "worker-gate-review"])
         .output()
         .unwrap();
     assert_eq!(chk1.status.code(), Some(0));
@@ -2632,7 +2639,7 @@ fn loop_check_live_and_auth_never_leak_secrets() {
     // `loop check --live` executes probes and records evidence for subsequent runs.
     let chk_live = h
         .cmd()
-        .args(["loop", "check", "fast-worker-reviewer", "--live"])
+        .args(["loop", "check", "worker-gate-review", "--live"])
         .output()
         .unwrap();
     assert_eq!(chk_live.status.code(), Some(0));
@@ -2644,7 +2651,7 @@ fn loop_check_live_and_auth_never_leak_secrets() {
     h.clear_traces();
     let chk2 = h
         .cmd()
-        .args(["loop", "check", "fast-worker-reviewer"])
+        .args(["loop", "check", "worker-gate-review"])
         .output()
         .unwrap();
     assert_eq!(chk2.status.code(), Some(0));
@@ -2654,7 +2661,7 @@ fn loop_check_live_and_auth_never_leak_secrets() {
 
     let run_after_live = h
         .cmd()
-        .args(["loop", "run", "fast-worker-reviewer", "reuses live check"])
+        .args(["loop", "run", "worker-gate-review", "reuses live check"])
         .output()
         .unwrap();
     assert_eq!(run_after_live.status.code(), Some(0));
@@ -2699,7 +2706,7 @@ fn bwrap_sandbox_blocks_stage_from_reading_model_evidence() {
         .env("PATH", &path_with_home_bin)
         .env("LOOP_TEST_CHECK_EVIDENCE_PATH", &ev_path)
         .env("LOOP_TEST_CHECK_EVIDENCE_OUT", "ev_check.txt")
-        .args(["loop", "run", "fast-worker-reviewer", "bwrap isolation"])
+        .args(["loop", "run", "worker-gate-review", "bwrap isolation"])
         .output()
         .unwrap();
     assert_eq!(
@@ -2727,7 +2734,7 @@ fn a_failed_probe_discards_the_evidence_of_its_own_pair() {
 
     let seed = h
         .cmd()
-        .args(["loop", "check", "fast-worker-reviewer", "--live"])
+        .args(["loop", "check", "worker-gate-review", "--live"])
         .output()
         .unwrap();
     assert_eq!(seed.status.code(), Some(0));
@@ -2735,7 +2742,7 @@ fn a_failed_probe_discards_the_evidence_of_its_own_pair() {
     let broken = h
         .cmd()
         .env("LOOP_TEST_AGY_FAIL_PROBE", "1")
-        .args(["loop", "check", "fast-worker-reviewer", "--live"])
+        .args(["loop", "check", "worker-gate-review", "--live"])
         .output()
         .unwrap();
     assert_eq!(broken.status.code(), Some(1));
@@ -2746,7 +2753,7 @@ fn a_failed_probe_discards_the_evidence_of_its_own_pair() {
         .args([
             "loop",
             "run",
-            "fast-worker-reviewer",
+            "worker-gate-review",
             "after a failed probe",
         ])
         .output()
@@ -2773,10 +2780,10 @@ fn claude_evidence_is_kept_without_the_profile_hidden_by_the_sandbox() {
             .output()
             .unwrap()
     };
-    let live = run(&["loop", "check", "fast-worker-reviewer", "--live"]);
+    let live = run(&["loop", "check", "worker-gate-review", "--live"]);
     assert_eq!(live.status.code(), Some(0));
     h.clear_traces();
-    let out = run(&["loop", "run", "fast-worker-reviewer", "x"]);
+    let out = run(&["loop", "run", "worker-gate-review", "x"]);
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(count_probe_traces(&h, "claude"), 0);
 }
@@ -2807,7 +2814,7 @@ fn agy_absent_message_mentions_keyring_vs_file_and_matches_between_auth_and_pref
 
     let run_out = h
         .cmd()
-        .args(["loop", "run", "fast-worker-reviewer", "missing agy"])
+        .args(["loop", "run", "worker-gate-review", "missing agy"])
         .output()
         .unwrap();
     assert_eq!(run_out.status.code(), Some(1));
@@ -2971,7 +2978,7 @@ fn detach_passes_loop_name_and_retries_without_name_only_on_name_rejection() {
         .cmd()
         .env("HC_TERMINAL_ID", "t1")
         .env("LOOP_TEST_HC_SKIP_SPAWN", "1")
-        .args(["loop", "run", "fast-worker-reviewer", "named", "--detach"])
+        .args(["loop", "run", "worker-gate-review", "named", "--detach"])
         .output()
         .unwrap();
     assert_eq!(
@@ -3008,7 +3015,7 @@ fn detach_passes_loop_name_and_retries_without_name_only_on_name_rejection() {
         .args([
             "loop",
             "run",
-            "fast-worker-reviewer",
+            "worker-gate-review",
             "name reject",
             "--detach",
         ])
@@ -3038,7 +3045,7 @@ fn detach_passes_loop_name_and_retries_without_name_only_on_name_rejection() {
         .args([
             "loop",
             "run",
-            "fast-worker-reviewer",
+            "worker-gate-review",
             "generic fail",
             "--detach",
         ])
@@ -3057,7 +3064,7 @@ fn foreground_run_prints_run_id_on_stderr_and_keeps_five_line_stdout() {
 
     let out = h
         .cmd()
-        .args(["loop", "run", "fast-worker-reviewer", "fg check"])
+        .args(["loop", "run", "worker-gate-review", "fg check"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
@@ -3134,7 +3141,7 @@ fn list_active_and_optional_stop_respect_current_repo_and_multiplicity() {
         .cmd_in(&other_repo)
         .env("LOOP_TEST_READY_FILE", &ready_other)
         .env("LOOP_TEST_SLEEP_SECS", "30")
-        .args(["loop", "run", "fast-worker-reviewer", "other repo loop"])
+        .args(["loop", "run", "worker-gate-review", "other repo loop"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -3168,7 +3175,7 @@ fn list_active_and_optional_stop_respect_current_repo_and_multiplicity() {
         .cmd()
         .env("LOOP_TEST_READY_FILE", &ready1)
         .env("LOOP_TEST_SLEEP_SECS", "30")
-        .args(["loop", "run", "fast-worker-reviewer", "repo loop 1"])
+        .args(["loop", "run", "worker-gate-review", "repo loop 1"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -3193,7 +3200,7 @@ fn list_active_and_optional_stop_respect_current_repo_and_multiplicity() {
         .cmd()
         .env("LOOP_TEST_READY_FILE", &ready2)
         .env("LOOP_TEST_SLEEP_SECS", "30")
-        .args(["loop", "run", "fast-worker-reviewer", "repo loop 2"])
+        .args(["loop", "run", "worker-gate-review", "repo loop 2"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -3257,7 +3264,7 @@ fn cleaned_run_commands_report_removed_records_and_preserve_unstarted_message() 
 
     let run = h
         .cmd()
-        .args(["loop", "run", "fast-worker-reviewer", "to clean"])
+        .args(["loop", "run", "worker-gate-review", "to clean"])
         .output()
         .unwrap();
     assert_eq!(run.status.code(), Some(0));
@@ -3369,7 +3376,7 @@ fn inherited_sandbox_ignores_agy_loop_login_and_empty_default() {
 
     let check_out = h
         .cmd()
-        .args(["loop", "check", "fast-worker-reviewer"])
+        .args(["loop", "check", "worker-gate-review"])
         .output()
         .unwrap();
     assert_eq!(check_out.status.code(), Some(1));
@@ -3380,7 +3387,7 @@ fn inherited_sandbox_ignores_agy_loop_login_and_empty_default() {
         .args([
             "loop",
             "run",
-            "fast-worker-reviewer",
+            "worker-gate-review",
             "inherited ignores loop",
         ])
         .output()
@@ -3396,7 +3403,7 @@ fn inherited_sandbox_ignores_agy_loop_login_and_empty_default() {
     fs::write(&def_tok, "").unwrap();
     let check_empty = h
         .cmd()
-        .args(["loop", "check", "fast-worker-reviewer"])
+        .args(["loop", "check", "worker-gate-review"])
         .output()
         .unwrap();
     assert_eq!(check_empty.status.code(), Some(1));
@@ -3408,7 +3415,7 @@ fn inherited_sandbox_ignores_agy_loop_login_and_empty_default() {
     std::os::unix::fs::symlink(&linked, &def_tok).unwrap();
     let check_sym = h
         .cmd()
-        .args(["loop", "check", "fast-worker-reviewer"])
+        .args(["loop", "check", "worker-gate-review"])
         .output()
         .unwrap();
     assert_eq!(check_sym.status.code(), Some(0));
@@ -3418,7 +3425,7 @@ fn inherited_sandbox_ignores_agy_loop_login_and_empty_default() {
     fs::write(&def_tok, "real-default\n").unwrap();
     let check_ok = h
         .cmd()
-        .args(["loop", "check", "fast-worker-reviewer"])
+        .args(["loop", "check", "worker-gate-review"])
         .output()
         .unwrap();
     assert_eq!(
@@ -3539,7 +3546,7 @@ print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "usage": {"
     let run1 = h
         .cmd()
         .env("PATH", &path_with_home_bin)
-        .args(["loop", "run", "fast-worker-reviewer", "priority and ro"])
+        .args(["loop", "run", "worker-gate-review", "priority and ro"])
         .output()
         .unwrap();
     assert_eq!(
@@ -3586,7 +3593,7 @@ print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "usage": {"
     let check_out = h
         .cmd()
         .env("PATH", &path_with_home_bin)
-        .args(["loop", "check", "fast-worker-reviewer"])
+        .args(["loop", "check", "worker-gate-review"])
         .output()
         .unwrap();
     assert_eq!(
@@ -3602,7 +3609,7 @@ print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "usage": {"
         .args([
             "loop",
             "run",
-            "fast-worker-reviewer",
+            "worker-gate-review",
             "after default deleted",
         ])
         .output()
@@ -3636,7 +3643,7 @@ print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "usage": {"
         .args([
             "loop",
             "run",
-            "fast-worker-reviewer",
+            "worker-gate-review",
             "detached engine",
             "--detach",
         ])
@@ -3687,7 +3694,7 @@ print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "usage": {"
     let run3 = h
         .cmd()
         .env("PATH", &path_with_home_bin)
-        .args(["loop", "run", "fast-worker-reviewer", "fallback to default"])
+        .args(["loop", "run", "worker-gate-review", "fallback to default"])
         .output()
         .unwrap();
     assert_eq!(
@@ -3754,7 +3761,7 @@ fn agy_evidence_identity_invalidates_when_switching_between_default_and_loop_log
     let run_default = h
         .cmd()
         .env("PATH", &path_with_home_bin)
-        .args(["loop", "run", "fast-worker-reviewer", "default ev"])
+        .args(["loop", "run", "worker-gate-review", "default ev"])
         .output()
         .unwrap();
     assert_eq!(run_default.status.code(), Some(0));
@@ -3762,7 +3769,7 @@ fn agy_evidence_identity_invalidates_when_switching_between_default_and_loop_log
     let check_default_cached = h
         .cmd()
         .env("PATH", &path_with_home_bin)
-        .args(["loop", "check", "fast-worker-reviewer"])
+        .args(["loop", "check", "worker-gate-review"])
         .output()
         .unwrap();
     let chk1 = String::from_utf8_lossy(&check_default_cached.stdout);
@@ -3780,7 +3787,7 @@ fn agy_evidence_identity_invalidates_when_switching_between_default_and_loop_log
     let check_switched = h
         .cmd()
         .env("PATH", &path_with_home_bin)
-        .args(["loop", "check", "fast-worker-reviewer"])
+        .args(["loop", "check", "worker-gate-review"])
         .output()
         .unwrap();
     let chk2 = String::from_utf8_lossy(&check_switched.stdout);
@@ -3797,7 +3804,7 @@ fn agy_evidence_identity_invalidates_when_switching_between_default_and_loop_log
     let run_loop = h
         .cmd()
         .env("PATH", &path_with_home_bin)
-        .args(["loop", "run", "fast-worker-reviewer", "loop ev"])
+        .args(["loop", "run", "worker-gate-review", "loop ev"])
         .output()
         .unwrap();
     assert_eq!(run_loop.status.code(), Some(0));
@@ -3806,7 +3813,7 @@ fn agy_evidence_identity_invalidates_when_switching_between_default_and_loop_log
         let out = h
             .cmd()
             .env("PATH", &path_with_home_bin)
-            .args(["loop", "check", "fast-worker-reviewer"])
+            .args(["loop", "check", "worker-gate-review"])
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout).into_owned();

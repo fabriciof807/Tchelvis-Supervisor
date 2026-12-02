@@ -1,5 +1,5 @@
 name = "worker-reviewer-critic"
-description = "Implementa, revisa e audita antes de aprovar"
+description = "Implementa, valida em gate determinístico, revisa e audita antes de aprovar"
 max_cycles = 3
 stage_timeout_secs = 1800
 stall_secs = 600
@@ -9,9 +9,16 @@ max_duration_secs = 7200
 [[stages]]
 id = "implement"
 role = "worker"
-reads = ["input.md", "review.md", "critic.md"]
+reads = ["input.md", "gate.log", "review.md", "critic.md"]
 edits = true
-next = "review"
+next = "checks"
+
+[[stages]]
+id = "checks"
+command = 'if [ -f .loops/gate.sh ]; then sh .loops/gate.sh; elif [ -f Cargo.toml ]; then cargo check --all-targets && cargo test; elif [ -f package.json ]; then pm=npm; if [ -f pnpm-lock.yaml ]; then pm=pnpm; elif [ -f yarn.lock ]; then pm=yarn; elif [ -f bun.lockb ] || [ -f bun.lock ]; then pm=bun; fi; if grep -q "\"build\"" package.json; then $pm run build || exit 1; fi; if grep -q "\"test\"" package.json; then $pm test || exit 1; fi; if grep -q "\"lint\"" package.json; then $pm run lint || exit 1; fi; elif [ -f go.mod ]; then go vet ./... && go test ./...; elif [ -f pyproject.toml ] || [ -f pytest.ini ] || [ -f setup.py ]; then if command -v pytest >/dev/null 2>&1; then pytest; fi; elif [ -f Makefile ]; then if grep -q "^check:" Makefile; then make check; elif grep -q "^test:" Makefile; then make test; fi; fi'
+writes = "gate.log"
+on_pass = "review"
+on_fail = "implement"
 
 [[stages]]
 id = "review"

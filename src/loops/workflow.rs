@@ -23,16 +23,16 @@ pub const PRESET_WORKFLOWS: &[(&str, &str)] = &[
         include_str!("../../assets/loops/workflows/worker-reviewer-critic.toml"),
     ),
     (
-        "designer-worker-reviewer",
-        include_str!("../../assets/loops/workflows/designer-worker-reviewer.toml"),
+        "spec-feature",
+        include_str!("../../assets/loops/workflows/spec-feature.toml"),
     ),
     (
         "planner-worker-tester-critic",
         include_str!("../../assets/loops/workflows/planner-worker-tester-critic.toml"),
     ),
     (
-        "fast-worker-reviewer",
-        include_str!("../../assets/loops/workflows/fast-worker-reviewer.toml"),
+        "worker-gate-review",
+        include_str!("../../assets/loops/workflows/worker-gate-review.toml"),
     ),
     (
         "implement-gate-review",
@@ -2428,7 +2428,7 @@ next = "done"
             assert_eq!(wf.tool_stall_secs, 1200);
             assert!(raw.contains("tool_stall_secs = 1200"));
             for st in &wf.stages {
-                if st.command.is_some() {
+                if st.is_command() {
                     continue;
                 }
                 assert!(
@@ -2437,6 +2437,27 @@ next = "done"
                     st.role
                 );
             }
+            let worker_idx = wf
+                .stages
+                .iter()
+                .position(|s| s.role == "worker")
+                .unwrap_or_else(|| panic!("preset '{name}' missing worker stage"));
+            let gate = wf
+                .stages
+                .get(worker_idx + 1)
+                .unwrap_or_else(|| panic!("preset '{name}' missing gate stage after worker"));
+            assert!(
+                gate.is_command(),
+                "preset '{name}' stage after worker must be a command gate"
+            );
+            let expected_gate_id = if *name == "implement-gate-review" {
+                "gate"
+            } else {
+                "checks"
+            };
+            assert_eq!(gate.id, expected_gate_id);
+            assert_eq!(gate.writes.as_deref(), Some("gate.log"));
+            assert_eq!(gate.on_fail.as_deref(), Some(&*wf.stages[worker_idx].id));
         }
         for (role, md) in DEFAULT_ROLES {
             assert!(!md.trim().is_empty(), "role '{role}' markdown is empty");

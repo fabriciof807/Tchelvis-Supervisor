@@ -148,7 +148,7 @@ Operational limits and guarantees to know before launching or advising a user:
   ```
   Never touch `main` and never push.
 - **Worktree preflight:** Run all loop commands from inside the worktree using each ticket's absolute path. Before the first launch, run `tchelvis loop list` and `tchelvis loop check <workflow>` there; if a workflow/team is missing or model confirmation is pending, stop and ask. Never edit `loops.toml`.
-- **Team:** Use the ticket's `workflow`, or pick: `implement-gate-review` as the default efficient pattern (`implement -> command gate -> single adversarial reviewer`, customized with the repo's build/test command, `gate_retries`, and optional cycle-2 `escalate`), alongside `fast-worker-reviewer` (simple), `worker-reviewer-critic` (delicate), `planner-worker-tester-critic` (test-centric), and `designer-worker-reviewer` (needs design). Only offer teams whose check passes: before asking for approval, run `tchelvis loop check <workflow>` in the repository, and where it fails (for example, no model for a role) propose another team and say why. Models come from config; the reviewer must not be weaker than the worker.
+- **Team:** Use the ticket's `workflow`, or pick: `implement-gate-review` as the default efficient pattern (`implement -> command gate -> single adversarial reviewer`, customized with the repo's build/test command, `gate_retries`, and optional cycle-2 `escalate`), alongside `worker-gate-review` (simple), `worker-reviewer-critic` (delicate), `planner-worker-tester-critic` (test-centric), and `spec-feature` (from spec). Only offer teams whose check passes: before asking for approval, run `tchelvis loop check <workflow>` in the repository, and where it fails (for example, no model for a role) propose another team and say why. Models come from config; the reviewer must not be weaker than the worker.
 - **Launch:** Pick `ready` tickets whose `blocked_by` are all `merged` and whose `files` do not overlap active tickets, up to `max_concurrent`. Write `status: running` **before** launching, run:
   ```bash
   tchelvis loop run <workflow> --input-file <abs_ticket_path> --detach
@@ -313,7 +313,7 @@ mod tests {
             "never run the project's code",
             "Only offer teams whose check passes",
             "never push",
-            "fast-worker-reviewer",
+            "worker-gate-review",
             "implement-gate-review",
             "gate_retries",
             "escalate",
@@ -321,7 +321,7 @@ mod tests {
             "--yaml",
             "worker-reviewer-critic",
             "planner-worker-tester-critic",
-            "designer-worker-reviewer",
+            "spec-feature",
             "tchelvis orch launch",
             "optional",
             "| SEM SANDBOX",
