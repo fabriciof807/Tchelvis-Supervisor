@@ -1,0 +1,34 @@
+name = "implement-gate-review"
+description = "Implementa, valida em gate determinístico (command) e revisa com reviewer único"
+max_cycles = 3
+stage_timeout_secs = 1800
+stall_secs = 600
+tool_stall_secs = 1200
+max_duration_secs = 7200
+
+[[stages]]
+id = "implement"
+role = "worker"
+reads = ["input.md", "gate.log", "review.md"]
+edits = true
+next = "gate"
+
+[[stages]]
+id = "gate"
+command = "echo 'Configure o comando de build/test em .loops/workflows/implement-gate-review.toml' >&2; exit 1"
+writes = "gate.log"
+gate_retries = 2
+on_pass = "review"
+on_fail = "implement"
+
+[[stages]]
+id = "review"
+role = "reviewer"
+reads = ["input.md", "current.diff"]
+writes = "review.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
+# [[stages.escalate]]
+# from_cycle = 2
+# use = "claude/opus"

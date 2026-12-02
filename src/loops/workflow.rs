@@ -34,6 +34,10 @@ pub const PRESET_WORKFLOWS: &[(&str, &str)] = &[
         "fast-worker-reviewer",
         include_str!("../../assets/loops/workflows/fast-worker-reviewer.toml"),
     ),
+    (
+        "implement-gate-review",
+        include_str!("../../assets/loops/workflows/implement-gate-review.toml"),
+    ),
 ];
 
 pub const DEFAULT_ROLES: &[(&str, &str)] = &[
@@ -2020,7 +2024,7 @@ next = "done"
     #[test]
     fn presets_validate_with_defaults() {
         let defaults = full_defaults();
-        assert_eq!(PRESET_WORKFLOWS.len(), 4);
+        assert_eq!(PRESET_WORKFLOWS.len(), 5);
         assert_eq!(DEFAULT_ROLES.len(), 6);
         for (name, raw) in PRESET_WORKFLOWS {
             let wf = parse_workflow(raw, &defaults)
@@ -2029,6 +2033,9 @@ next = "done"
             assert_eq!(wf.tool_stall_secs, 1200);
             assert!(raw.contains("tool_stall_secs = 1200"));
             for st in &wf.stages {
+                if st.command.is_some() {
+                    continue;
+                }
                 assert!(
                     DEFAULT_ROLES.iter().any(|(r, _)| *r == st.role),
                     "preset '{name}' references unknown default role '{}'",

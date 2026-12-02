@@ -1,8 +1,9 @@
 use crate::loops::report::{escape_table_cell, format_duration_ms, sanitize_line};
-use crate::loops::state::{sum_usage, CostTotal, Execution, RunState, Total};
+use crate::loops::state::{sum_usage, CostTotal, Execution, RunState, StopLimit, Total};
 use anyhow::{bail, Context, Result};
+use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -46,6 +47,10 @@ pub struct UsageSummaryJson {
     pub fallback_count: usize,
     pub model_switches: Vec<ModelSwitchJson>,
     pub total_duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -77,6 +82,8 @@ pub struct UsageExecutionJson {
     pub fallback_from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalated_from_cycle: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_kind: Option<String>,
     pub result_label: String,
 }
 
@@ -216,6 +223,31 @@ fn build_result_label(
     label
 }
 
+fn classify_stop_kind(exec: &Execution) -> Option<String> {
+    if let Some(stop) = exec.stop.as_ref() {
+        match stop.limit {
+            Some(StopLimit::ToolStall) => return Some("tool_stall".to_string()),
+            Some(StopLimit::Stall) => {
+                return Some(if stop.last_event.is_none() {
+                    "zero_output".to_string()
+                } else {
+                    "stall".to_string()
+                });
+            }
+            None => {}
+        }
+    }
+    if exec.outcome == "ERROR" {
+        if let Some(err) = exec.error.as_deref() {
+            let lower = err.to_lowercase();
+            if lower.contains("sem saída") || lower.contains("zero output") {
+                return Some("zero_output".to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Builds the structured, sanitized, and secret-redacted usage report for JSON serialization.
 pub fn build_usage_json(state: &RunState, extra_secrets: &[&str]) -> UsageReportJson {
     let run_id = sanitize_line(&state.run_id, None, extra_secrets);
@@ -269,6 +301,8 @@ pub fn build_usage_json(state: &RunState, extra_secrets: &[&str]) -> UsageReport
         fallback_count,
         model_switches,
         total_duration_ms,
+        started_at_ms: Some(state.started_at_ms),
+        finished_at_ms: state.finished_at_ms,
     };
 
     let executions = state
@@ -290,6 +324,7 @@ pub fn build_usage_json(state: &RunState, extra_secrets: &[&str]) -> UsageReport
                 .as_deref()
                 .map(|f| sanitize_line(f, None, extra_secrets))
                 .filter(|f| !f.is_empty());
+            let stop_kind = classify_stop_kind(exec);
             let result_label = build_result_label(
                 &outcome,
                 verdict.as_deref(),
@@ -314,6 +349,7 @@ pub fn build_usage_json(state: &RunState, extra_secrets: &[&str]) -> UsageReport
                 verdict,
                 fallback_from,
                 escalated_from_cycle: exec.escalated_from_cycle,
+                stop_kind,
                 result_label,
             }
         })
@@ -665,6 +701,481 @@ pub fn write_usage_report(usage_dir: &Path, state: &RunState, extra_secrets: &[&
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatsGroupBy {
+    Workflow,
+    Provider,
+    Model,
+}
+
+impl StatsGroupBy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Workflow => "workflow",
+            Self::Provider => "provider",
+            Self::Model => "model",
+        }
+    }
+
+    fn column_header(self) -> &'static str {
+        match self {
+            Self::Workflow => "Workflow",
+            Self::Provider => "Provider",
+            Self::Model => "Model",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StallBreakdown {
+    pub stall: usize,
+    pub tool_stall: usize,
+    pub zero_output: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StatsRow {
+    pub key: String,
+    pub runs: usize,
+    pub pass_runs: usize,
+    pub executions: usize,
+    pub turns: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_hit_pct: Option<f64>,
+    pub cost_usd: f64,
+    pub duration_ms: u64,
+    pub gate_retries: usize,
+    pub escalates: usize,
+    pub fallbacks: usize,
+    pub stalls: StallBreakdown,
+}
+
+impl StatsRow {
+    fn empty(key: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            runs: 0,
+            pass_runs: 0,
+            executions: 0,
+            turns: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_hit_pct: None,
+            cost_usd: 0.0,
+            duration_ms: 0,
+            gate_retries: 0,
+            escalates: 0,
+            fallbacks: 0,
+            stalls: StallBreakdown::default(),
+        }
+    }
+
+    fn record_execution(&mut self, exec: &UsageExecutionJson) {
+        self.executions += 1;
+        self.turns = self.turns.saturating_add(exec.turns.unwrap_or(0));
+        self.input_tokens = self
+            .input_tokens
+            .saturating_add(exec.input_tokens.unwrap_or(0));
+        self.output_tokens = self
+            .output_tokens
+            .saturating_add(exec.output_tokens.unwrap_or(0));
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(exec.cache_read_tokens.unwrap_or(0));
+        if let Some(cost) = exec.cost_usd.filter(|c| c.is_finite()) {
+            self.cost_usd += cost;
+        }
+        self.duration_ms = self.duration_ms.saturating_add(exec.duration_ms);
+        if exec.gate_retry.is_some() {
+            self.gate_retries += 1;
+        }
+        if exec.escalated_from_cycle.is_some() {
+            self.escalates += 1;
+        }
+        if exec.fallback_from.is_some() {
+            self.fallbacks += 1;
+        }
+        match exec.stop_kind.as_deref() {
+            Some("stall") => self.stalls.stall += 1,
+            Some("tool_stall") => self.stalls.tool_stall += 1,
+            Some("zero_output") => self.stalls.zero_output += 1,
+            _ => {}
+        }
+    }
+
+    fn finalize(&mut self) {
+        self.cache_hit_pct = compute_cache_hit_pct(self.input_tokens, self.cache_read_tokens);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopStats {
+    pub group_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    pub total_runs: usize,
+    pub skipped_files: usize,
+    pub pass_runs: usize,
+    pub escalate_runs: usize,
+    pub error_runs: usize,
+    pub cancelled_runs: usize,
+    pub totals: StatsRow,
+    pub rows: Vec<StatsRow>,
+}
+
+/// Parses a `--since` filter (`YYYY-MM-DD` at 00:00:00 UTC or RFC3339) into epoch milliseconds.
+pub fn parse_since_ms(raw: &str) -> Result<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("data vazia para --since (use YYYY-MM-DD ou RFC3339)");
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(dt.timestamp_millis());
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        if let Some(ndt) = date.and_hms_opt(0, 0, 0) {
+            return Ok(ndt.and_utc().timestamp_millis());
+        }
+    }
+    bail!("data inválida para --since: '{raw}' (use YYYY-MM-DD ou RFC3339)")
+}
+
+fn parse_run_id_timestamp_ms(run_id: &str) -> Option<i64> {
+    let bytes = run_id.as_bytes();
+    let mut i = 0usize;
+    while i <= bytes.len() {
+        if i == 0 || bytes[i - 1] == b'-' {
+            let rest = &run_id[i..];
+            if rest.len() >= 15 && (rest.len() == 15 || rest.as_bytes()[15] == b'-') {
+                let cand = &rest[..15];
+                let cb = cand.as_bytes();
+                if cb[8] == b'-'
+                    && cb[..8].iter().all(u8::is_ascii_digit)
+                    && cb[9..].iter().all(u8::is_ascii_digit)
+                {
+                    if let Ok(ndt) = NaiveDateTime::parse_from_str(cand, "%Y%m%d-%H%M%S") {
+                        return Some(ndt.and_utc().timestamp_millis());
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Returns the run start timestamp in epoch milliseconds, falling back to `run_id` UTC prefix.
+pub fn run_started_at_ms(report: &UsageReportJson) -> Option<i64> {
+    report
+        .summary
+        .started_at_ms
+        .or_else(|| parse_run_id_timestamp_ms(&report.summary.run_id))
+}
+
+/// Loads regular non-symlink `*.json` usage reports from `usage_dir`, returning `(reports, skipped_count)`.
+pub fn load_usage_reports(usage_dir: &Path) -> Result<(Vec<UsageReportJson>, usize)> {
+    match fs::symlink_metadata(usage_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("'{}' é um link simbólico e foi recusado", usage_dir.display());
+            }
+            if !meta.file_type().is_dir() {
+                bail!("'{}' não é um diretório", usage_dir.display());
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), 0));
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("falha ao inspecionar {}", usage_dir.display()));
+        }
+    }
+
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(usage_dir)
+        .with_context(|| format!("falha ao listar {}", usage_dir.display()))?
+    {
+        let entry = entry.with_context(|| format!("falha ao ler entrada em {}", usage_dir.display()))?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+
+    let mut reports = Vec::new();
+    let mut skipped = 0usize;
+    for path in paths {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            skipped += 1;
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            skipped += 1;
+            continue;
+        };
+        match serde_json::from_slice::<UsageReportJson>(&bytes) {
+            Ok(report) => reports.push(report),
+            Err(_) => skipped += 1,
+        }
+    }
+
+    Ok((reports, skipped))
+}
+
+fn execution_group_key(exec: &UsageExecutionJson, by: StatsGroupBy) -> String {
+    let pm = exec.provider_model.as_str();
+    match by {
+        StatsGroupBy::Workflow => unreachable!("workflow grouping uses report.summary.workflow"),
+        StatsGroupBy::Provider => {
+            if pm == "command" {
+                "command".to_string()
+            } else if let Some((prov, _)) = pm.split_once(':') {
+                prov.to_string()
+            } else {
+                pm.to_string()
+            }
+        }
+        StatsGroupBy::Model => {
+            if pm == "command" {
+                "command".to_string()
+            } else if let Some((_, model)) = pm.split_once(':') {
+                model.to_string()
+            } else {
+                pm.to_string()
+            }
+        }
+    }
+}
+
+/// Aggregates usage reports into `LoopStats` filtered by `since_ms` and grouped by `by`.
+pub fn compute_loop_stats(
+    reports: &[UsageReportJson],
+    since_ms: Option<i64>,
+    since_label: Option<&str>,
+    by: StatsGroupBy,
+) -> LoopStats {
+    let mut total_runs = 0usize;
+    let mut pass_runs = 0usize;
+    let mut escalate_runs = 0usize;
+    let mut error_runs = 0usize;
+    let mut cancelled_runs = 0usize;
+    let mut totals = StatsRow::empty("TOTAL");
+    let mut rows_map: BTreeMap<String, StatsRow> = BTreeMap::new();
+
+    for report in reports {
+        if let Some(cutoff) = since_ms {
+            if !run_started_at_ms(report).is_some_and(|ts| ts >= cutoff) {
+                continue;
+            }
+        }
+
+        total_runs += 1;
+        let is_pass = report.summary.status == "PASS";
+        match report.summary.status.as_str() {
+            "PASS" => pass_runs += 1,
+            "ESCALATE" => escalate_runs += 1,
+            "ERROR" => error_runs += 1,
+            "CANCELLED" => cancelled_runs += 1,
+            _ => {}
+        }
+
+        match by {
+            StatsGroupBy::Workflow => {
+                let key = report.summary.workflow.clone();
+                let row = rows_map
+                    .entry(key.clone())
+                    .or_insert_with(|| StatsRow::empty(key));
+                row.runs += 1;
+                if is_pass {
+                    row.pass_runs += 1;
+                }
+                for exec in &report.executions {
+                    row.record_execution(exec);
+                    totals.record_execution(exec);
+                }
+            }
+            StatsGroupBy::Provider | StatsGroupBy::Model => {
+                let mut touched: BTreeSet<String> = BTreeSet::new();
+                for exec in &report.executions {
+                    let key = execution_group_key(exec, by);
+                    touched.insert(key.clone());
+                    let row = rows_map
+                        .entry(key.clone())
+                        .or_insert_with(|| StatsRow::empty(key));
+                    row.record_execution(exec);
+                    totals.record_execution(exec);
+                }
+                for key in touched {
+                    if let Some(row) = rows_map.get_mut(&key) {
+                        row.runs += 1;
+                        if is_pass {
+                            row.pass_runs += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    totals.runs = total_runs;
+    totals.pass_runs = pass_runs;
+    totals.finalize();
+
+    let mut rows: Vec<StatsRow> = rows_map.into_values().collect();
+    for row in &mut rows {
+        row.finalize();
+    }
+
+    LoopStats {
+        group_by: by.as_str().to_string(),
+        since: since_label.map(str::to_string),
+        total_runs,
+        skipped_files: 0,
+        pass_runs,
+        escalate_runs,
+        error_runs,
+        cancelled_runs,
+        totals,
+        rows,
+    }
+}
+
+/// Renders `LoopStats` as a clean aligned CLI table with totals and stall breakdown.
+pub fn render_loop_stats_table(stats: &LoopStats) -> String {
+    let mut out = String::new();
+    let since_part = stats
+        .since
+        .as_deref()
+        .map(|s| format!(" desde {s}"))
+        .unwrap_or_default();
+    let skipped_part = if stats.skipped_files > 0 {
+        format!(", {} arquivos ignorados", stats.skipped_files)
+    } else {
+        String::new()
+    };
+    let _ = writeln!(
+        out,
+        "Loop Stats (por {}{}){} — {} runs ({} PASS, {} ESCALATE, {} ERROR, {} CANCELLED)",
+        stats.group_by,
+        since_part,
+        skipped_part,
+        stats.total_runs,
+        stats.pass_runs,
+        stats.escalate_runs,
+        stats.error_runs,
+        stats.cancelled_runs,
+    );
+
+    if stats.rows.is_empty() {
+        let _ = writeln!(out, "(nenhum dado)");
+        return out;
+    }
+
+    let key_header = match stats.group_by.as_str() {
+        "provider" => StatsGroupBy::Provider.column_header(),
+        "model" => StatsGroupBy::Model.column_header(),
+        _ => StatsGroupBy::Workflow.column_header(),
+    };
+
+    let format_cells = |row: &StatsRow| -> [String; 10] {
+        [
+            row.key.clone(),
+            format!("{}/{}", row.pass_runs, row.runs),
+            row.executions.to_string(),
+            row.turns.to_string(),
+            format!(
+                "{}/{}/{}",
+                row.input_tokens, row.output_tokens, row.cache_read_tokens
+            ),
+            format_cache_hit_pct(row.cache_hit_pct),
+            format!("${:.4}", row.cost_usd),
+            format_duration_ms(row.duration_ms),
+            format!("{}/{}/{}", row.gate_retries, row.escalates, row.fallbacks),
+            format!(
+                "{}/{}/{}",
+                row.stalls.stall, row.stalls.tool_stall, row.stalls.zero_output
+            ),
+        ]
+    };
+
+    let headers = [
+        key_header.to_string(),
+        "Pass/Runs".to_string(),
+        "Execs".to_string(),
+        "Turnos".to_string(),
+        "Tokens (In/Out/Cache)".to_string(),
+        "Cache%".to_string(),
+        "Custo".to_string(),
+        "Duração".to_string(),
+        "G/E/F".to_string(),
+        "Stalls (S/T/Z)".to_string(),
+    ];
+
+    let mut table_rows: Vec<[String; 10]> = stats.rows.iter().map(format_cells).collect();
+    let total_cells = format_cells(&stats.totals);
+
+    let mut widths = [0usize; 10];
+    for (i, h) in headers.iter().enumerate() {
+        widths[i] = widths[i].max(h.chars().count());
+    }
+    for r in table_rows.iter().chain(std::iter::once(&total_cells)) {
+        for (i, cell) in r.iter().enumerate() {
+            widths[i] = widths[i].max(cell.chars().count());
+        }
+    }
+
+    let write_line = |out: &mut String, cols: &[String; 10]| {
+        for (i, col) in cols.iter().enumerate() {
+            if i > 0 {
+                out.push_str("  ");
+            }
+            let pad = widths[i].saturating_sub(col.chars().count());
+            if i == 0 {
+                out.push_str(col);
+                for _ in 0..pad {
+                    out.push(' ');
+                }
+            } else {
+                for _ in 0..pad {
+                    out.push(' ');
+                }
+                out.push_str(col);
+            }
+        }
+        out.push('\n');
+    };
+
+    let sep_len: usize = widths.iter().sum::<usize>() + (widths.len() - 1) * 2;
+    let sep = "-".repeat(sep_len);
+
+    out.push('\n');
+    write_line(&mut out, &headers);
+    let _ = writeln!(out, "{sep}");
+    for r in table_rows.drain(..) {
+        write_line(&mut out, &r);
+    }
+    let _ = writeln!(out, "{sep}");
+    write_line(&mut out, &total_cells);
+    let _ = writeln!(
+        out,
+        "\nStalls: stall={}, tool_stall={}, zero_output={}",
+        stats.totals.stalls.stall,
+        stats.totals.stalls.tool_stall,
+        stats.totals.stalls.zero_output,
+    );
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -969,5 +1480,297 @@ mod tests {
                 "expected error for run_id={bad_id:?}"
             );
         }
+    }
+
+    #[test]
+    fn backwards_compat_old_usage_json_deserializes_and_filters_by_run_id() {
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "summary": {
+                "run_id": "20261201-120000-abcd",
+                "workflow": "legacy-wf",
+                "status": "PASS",
+                "current_cycle": 1,
+                "max_cycles": 2,
+                "gate_retries_used": 0,
+                "escalate_count": 0,
+                "fallback_count": 0,
+                "model_switches": [],
+                "total_duration_ms": 5000
+            },
+            "executions": [
+                {
+                    "cycle": 1,
+                    "cycle_label": "c1",
+                    "stage_id": "implement",
+                    "role": "worker",
+                    "provider_model": "claude:claude-sonnet-4-5",
+                    "turns": 3,
+                    "input_tokens": 1000,
+                    "output_tokens": 200,
+                    "cache_read_tokens": 1000,
+                    "cache_hit_pct": 50.0,
+                    "cost_usd": 0.05,
+                    "duration_ms": 5000,
+                    "outcome": "OK",
+                    "result_label": "OK"
+                }
+            ],
+            "totals": {
+                "executions": 1,
+                "turns": 3,
+                "turns_partial": false,
+                "input_tokens": 1000,
+                "input_tokens_partial": false,
+                "output_tokens": 200,
+                "output_tokens_partial": false,
+                "cache_read_tokens": 1000,
+                "cache_read_tokens_partial": false,
+                "cache_hit_pct": 50.0,
+                "cost_usd": 0.05,
+                "cost_usd_partial": false,
+                "duration_ms": 5000
+            },
+            "by_role": [],
+            "by_provider_model": []
+        }"#;
+
+        let mut report: UsageReportJson = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(report.summary.started_at_ms, None);
+        assert_eq!(report.summary.finished_at_ms, None);
+        assert_eq!(report.executions[0].stop_kind, None);
+
+        let expected_ts = parse_since_ms("2026-12-01T12:00:00Z").unwrap();
+        assert_eq!(run_started_at_ms(&report), Some(expected_ts));
+
+        // Also supports <workflow>-YYYYMMDD-HHMMSS-... prefix
+        report.summary.run_id = "my-wf-20261202-083015-xyz".to_string();
+        assert_eq!(
+            run_started_at_ms(&report),
+            Some(parse_since_ms("2026-12-02T08:30:15Z").unwrap())
+        );
+
+        let before_cutoff = parse_since_ms("2026-12-02").unwrap();
+        let after_cutoff = parse_since_ms("2026-12-03").unwrap();
+        assert_eq!(
+            compute_loop_stats(&[report.clone()], Some(before_cutoff), Some("2026-12-02"), StatsGroupBy::Workflow).total_runs,
+            1
+        );
+        assert_eq!(
+            compute_loop_stats(&[report], Some(after_cutoff), Some("2026-12-03"), StatsGroupBy::Workflow).total_runs,
+            0
+        );
+    }
+
+    #[test]
+    fn parse_since_ms_handles_dates_rfc3339_and_invalid_inputs() {
+        let day_ms = parse_since_ms("2026-12-01").unwrap();
+        let rfc_ms = parse_since_ms("2026-12-01T00:00:00Z").unwrap();
+        assert_eq!(day_ms, rfc_ms);
+
+        let offset_ms = parse_since_ms("2026-12-01T02:00:00+02:00").unwrap();
+        assert_eq!(offset_ms, day_ms);
+
+        for invalid in ["", "   ", "2026/12/01", "not-a-date", "2026-13-01"] {
+            assert!(
+                parse_since_ms(invalid).is_err(),
+                "expected error for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_usage_json_populates_timestamps_and_stop_kind() {
+        use crate::loops::state::StopDiagnostic;
+
+        let mut state = sample_state();
+        state.executions[0].stop = Some(StopDiagnostic {
+            last_event: Some("assistant_delta".to_string()),
+            last_output_at_ms: Some(12_000),
+            silent_ms: 30_000,
+            cli_alive: true,
+            running_tools: None,
+            processes: Vec::new(),
+            processes_total: 0,
+            limit: Some(StopLimit::Stall),
+            limit_secs: Some(30),
+            tool_signal: None,
+        });
+        state.executions[1].stop = Some(StopDiagnostic {
+            last_event: None,
+            last_output_at_ms: None,
+            silent_ms: 40_000,
+            cli_alive: true,
+            running_tools: None,
+            processes: Vec::new(),
+            processes_total: 0,
+            limit: Some(StopLimit::Stall),
+            limit_secs: Some(40),
+            tool_signal: None,
+        });
+        state.executions[2].stop = Some(StopDiagnostic {
+            last_event: Some("tool_use".to_string()),
+            last_output_at_ms: Some(20_000),
+            silent_ms: 60_000,
+            cli_alive: true,
+            running_tools: Some(vec!["cargo".to_string()]),
+            processes: Vec::new(),
+            processes_total: 1,
+            limit: Some(StopLimit::ToolStall),
+            limit_secs: Some(60),
+            tool_signal: None,
+        });
+
+        let mut extra_exec = state.executions[0].clone();
+        extra_exec.stop = None;
+        extra_exec.outcome = "ERROR".to_string();
+        extra_exec.error = Some("processo terminou sem saída".to_string());
+        state.executions.push(extra_exec);
+
+        let json = build_usage_json(&state, &[]);
+        assert_eq!(json.summary.started_at_ms, Some(10_000));
+        assert_eq!(json.summary.finished_at_ms, Some(25_000));
+        assert_eq!(json.executions[0].stop_kind.as_deref(), Some("stall"));
+        assert_eq!(json.executions[1].stop_kind.as_deref(), Some("zero_output"));
+        assert_eq!(json.executions[2].stop_kind.as_deref(), Some("tool_stall"));
+        assert_eq!(json.executions[3].stop_kind.as_deref(), Some("zero_output"));
+    }
+
+    #[test]
+    fn load_usage_reports_handles_missing_dir_symlinks_and_corrupt_files() {
+        let tmp = TempDir::new().unwrap();
+        let missing = tmp.path().join("does-not-exist");
+        let (reports, skipped) = load_usage_reports(&missing).unwrap();
+        assert!(reports.is_empty());
+        assert_eq!(skipped, 0);
+
+        let usage_dir = tmp.path().join("usage");
+        fs::create_dir(&usage_dir).unwrap();
+        let state = sample_state();
+        write_usage_report(&usage_dir, &state, &[]).unwrap();
+
+        // Corrupt JSON file -> counted in skipped
+        fs::write(usage_dir.join("broken.json"), "{ not valid json").unwrap();
+        // Non-json file -> ignored
+        fs::write(usage_dir.join("notes.txt"), "ignore me").unwrap();
+        // Symlinked JSON file -> ignored
+        let outside = tmp.path().join("outside.json");
+        fs::write(&outside, "{}").unwrap();
+        symlink(&outside, usage_dir.join("sym.json")).unwrap();
+
+        let (reports, skipped) = load_usage_reports(&usage_dir).unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].summary.run_id, state.run_id);
+        assert_eq!(skipped, 1);
+    }
+
+    #[test]
+    fn compute_loop_stats_groups_by_workflow_provider_and_model() {
+        let mut r1 = build_usage_json(&sample_state(), &[]);
+        r1.executions[0].stop_kind = Some("stall".to_string());
+        r1.executions[1].stop_kind = Some("zero_output".to_string());
+        r1.executions[2].stop_kind = Some("tool_stall".to_string());
+
+        let mut s2 = sample_state();
+        s2.run_id = "20261202-100000-efgh".to_string();
+        s2.workflow = "fix-bug".to_string();
+        s2.status = RunStatus::Escalate;
+        s2.started_at_ms = parse_since_ms("2026-12-02T10:00:00Z").unwrap();
+        s2.executions.truncate(1);
+        let r2 = build_usage_json(&s2, &[]);
+
+        let reports = vec![r1, r2];
+
+        // Group by Workflow
+        let by_wf = compute_loop_stats(&reports, None, None, StatsGroupBy::Workflow);
+        assert_eq!(by_wf.group_by, "workflow");
+        assert_eq!(by_wf.total_runs, 2);
+        assert_eq!(by_wf.pass_runs, 1);
+        assert_eq!(by_wf.escalate_runs, 1);
+        assert_eq!(by_wf.totals.executions, 4);
+        assert_eq!(by_wf.totals.turns, 10);
+        assert_eq!(by_wf.totals.input_tokens, 5_000);
+        assert_eq!(by_wf.totals.output_tokens, 1_200);
+        assert_eq!(by_wf.totals.cache_read_tokens, 3_000);
+        assert!((by_wf.totals.cache_hit_pct.unwrap() - 37.5).abs() < 1e-9);
+        assert!((by_wf.totals.cost_usd - 0.32).abs() < 1e-9);
+        assert_eq!(by_wf.totals.gate_retries, 1);
+        assert_eq!(by_wf.totals.escalates, 1);
+        assert_eq!(by_wf.totals.fallbacks, 1);
+        assert_eq!(
+            by_wf.totals.stalls,
+            StallBreakdown {
+                stall: 1,
+                tool_stall: 1,
+                zero_output: 1,
+            }
+        );
+
+        let wf_cr = by_wf.rows.iter().find(|r| r.key == "code-review").unwrap();
+        assert_eq!(wf_cr.runs, 1);
+        assert_eq!(wf_cr.pass_runs, 1);
+        assert_eq!(wf_cr.executions, 3);
+
+        // Group by Provider: opencode touched in both runs; claude & command touched in 1 run
+        let by_prov = compute_loop_stats(&reports, None, None, StatsGroupBy::Provider);
+        let opencode = by_prov.rows.iter().find(|r| r.key == "opencode").unwrap();
+        assert_eq!(opencode.runs, 2);
+        assert_eq!(opencode.pass_runs, 1);
+        assert_eq!(opencode.executions, 2);
+        assert_eq!(opencode.input_tokens, 2_000);
+        assert_eq!(opencode.cache_read_tokens, 2_000);
+        assert!((opencode.cache_hit_pct.unwrap() - 50.0).abs() < 1e-9);
+        assert_eq!(opencode.stalls.stall, 1);
+
+        let claude = by_prov.rows.iter().find(|r| r.key == "claude").unwrap();
+        assert_eq!(claude.runs, 1);
+        assert_eq!(claude.pass_runs, 1);
+        assert_eq!(claude.escalates, 1);
+        assert_eq!(claude.fallbacks, 1);
+        assert_eq!(claude.stalls.tool_stall, 1);
+
+        let cmd = by_prov.rows.iter().find(|r| r.key == "command").unwrap();
+        assert_eq!(cmd.gate_retries, 1);
+        assert_eq!(cmd.stalls.zero_output, 1);
+
+        // Group by Model
+        let by_model = compute_loop_stats(&reports, None, None, StatsGroupBy::Model);
+        let gpt = by_model.rows.iter().find(|r| r.key == "gpt-5.4").unwrap();
+        assert_eq!(gpt.runs, 2);
+        assert_eq!(gpt.executions, 2);
+        let sonnet = by_model
+            .rows
+            .iter()
+            .find(|r| r.key == "claude-sonnet-4-5")
+            .unwrap();
+        assert_eq!(sonnet.runs, 1);
+        assert_eq!(sonnet.executions, 1);
+    }
+
+    #[test]
+    fn render_loop_stats_table_formats_rows_totals_and_empty_state() {
+        let empty = compute_loop_stats(&[], None, Some("2026-12-01"), StatsGroupBy::Workflow);
+        let empty_out = render_loop_stats_table(&empty);
+        assert!(empty_out.contains("desde 2026-12-01"), "{empty_out}");
+        assert!(empty_out.contains("(nenhum dado)"), "{empty_out}");
+
+        let mut report = build_usage_json(&sample_state(), &[]);
+        report.executions[0].stop_kind = Some("stall".to_string());
+        report.executions[1].stop_kind = Some("zero_output".to_string());
+        report.executions[2].stop_kind = Some("tool_stall".to_string());
+
+        let mut stats = compute_loop_stats(&[report], None, None, StatsGroupBy::Provider);
+        stats.skipped_files = 2;
+        let table = render_loop_stats_table(&stats);
+        assert!(table.contains("Loop Stats (por provider), 2 arquivos ignorados"), "{table}");
+        assert!(table.contains("Provider"), "{table}");
+        assert!(table.contains("opencode"), "{table}");
+        assert!(table.contains("claude"), "{table}");
+        assert!(table.contains("command"), "{table}");
+        assert!(table.contains("TOTAL"), "{table}");
+        assert!(
+            table.contains("Stalls: stall=1, tool_stall=1, zero_output=1"),
+            "{table}"
+        );
     }
 }
