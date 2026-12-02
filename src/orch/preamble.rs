@@ -141,14 +141,14 @@ Operational limits and guarantees to know before launching or advising a user:
 
 ## Running Tickets with Loops
 
-- **Context:** Read only ticket frontmatter and the 5 lines of `tchelvis loop result <RUN_ID>`. Never read diffs or implementation files, never edit code, and never run the project's build or tests (the final integration ticket runs them in the sandbox).
+- **Context:** Read only ticket frontmatter and the 5 lines of `tchelvis loop result <RUN_ID>` (or `tchelvis loop result <RUN_ID> --json` / `--yaml` for compact structured receipts). Never read diffs or implementation files, never edit code, and never run the project's build or tests (the final integration ticket runs them in the sandbox).
 - **One upfront approval:** Show the ticket list with each ticket's team, the branch `integration/<feature>`, and `max_concurrent` (default 2 in `loops.toml`), and ask once to create a dedicated worktree and merge there:
   ```bash
   git -c core.hooksPath=/dev/null -c core.fsmonitor=false worktree add -b integration/<feature> <worktree_path>
   ```
   Never touch `main` and never push.
 - **Worktree preflight:** Run all loop commands from inside the worktree using each ticket's absolute path. Before the first launch, run `tchelvis loop list` and `tchelvis loop check <workflow>` there; if a workflow/team is missing or model confirmation is pending, stop and ask. Never edit `loops.toml`.
-- **Team:** Use the ticket's `workflow`, or pick: `fast-worker-reviewer` (simple), `worker-reviewer-critic` (delicate), `planner-worker-tester-critic` (test-centric), `designer-worker-reviewer` (needs design). Only offer teams whose check passes: before asking for approval, run `tchelvis loop check <workflow>` in the repository, and where it fails (for example, no model for a role) propose another team and say why. Models come from config; the reviewer must not be weaker than the worker.
+- **Team:** Use the ticket's `workflow`, or pick: `implement-gate-review` as the default efficient pattern (`implement -> command gate -> single adversarial reviewer`, customized with the repo's build/test command, `gate_retries`, and optional cycle-2 `escalate`), alongside `fast-worker-reviewer` (simple), `worker-reviewer-critic` (delicate), `planner-worker-tester-critic` (test-centric), and `designer-worker-reviewer` (needs design). Only offer teams whose check passes: before asking for approval, run `tchelvis loop check <workflow>` in the repository, and where it fails (for example, no model for a role) propose another team and say why. Models come from config; the reviewer must not be weaker than the worker.
 - **Launch:** Pick `ready` tickets whose `blocked_by` are all `merged` and whose `files` do not overlap active tickets, up to `max_concurrent`. Write `status: running` **before** launching, run:
   ```bash
   tchelvis loop run <workflow> --input-file <abs_ticket_path> --detach
@@ -160,7 +160,7 @@ Operational limits and guarantees to know before launching or advising a user:
   - `BRANCH: (nenhuma)`: the ticket needed no change; nothing to merge, set `status: merged`.
   - A name outside `files`, or any `.gitattributes` or `.gitmodules` (they can run programs during a merge): do not merge; stop and ask the user.
   - Other status or merge conflict (undo with `git merge --abort`): set `status: failed`, launch nothing new, wait for active loops, and report in the user's language in at most 6 lines (ticket, `RUN_ID`, report).
-- **Finish:** Launch an independent review of `integration/<feature>` with `tchelvis orch launch` (outside your context). Tell the reviewer to only read and never run the project's code: it is not in the sandbox. Then report in the user's language; merging into `main` is the user's decision.
+- **Finish:** When deterministic `command` gates and an adversarial `reviewer` already passed across the tickets (including integration), the final independent review is optional; reserve `tchelvis orch launch` (outside your context) for high-risk or cross-cutting changes, and if launched tell the reviewer to only read and never run the project's code: it is not in the sandbox. Then report in the user's language; merging into `main` is the user's decision.
 - **Lost session:** Rebuild state from ticket frontmatter, `tchelvis loop list --runs`, and `tchelvis loop list --active`. Check `tchelvis loop status <RUN_ID>` for `running` tickets (if `running` has no `run_id`, inspect `tchelvis loop list --active`; if unclear, ask) before any new launch.
 "#
 }
@@ -314,10 +314,16 @@ mod tests {
             "Only offer teams whose check passes",
             "never push",
             "fast-worker-reviewer",
+            "implement-gate-review",
+            "gate_retries",
+            "escalate",
+            "--json",
+            "--yaml",
             "worker-reviewer-critic",
             "planner-worker-tester-critic",
             "designer-worker-reviewer",
             "tchelvis orch launch",
+            "optional",
             "| SEM SANDBOX",
             "could have rewritten this result",
             "ask the user. On yes, apply the rules below",

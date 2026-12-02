@@ -68,6 +68,59 @@ pub struct GitWorkspace {
 
 pub const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
 
+pub(crate) fn is_noisy_diff_path(path: &str) -> bool {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    matches!(
+        base,
+        "Cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock"
+            | "bun.lockb"
+            | "poetry.lock"
+            | "Pipfile.lock"
+            | "Gemfile.lock"
+            | "composer.lock"
+            | "flake.lock"
+            | "go.sum"
+            | "uv.lock"
+    ) || base.ends_with(".min.js")
+        || base.ends_with(".min.css")
+        || base.ends_with(".map")
+        || base.ends_with(".snap")
+        || base.ends_with(".pb.go")
+        || base.contains(".generated.")
+}
+
+fn run_bounded_git_diff(mut cmd: Command, max_bytes: usize) -> Result<(String, bool)> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd.spawn().context("falha ao gerar diff da run")?;
+    let stdout = child.stdout.take().context("stdout do diff ausente")?;
+    let mut bytes = Vec::new();
+    stdout
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .context("falha ao ler diff da run")?;
+    if bytes.len() > max_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        bytes.truncate(max_bytes);
+        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        text.truncate(text.rfind('\n').map_or(0, |i| i + 1));
+        text.push_str("[tchelvis: diff truncado]\n");
+        return Ok((text, true));
+    }
+    if !child
+        .wait()
+        .context("falha ao gerar diff da run")?
+        .success()
+    {
+        bail!("falha ao gerar diff da run");
+    }
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), false))
+}
+
 /// Of the caller's `GIT_*` variables, only configuration location and identity are kept: the rest
 /// (`GIT_DIR`, `GIT_EXTERNAL_DIFF`, ...) would change what the engine runs, or on which repository.
 fn keeps_git_variable(name: &str) -> bool {
@@ -1036,40 +1089,81 @@ impl Workspace for GitWorkspace {
 
     fn diff(&self, tree: &str) -> Result<String> {
         validate_object_id(tree, "diff tree")?;
-        let mut cmd = main_git_dir_cmd(&self.main_git_dir);
-        cmd.args([
+        let (noisy, normal): (Vec<String>, Vec<String>) = self
+            .changed_files(tree)?
+            .into_iter()
+            .partition(|p| is_noisy_diff_path(p));
+
+        if noisy.is_empty() {
+            let mut cmd = main_git_dir_cmd(&self.main_git_dir);
+            cmd.args([
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--submodule=short",
+                &self.base_tree,
+                tree,
+            ]);
+            let (text, _) = run_bounded_git_diff(cmd, MAX_DIFF_BYTES)?;
+            return Ok(text);
+        }
+
+        let mut stat_cmd = main_git_dir_cmd(&self.main_git_dir);
+        stat_cmd.args([
+            "diff",
+            "--stat",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--submodule=short",
+            &self.base_tree,
+            tree,
+            "--",
+        ]);
+        for path in &noisy {
+            stat_cmd.arg(format!(":(literal){path}"));
+        }
+        let (stat_output, stat_truncated) = run_bounded_git_diff(stat_cmd, MAX_DIFF_BYTES)?;
+        let mut stat_block = format!(
+            "# [tchelvis: arquivos gerados/lockfiles resumidos com --stat]\n{stat_output}"
+        );
+        if stat_truncated || stat_block.len() > MAX_DIFF_BYTES {
+            if !stat_truncated {
+                let mut end = MAX_DIFF_BYTES.min(stat_block.len());
+                while !stat_block.is_char_boundary(end) {
+                    end -= 1;
+                }
+                stat_block.truncate(end);
+                stat_block.truncate(stat_block.rfind('\n').map_or(0, |i| i + 1));
+                stat_block.push_str("[tchelvis: diff truncado]\n");
+            }
+            return Ok(stat_block);
+        }
+
+        if normal.is_empty() {
+            return Ok(stat_block);
+        }
+
+        let normal_budget = MAX_DIFF_BYTES.saturating_sub(stat_block.len() + 1);
+        let mut normal_cmd = main_git_dir_cmd(&self.main_git_dir);
+        normal_cmd.args([
             "diff",
             "--no-ext-diff",
             "--no-textconv",
             "--submodule=short",
             &self.base_tree,
             tree,
+            "--",
+            ".",
         ]);
-        cmd.stdout(Stdio::piped()).stderr(Stdio::null());
-        let mut child = cmd.spawn().context("falha ao gerar diff da run")?;
-        let stdout = child.stdout.take().context("stdout do diff ausente")?;
-        let mut bytes = Vec::new();
-        stdout
-            .take(MAX_DIFF_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .context("falha ao ler diff da run")?;
-        if bytes.len() > MAX_DIFF_BYTES {
-            let _ = child.kill();
-            let _ = child.wait();
-            bytes.truncate(MAX_DIFF_BYTES);
-            let mut text = String::from_utf8_lossy(&bytes).into_owned();
-            text.truncate(text.rfind('\n').map_or(0, |i| i + 1));
-            text.push_str("[tchelvis: diff truncado]\n");
-            return Ok(text);
+        for path in &noisy {
+            normal_cmd.arg(format!(":(literal,exclude){path}"));
         }
-        if !child
-            .wait()
-            .context("falha ao gerar diff da run")?
-            .success()
-        {
-            bail!("falha ao gerar diff da run");
+        let (mut out, _) = run_bounded_git_diff(normal_cmd, normal_budget)?;
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
         }
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        out.push_str(&stat_block);
+        Ok(out)
     }
 
     fn changed_files(&self, tree: &str) -> Result<Vec<String>> {
@@ -2432,5 +2526,95 @@ mod tests {
         assert!(!ws.to_frozen().lfs_enabled);
         assert_eq!(fs::read(ws.path().join("a.bin")).unwrap(), pointer_text);
         assert_eq!(ws.snapshot().unwrap(), ws.base_tree());
+    }
+
+    #[test]
+    fn noisy_diff_path_classification() {
+        assert!(is_noisy_diff_path("Cargo.lock"));
+        assert!(is_noisy_diff_path("web/package-lock.json"));
+        assert!(is_noisy_diff_path("pnpm-lock.yaml"));
+        assert!(is_noisy_diff_path("yarn.lock"));
+        assert!(is_noisy_diff_path("bun.lock"));
+        assert!(is_noisy_diff_path("bun.lockb"));
+        assert!(is_noisy_diff_path("poetry.lock"));
+        assert!(is_noisy_diff_path("Pipfile.lock"));
+        assert!(is_noisy_diff_path("Gemfile.lock"));
+        assert!(is_noisy_diff_path("composer.lock"));
+        assert!(is_noisy_diff_path("flake.lock"));
+        assert!(is_noisy_diff_path("go.sum"));
+        assert!(is_noisy_diff_path("uv.lock"));
+        assert!(is_noisy_diff_path("tests/snapshots/foo.snap"));
+        assert!(is_noisy_diff_path("dist/app.min.js"));
+        assert!(is_noisy_diff_path("dist/app.min.css"));
+        assert!(is_noisy_diff_path("dist/app.js.map"));
+        assert!(is_noisy_diff_path("proto/service.pb.go"));
+        assert!(is_noisy_diff_path("src/api/schema.generated.ts"));
+
+        assert!(!is_noisy_diff_path("src/main.rs"));
+        assert!(!is_noisy_diff_path("Cargo.toml"));
+        assert!(!is_noisy_diff_path("src/generated/mod.rs"));
+    }
+
+    #[test]
+    fn diff_filters_mixed_normal_and_noisy_files() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, run) = new_repo(&tmp);
+        let mut ws = GitWorkspace::create(&repo, &run, "loop/diff-mixed", false).unwrap();
+
+        fs::create_dir_all(ws.path().join("src")).unwrap();
+        fs::write(ws.path().join("src/lib.rs"), "pub fn hello() -> i32 { 42 }\n").unwrap();
+        fs::write(
+            ws.path().join("Cargo.lock"),
+            "version = 3\n[[package]]\nname = \"noisy-crate\"\n",
+        )
+        .unwrap();
+
+        let tree = ws.snapshot().unwrap();
+        let diff = ws.diff(&tree).unwrap();
+
+        assert!(diff.contains("diff --git a/src/lib.rs b/src/lib.rs"));
+        assert!(diff.contains("+pub fn hello() -> i32 { 42 }"));
+        assert!(!diff.contains("diff --git a/Cargo.lock b/Cargo.lock"));
+        assert!(!diff.contains("+name = \"noisy-crate\""));
+        assert!(diff.contains("# [tchelvis: arquivos gerados/lockfiles resumidos com --stat]"));
+        assert!(diff.contains("Cargo.lock"));
+    }
+
+    #[test]
+    fn diff_with_only_noisy_file_returns_stat_summary() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, run) = new_repo(&tmp);
+        let mut ws = GitWorkspace::create(&repo, &run, "loop/diff-noisy", false).unwrap();
+
+        fs::write(
+            ws.path().join("Cargo.lock"),
+            "version = 3\n[[package]]\nname = \"only-noisy\"\n",
+        )
+        .unwrap();
+
+        let tree = ws.snapshot().unwrap();
+        let diff = ws.diff(&tree).unwrap();
+
+        assert!(diff.starts_with("# [tchelvis: arquivos gerados/lockfiles resumidos com --stat]\n"));
+        assert!(diff.contains("Cargo.lock"));
+        assert!(!diff.contains("diff --git"));
+        assert!(!diff.contains("+name = \"only-noisy\""));
+    }
+
+    #[test]
+    fn diff_with_only_normal_file_preserves_full_diff_without_stat_header() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, run) = new_repo(&tmp);
+        let mut ws = GitWorkspace::create(&repo, &run, "loop/diff-normal", false).unwrap();
+
+        fs::create_dir_all(ws.path().join("src")).unwrap();
+        fs::write(ws.path().join("src/lib.rs"), "pub fn pure() -> bool { true }\n").unwrap();
+
+        let tree = ws.snapshot().unwrap();
+        let diff = ws.diff(&tree).unwrap();
+
+        assert!(diff.contains("diff --git a/src/lib.rs b/src/lib.rs"));
+        assert!(diff.contains("+pub fn pure() -> bool { true }"));
+        assert!(!diff.contains("# [tchelvis: arquivos gerados/lockfiles resumidos com --stat]"));
     }
 }

@@ -554,6 +554,201 @@ pub fn format_result(s: &RunState) -> String {
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultGateReceipt {
+    pub stage_id: String,
+    pub kind: String,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+    pub cycle: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultReceipt {
+    pub status: String,
+    pub workflow: String,
+    pub run_id: String,
+    pub current_cycle: u32,
+    pub max_cycles: u32,
+    pub sandbox: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_path: Option<String>,
+    pub gates: Vec<ResultGateReceipt>,
+    pub files: Vec<String>,
+    pub summary: String,
+}
+
+pub fn build_result_receipt(s: &RunState, report_path: Option<&Path>) -> ResultReceipt {
+    let workflow = sanitize_single_line(&s.workflow, None);
+    let run_id = sanitize_single_line(&s.run_id, None);
+    let sandbox = sanitize_single_line(&s.sandbox, None);
+    let branch = s
+        .branch
+        .as_deref()
+        .map(|b| sanitize_single_line(b, None))
+        .filter(|b| !b.is_empty());
+    let report_path = report_path
+        .map(|p| sanitize_single_line(&p.display().to_string(), None))
+        .filter(|p| !p.is_empty());
+
+    let mut gates: Vec<ResultGateReceipt> = Vec::new();
+    for exec in &s.executions {
+        let kind = if exec.command.is_some() {
+            "command"
+        } else if exec.verdict.is_some() {
+            "verdict"
+        } else {
+            continue;
+        };
+        let stage_id = sanitize_single_line(&exec.stage_id, None);
+        let entry = ResultGateReceipt {
+            stage_id: stage_id.clone(),
+            kind: kind.to_string(),
+            outcome: sanitize_single_line(&exec.outcome, None),
+            verdict: exec
+                .verdict
+                .map(|v| sanitize_single_line(v.as_str(), None)),
+            cycle: exec.cycle,
+        };
+        if let Some(pos) = gates.iter().position(|g| g.stage_id == stage_id) {
+            gates[pos] = entry;
+        } else {
+            gates.push(entry);
+        }
+    }
+
+    let files = s
+        .files
+        .iter()
+        .map(|f| sanitize_single_line(f, None))
+        .collect();
+
+    let raw_summary = if s.summary.trim().is_empty() {
+        s.reason.as_deref().unwrap_or("")
+    } else {
+        &s.summary
+    };
+    let summary = sanitize_single_line(raw_summary, Some(MAX_SUMMARY_CHARS));
+
+    ResultReceipt {
+        status: sanitize_single_line(s.status.as_str(), None),
+        workflow,
+        run_id,
+        current_cycle: s.current_cycle,
+        max_cycles: s.max_cycles,
+        sandbox,
+        branch,
+        report_path,
+        gates,
+        files,
+        summary,
+    }
+}
+
+pub fn format_result_json(receipt: &ResultReceipt) -> String {
+    serde_json::to_string_pretty(receipt)
+        .unwrap_or_else(|_| serde_json::to_string(receipt).unwrap_or_else(|_| "{}".to_string()))
+}
+
+fn format_yaml_scalar(s: &str) -> String {
+    let needs_quotes = s.is_empty()
+        || s.starts_with(char::is_whitespace)
+        || s.ends_with(char::is_whitespace)
+        || s.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    ':' | '#'
+                        | '"'
+                        | '\''
+                        | '{'
+                        | '}'
+                        | '['
+                        | ']'
+                        | ','
+                        | '&'
+                        | '*'
+                        | '?'
+                        | '|'
+                        | '-'
+                        | '<'
+                        | '>'
+                        | '='
+                        | '!'
+                        | '%'
+                        | '@'
+                        | '`'
+                        | '\\'
+                )
+        });
+    if !needs_quotes {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub fn format_result_yaml(receipt: &ResultReceipt) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "status: {}", format_yaml_scalar(&receipt.status));
+    let _ = writeln!(out, "workflow: {}", format_yaml_scalar(&receipt.workflow));
+    let _ = writeln!(out, "run_id: {}", format_yaml_scalar(&receipt.run_id));
+    let _ = writeln!(out, "current_cycle: {}", receipt.current_cycle);
+    let _ = writeln!(out, "max_cycles: {}", receipt.max_cycles);
+    let _ = writeln!(out, "sandbox: {}", format_yaml_scalar(&receipt.sandbox));
+    if let Some(branch) = &receipt.branch {
+        let _ = writeln!(out, "branch: {}", format_yaml_scalar(branch));
+    }
+    if let Some(report_path) = &receipt.report_path {
+        let _ = writeln!(out, "report_path: {}", format_yaml_scalar(report_path));
+    }
+    if receipt.gates.is_empty() {
+        let _ = writeln!(out, "gates: []");
+    } else {
+        let _ = writeln!(out, "gates:");
+        for gate in &receipt.gates {
+            let _ = writeln!(out, "  - stage_id: {}", format_yaml_scalar(&gate.stage_id));
+            let _ = writeln!(out, "    kind: {}", format_yaml_scalar(&gate.kind));
+            let _ = writeln!(out, "    outcome: {}", format_yaml_scalar(&gate.outcome));
+            if let Some(verdict) = &gate.verdict {
+                let _ = writeln!(out, "    verdict: {}", format_yaml_scalar(verdict));
+            }
+            let _ = writeln!(out, "    cycle: {}", gate.cycle);
+        }
+    }
+    if receipt.files.is_empty() {
+        let _ = writeln!(out, "files: []");
+    } else {
+        let _ = writeln!(out, "files:");
+        for file in &receipt.files {
+            let _ = writeln!(out, "  - {}", format_yaml_scalar(file));
+        }
+    }
+    let _ = write!(out, "summary: {}", format_yaml_scalar(&receipt.summary));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1223,5 +1418,141 @@ mod tests {
         state.executions[0].gate_retry = None;
         let json_none = serde_json::to_string(&state).unwrap();
         assert!(!json_none.contains("gate_retry"), "{json_none}");
+    }
+
+    fn make_test_execution(
+        cycle: u32,
+        stage_id: &str,
+        command: Option<&str>,
+        verdict: Option<Verdict>,
+        outcome: &str,
+    ) -> Execution {
+        Execution {
+            cycle,
+            stage_id: stage_id.to_string(),
+            role: if command.is_some() {
+                String::new()
+            } else {
+                "reviewer".to_string()
+            },
+            provider: if command.is_some() {
+                None
+            } else {
+                Some(Provider::Claude)
+            },
+            model: None,
+            model_source: None,
+            command: command.map(str::to_string),
+            fallback_from: None,
+            escalated_from_cycle: None,
+            started_at_ms: 100,
+            finished_at_ms: Some(200),
+            duration_ms: 100,
+            usage: Usage::default(),
+            verdict,
+            outcome: outcome.to_string(),
+            error: None,
+            log_file: None,
+            stop: None,
+            tool_silence: None,
+            gate_retry: None,
+        }
+    }
+
+    #[test]
+    fn build_result_receipt_keeps_all_files_and_latest_gates_preserving_order() {
+        let mut s = sample_state(RunStatus::Pass);
+        s.sandbox = "none".to_string();
+        s.files = (0..15).map(|i| format!("src/file_{i}.rs")).collect();
+        s.executions = vec![
+            make_test_execution(1, "implement", None, None, "OK"),
+            make_test_execution(1, "cmd_gate", Some("cargo test"), None, "FAIL"),
+            make_test_execution(1, "review", None, Some(Verdict::Retry), "OK"),
+            make_test_execution(2, "implement", None, None, "OK"),
+            make_test_execution(2, "cmd_gate", Some("cargo test"), None, "PASS"),
+            make_test_execution(2, "review", None, Some(Verdict::Pass), "OK"),
+        ];
+
+        let report_path = Path::new("/tmp/run-123/report.md");
+        let receipt = build_result_receipt(&s, Some(report_path));
+
+        assert_eq!(receipt.status, "PASS");
+        assert_eq!(receipt.sandbox, "none");
+        assert_eq!(
+            receipt.report_path.as_deref(),
+            Some("/tmp/run-123/report.md")
+        );
+        assert_eq!(receipt.files.len(), 15);
+        assert_eq!(receipt.files[0], "src/file_0.rs");
+        assert_eq!(receipt.files[14], "src/file_14.rs");
+
+        assert_eq!(receipt.gates.len(), 2);
+        assert_eq!(receipt.gates[0].stage_id, "cmd_gate");
+        assert_eq!(receipt.gates[0].kind, "command");
+        assert_eq!(receipt.gates[0].outcome, "PASS");
+        assert_eq!(receipt.gates[0].verdict, None);
+        assert_eq!(receipt.gates[0].cycle, 2);
+
+        assert_eq!(receipt.gates[1].stage_id, "review");
+        assert_eq!(receipt.gates[1].kind, "verdict");
+        assert_eq!(receipt.gates[1].outcome, "OK");
+        assert_eq!(receipt.gates[1].verdict.as_deref(), Some("PASS"));
+        assert_eq!(receipt.gates[1].cycle, 2);
+    }
+
+    #[test]
+    fn format_result_json_round_trips() {
+        let mut s = sample_state(RunStatus::Pass);
+        s.executions.push(make_test_execution(
+            1,
+            "cmd_gate",
+            Some("cargo test"),
+            None,
+            "PASS",
+        ));
+        s.executions.push(make_test_execution(
+            1,
+            "review",
+            None,
+            Some(Verdict::Pass),
+            "OK",
+        ));
+
+        let receipt = build_result_receipt(&s, Some(Path::new("/repo/.loops/r1/report.md")));
+        let json = format_result_json(&receipt);
+        let parsed: ResultReceipt = serde_json::from_str(&json).expect("valid JSON");
+        assert_eq!(parsed, receipt);
+    }
+
+    #[test]
+    fn format_result_yaml_escapes_special_characters_and_empty_strings() {
+        let mut s = sample_state(RunStatus::Error);
+        s.branch = None;
+        s.files = vec![];
+        s.summary = "falha: \"erro\" no passo #1".to_string();
+        s.executions.push(make_test_execution(
+            1,
+            "cmd_gate",
+            Some("cargo test"),
+            None,
+            "FAIL",
+        ));
+
+        let receipt = build_result_receipt(&s, None);
+        let yaml = format_result_yaml(&receipt);
+
+        assert!(yaml.contains("status: ERROR\n"), "{yaml}");
+        assert!(!yaml.contains("branch:"), "{yaml}");
+        assert!(!yaml.contains("report_path:"), "{yaml}");
+        assert!(yaml.contains("files: []\n"), "{yaml}");
+        assert!(
+            yaml.contains("summary: \"falha: \\\"erro\\\" no passo #1\""),
+            "{yaml}"
+        );
+
+        let mut empty_receipt = receipt;
+        empty_receipt.summary = String::new();
+        let empty_yaml = format_result_yaml(&empty_receipt);
+        assert!(empty_yaml.contains("summary: \"\""), "{empty_yaml}");
     }
 }

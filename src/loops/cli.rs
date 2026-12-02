@@ -31,8 +31,12 @@ use crate::loops::sandbox::{
     BwrapSandbox, InheritedSandbox, NoSandbox, PiInstall, Sandbox, AGY_TOKEN_FILE,
 };
 use crate::loops::state::{
-    format_result, load_state, redact_loop_text, result_line_one, sanitize_single_line, CallerInfo,
-    RunState, RunStatus, Usage,
+    build_result_receipt, format_result, format_result_json, format_result_yaml, load_state,
+    redact_loop_text, result_line_one, sanitize_single_line, CallerInfo, ResultReceipt, RunState,
+    RunStatus, Usage,
+};
+use crate::loops::usage_report::{
+    compute_loop_stats, load_usage_reports, parse_since_ms, render_loop_stats_table, StatsGroupBy,
 };
 use crate::loops::watch::{
     current_process_identity, LinuxProcTable, ProcTable, ENGINE_START_GRACE_MS,
@@ -158,10 +162,28 @@ pub enum LoopCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Imprime a saída resumida de 5 linhas de uma execução
+    /// Imprime a saída resumida de 5 linhas (ou recibo estruturado --json/--yaml) de uma execução
     Result {
         /// ID da execução (opcional; usa a mais recente se omitido)
         run_id: Option<String>,
+        /// Emite recibo estruturado compacto em JSON
+        #[arg(long, conflicts_with = "yaml")]
+        json: bool,
+        /// Emite recibo estruturado compacto em YAML
+        #[arg(long, conflicts_with = "json")]
+        yaml: bool,
+    },
+    /// Agrega consumo, custo, cache hit e stalls a partir de .loops/loop-usage/
+    Stats {
+        /// Filtra execuções a partir desta data (YYYY-MM-DD ou RFC3339)
+        #[arg(long)]
+        since: Option<String>,
+        /// Dimensão de agrupamento
+        #[arg(long, value_enum, default_value_t = StatsGroupByArg::Workflow)]
+        by: StatsGroupByArg,
+        /// Saída em JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Exibe os logs de uma execução
     Logs {
@@ -195,6 +217,23 @@ pub enum LoopCommands {
         /// ID da execução previamente preparada
         run_id: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum StatsGroupByArg {
+    Workflow,
+    Provider,
+    Model,
+}
+
+impl From<StatsGroupByArg> for StatsGroupBy {
+    fn from(v: StatsGroupByArg) -> Self {
+        match v {
+            StatsGroupByArg::Workflow => Self::Workflow,
+            StatsGroupByArg::Provider => Self::Provider,
+            StatsGroupByArg::Model => Self::Model,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -3769,11 +3808,29 @@ fn cmd_status(paths: &CockpitPaths, run_id: Option<&str>, json: bool) -> Result<
     }
 }
 
-fn cmd_result(paths: &CockpitPaths, run_id: Option<&str>) -> Result<(), LoopError> {
+fn cmd_result(
+    paths: &CockpitPaths,
+    run_id: Option<&str>,
+    json: bool,
+    yaml: bool,
+) -> Result<(), LoopError> {
     let (id, run_dir) = find_run_dir(run_id, paths)?;
     match load_state(&run_dir) {
         Ok(state) => {
-            println!("{}", format_result(&state));
+            if json || yaml {
+                let candidate_report = run_dir.join("report.md");
+                let report_path = candidate_report
+                    .is_file()
+                    .then_some(candidate_report.as_path());
+                let receipt = build_result_receipt(&state, report_path);
+                if json {
+                    println!("{}", format_result_json(&receipt));
+                } else {
+                    println!("{}", format_result_yaml(&receipt));
+                }
+            } else {
+                println!("{}", format_result(&state));
+            }
             ack_notice_on_read(paths, &state);
         }
         // The engine ended before writing anything (or disk files were cleaned): the record still says how.
@@ -3784,11 +3841,57 @@ fn cmd_result(paths: &CockpitPaths, run_id: Option<&str>) -> Result<(), LoopErro
             } else {
                 "sem estado gravado; o motor não chegou a iniciar".to_string()
             };
-            println!(
-                "STATUS: {} | LOOP: {} | CICLOS: 0/0\nRUN_ID: {}\nBRANCH: (nenhuma)\nARQUIVOS: (nenhum)\nRESUMO: {}",
-                rec.status, rec.workflow, rec.run_id, summary
-            );
+            if json || yaml {
+                let receipt = ResultReceipt {
+                    status: sanitize_single_line(&rec.status, None),
+                    workflow: sanitize_single_line(&rec.workflow, None),
+                    run_id: sanitize_single_line(&rec.run_id, None),
+                    current_cycle: 0,
+                    max_cycles: 0,
+                    sandbox: "bwrap".to_string(),
+                    branch: None,
+                    report_path: None,
+                    gates: Vec::new(),
+                    files: Vec::new(),
+                    summary: sanitize_single_line(&summary, None),
+                };
+                if json {
+                    println!("{}", format_result_json(&receipt));
+                } else {
+                    println!("{}", format_result_yaml(&receipt));
+                }
+            } else {
+                println!(
+                    "STATUS: {} | LOOP: {} | CICLOS: 0/0\nRUN_ID: {}\nBRANCH: (nenhuma)\nARQUIVOS: (nenhum)\nRESUMO: {}",
+                    rec.status, rec.workflow, rec.run_id, summary
+                );
+            }
         }
+    }
+    Ok(())
+}
+
+fn cmd_stats(
+    since: Option<&str>,
+    by: StatsGroupByArg,
+    json: bool,
+) -> Result<(), LoopError> {
+    let repo = find_git_repo_root().map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    let since_ms = match since {
+        Some(raw) => Some(parse_since_ms(raw).map_err(|e| LoopError::usage(format!("{e:#}")))?),
+        None => None,
+    };
+    let usage_dir = repo.join(".loops").join("loop-usage");
+    let (reports, skipped) =
+        load_usage_reports(&usage_dir).map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let mut stats = compute_loop_stats(&reports, since_ms, since, by.into());
+    stats.skipped_files = skipped;
+    if json {
+        let rendered = serde_json::to_string_pretty(&stats)
+            .map_err(|e| LoopError::err(format!("falha ao serializar stats em JSON: {e}")))?;
+        println!("{rendered}");
+    } else {
+        print!("{}", render_loop_stats_table(&stats));
     }
     Ok(())
 }
@@ -4089,7 +4192,12 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
         LoopCommands::Status { run_id, json } => {
             cmd_status(paths, run_id.as_deref(), json).map(|()| EXIT_PASS)
         }
-        LoopCommands::Result { run_id } => cmd_result(paths, run_id.as_deref()).map(|()| EXIT_PASS),
+        LoopCommands::Result { run_id, json, yaml } => {
+            cmd_result(paths, run_id.as_deref(), json, yaml).map(|()| EXIT_PASS)
+        }
+        LoopCommands::Stats { since, by, json } => {
+            cmd_stats(since.as_deref(), by, json).map(|()| EXIT_PASS)
+        }
         LoopCommands::Logs { run_id, stage } => {
             cmd_logs(paths, run_id.as_deref(), stage.as_deref()).map(|()| EXIT_PASS)
         }
@@ -5403,5 +5511,70 @@ mod tests {
         let lines: Vec<&str> = output.lines().collect();
         assert_eq!(lines.len(), 5, "expected 5 lines, got: {output}");
         assert!(!output.contains("loop-usage"));
+    }
+
+    #[derive(clap::Parser)]
+    struct TestLoopCli {
+        #[command(subcommand)]
+        cmd: LoopCommands,
+    }
+
+    #[test]
+    fn result_cli_parses_json_and_yaml_and_rejects_both() {
+        use clap::Parser;
+        let json_cmd = TestLoopCli::try_parse_from(["loop", "result", "r1", "--json"]).unwrap();
+        assert!(matches!(
+            json_cmd.cmd,
+            LoopCommands::Result {
+                run_id: Some(ref id),
+                json: true,
+                yaml: false
+            } if id == "r1"
+        ));
+
+        let yaml_cmd = TestLoopCli::try_parse_from(["loop", "result", "--yaml"]).unwrap();
+        assert!(matches!(
+            yaml_cmd.cmd,
+            LoopCommands::Result {
+                run_id: None,
+                json: false,
+                yaml: true
+            }
+        ));
+
+        assert!(TestLoopCli::try_parse_from(["loop", "result", "--json", "--yaml"]).is_err());
+    }
+
+    #[test]
+    fn stats_cli_parses_since_by_and_json() {
+        use clap::Parser;
+        let def = TestLoopCli::try_parse_from(["loop", "stats"]).unwrap();
+        assert!(matches!(
+            def.cmd,
+            LoopCommands::Stats {
+                since: None,
+                by: StatsGroupByArg::Workflow,
+                json: false
+            }
+        ));
+
+        let custom = TestLoopCli::try_parse_from([
+            "loop",
+            "stats",
+            "--since",
+            "2026-12-01",
+            "--by",
+            "model",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            custom.cmd,
+            LoopCommands::Stats {
+                since: Some(ref s),
+                by: StatsGroupByArg::Model,
+                json: true
+            } if s == "2026-12-01"
+        ));
     }
 }
