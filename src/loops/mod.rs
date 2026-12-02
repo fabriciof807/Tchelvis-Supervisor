@@ -7,6 +7,7 @@ pub mod engine;
 pub mod evidence;
 pub mod free_check;
 pub mod models;
+pub mod pipeline;
 pub mod preflight;
 pub mod process;
 pub mod report;
