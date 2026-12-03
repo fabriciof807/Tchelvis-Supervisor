@@ -134,6 +134,11 @@ enum Commands {
         #[command(subcommand)]
         action: tchelvis::tickets::cli::TicketCommands,
     },
+    /// On-demand LLM assistant for planning tickets, summarizing runs, and querying board state
+    Assistant {
+        #[command(subcommand)]
+        action: tchelvis::assistant::cli::AssistantCommands,
+    },
 }
 
 const VALID_LABEL_KEYS: [&str; 6] = [
@@ -326,6 +331,9 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Ticket { action } => tchelvis::tickets::cli::execute_ticket_command(action, &paths),
+        Commands::Assistant { action } => {
+            tchelvis::assistant::cli::execute_assistant_command(action, &cfg, &paths)
+        }
     }
 }
 

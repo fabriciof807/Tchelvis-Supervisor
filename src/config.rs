@@ -6,12 +6,71 @@ use std::path::{Path, PathBuf};
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantProvider {
+    #[default]
+    OpenAiCompat,
+    Anthropic,
+    HeadlessCli,
+}
+
+impl AssistantProvider {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OpenAiCompat => "open_ai_compat",
+            Self::Anthropic => "anthropic",
+            Self::HeadlessCli => "headless_cli",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssistantConfig {
+    #[serde(default)]
+    pub provider: AssistantProvider,
+    #[serde(default = "default_assistant_base_url")]
+    pub base_url: String,
+    #[serde(default = "default_assistant_model")]
+    pub model: String,
+    #[serde(default)]
+    pub cli_command: Option<String>,
+    #[serde(default = "default_assistant_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_assistant_base_url() -> String {
+    "http://127.0.0.1:11434/v1".to_string()
+}
+
+fn default_assistant_model() -> String {
+    "qwen2.5-coder:7b".to_string()
+}
+
+fn default_assistant_timeout_secs() -> u64 {
+    90
+}
+
+impl Default for AssistantConfig {
+    fn default() -> Self {
+        Self {
+            provider: AssistantProvider::default(),
+            base_url: default_assistant_base_url(),
+            model: default_assistant_model(),
+            cli_command: None,
+            timeout_secs: default_assistant_timeout_secs(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CockpitConfig {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     #[serde(default)]
     pub theme: Option<String>,
+    #[serde(default)]
+    pub assistant: AssistantConfig,
 }
 
 fn default_schema_version() -> u32 {
@@ -23,6 +82,7 @@ impl Default for CockpitConfig {
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
             theme: None,
+            assistant: AssistantConfig::default(),
         }
     }
 }
