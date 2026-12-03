@@ -95,7 +95,7 @@ enum Commands {
         /// Preview planned file changes without modifying disk
         #[arg(long)]
         dry_run: bool,
-        /// Comma-separated targets: shell,claude,opencode,pi,herdr-mod,skills,systemd
+        /// Comma-separated targets: shell,claude,opencode,pi,herdr-mod,skills,systemd,default-loops
         #[arg(long)]
         only: Option<String>,
         /// Comma-separated targets to skip
@@ -113,6 +113,9 @@ enum Commands {
         /// Write ~/.config/systemd/user/tchelvis.service
         #[arg(long)]
         systemd: bool,
+        /// Generate or regenerate global default loops in ~/.config/tchelvis/loops/
+        #[arg(long)]
+        default_loops: bool,
         /// When used with --undo, also purge Cockpit directories and remove the tchelvis binary
         #[arg(long)]
         purge: bool,
@@ -681,6 +684,7 @@ async fn main() -> Result<()> {
             undo,
             set_default_layout,
             systemd,
+            default_loops,
             purge,
         } => {
             let opts = SetupOptions {
@@ -691,6 +695,7 @@ async fn main() -> Result<()> {
                 undo,
                 set_default_layout,
                 systemd,
+                default_loops,
                 purge,
             };
             let rep = run_setup_with(&paths, &opts, &mut |path| {
@@ -1988,6 +1993,15 @@ mod tests {
     #[test]
     fn task_add_requires_title_without_edit() {
         assert!(Cli::try_parse_from(["tchelvis", "task", "add"]).is_err());
+    }
+
+    #[test]
+    fn setup_accepts_default_loops_flag() {
+        let cli = Cli::try_parse_from(["tchelvis", "setup", "--default-loops"]).unwrap();
+        match cli.command {
+            Commands::Setup { default_loops, .. } => assert!(default_loops),
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]

@@ -17,7 +17,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-pub const VALID_TARGETS: [&str; 7] = [
+pub const VALID_TARGETS: [&str; 8] = [
     "shell",
     "claude",
     "opencode",
@@ -25,6 +25,7 @@ pub const VALID_TARGETS: [&str; 7] = [
     "herdr-mod",
     "skills",
     "systemd",
+    "default-loops",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +78,7 @@ pub struct SetupOptions {
     pub purge: bool,
     pub set_default_layout: bool,
     pub systemd: bool,
+    pub default_loops: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +116,10 @@ pub fn resolve_active_targets(opts: &SetupOptions) -> Result<BTreeSet<String>> {
 
     if opts.systemd {
         set.insert("systemd".to_string());
+    }
+
+    if opts.default_loops {
+        set.insert("default-loops".to_string());
     }
 
     if let Some(ref skip_csv) = opts.skip {
@@ -446,6 +452,11 @@ pub fn run_setup_with(
             &mut manifest,
             &mut actions,
         )?;
+    }
+
+    // 7. Optional global default loops (~/.config/tchelvis/loops.toml + loops/{workflows,roles})
+    if targets.contains("default-loops") {
+        apply_default_loops(paths, opts.dry_run, &mut manifest, &mut actions, confirm)?;
     }
 
     if !opts.dry_run {
@@ -853,6 +864,213 @@ fn is_symlink_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Write or update a tchelvis-managed file while preserving user-modified files
+/// unless `confirm(&path)` approves replacement. Returns `true` if the on-disk
+/// file matches `content` (or would be written/updated to match in `dry_run`).
+fn apply_managed_file_with_confirm(
+    path: &Path,
+    content: &str,
+    mode: u32,
+    dry_run: bool,
+    manifest: &mut SetupManifest,
+    actions: &mut Vec<String>,
+    confirm: &mut dyn FnMut(&Path) -> bool,
+) -> Result<bool> {
+    let ours_hash = asset_sha256(content);
+    let path_str = path.to_string_lossy().to_string();
+
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            actions.push(format!("write {}", path.display()));
+            if !dry_run {
+                atomic_write_file(path, content, mode)?;
+                upsert_manifest_entry(
+                    manifest,
+                    ManifestEntry {
+                        path: path_str,
+                        existed_before: false,
+                        pre_sha256: None,
+                        post_sha256: ours_hash,
+                        action: ManifestActionKind::CreatedFile,
+                        keep_if_modified: true,
+                    },
+                );
+            }
+            Ok(true)
+        }
+        Err(err) => Err(err).with_context(|| format!("failed inspecting {}", path.display())),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                actions.push(format!(
+                    "skip {} (symlink; not managed by tchelvis)",
+                    path.display()
+                ));
+                return Ok(false);
+            }
+            if !meta.file_type().is_file() {
+                actions.push(format!(
+                    "skip {} (not a regular file; not managed by tchelvis)",
+                    path.display()
+                ));
+                return Ok(false);
+            }
+            let bytes =
+                fs::read(path).with_context(|| format!("failed reading {}", path.display()))?;
+            let actual_hash = bytes_sha256(&bytes);
+
+            if actual_hash == ours_hash {
+                actions.push(format!("up-to-date {}", path.display()));
+                // Also refreshes a hash left behind by an interrupted setup.
+                if !dry_run {
+                    upsert_manifest_entry(
+                        manifest,
+                        ManifestEntry {
+                            path: path_str,
+                            existed_before: true,
+                            pre_sha256: Some(actual_hash),
+                            post_sha256: ours_hash,
+                            action: ManifestActionKind::CreatedFile,
+                            keep_if_modified: true,
+                        },
+                    );
+                }
+                Ok(true)
+            } else if manifest
+                .entries
+                .iter()
+                .any(|e| e.path == path_str && e.post_sha256 == actual_hash)
+            {
+                actions.push(format!("write {}", path.display()));
+                if !dry_run {
+                    atomic_write_file(path, content, mode)?;
+                    upsert_manifest_entry(
+                        manifest,
+                        ManifestEntry {
+                            path: path_str,
+                            existed_before: true,
+                            pre_sha256: Some(actual_hash),
+                            post_sha256: ours_hash,
+                            action: ManifestActionKind::CreatedFile,
+                            keep_if_modified: true,
+                        },
+                    );
+                }
+                Ok(true)
+            } else if dry_run {
+                actions.push(format!("would ask before replacing {}", path.display()));
+                Ok(false)
+            } else if confirm(path) {
+                actions.push(format!("write {}", path.display()));
+                atomic_write_file(path, content, mode)?;
+                upsert_manifest_entry(
+                    manifest,
+                    ManifestEntry {
+                        path: path_str,
+                        existed_before: true,
+                        pre_sha256: Some(actual_hash),
+                        post_sha256: ours_hash,
+                        action: ManifestActionKind::CreatedFile,
+                        keep_if_modified: true,
+                    },
+                );
+                Ok(true)
+            } else {
+                actions.push(format!(
+                    "skip {} (your own file; not replaced)",
+                    path.display()
+                ));
+                Ok(false)
+            }
+        }
+    }
+}
+
+fn apply_default_loops(
+    paths: &CockpitPaths,
+    dry_run: bool,
+    manifest: &mut SetupManifest,
+    actions: &mut Vec<String>,
+    confirm: &mut dyn FnMut(&Path) -> bool,
+) -> Result<()> {
+    let loops_toml = paths.config_dir.join("loops.toml");
+    match fs::symlink_metadata(&loops_toml) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let tpl = crate::loops::cli::default_loops_toml_template();
+            actions.push(format!("write {}", loops_toml.display()));
+            if !dry_run {
+                atomic_write_file(&loops_toml, tpl, 0o600)?;
+                upsert_manifest_entry(
+                    manifest,
+                    ManifestEntry {
+                        path: loops_toml.to_string_lossy().to_string(),
+                        existed_before: false,
+                        pre_sha256: None,
+                        post_sha256: asset_sha256(tpl),
+                        action: ManifestActionKind::CreatedFile,
+                        keep_if_modified: true,
+                    },
+                );
+            }
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed inspecting {}", loops_toml.display()))
+        }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            actions.push(format!(
+                "skip {} (symlink; not managed by tchelvis)",
+                loops_toml.display()
+            ));
+        }
+        Ok(_) => {
+            actions.push(format!(
+                "keep {} (existing user config)",
+                loops_toml.display()
+            ));
+        }
+    }
+
+    let loops_dir = paths.config_dir.join("loops");
+    if is_symlink_path(&loops_dir) {
+        actions.push(format!(
+            "skip {} (symlink; not managed by tchelvis)",
+            loops_dir.display()
+        ));
+        return Ok(());
+    }
+
+    let wf_dir = loops_dir.join("workflows");
+    if is_symlink_path(&wf_dir) {
+        actions.push(format!(
+            "skip {} (symlink; not managed by tchelvis)",
+            wf_dir.display()
+        ));
+    } else {
+        for (name, content) in crate::loops::workflow::PRESET_WORKFLOWS {
+            let wf_path = wf_dir.join(format!("{name}.toml"));
+            apply_managed_file_with_confirm(
+                &wf_path, content, 0o644, dry_run, manifest, actions, confirm,
+            )?;
+        }
+    }
+
+    let roles_dir = loops_dir.join("roles");
+    if is_symlink_path(&roles_dir) {
+        actions.push(format!(
+            "skip {} (symlink; not managed by tchelvis)",
+            roles_dir.display()
+        ));
+    } else {
+        for (name, content) in crate::loops::workflow::DEFAULT_ROLES {
+            let role_path = roles_dir.join(format!("{name}.md"));
+            apply_managed_file_with_confirm(
+                &role_path, content, 0o644, dry_run, manifest, actions, confirm,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
 fn apply_to_tickets_skill(
     paths: &CockpitPaths,
     dry_run: bool,
@@ -877,111 +1095,15 @@ fn apply_to_tickets_skill(
         return Ok(());
     }
 
-    let ours_hash = asset_sha256(TO_TICKETS_SKILL);
-    let skill_path_str = skill_path.to_string_lossy().to_string();
-
-    let file_is_ours = match fs::symlink_metadata(&skill_path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            actions.push(format!("write {}", skill_path.display()));
-            if !dry_run {
-                atomic_write_file(&skill_path, TO_TICKETS_SKILL, 0o644)?;
-                upsert_manifest_entry(
-                    manifest,
-                    ManifestEntry {
-                        path: skill_path_str.clone(),
-                        existed_before: false,
-                        pre_sha256: None,
-                        post_sha256: ours_hash,
-                        action: ManifestActionKind::CreatedFile,
-                        keep_if_modified: true,
-                    },
-                );
-            }
-            true
-        }
-        Err(err) => {
-            return Err(err).with_context(|| format!("failed inspecting {}", skill_path.display()))
-        }
-        Ok(meta) => {
-            if !meta.file_type().is_file() {
-                actions.push(format!(
-                    "skip {} (not a regular file; not managed by tchelvis)",
-                    skill_path.display()
-                ));
-                return Ok(());
-            }
-            let bytes = fs::read(&skill_path)
-                .with_context(|| format!("failed reading {}", skill_path.display()))?;
-            let actual_hash = bytes_sha256(&bytes);
-
-            if actual_hash == ours_hash {
-                actions.push(format!("up-to-date {}", skill_path.display()));
-                // Also refreshes a hash left behind by an interrupted setup.
-                if !dry_run {
-                    upsert_manifest_entry(
-                        manifest,
-                        ManifestEntry {
-                            path: skill_path_str.clone(),
-                            existed_before: true,
-                            pre_sha256: Some(actual_hash),
-                            post_sha256: ours_hash,
-                            action: ManifestActionKind::CreatedFile,
-                            keep_if_modified: true,
-                        },
-                    );
-                }
-                true
-            } else if manifest
-                .entries
-                .iter()
-                .any(|e| e.path == skill_path_str && e.post_sha256 == actual_hash)
-            {
-                actions.push(format!("write {}", skill_path.display()));
-                if !dry_run {
-                    atomic_write_file(&skill_path, TO_TICKETS_SKILL, 0o644)?;
-                    upsert_manifest_entry(
-                        manifest,
-                        ManifestEntry {
-                            path: skill_path_str.clone(),
-                            existed_before: true,
-                            pre_sha256: Some(actual_hash),
-                            post_sha256: ours_hash,
-                            action: ManifestActionKind::CreatedFile,
-                            keep_if_modified: true,
-                        },
-                    );
-                }
-                true
-            } else if dry_run {
-                actions.push(format!(
-                    "would ask before replacing {}",
-                    skill_path.display()
-                ));
-                false
-            } else if confirm(&skill_path) {
-                actions.push(format!("write {}", skill_path.display()));
-                atomic_write_file(&skill_path, TO_TICKETS_SKILL, 0o644)?;
-                upsert_manifest_entry(
-                    manifest,
-                    ManifestEntry {
-                        path: skill_path_str.clone(),
-                        existed_before: true,
-                        pre_sha256: Some(actual_hash),
-                        post_sha256: ours_hash,
-                        action: ManifestActionKind::CreatedFile,
-                        keep_if_modified: true,
-                    },
-                );
-                true
-            } else {
-                actions.push(format!(
-                    "skip {} (your own file; not replaced)",
-                    skill_path.display()
-                ));
-                false
-            }
-        }
-    };
+    let file_is_ours = apply_managed_file_with_confirm(
+        &skill_path,
+        TO_TICKETS_SKILL,
+        0o644,
+        dry_run,
+        manifest,
+        actions,
+        confirm,
+    )?;
 
     let claude_dir = paths.home_dir.join(".claude");
     let claude_exists = fs::symlink_metadata(&claude_dir)
@@ -2077,5 +2199,211 @@ mod tests {
             fs::read_to_string(shared.join("to-tickets/SKILL.md")).unwrap(),
             TO_TICKETS_SKILL
         );
+    }
+
+    #[test]
+    fn resolve_active_targets_handles_default_loops_flag() {
+        let default_targets = resolve_active_targets(&SetupOptions::default()).unwrap();
+        assert!(!default_targets.contains("default-loops"));
+
+        let with_flag = resolve_active_targets(&SetupOptions {
+            default_loops: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(with_flag.contains("default-loops"));
+        assert!(with_flag.contains("shell"));
+
+        let only_loops = resolve_active_targets(&SetupOptions {
+            only: Some("default-loops".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(only_loops.len(), 1);
+        assert!(only_loops.contains("default-loops"));
+    }
+
+    #[test]
+    fn setup_default_loops_creates_presets_roles_and_loops_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let paths = test_paths(home);
+        paths.ensure_dirs().unwrap();
+
+        let opts = SetupOptions {
+            only: Some("default-loops".into()),
+            ..Default::default()
+        };
+        let rep = run_setup(&paths, &opts).unwrap();
+        assert!(rep.verified_ok);
+
+        let loops_toml = paths.config_dir.join("loops.toml");
+        assert!(loops_toml.exists());
+        assert_eq!(
+            fs::read_to_string(&loops_toml).unwrap(),
+            crate::loops::cli::default_loops_toml_template()
+        );
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&loops_toml).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        for (name, content) in crate::loops::workflow::PRESET_WORKFLOWS {
+            let wf_path = paths
+                .config_dir
+                .join("loops/workflows")
+                .join(format!("{name}.toml"));
+            assert_eq!(fs::read_to_string(&wf_path).unwrap(), *content);
+        }
+        for (name, content) in crate::loops::workflow::DEFAULT_ROLES {
+            let role_path = paths
+                .config_dir
+                .join("loops/roles")
+                .join(format!("{name}.md"));
+            assert_eq!(fs::read_to_string(&role_path).unwrap(), *content);
+        }
+
+        let manifest = load_manifest(&paths).unwrap().unwrap();
+        assert!(manifest
+            .entries
+            .iter()
+            .any(|e| e.path == loops_toml.to_string_lossy() && e.keep_if_modified));
+    }
+
+    #[test]
+    fn setup_default_loops_preserves_existing_loops_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let paths = test_paths(home);
+        paths.ensure_dirs().unwrap();
+
+        let loops_toml = paths.config_dir.join("loops.toml");
+        let custom_cfg = "max_concurrent = 4\nauto_approve_in_sandbox = true\n";
+        fs::write(&loops_toml, custom_cfg).unwrap();
+
+        let opts = SetupOptions {
+            only: Some("default-loops".into()),
+            ..Default::default()
+        };
+        let rep = run_setup_with(&paths, &opts, &mut |p| {
+            panic!("confirm must not be called for loops.toml: {}", p.display())
+        })
+        .unwrap();
+
+        assert_eq!(fs::read_to_string(&loops_toml).unwrap(), custom_cfg);
+        assert!(rep
+            .planned_or_applied
+            .iter()
+            .any(|l| l.contains("loops.toml") && l.contains("keep")));
+    }
+
+    #[test]
+    fn setup_default_loops_updates_unmodified_and_asks_for_modified() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let paths = test_paths(home);
+        paths.ensure_dirs().unwrap();
+
+        let (wf_name, wf_content) = crate::loops::workflow::PRESET_WORKFLOWS[0];
+        let wf_path = paths
+            .config_dir
+            .join("loops/workflows")
+            .join(format!("{wf_name}.toml"));
+        fs::create_dir_all(wf_path.parent().unwrap()).unwrap();
+        let older_wf = "# older tchelvis preset\n";
+        fs::write(&wf_path, older_wf).unwrap();
+
+        let (role_name, role_content) = crate::loops::workflow::DEFAULT_ROLES[0];
+        let role_path = paths
+            .config_dir
+            .join("loops/roles")
+            .join(format!("{role_name}.md"));
+        fs::create_dir_all(role_path.parent().unwrap()).unwrap();
+        let user_role = "# user customized role\n";
+        fs::write(&role_path, user_role).unwrap();
+
+        let manifest = SetupManifest {
+            version: 1,
+            updated_at: 0,
+            entries: vec![ManifestEntry {
+                path: wf_path.to_string_lossy().to_string(),
+                existed_before: false,
+                pre_sha256: None,
+                post_sha256: asset_sha256(older_wf),
+                action: ManifestActionKind::CreatedFile,
+                keep_if_modified: true,
+            }],
+        };
+        save_manifest(&paths, &manifest).unwrap();
+
+        let opts = SetupOptions {
+            only: Some("default-loops".into()),
+            ..Default::default()
+        };
+
+        let mut asked_paths = Vec::new();
+        let rep_no = run_setup_with(&paths, &opts, &mut |p| {
+            asked_paths.push(p.to_path_buf());
+            false
+        })
+        .unwrap();
+        assert_eq!(asked_paths, vec![role_path.clone()]);
+        assert_eq!(fs::read_to_string(&wf_path).unwrap(), wf_content);
+        assert_eq!(fs::read_to_string(&role_path).unwrap(), user_role);
+        assert!(rep_no
+            .planned_or_applied
+            .iter()
+            .any(|l| l.contains("your own file; not replaced")));
+
+        let mut asked_yes = false;
+        run_setup_with(&paths, &opts, &mut |p| {
+            assert_eq!(p, role_path);
+            asked_yes = true;
+            true
+        })
+        .unwrap();
+        assert!(asked_yes);
+        assert_eq!(fs::read_to_string(&role_path).unwrap(), role_content);
+    }
+
+    #[test]
+    fn setup_default_loops_skips_symlinks_and_respects_dry_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let paths = test_paths(home);
+        paths.ensure_dirs().unwrap();
+
+        let outside = tmp.path().join("outside.toml");
+        fs::write(&outside, "# outside\n").unwrap();
+        let wf_dir = paths.config_dir.join("loops/workflows");
+        fs::create_dir_all(&wf_dir).unwrap();
+        let (wf_name, _) = crate::loops::workflow::PRESET_WORKFLOWS[0];
+        let wf_link = wf_dir.join(format!("{wf_name}.toml"));
+        std::os::unix::fs::symlink(&outside, &wf_link).unwrap();
+
+        let dry_opts = SetupOptions {
+            only: Some("default-loops".into()),
+            dry_run: true,
+            ..Default::default()
+        };
+        let dry_rep = run_setup_with(&paths, &dry_opts, &mut |_| {
+            panic!("confirm must not be called in dry_run")
+        })
+        .unwrap();
+        assert!(!paths.config_dir.join("loops.toml").exists());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "# outside\n");
+        assert!(dry_rep
+            .planned_or_applied
+            .iter()
+            .any(|l| l.contains("symlink; not managed by tchelvis")));
+
+        let real_opts = SetupOptions {
+            only: Some("default-loops".into()),
+            ..Default::default()
+        };
+        run_setup(&paths, &real_opts).unwrap();
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "# outside\n");
+        assert!(paths.config_dir.join("loops.toml").exists());
     }
 }

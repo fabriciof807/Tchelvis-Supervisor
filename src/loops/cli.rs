@@ -1764,7 +1764,7 @@ pub fn build_generated_workflow_and_roles(
     Ok((toml, new_roles))
 }
 
-fn default_loops_toml_template() -> &'static str {
+pub(crate) fn default_loops_toml_template() -> &'static str {
     "# Configuração global de tchelvis loop\n\
      max_concurrent = 2\n\
      # Defina true após revisar que os CLIs rodam com aprovação automática apenas dentro do sandbox.\n\
