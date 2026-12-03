@@ -1,11 +1,11 @@
 use crate::herdr::{FleetTracker, HcTerminal, HerdrClient};
 use crate::model::AttentionState;
-use crate::orch::cli::fetch_hc_terminal;
 use crate::orch::store::OrchStore;
 use crate::orch::{
     DispatchStatus, ReconcileOutcome, BLOCKED_SUPERVISOR_GRACE_MS, TERMINAL_APPEAR_GRACE_MS,
     WORKER_DONE_QUIET_MS,
 };
+use crate::runtime::TerminalRuntime;
 use anyhow::Result;
 
 pub struct OrchReconciler;
@@ -14,6 +14,15 @@ impl OrchReconciler {
     pub async fn reconcile_active_dispatches(
         store: &OrchStore,
         herdr: &HerdrClient,
+        tracker: &FleetTracker,
+        now_ms: i64,
+    ) -> Result<ReconcileOutcome> {
+        Self::reconcile_active_dispatches_with_runtime(store, herdr, tracker, now_ms).await
+    }
+
+    pub async fn reconcile_active_dispatches_with_runtime(
+        store: &OrchStore,
+        runtime: &dyn TerminalRuntime,
         tracker: &FleetTracker,
         now_ms: i64,
     ) -> Result<ReconcileOutcome> {
@@ -33,7 +42,7 @@ impl OrchReconciler {
                     if now_ms.saturating_sub(disp.created_at_ms) < TERMINAL_APPEAR_GRACE_MS {
                         continue;
                     }
-                    if let Ok(live) = fetch_hc_terminal(herdr, &disp.assignee_terminal).await {
+                    if let Ok(live) = runtime.get_terminal(&disp.assignee_terminal).await {
                         probed = Some(live);
                     }
                     probed.as_ref()
@@ -51,7 +60,7 @@ impl OrchReconciler {
                 let turn = term.map(|t| t.turn).unwrap_or(disp.turn_at_dispatch);
                 let same_instance = !recreated && term.is_some();
                 let tail = if same_instance {
-                    herdr
+                    runtime
                         .read_tail_lines(&disp.assignee_terminal, 20)
                         .await
                         .unwrap_or_default()
@@ -122,7 +131,7 @@ impl OrchReconciler {
                 if now_ms - blocked_since >= BLOCKED_SUPERVISOR_GRACE_MS {
                     let msg_id = format!("msg_block_{}_{}", disp.id, term.turn);
                     if !store.has_message(&msg_id)? {
-                        let tail = herdr
+                        let tail = runtime
                             .read_tail_lines(&disp.assignee_terminal, 25)
                             .await
                             .unwrap_or_default();
@@ -154,7 +163,7 @@ impl OrchReconciler {
                 }
                 let idle_since = disp.idle_since_ms.unwrap_or(now_ms);
                 if now_ms - idle_since >= WORKER_DONE_QUIET_MS {
-                    let tail = herdr
+                    let tail = runtime
                         .read_tail_lines(&disp.assignee_terminal, 25)
                         .await
                         .unwrap_or_default();
@@ -588,5 +597,49 @@ mod tests {
         assert_eq!(out.block_escalations, 0);
         assert!(!out.state_changed);
         assert!(!calls_log.exists());
+    }
+
+    #[tokio::test]
+    async fn test_reconciler_with_fake_runtime_reads_tail_without_subprocesses() {
+        let runtime = crate::runtime::fake::FakeRuntime::new();
+        runtime.set_tail("t2", "fake worker tail output");
+
+        let store = setup_store_with_dispatch("disp_fake", "t2", 2_000);
+        let mut tracker = FleetTracker::new();
+        tracker.apply_snapshot(
+            vec![HcTerminal {
+                address: "t2".into(),
+                state: "live".into(),
+                created_ms: Some(2_000),
+                turn: 2,
+                status: Some(HcStatus {
+                    state: "idle".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            2_000,
+        );
+
+        let out1 = OrchReconciler::reconcile_active_dispatches_with_runtime(
+            &store, &runtime, &tracker, 2_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out1.stop_escalations, 0);
+
+        let out2 = OrchReconciler::reconcile_active_dispatches_with_runtime(
+            &store,
+            &runtime,
+            &tracker,
+            2_000 + WORKER_DONE_QUIET_MS,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out2.stop_escalations, 1);
+        assert!(out2.state_changed);
+
+        let msgs = store.list_messages_for_run("run_1").unwrap();
+        assert!(msgs[0].body.contains("fake worker tail output"));
     }
 }

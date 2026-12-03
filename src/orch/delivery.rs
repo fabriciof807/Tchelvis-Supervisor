@@ -4,8 +4,10 @@ use crate::herdr::{
 };
 use crate::orch::store::OrchStore;
 use crate::orch::DeliveryOutcome;
+use crate::runtime::TerminalRuntime;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -96,7 +98,7 @@ pub struct ScheduleOutcome {
 }
 
 pub struct DeliveryScheduler {
-    herdr: HerdrClient,
+    runtime: Arc<dyn TerminalRuntime>,
     send_timeout: Duration,
     in_flight: HashSet<String>,
     target_states: HashMap<(String, String), TargetDeliveryState>,
@@ -110,9 +112,13 @@ impl DeliveryScheduler {
     }
 
     pub fn with_timeout(herdr: HerdrClient, send_timeout: Duration) -> Self {
+        Self::with_runtime(Arc::new(herdr), send_timeout)
+    }
+
+    pub fn with_runtime(runtime: Arc<dyn TerminalRuntime>, send_timeout: Duration) -> Self {
         let (done_tx, done_rx) = mpsc::unbounded_channel();
         Self {
-            herdr,
+            runtime,
             send_timeout,
             in_flight: HashSet::new(),
             target_states: HashMap::new(),
@@ -259,7 +265,7 @@ impl DeliveryScheduler {
                 }
                 Ok(mode) => {
                     self.in_flight.insert(target.target_terminal.clone());
-                    let herdr = self.herdr.clone();
+                    let runtime = Arc::clone(&self.runtime);
                     let tx = self.done_tx.clone();
                     let pointer = format_pointer_line(
                         &target.run_id,
@@ -271,8 +277,8 @@ impl DeliveryScheduler {
                     let run_id = target.run_id.clone();
                     let pending_count = target.pending_count;
                     tokio::spawn(async move {
-                        let result = herdr
-                            .send_guarded_with_mode(&target_terminal, &pointer, mode, timeout)
+                        let result = runtime
+                            .send_guarded(&target_terminal, &pointer, mode, timeout)
                             .await;
                         let _ = tx.send(CompletedSend {
                             target_terminal,
@@ -1183,5 +1189,30 @@ mod tests {
             !logs.contains("outcome=\"error\""),
             "send_timeout must not be logged as error:\n{logs}"
         );
+    }
+
+    #[tokio::test]
+    async fn delivery_scheduler_with_fake_runtime_delivers_pointer() {
+        let runtime = Arc::new(crate::runtime::fake::FakeRuntime::new());
+        runtime.push_send_outcome(GuardedSendOutcome::Sent {
+            used_plain_send: false,
+        });
+
+        let store = seed_pending_delivery_store("t1");
+        let mut tracker = FleetTracker::new();
+        tracker.apply_snapshot(vec![make_terminal("t1", "live", "idle")], 1_000);
+
+        let mut scheduler = DeliveryScheduler::with_runtime(runtime.clone(), Duration::from_secs(1));
+        let sched = scheduler.schedule_pending(&store, &tracker, 1_000).unwrap();
+        assert_eq!(sched.spawned_count, 1);
+
+        let completed = scheduler.recv_completed().await.unwrap();
+        assert!(scheduler.handle_completed(&store, completed, 1_050).unwrap());
+        assert!(store.pending_pointer_targets(1_100).unwrap().is_empty());
+
+        let sent = runtime.recorded_sends();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].terminal, "t1");
+        assert!(sent[0].text.contains("tchelvis orch check --run run_g"));
     }
 }

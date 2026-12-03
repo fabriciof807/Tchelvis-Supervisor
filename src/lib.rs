@@ -12,6 +12,7 @@ pub mod loops;
 pub mod model;
 pub mod orch;
 pub mod procs;
+pub mod runtime;
 pub mod setup;
 pub mod tui;
 pub mod update;
