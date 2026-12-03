@@ -70,7 +70,7 @@ pub fn watch_loops(
     now_ms: i64,
 ) -> Result<usize> {
     let mut updates = 0usize;
-    for rec in store.list_loops()? {
+    for rec in store.list_watchable_loops()? {
         let run_id = rec.run_id.clone();
         // One loop that cannot be updated must not keep the others from being noticed.
         match watch_one(store, tracker, procs, rec, now_ms) {
@@ -182,6 +182,53 @@ mod tests {
 
     struct FakeProcTable {
         alive: HashMap<u32, u64>,
+    }
+
+    #[test]
+    fn watch_loops_skips_finished_and_notified_runs_without_touching_disk() {
+        let store = OrchStore::open_in_memory().unwrap();
+        // A finished loop with notify_state = "none" or "acknowledged" pointing to a nonexistent dir
+        // should be filtered out at the SQL level and never fail or touch disk.
+        store
+            .register_loop(&LoopRunRecord {
+                run_id: "done-none".to_string(),
+                dir: "/nonexistent/path/done-none".to_string(),
+                workflow: "worker-reviewer-critic".to_string(),
+                status: "PASS".to_string(),
+                caller_terminal: None,
+                caller_created_ms: None,
+                engine_pid: None,
+                engine_start_ticks: None,
+                orch_run_id: None,
+                notify_state: "none".to_string(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            })
+            .unwrap();
+        store
+            .register_loop(&LoopRunRecord {
+                run_id: "done-ack".to_string(),
+                dir: "/nonexistent/path/done-ack".to_string(),
+                workflow: "worker-reviewer-critic".to_string(),
+                status: "ERROR".to_string(),
+                caller_terminal: None,
+                caller_created_ms: None,
+                engine_pid: None,
+                engine_start_ticks: None,
+                orch_run_id: None,
+                notify_state: "acknowledged".to_string(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            })
+            .unwrap();
+        assert!(store.list_watchable_loops().unwrap().is_empty());
+
+        let tracker = FleetTracker::new();
+        let procs = FakeProcTable {
+            alive: HashMap::new(),
+        };
+        let updates = watch_loops(&store, &tracker, &procs, 2_000).unwrap();
+        assert_eq!(updates, 0);
     }
 
     impl ProcTable for FakeProcTable {

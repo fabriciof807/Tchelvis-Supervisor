@@ -1,17 +1,13 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
+use std::time::Duration;
 use tchelvis::config::{CockpitConfig, CockpitPaths};
-use tchelvis::daemon::{collect_once, query_socket_once, run_daemon};
+use tchelvis::daemon::{run_daemon_with_idle_timeout, DEFAULT_IDLE_SHUTDOWN_SECS};
 use tchelvis::doctor::run_doctor;
 use tchelvis::herdr::HerdrClient;
 use tchelvis::logging::{init_logging, read_filtered_logs};
-use tchelvis::model::{
-    AgentRow, AttentionState, CockpitSnapshot, InspectResponse, IpcOp, IpcRequest,
-};
 use tchelvis::setup::{run_setup_with, run_uninstall, SetupOptions};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 use tokio::process::Command;
 
 #[derive(Debug, Parser)]
@@ -27,43 +23,14 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run the single-instance background service or a single collection cycle
+    /// Run the single-instance on-demand orch/loop relay daemon
     Daemon {
-        /// Execute one snapshot cycle and exit
-        #[arg(long)]
-        once: bool,
         /// Custom Unix domain socket path
         #[arg(long)]
         socket: Option<PathBuf>,
-    },
-    /// Show live and recent coding agent fleet status
-    Status {
-        /// Output full CockpitSnapshot JSON
+        /// Idle shutdown timeout in seconds (0 = never auto-exit)
         #[arg(long)]
-        json: bool,
-        /// Force immediate external provider refresh
-        #[arg(long)]
-        refresh: bool,
-        /// Include plain non-agent shells
-        #[arg(long)]
-        all: bool,
-        /// Do not auto-spawn background daemon if socket is absent
-        #[arg(long)]
-        no_spawn: bool,
-    },
-    /// Stream live fleet updates from the Cockpit daemon
-    Watch {
-        /// Output newline-delimited CockpitSnapshot JSON lines
-        #[arg(long)]
-        json: bool,
-    },
-    /// Inspect correlation provenance, PR/CI/review/deploy details, tickets, Slack, and runbooks for one terminal
-    Inspect {
-        /// Terminal address (e.g., t7) or name
-        terminal: String,
-        /// Output InspectResponse JSON
-        #[arg(long)]
-        json: bool,
+        idle_secs: Option<u64>,
     },
     /// Attach, remove (`k=`), or view `cockpit.*` provenance labels on a Herdr terminal
     Label {
@@ -182,99 +149,9 @@ async fn main() -> Result<()> {
     let cfg = CockpitConfig::load_or_default(&paths)?;
 
     match cli.command {
-        Commands::Daemon { once, socket } => {
-            if once {
-                let herdr = HerdrClient::default();
-                let snap = collect_once(&cfg, &paths, &herdr, false, false).await?;
-                println!("{}", serde_json::to_string_pretty(&snap)?);
-                return Ok(());
-            }
-            run_daemon(cfg, paths, socket).await
-        }
-        Commands::Status {
-            json,
-            refresh,
-            all,
-            no_spawn,
-        } => {
-            let snap = obtain_snapshot(&cfg, &paths, refresh, all, no_spawn).await?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&snap)?);
-            } else {
-                print_human_status(&snap);
-            }
-            Ok(())
-        }
-        Commands::Watch { json } => {
-            let sock = paths.socket_file();
-            if !sock.exists() {
-                let _ = tchelvis::daemon::ensure_daemon_running(&paths).await;
-            }
-            if let Ok(stream) = UnixStream::connect(&sock).await {
-                let (read_half, mut write_half) = stream.into_split();
-                let req = IpcRequest {
-                    op: IpcOp::Watch,
-                    terminal: None,
-                    include_all: false,
-                };
-                let mut line = serde_json::to_string(&req)?;
-                line.push('\n');
-                write_half.write_all(line.as_bytes()).await?;
-
-                let mut reader = BufReader::new(read_half);
-                let mut incoming = String::new();
-                loop {
-                    incoming.clear();
-                    let n = reader.read_line(&mut incoming).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    if json {
-                        print!("{incoming}");
-                    } else if let Ok(snap) =
-                        serde_json::from_str::<CockpitSnapshot>(incoming.trim())
-                    {
-                        print!("\x1b[2J\x1b[H");
-                        print_human_status(&snap);
-                    }
-                }
-                Ok(())
-            } else {
-                let snap = obtain_snapshot(&cfg, &paths, false, false, true).await?;
-                if json {
-                    println!("{}", serde_json::to_string(&snap)?);
-                } else {
-                    print_human_status(&snap);
-                }
-                Ok(())
-            }
-        }
-        Commands::Inspect { terminal, json } => {
-            let sock = paths.socket_file();
-            let req = IpcRequest {
-                op: IpcOp::Inspect,
-                terminal: Some(terminal.clone()),
-                include_all: true,
-            };
-            let resp: InspectResponse = match query_socket_once(&sock, &req).await {
-                Ok(r) => r,
-                Err(_) => {
-                    let herdr = HerdrClient::default();
-                    let snap = collect_once(&cfg, &paths, &herdr, true, false).await?;
-                    let agent = snap
-                        .agents
-                        .into_iter()
-                        .find(|a| a.address == terminal || a.name == terminal)
-                        .with_context(|| format!("terminal '{}' not found", terminal))?;
-                    InspectResponse { agent }
-                }
-            };
-            if json {
-                println!("{}", serde_json::to_string_pretty(&resp)?);
-            } else {
-                print_human_inspect(&resp);
-            }
-            Ok(())
+        Commands::Daemon { socket, idle_secs } => {
+            let idle = Duration::from_secs(idle_secs.unwrap_or(DEFAULT_IDLE_SHUTDOWN_SECS));
+            run_daemon_with_idle_timeout(cfg, paths, socket, idle).await
         }
         Commands::Label { terminal, pairs } => {
             let herdr = HerdrClient::default();
@@ -446,131 +323,6 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn obtain_snapshot(
-    cfg: &CockpitConfig,
-    paths: &CockpitPaths,
-    refresh: bool,
-    include_all: bool,
-    no_spawn: bool,
-) -> Result<CockpitSnapshot> {
-    let sock = paths.socket_file();
-    let req = IpcRequest {
-        op: if refresh {
-            IpcOp::Refresh
-        } else {
-            IpcOp::Status
-        },
-        terminal: None,
-        include_all,
-    };
-
-    if let Ok(snap) = query_socket_once::<CockpitSnapshot>(&sock, &req).await {
-        return Ok(snap);
-    }
-
-    if !no_spawn {
-        let _ = tchelvis::daemon::ensure_daemon_running(paths).await;
-        if let Ok(snap) = query_socket_once::<CockpitSnapshot>(&sock, &req).await {
-            return Ok(snap);
-        }
-    }
-
-    let herdr = HerdrClient::default();
-    collect_once(cfg, paths, &herdr, include_all, refresh).await
-}
-
-fn print_human_status(snap: &CockpitSnapshot) {
-    println!(
-        "COCKPIT v{} | herdr={} | live={} (blocked={} working={} done={} idle={}) | recent_finished={}",
-        snap.cockpit_version,
-        if snap.herdr_connected { "connected" } else { "offline" },
-        snap.summary.total_live,
-        snap.summary.blocked,
-        snap.summary.working,
-        snap.summary.done,
-        snap.summary.idle,
-        snap.summary.recent_finished
-    );
-    println!(
-        "{:<8} {:<14} {:<10} {:<18} {:<22} {:<12} {:<14}",
-        "ADDR", "NAME", "AGENT", "STATE", "BRANCH", "TICKET", "PR / CI"
-    );
-    println!("{}", "-".repeat(102));
-
-    for row in &snap.agents {
-        println!("{}", format_human_status_row(row));
-    }
-}
-
-fn format_human_status_row(row: &AgentRow) -> String {
-    let state_str = match &row.attention_state {
-        AttentionState::Blocked { kind, .. } => format!("BLOCKED({})", kind.as_str()),
-        other => {
-            if !row.lifecycle.is_live() {
-                "finished".to_string()
-            } else if matches!(
-                row.attention_state,
-                AttentionState::Idle | AttentionState::Done { .. }
-            ) && !row.active_children.is_empty()
-            {
-                format!("Waiting on children ({})", row.active_children.len())
-            } else {
-                other.label().to_string()
-            }
-        }
-    };
-    let branch = row
-        .workspace
-        .git_branch
-        .as_deref()
-        .unwrap_or("Local / No PR");
-    let ticket = row
-        .labels
-        .get("cockpit.issue")
-        .cloned()
-        .unwrap_or_else(|| "-".into());
-    let pr_ci = "-".to_string();
-    let name_col = if row
-        .labels
-        .get("cockpit.loop_run")
-        .is_some_and(|v| !v.trim().is_empty())
-    {
-        row.name.clone()
-    } else {
-        truncate_col(&row.name, 14)
-    };
-    format!(
-        "{:<8} {:<14} {:<10} {:<18} {:<22} {:<12} {:<14}",
-        row.address,
-        name_col,
-        row.agent_kind.as_str(),
-        truncate_col(&state_str, 18),
-        truncate_col(branch, 22),
-        truncate_col(&ticket, 12),
-        truncate_col(&pr_ci, 14),
-    )
-}
-
-fn print_human_inspect(resp: &InspectResponse) {
-    let a = &resp.agent;
-    println!("Terminal: {} ({})", a.name, a.address);
-    println!("Agent Kind: {}", a.agent_kind.as_str());
-    println!("Lifecycle: {:?}", a.lifecycle);
-    println!("Attention State: {:?}", a.attention_state);
-    if !a.blocked_children.is_empty() {
-        println!("Blocked Children: {}", a.blocked_children.join(", "));
-    }
-    if !a.active_children.is_empty() {
-        println!("Active Children: {}", a.active_children.join(", "));
-    }
-    println!("Workspace CWD: {}", a.workspace.cwd);
-    println!(
-        "Git Branch: {} (HEAD: {})",
-        a.workspace.git_branch.as_deref().unwrap_or("none"),
-        a.workspace.git_head_sha.as_deref().unwrap_or("none")
-    );
-}
-
 fn print_human_doctor(rep: &tchelvis::doctor::DoctorReport) {
     println!(
         "Cockpit Doctor v{} — overall: {}",
@@ -579,17 +331,6 @@ fn print_human_doctor(rep: &tchelvis::doctor::DoctorReport) {
     println!("\nSystem Checks:");
     for c in &rep.checks {
         println!("  [{:<13}] {:<14} {}", c.status, c.name, c.detail);
-    }
-}
-
-fn truncate_col(s: &str, max_chars: usize) -> String {
-    let count = s.chars().count();
-    if count <= max_chars {
-        s.to_string()
-    } else {
-        let mut t: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        t.push('…');
-        t
     }
 }
 
@@ -651,36 +392,5 @@ mod tests {
             Commands::Setup { default_loops, .. } => assert!(default_loops),
             other => panic!("unexpected command: {other:?}"),
         }
-    }
-
-    #[test]
-    fn format_human_status_row_preserves_loop_run_id() {
-        let mut labels = std::collections::BTreeMap::new();
-        labels.insert(
-            "cockpit.loop_run".to_string(),
-            "20261124-193000-cafe".to_string(),
-        );
-        let row = AgentRow {
-            address: "t-loop".to_string(),
-            name: "loop-20261124-193000-cafe".to_string(),
-            agent_kind: tchelvis::model::AgentKind::PlainShell,
-            lifecycle: tchelvis::model::AgentLifecycle::Live,
-            attention_state: AttentionState::Working {
-                message: Some("loop 20261124-193000-cafe".to_string()),
-            },
-            workspace: Default::default(),
-            labels,
-            blocked_children: vec![],
-            active_children: vec![],
-            loop_progress: None,
-            parent: None,
-            prompt_destructive: false,
-            turn: 0,
-            reported: false,
-            updated_at: 0,
-        };
-        let line = format_human_status_row(&row);
-        assert!(line.contains("loop-20261124-193000-cafe"), "{line}");
-        assert!(line.contains("working"), "{line}");
     }
 }

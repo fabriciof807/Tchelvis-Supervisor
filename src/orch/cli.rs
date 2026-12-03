@@ -640,11 +640,7 @@ async fn apply_hc_labels(
 }
 
 async fn notify_daemon_orch_wake(paths: &CockpitPaths) {
-    let req = IpcRequest {
-        op: IpcOp::OrchWake,
-        terminal: None,
-        include_all: false,
-    };
+    let req = IpcRequest { op: IpcOp::OrchWake };
     let _ = query_socket_once::<Value>(&paths.socket_file(), &req).await;
 }
 

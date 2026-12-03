@@ -2271,6 +2271,21 @@ impl OrchStore {
         Ok(rows)
     }
 
+    pub fn list_watchable_loops(&self) -> Result<Vec<LoopRunRecord>> {
+        let conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT run_id, dir, workflow, status, caller_terminal, caller_created_ms,
+                    engine_pid, engine_start_ticks, orch_run_id, notify_state, created_at_ms, updated_at_ms
+             FROM loop_runs
+             WHERE status = 'RUNNING' OR notify_state IN ('pending', 'delivered')
+             ORDER BY created_at_ms ASC, run_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], Self::map_loop_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn update_loop_engine_identity(
         &self,
         run_id: &str,

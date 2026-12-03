@@ -3647,11 +3647,7 @@ async fn run_frozen_engine_with_cancel(
             unix_now_ms(),
         );
     }
-    let req = IpcRequest {
-        op: IpcOp::OrchWake,
-        terminal: None,
-        include_all: false,
-    };
+    let req = IpcRequest { op: IpcOp::OrchWake };
     let _ = crate::daemon::query_socket_once::<Value>(&paths.socket_file(), &req).await;
 
     println!("{}", format_result(&final_state));

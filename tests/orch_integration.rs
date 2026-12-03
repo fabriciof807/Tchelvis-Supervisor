@@ -1,6 +1,5 @@
 mod common;
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::future::Future;
 use std::pin::Pin;
@@ -9,10 +8,8 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tchelvis::config::{CockpitConfig, CockpitPaths};
-use tchelvis::daemon::materialize_snapshot;
 use tchelvis::doctor::run_doctor;
 use tchelvis::herdr::{FleetTracker, HcStatus, HcTerminal, HerdrClient};
-use tchelvis::model::{AgentSummaryRow, AttentionState};
 use tchelvis::orch::cli::{
     create_child_worktree, execute_ask, execute_dispatch, execute_launch_with_path,
     execute_orch_command, execute_release, execute_retry, execute_send, execute_send_to,
@@ -609,117 +606,12 @@ async fn scenario_6_reconciler_1500ms_turn_stop_and_3000ms_unloaded_llm_blocked_
 }
 
 #[tokio::test]
-async fn scenario_7_active_children_map_and_snapshot_projection_exclude_completed_workers() {
+async fn scenario_7_doctor_verifies_orch_db_ok() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = make_paths(tmp.path());
     let cfg = CockpitConfig::default();
     let orch_store = OrchStore::open(&paths.orch_db_file()).unwrap();
-
     orch_store.create_run(&sample_run("run_1", "t1")).unwrap();
-    orch_store
-        .create_or_update_task(&sample_task("run_1", "task_active", vec![]))
-        .unwrap();
-    orch_store
-        .create_or_update_task(&sample_task("run_1", "task_done", vec![]))
-        .unwrap();
-
-    // t2 is actively dispatched; t3 has already completed its dispatch (waiting for opt-in release)
-    orch_store
-        .create_dispatch(&sample_dispatch(
-            "disp_active",
-            "run_1",
-            "task_active",
-            "t1",
-            "t2",
-            2_000,
-            0,
-        ))
-        .unwrap();
-    orch_store
-        .create_dispatch(&sample_dispatch(
-            "disp_done",
-            "run_1",
-            "task_done",
-            "t1",
-            "t3",
-            3_000,
-            0,
-        ))
-        .unwrap();
-    orch_store
-        .record_worker_done("disp_done", "t3", 3_000, "succeeded", "All done", 3_500)
-        .unwrap();
-
-    let mut t1_labels = BTreeMap::new();
-    t1_labels.insert("cockpit.orch.role".into(), "coordinator".into());
-    t1_labels.insert("cockpit.orch.run".into(), "run_1".into());
-
-    let mut t2_labels = BTreeMap::new();
-    t2_labels.insert("cockpit.orch.role".into(), "worker".into());
-    t2_labels.insert("cockpit.parent".into(), "t1".into());
-
-    let mut t3_labels = BTreeMap::new();
-    t3_labels.insert("cockpit.orch.role".into(), "worker".into());
-    t3_labels.insert("cockpit.parent".into(), "t1".into());
-
-    let mut tracker = FleetTracker::new();
-    tracker.apply_snapshot(
-        vec![
-            HcTerminal {
-                address: "t1".into(),
-                name: Some("coord".into()),
-                state: "live".into(),
-                labels: t1_labels,
-                status: Some(HcStatus {
-                    state: "idle".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            HcTerminal {
-                address: "t2".into(),
-                name: Some("worker-active".into()),
-                state: "live".into(),
-                labels: t2_labels,
-                status: Some(HcStatus {
-                    state: "working".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            HcTerminal {
-                address: "t3".into(),
-                name: Some("worker-done".into()),
-                state: "live".into(),
-                labels: t3_labels,
-                status: Some(HcStatus {
-                    state: "idle".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-        ],
-        4_000,
-    );
-
-    let snap = materialize_snapshot(
-        &mut tracker,
-        &cfg,
-        &paths,
-        true,
-        None,
-        false,
-        false,
-        4_000,
-    )
-    .await;
-
-    let t1_row = snap.agents.iter().find(|a| a.address == "t1").unwrap();
-    assert_eq!(t1_row.attention_state, AttentionState::Idle);
-    assert_eq!(t1_row.active_children, vec!["t2".to_string()]);
-
-    let summary_row = AgentSummaryRow::from_agent_row(t1_row);
-    assert_eq!(summary_row.active_children, vec!["t2".to_string()]);
 
     // Doctor check verifies orch_db is ok
     let doc = run_doctor(&cfg, &paths, None).await.unwrap();

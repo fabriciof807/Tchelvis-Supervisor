@@ -1,6 +1,4 @@
-use crate::model::{
-    sanitize_terminal_text, AgentLifecycle, AttentionState, BlockedKind, FleetSummaryProjection,
-};
+use crate::model::{sanitize_terminal_text, AgentLifecycle, AttentionState, BlockedKind};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -465,53 +463,6 @@ pub struct ListResult {
     pub hidden_finished: u64,
     #[serde(default)]
     pub terminals: Vec<HcTerminal>,
-}
-
-/// Name of the doc the daemon publishes the fleet summary under.
-pub const SNAPSHOT_DOC: &str = "cockpit.snapshot";
-
-/// A doc whose content did not change is still rewritten this often, so `published_at` stays fresh.
-pub const DOC_REPUBLISH_SECS: i64 = 30;
-
-/// Whether `new` must be written over `current`: its content differs (ignoring `published_at`), or
-/// the published one is old enough to look stale.
-pub fn doc_needs_publish(current: &Value, new: &Value) -> bool {
-    fn published_at(v: &Value) -> Option<i64> {
-        v.get("published_at").and_then(Value::as_i64)
-    }
-    fn without_stamp(v: &Value) -> Value {
-        let mut v = v.clone();
-        if let Some(map) = v.as_object_mut() {
-            map.remove("published_at");
-        }
-        v
-    }
-    let (Some(old), Some(now)) = (published_at(current), published_at(new)) else {
-        return true;
-    };
-    now - old >= DOC_REPUBLISH_SECS || without_stamp(current) != without_stamp(new)
-}
-
-/// Returns `true` when the in-memory `last_published` cache does not cover `new_val`
-/// (nothing cached yet, content changed, or `DOC_REPUBLISH_SECS` elapsed).
-pub fn should_publish_doc_cached(last_published: Option<&Value>, new_val: &Value) -> bool {
-    match last_published {
-        Some(prev) => doc_needs_publish(prev, new_val),
-        None => true,
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DocGetResult {
-    #[serde(default)]
-    pub value: Value,
-    #[serde(default)]
-    pub version: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DocSetResult {
-    pub version: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1028,86 +979,6 @@ impl HerdrClient {
             .rpc_call(rpc, "terminal.get", json!({"terminal": terminal}))
             .await?;
         Ok(serde_json::from_value(res)?)
-    }
-
-    pub async fn publish_doc_snapshot(
-        &self,
-        rpc: &mut Option<HcRpcSession>,
-        projection: &FleetSummaryProjection,
-    ) -> Result<u64> {
-        let mut unused_cache = None;
-        Ok(self
-            .publish_doc_snapshot_cached(rpc, projection, &mut unused_cache)
-            .await?
-            .unwrap_or(0))
-    }
-
-    pub async fn publish_doc_snapshot_cached(
-        &self,
-        rpc: &mut Option<HcRpcSession>,
-        projection: &FleetSummaryProjection,
-        last_published: &mut Option<Value>,
-    ) -> Result<Option<u64>> {
-        let val = serde_json::to_value(projection)?;
-        if !should_publish_doc_cached(last_published.as_ref(), &val) {
-            return Ok(None);
-        }
-        for attempt in 0..2 {
-            let get_res = match self
-                .rpc_call(rpc, "doc.get", json!({"name": SNAPSHOT_DOC}))
-                .await
-            {
-                Ok(res) => res,
-                Err(e) => {
-                    *last_published = None;
-                    return Err(e);
-                }
-            };
-            let current: DocGetResult = match serde_json::from_value(get_res) {
-                Ok(c) => c,
-                Err(e) => {
-                    *last_published = None;
-                    return Err(e.into());
-                }
-            };
-            if !doc_needs_publish(&current.value, &val) {
-                *last_published = Some(current.value);
-                return Ok(Some(current.version));
-            }
-            match self
-                .rpc_call(
-                    rpc,
-                    "doc.set",
-                    json!({
-                        "name": SNAPSHOT_DOC,
-                        "value": val,
-                        "version": current.version
-                    }),
-                )
-                .await
-            {
-                Ok(set_res) => {
-                    let out: DocSetResult = match serde_json::from_value(set_res) {
-                        Ok(o) => o,
-                        Err(e) => {
-                            *last_published = None;
-                            return Err(e.into());
-                        }
-                    };
-                    *last_published = Some(val);
-                    return Ok(Some(out.version));
-                }
-                Err(e) if attempt == 0 && e.to_string().contains("conflict") => {
-                    continue;
-                }
-                Err(e) => {
-                    *last_published = None;
-                    return Err(e);
-                }
-            }
-        }
-        *last_published = None;
-        bail!("doc.set conflict after retry")
     }
 
     pub async fn rpc_call(
@@ -1713,39 +1584,6 @@ mod tests {
         )
         .unwrap();
         assert!(!tracker.apply_stream_item(unnamed, 1_000));
-    }
-
-    #[test]
-    fn doc_snapshot_is_republished_only_when_content_changes_or_gets_old() {
-        let current = json!({"published_at": 1_000, "agents": [], "summary": {"live": 1}});
-        let same_later = json!({"published_at": 1_005, "agents": [], "summary": {"live": 1}});
-        let changed = json!({"published_at": 1_005, "agents": [], "summary": {"live": 2}});
-
-        assert!(!doc_needs_publish(&current, &same_later));
-        assert!(doc_needs_publish(&current, &changed));
-        // Old enough that a consumer may read the doc as stale: refresh `published_at`.
-        let same_much_later = json!({"published_at": 1_000 + DOC_REPUBLISH_SECS, "agents": [], "summary": {"live": 1}});
-        assert!(doc_needs_publish(&current, &same_much_later));
-        // A doc that was never published has no `published_at`.
-        assert!(doc_needs_publish(&Value::Null, &same_later));
-    }
-
-    #[test]
-    fn should_publish_doc_cached_covers_hit_change_and_expiry() {
-        let cached = json!({"published_at": 1_000, "agents": [], "summary": {"live": 1}});
-        let same_within_ttl = json!({"published_at": 1_005, "agents": [], "summary": {"live": 1}});
-        let changed = json!({"published_at": 1_005, "agents": [], "summary": {"live": 2}});
-        let expired =
-            json!({"published_at": 1_000 + DOC_REPUBLISH_SECS, "agents": [], "summary": {"live": 1}});
-
-        // Empty cache always requires publish.
-        assert!(should_publish_doc_cached(None, &same_within_ttl));
-        // Cache hit: same content within DOC_REPUBLISH_SECS skips RPCs.
-        assert!(!should_publish_doc_cached(Some(&cached), &same_within_ttl));
-        // Content change invalidates cache hit.
-        assert!(should_publish_doc_cached(Some(&cached), &changed));
-        // DOC_REPUBLISH_SECS expiry triggers republish.
-        assert!(should_publish_doc_cached(Some(&cached), &expired));
     }
 
     #[test]

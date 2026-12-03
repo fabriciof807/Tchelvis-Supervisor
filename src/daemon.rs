@@ -1,76 +1,25 @@
 use crate::config::{CockpitConfig, CockpitPaths};
-use crate::git::{resolve_git_head_file, resolve_git_workspace};
-use crate::herdr::{parse_hc_event_line, FleetTracker, HcRpcSession, HcTerminal, HerdrClient};
-use crate::model::{
-    AgentRow, AttentionState, CockpitSnapshot, FleetSummary, FleetSummaryProjection,
-    InspectResponse, IpcOp, IpcRequest, LoopProgress, SNAPSHOT_SCHEMA_VERSION,
-};
+use crate::herdr::{parse_hc_event_line, FleetTracker, HcRpcSession, HerdrClient};
+use crate::model::{IpcOp, IpcRequest};
 use crate::orch::delivery::{DeliveryScheduler, ScheduleOutcome};
 use crate::orch::reconciler::OrchReconciler;
 use crate::orch::store::OrchStore;
 use anyhow::{bail, Context, Result};
-use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
-use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
+use tokio::sync::mpsc;
 
+pub const DEFAULT_IDLE_SHUTDOWN_SECS: u64 = 300;
 const DAEMON_START_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const DAEMON_START_MAX_ATTEMPTS: usize = 20;
 const MAX_DRAIN_EVENT_LINES: usize = 64;
-const IPC_REFRESH_WAIT_TIMEOUT: Duration = Duration::from_secs(4);
-
-struct RefreshRequest {
-    force: bool,
-    reply: oneshot::Sender<CockpitSnapshot>,
-}
-
-struct DaemonPublishCtx<'a> {
-    cfg: &'a CockpitConfig,
-    orch_store: &'a OrchStore,
-    shared_snap: &'a Arc<RwLock<CockpitSnapshot>>,
-    tx: &'a broadcast::Sender<CockpitSnapshot>,
-    pid: u32,
-}
-
-fn should_include_terminal(term: &HcTerminal, include_all: bool) -> bool {
-    if include_all || term.reported || term.labels.keys().any(|k| k.starts_with("cockpit.")) {
-        return true;
-    }
-    !term.is_plain_shell_foreground()
-}
-
-fn build_initial_agent_row(
-    term: &HcTerminal,
-    attention_state: AttentionState,
-    blocked_children: Vec<String>,
-    now_sec: i64,
-) -> AgentRow {
-    AgentRow {
-        address: term.address.clone(),
-        name: term.display_name(),
-        parent: FleetTracker::resolved_parent(term).map(ToString::to_string),
-        agent_kind: crate::agents::classify_agent_kind(term),
-        lifecycle: term.lifecycle(),
-        attention_state,
-        prompt_destructive: false,
-        blocked_children,
-        active_children: Vec::new(),
-        loop_progress: None,
-        turn: term.turn,
-        reported: term.reported,
-        labels: term.labels.clone(),
-        workspace: resolve_git_workspace(&term.effective_cwd()),
-        updated_at: term.status_ms.map(|ms| ms / 1000).unwrap_or(now_sec),
-    }
-}
 
 pub async fn ensure_daemon_running(paths: &CockpitPaths) -> Result<()> {
     let exe = std::env::current_exe().context("failed resolving current tchelvis executable")?;
@@ -164,219 +113,29 @@ impl Drop for DaemonLock {
     }
 }
 
-/// Executes a single collection cycle (`tchelvis daemon --once` or `tchelvis status` fallback).
-pub async fn collect_once(
-    cfg: &CockpitConfig,
-    paths: &CockpitPaths,
-    herdr: &HerdrClient,
-    include_all: bool,
-    force_refresh: bool,
-) -> Result<CockpitSnapshot> {
-    let mut rpc: Option<HcRpcSession> = None;
-    let mut tracker = FleetTracker::new();
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    let now_sec = now_ms / 1000;
-
-    let herdr_connected = match herdr.list_terminals_full(&mut rpc).await {
-        Ok(terms) => {
-            tracker.apply_snapshot(terms, now_ms);
-            true
-        }
-        Err(_) => false,
-    };
-
-    let mut snap = materialize_snapshot(
-        &mut tracker,
-        cfg,
-        paths,
-        herdr_connected,
-        None,
-        include_all,
-        force_refresh,
-        now_ms,
-    )
-    .await;
-
-    if herdr_connected {
-        let proj = FleetSummaryProjection::from_snapshot(&snap);
-        let _ = herdr.publish_doc_snapshot(&mut rpc, &proj).await;
-    }
-    snap.published_at = now_sec;
-    Ok(snap)
-}
-
-/// The loop stage a terminal belongs to, read from the loop's own `state.json`.
-///
-/// A missing record, an unreadable file or a state written by an older engine all read as
-/// "no loop progress" — the row then renders exactly as it did before loops existed.
-fn loop_progress_for(store: Option<&OrchStore>, run_id: &str) -> Option<LoopProgress> {
-    let store = store?;
-    let rec = match store.get_loop(run_id) {
-        Ok(Some(rec)) => rec,
-        Ok(None) => return None,
-        Err(e) => {
-            tracing::debug!(run_id, error = %e, "loop progress unavailable");
-            return None;
-        }
-    };
-    match crate::loops::state::load_state(Path::new(&rec.dir)) {
-        Ok(state) => Some(crate::loops::state::loop_progress_from_state(&state)),
-        Err(e) => {
-            tracing::debug!(run_id, error = %e, "loop progress unavailable");
-            None
-        }
-    }
-}
-
-/// Replaces the loop-run addresses in `active_children` with the child's loop label, so the
-/// parent shows `worker: pi · 1/3` instead of an opaque terminal address.
-fn label_active_children(rows: &mut [AgentRow]) {
-    let labels: BTreeMap<String, String> = rows
-        .iter()
-        .filter_map(|row| {
-            row.loop_progress
-                .as_ref()
-                .map(|p| (row.address.clone(), p.short_label()))
-        })
-        .collect();
-    if labels.is_empty() {
-        return;
-    }
-    for row in rows.iter_mut() {
-        for child in row.active_children.iter_mut() {
-            if let Some(label) = labels.get(child) {
-                *child = label.clone();
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn materialize_snapshot(
-    tracker: &mut FleetTracker,
-    cfg: &CockpitConfig,
-    paths: &CockpitPaths,
-    herdr_connected: bool,
-    daemon_pid: Option<u32>,
-    include_all: bool,
-    force_refresh: bool,
+fn has_active_work(
+    orch_store: &OrchStore,
+    delivery_scheduler: &DeliveryScheduler,
     now_ms: i64,
-) -> CockpitSnapshot {
-    let orch = OrchStore::open(&paths.orch_db_file()).ok();
-    materialize_snapshot_with_orch(
-        tracker,
-        cfg,
-        orch.as_ref(),
-        herdr_connected,
-        daemon_pid,
-        include_all,
-        force_refresh,
-        now_ms,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn materialize_snapshot_with_orch(
-    tracker: &mut FleetTracker,
-    _cfg: &CockpitConfig,
-    orch: Option<&OrchStore>,
-    herdr_connected: bool,
-    daemon_pid: Option<u32>,
-    include_all: bool,
-    _force_refresh: bool,
-    now_ms: i64,
-) -> CockpitSnapshot {
-    let now_sec = now_ms / 1000;
-    let ttl_cutoff_ms = now_ms - 72 * 3600 * 1000;
-    let blocked_children_map = tracker.blocked_children_map(now_ms);
-    let active_orch_children = orch
-        .and_then(|s| s.active_dispatches_by_parent().ok())
-        .unwrap_or_default();
-    let active_children_map = tracker.active_children_map(&active_orch_children, now_ms);
-    let addresses: Vec<String> = tracker.terminals.keys().cloned().collect();
-
-    let mut agents = Vec::new();
-    for addr in addresses {
-        let Some(term) = tracker.terminals.get(&addr).cloned() else {
-            continue;
-        };
-        if term.state == "finished" {
-            if let Some(f_ms) = term.finished_ms {
-                if f_ms < ttl_cutoff_ms {
-                    continue;
-                }
-            }
-        }
-        if !should_include_terminal(&term, include_all) {
-            continue;
-        }
-        let att = tracker.effective_attention(&addr, now_ms);
-        let blocked_children = blocked_children_map.get(&addr).cloned().unwrap_or_default();
-        let mut row = build_initial_agent_row(&term, att, blocked_children, now_sec);
-        row.active_children = active_children_map.get(&addr).cloned().unwrap_or_default();
-        if let Some(run_id) = term.loop_run_id() {
-            row.loop_progress = loop_progress_for(orch, run_id);
-        }
-        agents.push(row);
+) -> bool {
+    if delivery_scheduler.in_flight_count() > 0 {
+        return true;
     }
-
-    label_active_children(&mut agents);
-
-    AgentRow::sort_for_attention_queue(&mut agents);
-
-    let summary = FleetSummary::from_agents(&agents);
-
-    CockpitSnapshot {
-        schema_version: SNAPSHOT_SCHEMA_VERSION,
-        cockpit_version: env!("CARGO_PKG_VERSION").to_string(),
-        generated_at: now_sec,
-        published_at: now_sec,
-        daemon_pid,
-        herdr_connected,
-        summary,
-        agents,
+    if orch_store
+        .list_active_dispatches()
+        .is_ok_and(|d| !d.is_empty())
+    {
+        return true;
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn refresh_and_publish_snapshot(
-    ctx: &DaemonPublishCtx<'_>,
-    tracker: &mut FleetTracker,
-    herdr: &HerdrClient,
-    rpc: &mut Option<HcRpcSession>,
-    herdr_connected: bool,
-    force_refresh: bool,
-    ts_ms: i64,
-    last_published_doc: &mut Option<serde_json::Value>,
-) -> CockpitSnapshot {
-    let updated = materialize_snapshot_with_orch(
-        tracker,
-        ctx.cfg,
-        Some(ctx.orch_store),
-        herdr_connected,
-        Some(ctx.pid),
-        false,
-        force_refresh,
-        ts_ms,
-    )
-    .await;
-    if herdr_connected {
-        let proj = FleetSummaryProjection::from_snapshot(&updated);
-        if let Err(err) = herdr
-            .publish_doc_snapshot_cached(rpc, &proj, last_published_doc)
-            .await
-        {
-            tracing::warn!("failed publishing doc snapshot to herdr: {err:#}");
-            *rpc = None;
-            *last_published_doc = None;
-        }
-    } else {
-        *last_published_doc = None;
+    if orch_store
+        .list_watchable_loops()
+        .is_ok_and(|l| !l.is_empty())
+    {
+        return true;
     }
-    *ctx.shared_snap.write().await = updated.clone();
-    let _ = ctx.tx.send(updated.clone());
-    updated
+    orch_store
+        .pending_pointer_targets(now_ms)
+        .is_ok_and(|p| !p.is_empty())
 }
 
 async fn run_orch_cycle(
@@ -481,11 +240,28 @@ async fn kill_and_reap_events_child(
     }
 }
 
-/// Runs the single-instance background daemon and Unix domain socket server.
+/// Runs the single-instance on-demand orchestration & loop relay daemon.
 pub async fn run_daemon(
     cfg: CockpitConfig,
     paths: CockpitPaths,
     custom_socket: Option<PathBuf>,
+) -> Result<()> {
+    run_daemon_with_idle_timeout(
+        cfg,
+        paths,
+        custom_socket,
+        Duration::from_secs(DEFAULT_IDLE_SHUTDOWN_SECS),
+    )
+    .await
+}
+
+/// Runs the relay daemon, shutting down cleanly once `idle_timeout` elapses with no active
+/// dispatches, watchable loops, pending pointers, or IPC wakeups (`Duration::ZERO` disables).
+pub async fn run_daemon_with_idle_timeout(
+    _cfg: CockpitConfig,
+    paths: CockpitPaths,
+    custom_socket: Option<PathBuf>,
+    idle_timeout: Duration,
 ) -> Result<()> {
     paths.ensure_dirs()?;
     let lock_path = paths.lock_file();
@@ -521,53 +297,19 @@ pub async fn run_daemon(
         }
     };
 
-    let initial_snap = materialize_snapshot_with_orch(
-        &mut tracker,
-        &cfg,
-        Some(&orch_store),
-        herdr_connected,
-        Some(pid),
-        false,
-        false,
-        now_ms,
-    )
-    .await;
-
-    let mut last_published_doc: Option<serde_json::Value> = None;
-    if herdr_connected {
-        let proj = FleetSummaryProjection::from_snapshot(&initial_snap);
-        if let Err(err) = herdr
-            .publish_doc_snapshot_cached(&mut rpc, &proj, &mut last_published_doc)
-            .await
-        {
-            tracing::warn!("failed publishing initial doc snapshot to herdr: {err:#}");
-            rpc = None;
-            last_published_doc = None;
-        }
-    }
-
-    let shared_snap = Arc::new(RwLock::new(initial_snap));
-    let (tx, _) = broadcast::channel::<CockpitSnapshot>(32);
-    let (refresh_tx, mut refresh_rx) = mpsc::channel::<RefreshRequest>(8);
     let (orch_wake_tx, mut orch_wake_rx) = mpsc::channel::<()>(32);
-
-    let pub_ctx = DaemonPublishCtx {
-        cfg: &cfg,
-        orch_store: &orch_store,
-        shared_snap: &shared_snap,
-        tx: &tx,
-        pid,
-    };
-
-    // Spawn hc events --json consumer if available
     let mut event_child_and_reader = herdr.spawn_events_stream().ok();
     let mut event_buf: Vec<u8> = Vec::new();
-    let mut git_head_cache: BTreeMap<String, String> = BTreeMap::new();
 
-    let mut orch_tick = tokio::time::interval(Duration::from_millis(500));
-    let mut worktree_tick = tokio::time::interval(Duration::from_secs(5));
+    let tick_ms = if !idle_timeout.is_zero() && idle_timeout < Duration::from_millis(500) {
+        (idle_timeout.as_millis() as u64 / 3).max(10)
+    } else {
+        500
+    };
+    let mut orch_tick = tokio::time::interval(Duration::from_millis(tick_ms));
     let mut reconcile_tick = tokio::time::interval(Duration::from_secs(5));
     let mut delivery_scheduler = DeliveryScheduler::new(herdr.clone());
+    let mut last_active = Instant::now();
 
     loop {
         let has_event_stream = event_child_and_reader.is_some();
@@ -577,55 +319,14 @@ pub async fn run_daemon(
             }
             conn_res = listener.accept() => {
                 if let Ok((stream, _)) = conn_res {
-                    let snap_clone = Arc::clone(&shared_snap);
-                    let sub_rx = tx.subscribe();
-                    let r_tx = refresh_tx.clone();
                     let o_tx = orch_wake_tx.clone();
-                    let cfg_c = cfg.clone();
-                    let paths_c = paths.clone();
-                    let herdr_c = herdr.clone();
                     tokio::spawn(async move {
-                        let _ = handle_ipc_client(
-                            stream,
-                            snap_clone,
-                            sub_rx,
-                            r_tx,
-                            o_tx,
-                            cfg_c,
-                            paths_c,
-                            herdr_c,
-                        ).await;
+                        let _ = handle_ipc_client(stream, o_tx, pid).await;
                     });
                 }
             }
-            Some(req) = refresh_rx.recv() => {
-                let ts_ms = chrono::Utc::now().timestamp_millis();
-                match herdr.list_terminals_full(&mut rpc).await {
-                    Ok(terms) => {
-                        tracker.apply_snapshot(terms, ts_ms);
-                        herdr_connected = true;
-                    }
-                    Err(err) => {
-                        tracing::warn!("herdr list_terminals_full failed during refresh: {err:#}");
-                        rpc = None;
-                        herdr_connected = false;
-                        last_published_doc = None;
-                    }
-                }
-                let updated = refresh_and_publish_snapshot(
-                    &pub_ctx,
-                    &mut tracker,
-                    &herdr,
-                    &mut rpc,
-                    herdr_connected,
-                    req.force,
-                    ts_ms,
-                    &mut last_published_doc,
-                )
-                .await;
-                let _ = req.reply.send(updated);
-            }
             Some(()) = orch_wake_rx.recv() => {
+                last_active = Instant::now();
                 let ts_ms = chrono::Utc::now().timestamp_millis();
                 if herdr_connected {
                     if let Err(err) = crate::loops::watch::watch_loops(
@@ -637,7 +338,7 @@ pub async fn run_daemon(
                         tracing::warn!("loop watch failed (wake): {err:#}");
                     }
                 }
-                let (reconcile_outcome, schedule_outcome) = run_orch_cycle(
+                let _ = run_orch_cycle(
                     &orch_store,
                     &herdr,
                     &mut delivery_scheduler,
@@ -646,36 +347,13 @@ pub async fn run_daemon(
                     "wake",
                 )
                 .await;
-                if reconcile_outcome.state_changed || schedule_outcome.stalled_count > 0 {
-                    let _ = refresh_and_publish_snapshot(
-                        &pub_ctx,
-                        &mut tracker,
-                        &herdr,
-                        &mut rpc,
-                        herdr_connected,
-                        false,
-                        ts_ms,
-                        &mut last_published_doc,
-                    )
-                    .await;
-                }
             }
             Some(completed) = delivery_scheduler.recv_completed() => {
+                last_active = Instant::now();
                 let ts_ms = chrono::Utc::now().timestamp_millis();
                 match delivery_scheduler.handle_completed(&orch_store, completed, ts_ms) {
                     Ok(true) => {
                         let _ = delivery_scheduler.schedule_pending(&orch_store, &tracker, ts_ms);
-                        let _ = refresh_and_publish_snapshot(
-                            &pub_ctx,
-                            &mut tracker,
-                            &herdr,
-                            &mut rpc,
-                            herdr_connected,
-                            false,
-                            ts_ms,
-                            &mut last_published_doc,
-                        )
-                        .await;
                     }
                     Ok(false) => {}
                     Err(err) => {
@@ -730,11 +408,11 @@ pub async fn run_daemon(
                     event_buf.clear();
                     if rpc.is_none() {
                         herdr_connected = false;
-                        last_published_doc = None;
                     }
                 }
 
-                if any_changed {
+                if any_changed && has_active_work(&orch_store, &delivery_scheduler, ts_ms) {
+                    last_active = Instant::now();
                     let _ = run_orch_cycle(
                         &orch_store,
                         &herdr,
@@ -744,87 +422,27 @@ pub async fn run_daemon(
                         "event",
                     )
                     .await;
-                    let _ = refresh_and_publish_snapshot(
-                        &pub_ctx,
-                        &mut tracker,
-                        &herdr,
-                        &mut rpc,
-                        herdr_connected,
-                        false,
-                        ts_ms,
-                        &mut last_published_doc,
-                    )
-                    .await;
                 }
             }
             _ = orch_tick.tick() => {
                 let ts_ms = chrono::Utc::now().timestamp_millis();
-                let (reconcile_outcome, schedule_outcome) = run_orch_cycle(
-                    &orch_store,
-                    &herdr,
-                    &mut delivery_scheduler,
-                    &tracker,
-                    ts_ms,
-                    "tick",
-                )
-                .await;
-                if reconcile_outcome.state_changed || schedule_outcome.stalled_count > 0 {
-                    let _ = refresh_and_publish_snapshot(
-                        &pub_ctx,
-                        &mut tracker,
+                if has_active_work(&orch_store, &delivery_scheduler, ts_ms) {
+                    last_active = Instant::now();
+                    let _ = run_orch_cycle(
+                        &orch_store,
                         &herdr,
-                        &mut rpc,
-                        herdr_connected,
-                        false,
+                        &mut delivery_scheduler,
+                        &tracker,
                         ts_ms,
-                        &mut last_published_doc,
+                        "tick",
                     )
                     .await;
-                }
-            }
-            _ = worktree_tick.tick() => {
-                // Poll resolved <gitdir>/HEAD for live agent directories off the async executor.
-                let live_cwds: Vec<(String, String)> = tracker
-                    .terminals
-                    .iter()
-                    .filter(|(_, term)| term.state != "finished")
-                    .map(|(addr, term)| (addr.clone(), term.effective_cwd()))
-                    .collect();
-                let mut head_changed = false;
-                if !live_cwds.is_empty() {
-                    let heads = tokio::task::spawn_blocking(move || {
-                        let mut results = Vec::with_capacity(live_cwds.len());
-                        for (addr, cwd) in live_cwds {
-                            if let Some(head_file) = resolve_git_head_file(&cwd) {
-                                if let Ok(contents) = fs::read_to_string(&head_file) {
-                                    results.push((addr, contents));
-                                }
-                            }
-                        }
-                        results
-                    })
-                    .await
-                    .unwrap_or_default();
-                    for (addr, contents) in heads {
-                        let prev = git_head_cache.insert(addr, contents.clone());
-                        if prev.is_some() && prev.as_deref() != Some(contents.as_str()) {
-                            head_changed = true;
-                        }
-                    }
-                }
-                if head_changed {
-                    let ts_ms = chrono::Utc::now().timestamp_millis();
-                    let _ = refresh_and_publish_snapshot(
-                        &pub_ctx,
-                        &mut tracker,
-                        &herdr,
-                        &mut rpc,
-                        herdr_connected,
-                        false,
-                        ts_ms,
-                        &mut last_published_doc,
-                    )
-                    .await;
+                } else if !idle_timeout.is_zero() && last_active.elapsed() >= idle_timeout {
+                    tracing::info!(
+                        idle_secs = idle_timeout.as_secs(),
+                        "tchelvis relay daemon idle timeout reached; shutting down"
+                    );
+                    break;
                 }
             }
             _ = reconcile_tick.tick() => {
@@ -833,7 +451,10 @@ pub async fn run_daemon(
                     event_buf.clear();
                     event_child_and_reader = herdr.spawn_events_stream().ok();
                 }
-                let prev_connected = herdr_connected;
+                if !has_active_work(&orch_store, &delivery_scheduler, ts_ms) {
+                    continue;
+                }
+                last_active = Instant::now();
                 match herdr.list_terminals_full(&mut rpc).await {
                     Ok(terms) => {
                         herdr_connected = true;
@@ -855,117 +476,26 @@ pub async fn run_daemon(
                             "reconcile",
                         )
                         .await;
-                        let _ = refresh_and_publish_snapshot(
-                            &pub_ctx,
-                            &mut tracker,
-                            &herdr,
-                            &mut rpc,
-                            herdr_connected,
-                            false,
-                            ts_ms,
-                            &mut last_published_doc,
-                        )
-                        .await;
                     }
                     Err(err) => {
                         tracing::warn!("herdr list_terminals_full failed during reconcile: {err:#}");
                         rpc = None;
                         herdr_connected = false;
-                        last_published_doc = None;
-                        if prev_connected {
-                            let _ = refresh_and_publish_snapshot(
-                                &pub_ctx,
-                                &mut tracker,
-                                &herdr,
-                                &mut rpc,
-                                herdr_connected,
-                                false,
-                                ts_ms,
-                                &mut last_published_doc,
-                            )
-                            .await;
-                        }
                     }
                 }
             }
         }
     }
 
-    // Graceful shutdown: reap event stream child, clear daemon_pid in doc.set, and remove socket
     kill_and_reap_events_child(&mut event_child_and_reader).await;
-    if herdr_connected {
-        let mut final_snap = shared_snap.read().await.clone();
-        final_snap.daemon_pid = None;
-        let proj = FleetSummaryProjection::from_snapshot(&final_snap);
-        let _ = herdr
-            .publish_doc_snapshot_cached(&mut rpc, &proj, &mut last_published_doc)
-            .await;
-    }
     let _ = fs::remove_file(&sock_path);
     Ok(())
 }
 
-async fn request_refresh_and_wait(
-    refresh_tx: &mpsc::Sender<RefreshRequest>,
-    shared_snap: &Arc<RwLock<CockpitSnapshot>>,
-    force: bool,
-    timeout: Duration,
-) -> CockpitSnapshot {
-    let (reply_tx, reply_rx) = oneshot::channel();
-    let req = RefreshRequest {
-        force,
-        reply: reply_tx,
-    };
-    if refresh_tx.send(req).await.is_ok() {
-        match tokio::time::timeout(timeout, reply_rx).await {
-            Ok(Ok(snap)) => return snap,
-            Ok(Err(_)) => {
-                tracing::warn!("refresh reply channel dropped before completing");
-            }
-            Err(_) => {
-                tracing::warn!("timed out waiting for daemon refresh cycle after {timeout:?}");
-            }
-        }
-    }
-    shared_snap.read().await.clone()
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn handle_ipc_client(
     stream: UnixStream,
-    shared_snap: Arc<RwLock<CockpitSnapshot>>,
-    sub_rx: broadcast::Receiver<CockpitSnapshot>,
-    refresh_tx: mpsc::Sender<RefreshRequest>,
     orch_wake_tx: mpsc::Sender<()>,
-    cfg: CockpitConfig,
-    paths: CockpitPaths,
-    herdr: HerdrClient,
-) -> Result<()> {
-    handle_ipc_client_with_timeout(
-        stream,
-        shared_snap,
-        sub_rx,
-        refresh_tx,
-        orch_wake_tx,
-        cfg,
-        paths,
-        herdr,
-        IPC_REFRESH_WAIT_TIMEOUT,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn handle_ipc_client_with_timeout(
-    stream: UnixStream,
-    shared_snap: Arc<RwLock<CockpitSnapshot>>,
-    mut sub_rx: broadcast::Receiver<CockpitSnapshot>,
-    refresh_tx: mpsc::Sender<RefreshRequest>,
-    orch_wake_tx: mpsc::Sender<()>,
-    cfg: CockpitConfig,
-    paths: CockpitPaths,
-    herdr: HerdrClient,
-    refresh_timeout: Duration,
+    pid: u32,
 ) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -977,67 +507,9 @@ async fn handle_ipc_client_with_timeout(
     let req: IpcRequest = serde_json::from_str(req_line.trim())?;
 
     match req.op {
-        IpcOp::Status => {
-            let snap = if req.include_all {
-                collect_once(&cfg, &paths, &herdr, true, false).await?
-            } else {
-                let stale =
-                    chrono::Utc::now().timestamp() - shared_snap.read().await.generated_at >= 2;
-                if stale {
-                    request_refresh_and_wait(&refresh_tx, &shared_snap, false, refresh_timeout)
-                        .await
-                } else {
-                    shared_snap.read().await.clone()
-                }
-            };
-            let mut out = serde_json::to_string(&snap)?;
-            out.push('\n');
-            write_half.write_all(out.as_bytes()).await?;
-        }
-        IpcOp::Refresh => {
-            let snap =
-                request_refresh_and_wait(&refresh_tx, &shared_snap, true, refresh_timeout).await;
-            let mut out = serde_json::to_string(&snap)?;
-            out.push('\n');
-            write_half.write_all(out.as_bytes()).await?;
-        }
-        IpcOp::Inspect => {
-            let target = req.terminal.unwrap_or_default();
-            let snap = shared_snap.read().await.clone();
-            let found = snap
-                .agents
-                .iter()
-                .find(|a| a.address == target || a.name == target)
-                .cloned();
-            let agent = match found {
-                Some(a) => a,
-                None => {
-                    let all_snap = collect_once(&cfg, &paths, &herdr, true, false).await?;
-                    all_snap
-                        .agents
-                        .into_iter()
-                        .find(|a| a.address == target || a.name == target)
-                        .with_context(|| format!("terminal '{}' not found", target))?
-                }
-            };
-            let resp = InspectResponse { agent };
-            let mut out = serde_json::to_string(&resp)?;
-            out.push('\n');
-            write_half.write_all(out.as_bytes()).await?;
-        }
-        IpcOp::Watch => {
-            let initial = shared_snap.read().await.clone();
-            let mut line = serde_json::to_string(&initial)?;
-            line.push('\n');
-            write_half.write_all(line.as_bytes()).await?;
-
-            while let Ok(next_snap) = sub_rx.recv().await {
-                let mut l = serde_json::to_string(&next_snap)?;
-                l.push('\n');
-                if write_half.write_all(l.as_bytes()).await.is_err() {
-                    break;
-                }
-            }
+        IpcOp::Ping => {
+            let reply = format!("{{\"ok\":true,\"pid\":{pid}}}\n");
+            write_half.write_all(reply.as_bytes()).await?;
         }
         IpcOp::OrchWake => {
             let _ = orch_wake_tx.try_send(());
@@ -1101,750 +573,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_materialize_snapshot_active_children_uses_ms_not_sec() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = make_test_paths(tmp.path());
-        let cfg = CockpitConfig::default();
+    async fn ipc_ping_and_orch_wake_reply_ok() {
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+        let (wake_tx, mut wake_rx) = mpsc::channel::<()>(4);
 
-        let mut tracker = FleetTracker::new();
-        let agent_fg = Some(crate::herdr::HcForeground {
-            name: Some("claude".into()),
-            argv: vec!["claude".into()],
-            ..Default::default()
-        });
-        let parent = crate::herdr::HcTerminal {
-            address: "t1".into(),
-            state: "live".into(),
-            reported: true,
-            foreground: agent_fg.clone(),
-            status: Some(crate::herdr::HcStatus {
-                state: "idle".into(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let child = crate::herdr::HcTerminal {
-            address: "t2".into(),
-            parent: Some("t1".into()),
-            state: "live".into(),
-            reported: true,
-            foreground: agent_fg,
-            status: Some(crate::herdr::HcStatus {
-                state: "blocked".into(),
-                kind: Some("permission".into()),
-                msg: Some("Confirm?".into()),
-                app: None,
-            }),
-            status_ms: Some(10_000),
-            turn: 1,
-            ..Default::default()
-        };
-        tracker.apply_snapshot(vec![parent, child], 10_000);
+        let srv = tokio::spawn(handle_ipc_client(server_stream, wake_tx.clone(), 4242));
+        let (rh, mut wh) = client_stream.into_split();
+        wh.write_all(b"{\"op\":\"ping\"}\n").await.unwrap();
+        let mut reader = BufReader::new(rh);
+        let mut resp = String::new();
+        reader.read_line(&mut resp).await.unwrap();
+        let val: serde_json::Value = serde_json::from_str(resp.trim()).unwrap();
+        assert_eq!(val["ok"], true);
+        assert_eq!(val["pid"], 4242);
+        srv.await.unwrap().unwrap();
 
-        let clear_ev = parse_hc_event_line(
-            r#"{"jsonrpc":"2.0","method":"event","params":{"data":{"state":"idle"},"seq":2,"terminal":"t2","type":"status"}}"#,
-        )
-        .unwrap();
-        tracker.apply_stream_item(clear_ev, 10_200);
-
-        // At 11_800 ms (1600 ms after clear at 10_200 ms), hysteresis has expired.
-        let snap = materialize_snapshot(
-            &mut tracker,
-            &cfg,
-            &paths,
-            true,
-            Some(1),
-            false,
-            false,
-            11_800,
-        )
-        .await;
-        let t1 = snap.agents.iter().find(|a| a.address == "t1").unwrap();
-        assert!(t1.blocked_children.is_empty());
-        assert!(
-            t1.active_children.is_empty(),
-            "active_children should clear on ms boundary, got: {:?}",
-            t1.active_children
-        );
-    }
-
-    #[test]
-    fn label_active_children_uses_loop_labels_and_keeps_other_addresses() {
-        let mut t1 = AgentRow {
-            address: "t1".into(),
-            active_children: vec!["t2".into(), "t3".into()],
-            ..Default::default()
-        };
-        let t2 = AgentRow {
-            address: "t2".into(),
-            loop_progress: Some(crate::model::LoopProgress {
-                status: "RUNNING".into(),
-                cycle: 1,
-                max_cycles: 3,
-                role: Some("worker".into()),
-                provider: Some("pi".into()),
-            }),
-            ..Default::default()
-        };
-        let t3 = AgentRow {
-            address: "t3".into(),
-            ..Default::default()
-        };
-        let mut rows = vec![t1.clone(), t2.clone(), t3.clone()];
-
-        label_active_children(&mut rows);
-
-        t1.active_children = vec!["worker: pi · 1/3".into(), "t3".into()];
-        assert_eq!(rows, vec![t1, t2, t3]);
+        let (server_stream2, client_stream2) = UnixStream::pair().unwrap();
+        let srv2 = tokio::spawn(handle_ipc_client(server_stream2, wake_tx, 4242));
+        let (rh2, mut wh2) = client_stream2.into_split();
+        wh2.write_all(b"{\"op\":\"orch_wake\"}\n").await.unwrap();
+        let mut reader2 = BufReader::new(rh2);
+        let mut resp2 = String::new();
+        reader2.read_line(&mut resp2).await.unwrap();
+        let val2: serde_json::Value = serde_json::from_str(resp2.trim()).unwrap();
+        assert_eq!(val2["ok"], true);
+        assert!(wake_rx.try_recv().is_ok());
+        srv2.await.unwrap().unwrap();
     }
 
     #[tokio::test]
-    async fn test_materialize_snapshot_fills_loop_progress_from_state_json() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = make_test_paths(tmp.path());
-        let cfg = CockpitConfig::default();
-
-        let agent_fg = Some(crate::herdr::HcForeground {
-            name: Some("claude".into()),
-            argv: vec!["claude".into()],
-            ..Default::default()
-        });
-        let parent = crate::herdr::HcTerminal {
-            address: "t1".into(),
-            state: "live".into(),
-            reported: true,
-            foreground: agent_fg.clone(),
-            status: Some(crate::herdr::HcStatus {
-                state: "idle".into(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let live_child = crate::herdr::HcTerminal {
-            address: "t2".into(),
-            parent: Some("t1".into()),
-            state: "live".into(),
-            reported: true,
-            foreground: agent_fg.clone(),
-            labels: BTreeMap::from([("cockpit.loop_run".to_string(), "r-live".to_string())]),
-            status: Some(crate::herdr::HcStatus {
-                state: "working".into(),
-                ..Default::default()
-            }),
-            status_ms: Some(9_000),
-            ..Default::default()
-        };
-        let gone_child = crate::herdr::HcTerminal {
-            address: "t3".into(),
-            state: "live".into(),
-            reported: true,
-            foreground: agent_fg,
-            labels: BTreeMap::from([("cockpit.loop_run".to_string(), "r-gone".to_string())]),
-            status: Some(crate::herdr::HcStatus {
-                state: "working".into(),
-                ..Default::default()
-            }),
-            status_ms: Some(9_000),
-            ..Default::default()
-        };
-        let mut tracker = FleetTracker::new();
-        tracker.apply_snapshot(vec![parent, live_child, gone_child], 10_000);
-
-        let live_dir = tmp.path().join("r-live");
-        std::fs::create_dir_all(&live_dir).unwrap();
-        let st = crate::loops::state::RunState {
-            schema_version: crate::loops::state::LOOP_STATE_SCHEMA_VERSION,
-            run_id: "r-live".to_string(),
-            workflow: "worker-reviewer-critic".to_string(),
-            status: crate::loops::state::RunStatus::Running,
-            reason: None,
-            sandbox: "bwrap".to_string(),
-            sandbox_exposures: vec![],
-            preflight: vec![],
-            current_cycle: 1,
-            max_cycles: 3,
-            branch: None,
-            base_commit: None,
-            engine_pid: Some(1234),
-            engine_start_ticks: Some(123),
-            caller: None,
-            heartbeat_at_ms: 9_000,
-            last_activity_at_ms: 9_000,
-            started_at_ms: 1_000,
-            finished_at_ms: None,
-            executions: vec![],
-            files: vec![],
-            summary: String::new(),
-            active_stage: Some(crate::loops::state::ActiveStage {
-                stage_id: "implement".to_string(),
-                role: "worker".to_string(),
-                provider: Some(crate::loops::workflow::Provider::Pi),
-                started_at_ms: 8_000,
-            }),
-        };
-        crate::loops::state::save_state(&live_dir, &st).unwrap();
-
-        let orch = OrchStore::open(&paths.orch_db_file()).unwrap();
-        for (run_id, dir) in [
-            ("r-live", live_dir.clone()),
-            ("r-gone", tmp.path().join("missing")),
-        ] {
-            orch.register_loop(&crate::orch::store::LoopRunRecord {
-                run_id: run_id.to_string(),
-                dir: dir.display().to_string(),
-                workflow: "worker-reviewer-critic".to_string(),
-                status: "RUNNING".to_string(),
-                caller_terminal: Some("t1".to_string()),
-                caller_created_ms: Some(1_000),
-                engine_pid: Some(1234),
-                engine_start_ticks: Some(123),
-                orch_run_id: None,
-                notify_state: "none".to_string(),
-                created_at_ms: 1_000,
-                updated_at_ms: 1_000,
-            })
-            .unwrap();
-        }
-        drop(orch);
-
-        let snap = materialize_snapshot(
-            &mut tracker,
-            &cfg,
-            &paths,
-            true,
-            Some(1),
-            false,
-            false,
-            10_000,
-        )
-        .await;
-
-        let t1 = snap.agents.iter().find(|a| a.address == "t1").unwrap();
-        let t2 = snap.agents.iter().find(|a| a.address == "t2").unwrap();
-        let t3 = snap.agents.iter().find(|a| a.address == "t3").unwrap();
-        assert_eq!(
-            t2.loop_progress,
-            Some(crate::model::LoopProgress {
-                status: "RUNNING".into(),
-                cycle: 1,
-                max_cycles: 3,
-                role: Some("worker".into()),
-                provider: Some("pi".into()),
-            })
-        );
-        assert_eq!(t3.loop_progress, None);
-        assert_eq!(t1.active_children, vec!["worker: pi · 1/3".to_string()]);
-        assert_eq!(snap.agents.len(), 3);
-    }
-
-    #[tokio::test]
-    async fn test_event_stream_partial_line_across_cancelled_poll() {
-        let (mut writer, reader) = tokio::io::duplex(128);
-        let mut buf_reader = BufReader::new(reader);
-        let mut event_buf: Vec<u8> = Vec::new();
-
-        // Write first chunk without newline.
-        writer
-            .write_all(
-                br#"{"jsonrpc":"2.0","method":"event","params":{"data":{"state":"working"},"#,
-            )
-            .await
-            .unwrap();
-
-        // Poll read_event_line_cancel_safe inside select! and cancel it when another branch wins.
-        let cancelled = tokio::select! {
-            biased;
-            res = read_event_line_cancel_safe(&mut buf_reader, &mut event_buf) => {
-                panic!("partial line should not resolve before newline, got {res:?}");
-            }
-            _ = std::future::ready(()) => true,
-        };
-        assert!(cancelled);
-        assert!(
-            !event_buf.is_empty(),
-            "partial buffer must be retained across cancelled polls"
-        );
-
-        // Write second chunk completing the line, plus a second back-to-back line, then close.
-        writer
-            .write_all(
-                br#""seq":7,"terminal":"t1","type":"status"}}
-{"jsonrpc":"2.0","method":"heartbeat","params":{}}
-"#,
-            )
-            .await
-            .unwrap();
-        drop(writer);
-
-        let line1 = read_event_line_cancel_safe(&mut buf_reader, &mut event_buf)
-            .await
-            .unwrap()
-            .expect("expected first completed line");
-        assert!(event_buf.is_empty());
-        let item1 = parse_hc_event_line(line1.trim()).unwrap();
-        assert!(matches!(
-            item1,
-            crate::herdr::HcStreamItem::Event {
-                seq: 7,
-                terminal: Some(_),
-                ..
-            }
-        ));
-
-        let line2 = read_event_line_cancel_safe(&mut buf_reader, &mut event_buf)
-            .await
-            .unwrap()
-            .expect("expected second line");
-        assert_eq!(
-            parse_hc_event_line(line2.trim()).unwrap(),
-            crate::herdr::HcStreamItem::Heartbeat
-        );
-
-        assert!(read_event_line_cancel_safe(&mut buf_reader, &mut event_buf)
-            .await
-            .unwrap()
-            .is_none());
-    }
-
-    #[tokio::test]
-    async fn test_ensure_daemon_running_errors_when_socket_never_appears() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = make_test_paths(tmp.path());
-
-        let fake_exe = tmp.path().join("fake-tchelvis");
-        crate::test_support::write_executable(&fake_exe, "#!/usr/bin/env bash\nexit 0\n");
-
-        let err = ensure_daemon_running_with_exe(&paths, &fake_exe, Duration::from_millis(2), 3)
-            .await
-            .expect_err("expected error when daemon socket never appears");
-        assert!(
-            err.to_string()
-                .contains("timed out waiting for daemon socket"),
-            "unexpected error message: {err}"
-        );
-
-        // Also verify a stale non-listening socket file on disk does NOT falsely return Ok.
-        // Bind SOCK_STREAM without listen() so a concurrent fork() in another test thread
-        // inheriting the fd before exec() can never make UnixStream::connect() succeed.
-        let sock_path = paths.socket_file();
-        {
-            use std::ffi::CString;
-            use std::os::unix::ffi::OsStrExt;
-            let c_path = CString::new(sock_path.as_os_str().as_bytes()).unwrap();
-            let bytes = c_path.as_bytes_with_nul();
-            // SAFETY: zeroed sockaddr_un is valid; sun_path bounds are checked below.
-            let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-            assert!(
-                bytes.len() <= addr.sun_path.len(),
-                "socket path too long: {}",
-                sock_path.display()
-            );
-            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-            for (dst, &src) in addr.sun_path.iter_mut().zip(bytes.iter()) {
-                *dst = src as libc::c_char;
-            }
-            // SAFETY: valid AF_UNIX/SOCK_STREAM socket args and sockaddr_un pointer/length.
-            let fd =
-                unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-            assert!(
-                fd >= 0,
-                "socket() failed: {}",
-                std::io::Error::last_os_error()
-            );
-            let len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len())
-                as libc::socklen_t;
-            let rc = unsafe {
-                libc::bind(
-                    fd,
-                    (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
-                    len,
-                )
-            };
-            let bind_err = std::io::Error::last_os_error();
-            unsafe { libc::close(fd) };
-            assert_eq!(rc, 0, "bind() failed: {bind_err}");
-        }
-        assert!(sock_path.exists());
-        let err_stale =
-            ensure_daemon_running_with_exe(&paths, &fake_exe, Duration::from_millis(2), 3)
-                .await
-                .expect_err("stale non-accepting socket file must still fail");
-        assert!(err_stale
-            .to_string()
-            .contains("timed out waiting for daemon socket"));
-    }
-
-    #[tokio::test]
-    async fn test_ensure_daemon_running_succeeds_when_socket_accepts() {
+    async fn relay_daemon_shuts_down_after_idle_timeout_and_removes_socket() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = make_test_paths(tmp.path());
         let sock_path = paths.socket_file();
-        let listener = UnixListener::bind(&sock_path).unwrap();
-        let accept_task = tokio::spawn(async move {
-            let _ = listener.accept().await;
-        });
-
-        let missing_exe = tmp.path().join("should-not-be-spawned");
-        ensure_daemon_running_with_exe(&paths, &missing_exe, Duration::from_millis(2), 3)
-            .await
-            .unwrap();
-        accept_task.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_ipc_status_and_refresh_wait_for_fresh_snapshot_and_timeout() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = make_test_paths(tmp.path());
         let cfg = CockpitConfig::default();
-        let herdr = HerdrClient::new("/nonexistent-hc");
 
-        let stale_snap = CockpitSnapshot {
-            generated_at: 0,
-            published_at: 0,
-            daemon_pid: Some(100),
-            ..Default::default()
-        };
-        let shared_snap = Arc::new(RwLock::new(stale_snap));
-        let (tx, _) = broadcast::channel::<CockpitSnapshot>(8);
-        let (refresh_tx, mut refresh_rx) = mpsc::channel::<RefreshRequest>(8);
-        let (orch_wake_tx, _) = mpsc::channel::<()>(8);
-
-        let got_req = Arc::new(tokio::sync::Notify::new());
-        let allow_reply = Arc::new(tokio::sync::Notify::new());
-        let got_req_w = Arc::clone(&got_req);
-        let allow_reply_w = Arc::clone(&allow_reply);
-        let shared_clone = Arc::clone(&shared_snap);
-
-        let refresh_worker = tokio::spawn(async move {
-            while let Some(req) = refresh_rx.recv().await {
-                got_req_w.notify_one();
-                allow_reply_w.notified().await;
-                let fresh = CockpitSnapshot {
-                    generated_at: chrono::Utc::now().timestamp(),
-                    published_at: chrono::Utc::now().timestamp(),
-                    daemon_pid: Some(if req.force { 202 } else { 201 }),
-                    herdr_connected: true,
-                    ..Default::default()
-                };
-                *shared_clone.write().await = fresh.clone();
-                let _ = req.reply.send(fresh);
-            }
-        });
-
-        // 1. Stale IpcOp::Status must block until refresh completes and receive pid=201.
-        let (server_stream, client_stream) = UnixStream::pair().unwrap();
-        let srv_handle = tokio::spawn(handle_ipc_client_with_timeout(
-            server_stream,
-            Arc::clone(&shared_snap),
-            tx.subscribe(),
-            refresh_tx.clone(),
-            orch_wake_tx.clone(),
-            cfg.clone(),
-            paths.clone(),
-            herdr.clone(),
-            Duration::from_secs(2),
-        ));
-        let (rh, mut wh) = client_stream.into_split();
-        let req_line = serde_json::to_string(&IpcRequest {
-            op: IpcOp::Status,
-            terminal: None,
-            include_all: false,
-        })
-        .unwrap()
-            + "\n";
-        wh.write_all(req_line.as_bytes()).await.unwrap();
-        got_req.notified().await;
-        allow_reply.notify_one();
-
-        let mut reader = BufReader::new(rh);
-        let mut resp_line = String::new();
-        reader.read_line(&mut resp_line).await.unwrap();
-        let status_resp: CockpitSnapshot = serde_json::from_str(resp_line.trim()).unwrap();
-        assert_eq!(status_resp.daemon_pid, Some(201));
-        assert!(status_resp.herdr_connected);
-        srv_handle.await.unwrap().unwrap();
-
-        // 2. IpcOp::Refresh must wait for forced refresh and receive pid=202.
-        let (server_stream, client_stream) = UnixStream::pair().unwrap();
-        let srv_handle = tokio::spawn(handle_ipc_client_with_timeout(
-            server_stream,
-            Arc::clone(&shared_snap),
-            tx.subscribe(),
-            refresh_tx.clone(),
-            orch_wake_tx.clone(),
-            cfg.clone(),
-            paths.clone(),
-            herdr.clone(),
-            Duration::from_secs(2),
-        ));
-        let (rh, mut wh) = client_stream.into_split();
-        let req_line = serde_json::to_string(&IpcRequest {
-            op: IpcOp::Refresh,
-            terminal: None,
-            include_all: false,
-        })
-        .unwrap()
-            + "\n";
-        wh.write_all(req_line.as_bytes()).await.unwrap();
-        got_req.notified().await;
-        allow_reply.notify_one();
-
-        let mut reader = BufReader::new(rh);
-        let mut resp_line = String::new();
-        reader.read_line(&mut resp_line).await.unwrap();
-        let refresh_resp: CockpitSnapshot = serde_json::from_str(resp_line.trim()).unwrap();
-        assert_eq!(refresh_resp.daemon_pid, Some(202));
-        srv_handle.await.unwrap().unwrap();
-
-        drop(refresh_tx);
-        refresh_worker.await.unwrap();
-
-        // 3. Bounded timeout fallback returns current shared_snap if refresh worker stalls.
-        let (stalled_tx, _stalled_rx) = mpsc::channel::<RefreshRequest>(4);
-        let (server_stream, client_stream) = UnixStream::pair().unwrap();
-        let srv_handle = tokio::spawn(handle_ipc_client_with_timeout(
-            server_stream,
-            Arc::clone(&shared_snap),
-            tx.subscribe(),
-            stalled_tx,
-            orch_wake_tx,
-            cfg,
-            paths,
-            herdr,
-            Duration::from_millis(15),
-        ));
-        let (rh, mut wh) = client_stream.into_split();
-        let req_line = serde_json::to_string(&IpcRequest {
-            op: IpcOp::Refresh,
-            terminal: None,
-            include_all: false,
-        })
-        .unwrap()
-            + "\n";
-        wh.write_all(req_line.as_bytes()).await.unwrap();
-        let mut reader = BufReader::new(rh);
-        let mut resp_line = String::new();
-        reader.read_line(&mut resp_line).await.unwrap();
-        let fallback_resp: CockpitSnapshot = serde_json::from_str(resp_line.trim()).unwrap();
-        assert_eq!(fallback_resp.daemon_pid, Some(202));
-        srv_handle.await.unwrap().unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_refresh_and_publish_snapshot_updates_shared_and_broadcast_consistently() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = make_test_paths(tmp.path());
-        let cfg = CockpitConfig::default();
-        let orch_store = OrchStore::open(&paths.orch_db_file()).unwrap();
-        let herdr = HerdrClient::new("/nonexistent-hc");
-        let shared_snap = Arc::new(RwLock::new(CockpitSnapshot::default()));
-        let (tx, mut rx) = broadcast::channel::<CockpitSnapshot>(8);
-        let mut tracker = FleetTracker::new();
-        let mut rpc: Option<HcRpcSession> = None;
-        let mut last_published_doc: Option<serde_json::Value> = None;
-
-        let pub_ctx = DaemonPublishCtx {
-            cfg: &cfg,
-            orch_store: &orch_store,
-            shared_snap: &shared_snap,
-            tx: &tx,
-            pid: 777,
-        };
-
-        let out = refresh_and_publish_snapshot(
-            &pub_ctx,
-            &mut tracker,
-            &herdr,
-            &mut rpc,
-            false,
-            false,
-            12_000,
-            &mut last_published_doc,
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_daemon_with_idle_timeout(cfg, paths, Some(sock_path.clone()), Duration::from_millis(80)),
         )
-        .await;
-        assert_eq!(out.daemon_pid, Some(777));
-        assert!(!out.herdr_connected);
-        assert_eq!(shared_snap.read().await.daemon_pid, Some(777));
-        assert!(!shared_snap.read().await.herdr_connected);
-        let bcast = rx.recv().await.unwrap();
-        assert_eq!(bcast.daemon_pid, Some(777));
-        assert!(!bcast.herdr_connected);
-    }
-
-    #[tokio::test]
-    async fn test_drain_ready_event_lines_coalesces_and_preserves_partial() {
-        let (mut writer, reader) = tokio::io::duplex(512);
-        let mut buf_reader = BufReader::new(reader);
-        let mut event_buf: Vec<u8> = Vec::new();
-        let mut tracker = FleetTracker::new();
-        let mut herdr_connected = false;
-
-        writer
-            .write_all(
-                br#"{"jsonrpc":"2.0","method":"event","params":{"data":{"state":"working"},"seq":1,"terminal":"t1","type":"status"}}
-{"jsonrpc":"2.0","method":"event","params":{"data":{"state":"blocked","kind":"permission","msg":"Run?"},"seq":2,"terminal":"t1","type":"status"}}
-{"jsonrpc":"2.0","method":"event","params":{"data":{"turn":2},"seq":3,"terminal":"t1","type":"turn"#,
-            )
-            .await
-            .unwrap();
-
-        let (any_changed, stream_closed) = drain_ready_event_lines(
-            &mut buf_reader,
-            &mut event_buf,
-            &mut tracker,
-            &mut herdr_connected,
-            5_000,
-            MAX_DRAIN_EVENT_LINES,
-        )
-        .await;
-        assert!(any_changed);
-        assert!(!stream_closed);
-        assert!(herdr_connected);
-        assert_eq!(
-            tracker
-                .terminals
-                .get("t1")
-                .and_then(|t| t.status.as_ref())
-                .map(|s| s.state.as_str()),
-            Some("blocked")
-        );
-        assert!(
-            !event_buf.is_empty(),
-            "trailing partial line must stay buffered across drain"
-        );
-
-        // Complete the trailing line and close stream.
-        writer.write_all(b"\"}}\n").await.unwrap();
-        drop(writer);
-
-        let (any_changed2, stream_closed2) = drain_ready_event_lines(
-            &mut buf_reader,
-            &mut event_buf,
-            &mut tracker,
-            &mut herdr_connected,
-            5_100,
-            MAX_DRAIN_EVENT_LINES,
-        )
-        .await;
-        assert!(any_changed2);
-        assert!(stream_closed2);
-        assert_eq!(tracker.terminals.get("t1").map(|t| t.turn), Some(2));
-        assert!(event_buf.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_kill_and_reap_events_child() {
-        let mut child = Command::new("sleep")
-            .arg("60")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let pid = child.id().expect("spawned child should have pid");
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut slot = Some((child, stdout));
-
-        kill_and_reap_events_child(&mut slot).await;
-        assert!(slot.is_none());
-        // Verify process is reaped (kill(pid, 0) fails with ESRCH).
-        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-        assert_eq!(rc, -1);
-    }
-
-    #[tokio::test]
-    async fn test_watch_loops_before_orch_cycle_blocks_reused_caller_and_catches_dead_engine() {
-        let tmp = tempfile::tempdir().unwrap();
-        let orch_store = OrchStore::open(&tmp.path().join("orch.db")).unwrap();
-        let herdr = HerdrClient::new("/nonexistent-hc");
-        let mut delivery_scheduler = DeliveryScheduler::new(herdr.clone());
-        let mut tracker = FleetTracker::new();
-
-        // t1 was reused (created_ms changed from 1_000 to 9_000).
-        tracker.apply_snapshot(
-            vec![crate::herdr::HcTerminal {
-                address: "t1".to_string(),
-                state: "running".to_string(),
-                created_ms: Some(9_000),
-                status: Some(crate::herdr::HcStatus {
-                    state: "idle".to_string(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }],
-            10_000,
-        );
-
-        let dead_dir = tmp.path().join("dead-loop");
-        std::fs::create_dir_all(&dead_dir).unwrap();
-        let st = crate::loops::state::RunState {
-            schema_version: crate::loops::state::LOOP_STATE_SCHEMA_VERSION,
-            run_id: "loop-dead".to_string(),
-            workflow: "worker-reviewer-critic".to_string(),
-            status: crate::loops::state::RunStatus::Running,
-            reason: None,
-            sandbox: "bwrap".to_string(),
-            sandbox_exposures: vec![],
-            preflight: vec![],
-            current_cycle: 1,
-            max_cycles: 3,
-            branch: None,
-            base_commit: None,
-            engine_pid: Some(u32::MAX),
-            engine_start_ticks: Some(123),
-            caller: Some(crate::loops::state::CallerInfo {
-                terminal: "t1".to_string(),
-                created_ms: 1_000,
-            }),
-            heartbeat_at_ms: 1_000,
-            last_activity_at_ms: 1_000,
-            started_at_ms: 1_000,
-            finished_at_ms: None,
-            executions: vec![],
-            files: vec![],
-            summary: String::new(),
-            active_stage: None,
-        };
-        crate::loops::state::save_state(&dead_dir, &st).unwrap();
-        orch_store
-            .register_loop(&crate::orch::store::LoopRunRecord {
-                run_id: "loop-dead".to_string(),
-                dir: dead_dir.display().to_string(),
-                workflow: "worker-reviewer-critic".to_string(),
-                status: "RUNNING".to_string(),
-                caller_terminal: Some("t1".to_string()),
-                caller_created_ms: Some(1_000),
-                engine_pid: Some(u32::MAX),
-                engine_start_ticks: Some(123),
-                orch_run_id: None,
-                notify_state: "pending".to_string(),
-                created_at_ms: 1_000,
-                updated_at_ms: 1_000,
-            })
-            .unwrap();
-
-        let updates = crate::loops::watch::watch_loops(
-            &orch_store,
-            &tracker,
-            &crate::loops::watch::LinuxProcTable,
-            10_000,
-        )
-        .unwrap();
-        assert!(updates >= 1);
-
-        let (_reconcile, schedule) = run_orch_cycle(
-            &orch_store,
-            &herdr,
-            &mut delivery_scheduler,
-            &tracker,
-            10_000,
-            "reconcile",
-        )
-        .await;
-        assert_eq!(schedule.spawned_count, 0);
-        let rec = orch_store.get_loop("loop-dead").unwrap().unwrap();
-        assert_eq!(rec.status, "ERROR");
-        assert_eq!(rec.notify_state, "undelivered");
+        .await
+        .expect("daemon should exit promptly on idle timeout");
+        assert!(res.is_ok());
+        assert!(!sock_path.exists());
     }
 }

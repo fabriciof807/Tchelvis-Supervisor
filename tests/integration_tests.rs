@@ -1,13 +1,10 @@
 use std::fs;
 use tchelvis::config::{CockpitConfig, CockpitPaths};
-use tchelvis::daemon::{collect_once, query_socket_once, DaemonLock};
+use tchelvis::daemon::{query_socket_once, DaemonLock};
 use tchelvis::doctor::run_doctor;
 use tchelvis::herdr::{parse_hc_event_line, FleetTracker, HerdrClient};
 use tchelvis::logging::redact_secrets;
-use tchelvis::model::{
-    sanitize_terminal_text, AttentionState, BlockedKind, CockpitSnapshot, FleetSummaryProjection,
-    InspectResponse, IpcOp, IpcRequest, MAX_DOC_SNAPSHOT_BYTES,
-};
+use tchelvis::model::{sanitize_terminal_text, AttentionState, BlockedKind, IpcOp, IpcRequest};
 use tchelvis::setup::{run_setup, run_uninstall, verify_installation, SetupOptions};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -135,34 +132,19 @@ async fn test_integration_uds_ipc_and_setup_doctor_rollback() {
             let mut line = String::new();
             let _ = reader.read_line(&mut line).await;
             let req: IpcRequest = serde_json::from_str(line.trim()).unwrap();
-            assert_eq!(req.op, IpcOp::Status);
-            let snap = CockpitSnapshot::default();
-            let out = serde_json::to_string(&snap).unwrap() + "\n";
-            let _ = wh.write_all(out.as_bytes()).await;
+            assert_eq!(req.op, IpcOp::Ping);
+            let _ = wh.write_all(b"{\"ok\":true,\"pid\":123}\n").await;
         }
     });
 
-    let snap_resp: CockpitSnapshot = query_socket_once(
+    let ping_resp: serde_json::Value = query_socket_once(
         &sock_path,
-        &IpcRequest {
-            op: IpcOp::Status,
-            terminal: None,
-            include_all: false,
-        },
+        &IpcRequest { op: IpcOp::Ping },
     )
     .await
     .unwrap();
-    assert_eq!(snap_resp.schema_version, 1);
-
-    let proj = FleetSummaryProjection::from_snapshot(&snap_resp);
-    assert!(serde_json::to_vec(&proj).unwrap().len() <= MAX_DOC_SNAPSHOT_BYTES);
-
-    // Verify collect_once works against current environment or fallback
-    let herdr = HerdrClient::default();
-    let live_snap = collect_once(&cfg, &paths, &herdr, false, false)
-        .await
-        .unwrap();
-    assert_eq!(live_snap.schema_version, 1);
+    assert_eq!(ping_resp["ok"], true);
+    assert_eq!(ping_resp["pid"], 123);
 
     // Verify redaction and sanitization
     assert!(!redact_secrets("Bearer ghp_1234567890abcdef123456").contains("ghp_"));
@@ -170,7 +152,6 @@ async fn test_integration_uds_ipc_and_setup_doctor_rollback() {
         sanitize_terminal_text("Hello \x1b]7501;state=blocked\x07World"),
         "Hello World"
     );
-    let _ = std::mem::size_of::<InspectResponse>();
 }
 
 fn write_fixture_if_changed(path: &std::path::Path, content: &str) {
