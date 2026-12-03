@@ -1,6 +1,6 @@
 use crate::config::{CockpitConfig, CockpitPaths};
-use crate::correlate::resolve_git_workspace;
 use crate::daemon::query_socket_once;
+use crate::git::resolve_git_workspace;
 use crate::herdr::{HcRunError, HcTerminal, HerdrClient};
 use crate::model::{IpcOp, IpcRequest};
 use crate::orch::preamble::{build_dispatch_preamble, orchestration_skill_markdown};

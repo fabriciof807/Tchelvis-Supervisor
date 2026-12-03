@@ -1,5 +1,6 @@
 use crate::config::{CockpitConfig, CockpitPaths};
-use crate::correlate::{build_initial_agent_row, resolve_git_head_file, should_include_terminal};
+use crate::correlate::{build_initial_agent_row, should_include_terminal};
+use crate::git::resolve_git_head_file;
 use crate::herdr::{parse_hc_event_line, FleetTracker, HcRpcSession, HerdrClient};
 use crate::model::{
     AgentRow, CockpitSnapshot, FleetSummary, FleetSummaryProjection, InspectResponse, IpcOp,

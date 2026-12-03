@@ -17,7 +17,7 @@ pub mod slot_lock;
 pub mod state;
 pub mod tui;
 pub mod watcher;
-pub mod workflow_tui;
+pub use crate::tui::workflows as workflow_tui;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};

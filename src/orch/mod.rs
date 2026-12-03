@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod cli;
 pub mod delivery;
+pub mod legacy_tasks;
 pub mod preamble;
 pub mod reconciler;
 pub mod store;
