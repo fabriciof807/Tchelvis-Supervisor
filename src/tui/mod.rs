@@ -1,13 +1,16 @@
+pub mod assistant;
 pub mod board;
 pub mod markdown;
 pub mod mouse;
 pub mod theme;
 pub mod workflows;
 
-use crate::config::{CockpitConfig, CockpitPaths};
+use crate::assistant::client::resolve_assistant_key;
+use crate::config::{AssistantConfig, CockpitConfig, CockpitPaths};
 use crate::git::resolve_git_workspace;
+use crate::tui::assistant::AssistantTuiState;
 use anyhow::{Context, Result};
-use board::BoardTuiState;
+use board::{BoardItem, BoardTuiState};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -21,7 +24,7 @@ use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::{Frame, Terminal};
 use std::io;
 use std::path::PathBuf;
@@ -78,6 +81,7 @@ pub struct TuiApp {
     pub active_tab: TopTab,
     pub board_tui: BoardTuiState,
     pub workflow_tui: WorkflowTuiState,
+    pub assistant_tui: AssistantTuiState,
     pub theme: Theme,
     pub mouse_captured: bool,
     pub hit_map: HitMap,
@@ -97,6 +101,16 @@ impl TuiApp {
     }
 
     pub fn with_paths(repo_root: PathBuf, db_path: PathBuf, theme: Theme) -> Self {
+        Self::with_config(repo_root, db_path, theme, AssistantConfig::default(), None)
+    }
+
+    pub fn with_config(
+        repo_root: PathBuf,
+        db_path: PathBuf,
+        theme: Theme,
+        assistant_cfg: AssistantConfig,
+        assistant_key: Option<String>,
+    ) -> Self {
         let cwd_str = repo_root.to_string_lossy().to_string();
         let ws = resolve_git_workspace(&cwd_str);
         let root_path = ws
@@ -114,8 +128,9 @@ impl TuiApp {
             repo_name,
             git_branch,
             active_tab: TopTab::Board,
-            board_tui: BoardTuiState::new(root_path.clone(), db_path),
-            workflow_tui: WorkflowTuiState::new(root_path, None),
+            board_tui: BoardTuiState::new(root_path.clone(), db_path.clone()),
+            workflow_tui: WorkflowTuiState::new(root_path.clone(), None),
+            assistant_tui: AssistantTuiState::new(root_path, db_path, assistant_cfg, assistant_key),
             theme,
             mouse_captured: true,
             hit_map: HitMap::default(),
@@ -127,7 +142,7 @@ impl TuiApp {
         match self.active_tab {
             TopTab::Board => self.board_tui.is_normal_mode(),
             TopTab::Workflows => self.workflow_tui.input_mode == InputMode::Normal,
-            TopTab::Assistant => true,
+            TopTab::Assistant => self.assistant_tui.is_normal_mode(),
         }
     }
 
@@ -153,7 +168,8 @@ impl TuiApp {
                 self.register_subtab_hits(root_chunks[1]);
             }
             TopTab::Assistant => {
-                self.render_assistant_placeholder(frame, root_chunks[1]);
+                self.assistant_tui
+                    .render(frame, root_chunks[1], &self.theme);
             }
         }
         self.render_footer(frame, root_chunks[2]);
@@ -267,37 +283,6 @@ impl TuiApp {
             .push(Rect::new(mouse_x, row_y, mouse_w, 1), HitTarget::ToggleMouse);
     }
 
-    fn render_assistant_placeholder(&self, frame: &mut Frame, area: Rect) {
-        let (_, running, ready, done) = self.board_tui.header_counts();
-        let block = Block::default()
-            .title(" [3] Assistente LLM sob demanda ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(self.theme.border));
-        let lines = vec![
-            Line::from(Span::styled(
-                "Assistente Pessoal sob Demanda (em preparação para Fase 6)",
-                Style::default()
-                    .fg(self.theme.accent)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(""),
-            Line::from(Span::styled(
-                format!(
-                    "Contexto carregado do orch.db: {running} em andamento, {ready} prontos, {done} concluídos."
-                ),
-                Style::default().fg(self.theme.text),
-            )),
-            Line::from(Span::styled(
-                "Na Fase 6 esta aba permitirá conversar com um endpoint OpenAI/Anthropic/local para organizar tickets, quebrar specs e gerar resumos.",
-                Style::default().fg(self.theme.muted),
-            )),
-        ];
-        frame.render_widget(
-            Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
-            area,
-        );
-    }
-
     fn register_subtab_hits(&mut self, body_area: Rect) {
         if body_area.height == 0 {
             return;
@@ -370,7 +355,7 @@ impl TuiApp {
                 }),
                 WorkflowSubTab::Blocos => Some("Blocos (Roles & Gates)".to_string()),
             },
-            TopTab::Assistant => None,
+            TopTab::Assistant => self.assistant_tui.active_copy_text(),
         }
     }
 }
@@ -380,7 +365,14 @@ pub fn run_tui() -> Result<()> {
     let paths = CockpitPaths::resolve()?;
     let cfg = CockpitConfig::load_or_default(&paths)?;
     let theme = Theme::load(cfg.theme.as_deref(), Some(&paths.theme_file()));
-    let mut app = TuiApp::with_paths(cwd, paths.orch_db_file(), theme);
+    let assistant_key = resolve_assistant_key(&cfg.assistant, &paths);
+    let mut app = TuiApp::with_config(
+        cwd,
+        paths.orch_db_file(),
+        theme,
+        cfg.assistant.clone(),
+        assistant_key,
+    );
 
     enable_raw_mode().context("Failed to enable terminal raw mode")?;
     let mut stdout = io::stdout();
@@ -399,6 +391,7 @@ fn run_tui_loop<B: Backend + io::Write>(
 ) -> Result<()> {
     let mut last_refresh = Instant::now();
     loop {
+        app.assistant_tui.poll_response();
         if app.active_tab == TopTab::Board
             && app.is_normal_mode()
             && last_refresh.elapsed() >= Duration::from_secs(2)
@@ -534,8 +527,20 @@ fn handle_key_event(key: KeyEvent, app: &mut TuiApp) -> Result<KeyAction> {
         }
     }
 
+    let selected_ticket_id = match app.board_tui.selected_item() {
+        Some(BoardItem::Ticket(t)) => Some(t.id.clone()),
+        _ => None,
+    };
+
     match app.active_tab {
         TopTab::Board => {
+            if app.board_tui.is_normal_mode() && key.code == KeyCode::Char('a') {
+                if let Some(tid) = selected_ticket_id {
+                    app.active_tab = TopTab::Assistant;
+                    app.assistant_tui.start_summarize_ticket(&tid);
+                    return Ok(KeyAction::Continue);
+                }
+            }
             app.board_tui.handle_key(key)?;
             Ok(KeyAction::Continue)
         }
@@ -547,7 +552,15 @@ fn handle_key_event(key: KeyEvent, app: &mut TuiApp) -> Result<KeyAction> {
                 KeyAction::Continue
             })
         }
-        TopTab::Assistant => Ok(KeyAction::Continue),
+        TopTab::Assistant => {
+            if app
+                .assistant_tui
+                .handle_key(key, selected_ticket_id.as_deref())?
+            {
+                let _ = app.board_tui.refresh(false);
+            }
+            Ok(KeyAction::Continue)
+        }
     }
 }
 
@@ -585,14 +598,18 @@ fn handle_mouse_event(mouse: MouseEvent, app: &mut TuiApp) -> Result<KeyAction> 
             TopTab::Workflows => {
                 let _ = app.workflow_tui.handle_key(KeyEvent::from(KeyCode::Up))?;
             }
-            TopTab::Assistant => {}
+            TopTab::Assistant => {
+                app.assistant_tui.scroll = app.assistant_tui.scroll.saturating_sub(3);
+            }
         },
         MouseEventKind::ScrollDown => match app.active_tab {
             TopTab::Board => app.board_tui.scroll_detail(3),
             TopTab::Workflows => {
                 let _ = app.workflow_tui.handle_key(KeyEvent::from(KeyCode::Down))?;
             }
-            TopTab::Assistant => {}
+            TopTab::Assistant => {
+                app.assistant_tui.scroll = app.assistant_tui.scroll.saturating_add(3);
+            }
         },
         _ => {}
     }
@@ -654,5 +671,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(app.workflow_tui.sub_tab, WorkflowSubTab::Loops);
+
+        // F3 switches to Assistant tab and renders live assistant UI
+        handle_key_event(KeyEvent::from(KeyCode::F(3)), &mut app).unwrap();
+        assert_eq!(app.active_tab, TopTab::Assistant);
+        terminal.draw(|f| app.render(f)).unwrap();
+        let ast_text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(ast_text.contains("[i] Digitar"));
     }
 }
