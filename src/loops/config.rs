@@ -1,5 +1,5 @@
 use crate::loops::workflow::RoleDefaults;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
@@ -77,6 +77,33 @@ pub fn allow_unsandboxed_warning(cfg: &LoopsConfig) -> Option<String> {
     ))
 }
 
+pub const DEFAULT_DIRTY_TREE_IGNORE: &[&str] = &[".loops", ".work", ".tickets", "AGENTS.md"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirtyTreePolicy {
+    Strict,
+    #[default]
+    IgnorePaths,
+    FromHead,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirtyTreeCheck {
+    Strict,
+    IgnorePaths(Vec<String>),
+    FromHead,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectLoopsConfig {
+    #[serde(default)]
+    pub dirty_tree_policy: Option<DirtyTreePolicy>,
+    #[serde(default)]
+    pub dirty_tree_ignore: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoopsConfig {
     pub max_concurrent: u32,
@@ -89,10 +116,21 @@ pub struct LoopsConfig {
     /// Ask before a run drives `agy` (see `loops::agy_notice`); `false` skips the question.
     #[serde(default = "default_agy_warning")]
     pub agy_warning: bool,
+    #[serde(default)]
+    pub dirty_tree_policy: DirtyTreePolicy,
+    #[serde(default = "default_dirty_tree_ignore")]
+    pub dirty_tree_ignore: Vec<String>,
 }
 
 fn default_agy_warning() -> bool {
     true
+}
+
+fn default_dirty_tree_ignore() -> Vec<String> {
+    DEFAULT_DIRTY_TREE_IGNORE
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -114,6 +152,10 @@ struct RawLoopsConfig {
     preflight: RawPreflightConfig,
     #[serde(default = "default_agy_warning")]
     agy_warning: bool,
+    #[serde(default)]
+    dirty_tree_policy: DirtyTreePolicy,
+    #[serde(default = "default_dirty_tree_ignore")]
+    dirty_tree_ignore: Vec<String>,
 }
 
 fn default_preflight_valid_hours() -> u32 {
@@ -298,6 +340,12 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
         bail!("'valid_hours' em [preflight] deve ficar entre 1 e {MAX_PREFLIGHT_VALID_HOURS}");
     }
 
+    let dirty_tree_ignore = parsed
+        .dirty_tree_ignore
+        .iter()
+        .map(|path| validate_dirty_tree_ignore_path(path))
+        .collect::<Result<Vec<_>>>()?;
+
     Ok(LoopsConfig {
         max_concurrent: parsed.max_concurrent,
         auto_approve_in_sandbox: parsed.auto_approve_in_sandbox,
@@ -310,7 +358,86 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
             valid_hours: parsed.preflight.valid_hours,
         },
         agy_warning: parsed.agy_warning,
+        dirty_tree_policy: parsed.dirty_tree_policy,
+        dirty_tree_ignore,
     })
+}
+
+pub fn validate_dirty_tree_ignore_path(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "." {
+        bail!("dirty_tree_ignore não aceita caminho vazio ou '.'");
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('~') || trimmed.starts_with(':') {
+        bail!("dirty_tree_ignore deve usar caminho relativo à raiz do repo: '{raw}'");
+    }
+    if trimmed.contains('\0') {
+        bail!("dirty_tree_ignore contém byte nulo: '{raw}'");
+    }
+    let path = Path::new(trimmed);
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) => {}
+            Component::CurDir | Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("dirty_tree_ignore deve usar caminho normalizado sem '..': '{raw}'");
+            }
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn load_project_loops_config(repo_root: &Path) -> Result<Option<ProjectLoopsConfig>> {
+    let cfg_path = repo_root.join(".loops").join("config.toml");
+    let raw = match std::fs::read_to_string(&cfg_path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("falha ao ler configuração do projeto em {}", cfg_path.display())
+            });
+        }
+    };
+    let mut parsed: ProjectLoopsConfig = toml::from_str(&raw).with_context(|| {
+        format!(
+            "configuração inválida em {}",
+            cfg_path.display()
+        )
+    })?;
+    if let Some(paths) = &parsed.dirty_tree_ignore {
+        let normalized = paths
+            .iter()
+            .map(|p| validate_dirty_tree_ignore_path(p))
+            .collect::<Result<Vec<_>>>()?;
+        parsed.dirty_tree_ignore = Some(normalized);
+    }
+    Ok(Some(parsed))
+}
+
+pub fn resolve_dirty_tree_check(
+    global_cfg: &LoopsConfig,
+    project_cfg: Option<&ProjectLoopsConfig>,
+    cli_from_head: bool,
+    cli_strict: bool,
+) -> DirtyTreeCheck {
+    if cli_from_head {
+        return DirtyTreeCheck::FromHead;
+    }
+    if cli_strict {
+        return DirtyTreeCheck::Strict;
+    }
+    let policy = project_cfg
+        .and_then(|p| p.dirty_tree_policy)
+        .unwrap_or(global_cfg.dirty_tree_policy);
+    match policy {
+        DirtyTreePolicy::Strict => DirtyTreeCheck::Strict,
+        DirtyTreePolicy::FromHead => DirtyTreeCheck::FromHead,
+        DirtyTreePolicy::IgnorePaths => {
+            let paths = project_cfg
+                .and_then(|p| p.dirty_tree_ignore.clone())
+                .unwrap_or_else(|| global_cfg.dirty_tree_ignore.clone());
+            DirtyTreeCheck::IgnorePaths(paths)
+        }
+    }
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -721,5 +848,41 @@ escalate = [{ from_cycle = 2, use = "pi:bare" }]
         for raw in cases {
             assert!(parse_loops_config(raw).is_err(), "expected err for:\n{raw}");
         }
+    }
+
+    #[test]
+    fn dirty_tree_policy_defaults_and_project_override() {
+        let cfg = parse_loops_config("").unwrap();
+        assert_eq!(cfg.dirty_tree_policy, DirtyTreePolicy::IgnorePaths);
+        assert_eq!(
+            cfg.dirty_tree_ignore,
+            vec![".loops", ".work", ".tickets", "AGENTS.md"]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".loops")).unwrap();
+        std::fs::write(
+            dir.path().join(".loops/config.toml"),
+            "dirty_tree_policy = \"from_head\"\ndirty_tree_ignore = [\".loops\", \"docs/notes.md\"]\n",
+        )
+        .unwrap();
+
+        let proj = load_project_loops_config(dir.path()).unwrap().unwrap();
+        assert_eq!(proj.dirty_tree_policy, Some(DirtyTreePolicy::FromHead));
+        assert_eq!(
+            resolve_dirty_tree_check(&cfg, Some(&proj), false, false),
+            DirtyTreeCheck::FromHead
+        );
+        assert_eq!(
+            resolve_dirty_tree_check(&cfg, Some(&proj), false, true),
+            DirtyTreeCheck::Strict
+        );
+        assert_eq!(
+            resolve_dirty_tree_check(&cfg, Some(&proj), true, false),
+            DirtyTreeCheck::FromHead
+        );
+
+        assert!(parse_loops_config("dirty_tree_ignore = [\"../escape\"]").is_err());
+        assert!(parse_loops_config("dirty_tree_ignore = [\"/etc/passwd\"]").is_err());
     }
 }

@@ -141,6 +141,9 @@ pub enum LoopCommands {
         /// Parte do commit HEAD mesmo com mudanças não commitadas
         #[arg(long)]
         from_head: bool,
+        /// Exige working tree totalmente limpo (desabilita dirty_tree_ignore / from_head)
+        #[arg(long, conflicts_with = "from_head")]
+        strict: bool,
         /// Número máximo de ciclos (1..=20)
         #[arg(long)]
         max_cycles: Option<u32>,
@@ -2303,6 +2306,11 @@ fn auth_loops_config(paths: &CockpitPaths) -> Result<LoopsConfig, LoopError> {
             defaults: RoleDefaults::default(),
             preflight: PreflightConfig::default(),
             agy_warning: true,
+            dirty_tree_policy: crate::loops::config::DirtyTreePolicy::default(),
+            dirty_tree_ignore: crate::loops::config::DEFAULT_DIRTY_TREE_IGNORE
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
         }),
         Err(e) => Err(LoopError::usage(format!("{e:#}"))),
     }
@@ -2988,6 +2996,20 @@ async fn resolve_caller_info(require_herdr: bool) -> Result<Option<CallerInfo>, 
     }
 }
 
+fn format_ignored_dirty_warning(ignored_paths: &[String]) -> String {
+    let preview: Vec<&str> = ignored_paths.iter().take(3).map(String::as_str).collect();
+    let suffix = if ignored_paths.len() > 3 {
+        format!(", +{}", ignored_paths.len() - 3)
+    } else {
+        String::new()
+    };
+    format!(
+        "aviso: partindo de HEAD ignorando alterações locais em: {}{}",
+        preview.join(", "),
+        suffix
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_run(
     paths: &CockpitPaths,
@@ -2995,6 +3017,7 @@ async fn cmd_run(
     prompt_arg: Option<String>,
     input_file: Option<PathBuf>,
     from_head: bool,
+    strict: bool,
     max_cycles: Option<u32>,
     use_overrides_raw: Vec<String>,
     detach: bool,
@@ -3195,9 +3218,23 @@ async fn cmd_run(
     pi_run_gate(&resolution.workflow, &pi_install, sandbox.kind()).map_err(LoopError::err)?;
 
     // 4. Read-only git check BEFORE preflight so dirty repo runs zero CLIs
+    let project_cfg = crate::loops::config::load_project_loops_config(&repo)
+        .map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    let dirty_check = crate::loops::config::resolve_dirty_tree_check(
+        &cfg,
+        project_cfg.as_ref(),
+        from_head,
+        strict,
+    );
     let branch = format!("loop/{}-{run_id}", resolution.workflow.name);
-    let repo_info = GitWorkspace::preflight_check_repo(&repo, &branch, from_head)
+    let repo_info = GitWorkspace::preflight_check_repo_with_policy(&repo, &branch, &dirty_check)
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    if !repo_info.ignored_dirty_paths.is_empty() {
+        eprintln!(
+            "{}",
+            format_ignored_dirty_warning(&repo_info.ignored_dirty_paths)
+        );
+    }
 
     // 5. Three-level preflight: Level 1 (free CLI checks) -> Level 2 (evidence store) -> Level 3 (lean probes)
     let cancel = install_cancel_signal_flag();
@@ -4167,6 +4204,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
             prompt,
             input_file,
             from_head,
+            strict,
             max_cycles,
             use_overrides,
             detach,
@@ -4178,6 +4216,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
                 prompt,
                 input_file,
                 from_head,
+                strict,
                 max_cycles,
                 use_overrides,
                 detach,

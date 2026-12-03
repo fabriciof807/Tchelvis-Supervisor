@@ -1,3 +1,4 @@
+use crate::loops::config::DirtyTreeCheck;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,6 +33,7 @@ pub struct RepoPreflightInfo {
     pub base_tree: String,
     pub disabled_filters: Vec<String>,
     pub lfs: Option<LfsCheckout>,
+    pub ignored_dirty_paths: Vec<String>,
 }
 
 impl RepoPreflightInfo {
@@ -91,6 +93,39 @@ pub(crate) fn is_noisy_diff_path(path: &str) -> bool {
         || base.ends_with(".snap")
         || base.ends_with(".pb.go")
         || base.contains(".generated.")
+}
+
+fn list_dirty_paths(
+    repo_root: &Path,
+    disabled_filters: &[String],
+    excludes: &[String],
+) -> Result<Vec<String>> {
+    let mut status_cmd = repo_git_cmd(repo_root);
+    set_disabled_filters(&mut status_cmd, disabled_filters);
+    status_cmd.args([
+        "status",
+        "--porcelain",
+        "--ignore-submodules=dirty",
+        "--",
+        ":/",
+    ]);
+    for exclude in excludes {
+        status_cmd.arg(format!(":(top,exclude){exclude}"));
+    }
+    let status_out = run_git_checked(status_cmd, "falha ao verificar status do repositório")?;
+    let stdout = String::from_utf8_lossy(&status_out.stdout);
+    let paths = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            line.get(3..)
+                .unwrap_or(line)
+                .trim()
+                .trim_matches('"')
+                .to_string()
+        })
+        .collect();
+    Ok(paths)
 }
 
 fn run_bounded_git_diff(mut cmd: Command, max_bytes: usize) -> Result<(String, bool)> {
@@ -739,6 +774,19 @@ impl GitWorkspace {
         branch: &str,
         from_head: bool,
     ) -> Result<RepoPreflightInfo> {
+        let policy = if from_head {
+            DirtyTreeCheck::FromHead
+        } else {
+            DirtyTreeCheck::Strict
+        };
+        Self::preflight_check_repo_with_policy(repo, branch, &policy)
+    }
+
+    pub fn preflight_check_repo_with_policy(
+        repo: &Path,
+        branch: &str,
+        dirty_check: &DirtyTreeCheck,
+    ) -> Result<RepoPreflightInfo> {
         if !repo.is_dir() {
             bail!(
                 "caminho do repositório não é um diretório: {}",
@@ -809,29 +857,44 @@ impl GitWorkspace {
             None => None,
         };
 
-        if !from_head {
-            let mut status_cmd = repo_git_cmd(&repo_root);
-            set_disabled_filters(&mut status_cmd, &disabled_filters);
-            // `.loops/` holds the workflows themselves, usually not committed yet. The content of
-            // a submodule never reaches the workspace, and looking at it would run its
-            // configuration: only its commit counts.
-            status_cmd.args([
-                "status",
-                "--porcelain",
-                "--ignore-submodules=dirty",
-                "--",
-                ":/",
-                ":(top,exclude).loops",
-            ]);
-            let status_out =
-                run_git_checked(status_cmd, "falha ao verificar status do repositório")?;
-            if !String::from_utf8_lossy(&status_out.stdout)
-                .trim()
-                .is_empty()
-            {
-                bail!("repositório possui mudanças não commitadas (use --from-head para partir de HEAD)");
+        let default_excludes = vec![".loops".to_string()];
+        // `.loops/` holds the workflows themselves, usually not committed yet. The content of
+        // a submodule never reaches the workspace, and looking at it would run its
+        // configuration: only its commit counts.
+        let ignored_dirty_paths = match dirty_check {
+            DirtyTreeCheck::Strict => {
+                let dirty = list_dirty_paths(&repo_root, &disabled_filters, &default_excludes)?;
+                if !dirty.is_empty() {
+                    bail!(
+                        "repositório possui mudanças não commitadas (use --from-head para partir de HEAD)"
+                    );
+                }
+                Vec::new()
             }
-        }
+            DirtyTreeCheck::IgnorePaths(ignore_paths) => {
+                let mut excludes = default_excludes.clone();
+                for path in ignore_paths {
+                    if !excludes.contains(path) {
+                        excludes.push(path.clone());
+                    }
+                }
+                let dirty = list_dirty_paths(&repo_root, &disabled_filters, &excludes)?;
+                if !dirty.is_empty() {
+                    bail!(
+                        "repositório possui mudanças não commitadas (use --from-head para partir de HEAD)"
+                    );
+                }
+                list_dirty_paths(&repo_root, &disabled_filters, &default_excludes)?
+            }
+            DirtyTreeCheck::FromHead => {
+                if lfs.is_some() {
+                    Vec::new()
+                } else {
+                    list_dirty_paths(&repo_root, &disabled_filters, &default_excludes)
+                        .unwrap_or_default()
+                }
+            }
+        };
 
         if let Some(lfs) = &lfs {
             check_lfs_objects(&repo_root, &base_commit, &lfs.storage)?;
@@ -845,6 +908,7 @@ impl GitWorkspace {
             base_tree,
             disabled_filters,
             lfs,
+            ignored_dirty_paths,
         })
     }
 
@@ -2616,5 +2680,47 @@ mod tests {
         assert!(diff.contains("diff --git a/src/lib.rs b/src/lib.rs"));
         assert!(diff.contains("+pub fn pure() -> bool { true }"));
         assert!(!diff.contains("# [tchelvis: arquivos gerados/lockfiles resumidos com --stat]"));
+    }
+
+    #[test]
+    fn preflight_dirty_tree_policies_behave_as_expected() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, _run) = new_repo(&tmp);
+        fs::write(repo.join("AGENTS.md"), "# local instructions\n").unwrap();
+
+        let ignore_policy = DirtyTreeCheck::IgnorePaths(vec![
+            ".loops".to_string(),
+            ".work".to_string(),
+            ".tickets".to_string(),
+            "AGENTS.md".to_string(),
+        ]);
+        let info = GitWorkspace::preflight_check_repo_with_policy(
+            &repo,
+            "loop/test-ignore",
+            &ignore_policy,
+        )
+        .expect("AGENTS.md should be ignored");
+        assert_eq!(info.ignored_dirty_paths, vec!["AGENTS.md".to_string()]);
+
+        assert!(
+            GitWorkspace::preflight_check_repo_with_policy(
+                &repo,
+                "loop/test-strict",
+                &DirtyTreeCheck::Strict,
+            )
+            .is_err(),
+            "strict should reject dirty AGENTS.md"
+        );
+
+        let from_head_info = GitWorkspace::preflight_check_repo_with_policy(
+            &repo,
+            "loop/test-from-head",
+            &DirtyTreeCheck::FromHead,
+        )
+        .expect("from_head should allow dirty AGENTS.md");
+        assert_eq!(
+            from_head_info.ignored_dirty_paths,
+            vec!["AGENTS.md".to_string()]
+        );
     }
 }

@@ -4421,3 +4421,103 @@ print(json.dumps({
         "report missing model swap section: {report}"
     );
 }
+
+#[test]
+fn dirty_tree_policy_default_ignore_paths_strict_and_project_from_head() {
+    let h = LoopHarness::new();
+    h.write_accounts();
+    h.write_config(
+        2,
+        true,
+        "inherited",
+        "[preflight]\nmode = \"free\"\n\n\
+         [defaults.worker]\nprovider = \"claude\"\nmodel = \"haiku\"\n\
+         [defaults.reviewer]\nprovider = \"claude\"\nmodel = \"haiku\"\n\
+         [defaults.critic]\nprovider = \"claude\"\nmodel = \"haiku\"\n",
+    );
+
+    // 1. Dirty AGENTS.md is ignored by default (ignore_paths) and emits 1-line warning to stderr.
+    fs::write(h.repo.join("AGENTS.md"), "# local agent notes\n").unwrap();
+    let ok_with_agents = h
+        .cmd()
+        .args(["loop", "run", "worker-reviewer-critic", "task"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok_with_agents.status.code(),
+        Some(0),
+        "expected dirty AGENTS.md to pass; stderr={}",
+        String::from_utf8_lossy(&ok_with_agents.stderr)
+    );
+    let stderr_agents = String::from_utf8_lossy(&ok_with_agents.stderr);
+    assert!(
+        stderr_agents.contains("aviso: partindo de HEAD ignorando alterações locais em: AGENTS.md"),
+        "missing 1-line warning on stderr: {stderr_agents}"
+    );
+
+    // 2. --strict refuses dirty AGENTS.md without running any CLI traces.
+    h.clear_traces();
+    let strict_err = h
+        .cmd()
+        .args(["loop", "run", "worker-reviewer-critic", "task", "--strict"])
+        .output()
+        .unwrap();
+    assert_eq!(strict_err.status.code(), Some(1));
+    assert!(h.read_traces("claude").is_empty());
+    let stderr_strict = String::from_utf8_lossy(&strict_err.stderr);
+    assert!(
+        stderr_strict.contains("mudanças não commitadas"),
+        "expected dirty tree error under --strict: {stderr_strict}"
+    );
+
+    // 3. --from-head and --strict together are rejected by clap.
+    let conflict = h
+        .cmd()
+        .args([
+            "loop",
+            "run",
+            "worker-reviewer-critic",
+            "task",
+            "--from-head",
+            "--strict",
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(conflict.status.code(), Some(0));
+
+    // 4. Dirty README.md (not in default ignore_paths) is refused.
+    fs::remove_file(h.repo.join("AGENTS.md")).unwrap();
+    fs::write(h.repo.join("README.md"), "# dirty readme\n").unwrap();
+    h.clear_traces();
+    let dirty_readme = h
+        .cmd()
+        .args(["loop", "run", "worker-reviewer-critic", "task"])
+        .output()
+        .unwrap();
+    assert_eq!(dirty_readme.status.code(), Some(1));
+    assert!(h.read_traces("claude").is_empty());
+
+    // 5. .loops/config.toml setting dirty_tree_policy = "from_head" allows dirty README.md with warning.
+    fs::create_dir_all(h.repo.join(".loops")).unwrap();
+    fs::write(
+        h.repo.join(".loops/config.toml"),
+        "dirty_tree_policy = \"from_head\"\n",
+    )
+    .unwrap();
+    let proj_from_head = h
+        .cmd()
+        .args(["loop", "run", "worker-reviewer-critic", "task"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        proj_from_head.status.code(),
+        Some(0),
+        "expected project from_head to pass; stderr={}",
+        String::from_utf8_lossy(&proj_from_head.stderr)
+    );
+    let stderr_readme = String::from_utf8_lossy(&proj_from_head.stderr);
+    assert!(
+        stderr_readme.contains("aviso: partindo de HEAD ignorando alterações locais em: README.md"),
+        "missing README.md warning on stderr: {stderr_readme}"
+    );
+}
