@@ -56,7 +56,7 @@ Choose the target directory:
 
 If that directory already contains tickets, ask first and never overwrite.
 
-Write one file per ticket using the template below. After writing, print one table with columns: `id`, `title`, `blocked by`, `files`.
+Write one file per ticket using the template below. After writing, run `tchelvis ticket sync` to index the tickets into `orch.db` and update the TUI board, then print one table with columns: `id`, `title`, `blocked by`, `files`.
 
 ## 9. Ticket template
 
@@ -66,10 +66,11 @@ Keep the frontmatter keys exact. Every acceptance criterion must fail before the
 ---
 id: "01"
 title: Short imperative title
-status: ready          # ready | running | merged | failed
+status: ready          # backlog | ready | running | needs_decision | merged | done | failed | cancelled
 blocked_by: []
 files: [src/a.rs, tests/a.rs]
 workflow:              # optional workflow team
+gate_cmds: []          # optional targeted gate commands injected into loop gate stage
 run_id:                # filled by the coordinator
 ---
 ## Goal

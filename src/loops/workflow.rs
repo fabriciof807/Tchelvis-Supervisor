@@ -383,6 +383,37 @@ pub struct Workflow {
     pub stages: Vec<Stage>,
 }
 
+impl Workflow {
+    /// Injects extra gate commands into the first command-gate stage in this workflow.
+    /// Returns `true` if a command-gate stage was found and updated (or commands were empty),
+    /// or `false` if non-empty commands were provided but the workflow has no command-gate stage.
+    pub fn inject_gate_cmds(&mut self, extra_cmds: &[String]) -> bool {
+        let filtered: Vec<String> = extra_cmds
+            .iter()
+            .map(|c| c.trim())
+            .filter(|c| !c.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if filtered.is_empty() {
+            return false;
+        }
+        let Some(gate_stage) = self.stages.iter_mut().find(|s| s.is_command()) else {
+            return false;
+        };
+        if let Some(cmd) = gate_stage.command.take() {
+            if !gate_stage.checks.contains(&cmd) {
+                gate_stage.checks.insert(0, cmd);
+            }
+        }
+        for cmd in filtered {
+            if !gate_stage.checks.contains(&cmd) {
+                gate_stage.checks.push(cmd);
+            }
+        }
+        true
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnresolvedStage {
     pub id: String,
@@ -3223,5 +3254,64 @@ on_retry = "implement"
             .collect();
         assert_eq!(isolation_warnings.len(), 1);
         assert!(isolation_warnings[0].message.contains("notes.md"));
+    }
+
+    #[test]
+    fn inject_gate_cmds_updates_command_and_checks_gates_and_dedups() {
+        let raw = r#"
+name = "gate-test"
+max_cycles = 2
+
+[[stages]]
+id = "implement"
+role = "worker"
+provider = "claude"
+edits = true
+next = "gate"
+
+[[stages]]
+id = "gate"
+command = "cargo test --lib"
+on_pass = "done"
+on_fail = "implement"
+"#;
+        let mut wf = parse_workflow(raw, &RoleDefaults::default()).unwrap();
+
+        assert!(wf.inject_gate_cmds(&[
+            "cargo test --lib".to_string(),
+            "cargo test --test api".to_string(),
+            "   ".to_string(),
+        ]));
+        assert_eq!(wf.stages[1].command, None);
+        assert_eq!(
+            wf.stages[1].checks,
+            vec![
+                "cargo test --lib".to_string(),
+                "cargo test --test api".to_string(),
+            ]
+        );
+
+        let no_gate_raw = r#"
+name = "no-gate"
+max_cycles = 1
+
+[[stages]]
+id = "implement"
+role = "worker"
+provider = "claude"
+edits = true
+next = "review"
+
+[[stages]]
+id = "review"
+role = "reviewer"
+provider = "claude"
+writes = "review.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
+"#;
+        let mut wf_ng = parse_workflow(no_gate_raw, &RoleDefaults::default()).unwrap();
+        assert!(!wf_ng.inject_gate_cmds(&["cargo test".to_string()]));
     }
 }

@@ -141,6 +141,7 @@ Operational limits and guarantees to know before launching or advising a user:
 
 ## Running Tickets with Loops
 
+- **Unified Board & Sync (`orch.db`):** Index `.loops/tickets/<feature>/NN-<slug>.md` (and legacy `tickets/T-*.md`) with `tchelvis ticket sync`, and inspect state via `tchelvis ticket list [--json]`.
 - **Context:** Read only ticket frontmatter and the 5 lines of `tchelvis loop result <RUN_ID>` (or `tchelvis loop result <RUN_ID> --json` / `--yaml` for compact structured receipts). Never read diffs or implementation files, never edit code, and never run the project's build or tests (the final integration ticket runs them in the sandbox).
 - **One upfront approval:** Show the ticket list with each ticket's team, the branch `integration/<feature>`, and `max_concurrent` (default 2 in `loops.toml`), and ask once to create a dedicated worktree and merge there:
   ```bash
@@ -149,11 +150,12 @@ Operational limits and guarantees to know before launching or advising a user:
   Never touch `main` and never push.
 - **Worktree preflight:** Run all loop commands from inside the worktree using each ticket's absolute path. Before the first launch, run `tchelvis loop list` and `tchelvis loop check <workflow>` there; if a workflow/team is missing or model confirmation is pending, stop and ask. Never edit `loops.toml`.
 - **Team:** Use the ticket's `workflow`, or pick: `implement-gate-review` as the default efficient pattern (`implement -> command gate -> single adversarial reviewer`, customized with the repo's build/test command, `gate_retries`, and optional cycle-2 `escalate`), alongside `worker-gate-review` (simple), `worker-reviewer-critic` (delicate), `planner-worker-tester-critic` (test-centric), and `spec-feature` (from spec). Only offer teams whose check passes: before asking for approval, run `tchelvis loop check <workflow>` in the repository, and where it fails (for example, no model for a role) propose another team and say why. Models come from config; the reviewer must not be weaker than the worker.
-- **Launch:** Pick `ready` tickets whose `blocked_by` are all `merged` and whose `files` do not overlap active tickets, up to `max_concurrent`. Write `status: running` **before** launching, run:
+- **Launch:** Pick `ready` tickets whose `blocked_by` are all `merged`/`done` and whose `files` do not overlap active tickets, up to `max_concurrent`. Run:
   ```bash
-  tchelvis loop run <workflow> --input-file <abs_ticket_path> --detach
+  tchelvis loop run <workflow> --ticket <feature>/<id> --detach
+  # or: tchelvis loop run <workflow> --input-file <abs_ticket_path> --detach
   ```
-  Write `run_id` right after. Repeat for every eligible ticket, then end your turn. If the launch fails, set that ticket back to `ready`. Refused by the concurrency limit while one of your loops is active: wait for its wake-up. Refused with none of yours active, or for any other reason: stop and report it.
+  Any `gate_cmds` in the ticket frontmatter (or `--gate-cmd`) are automatically injected into the workflow's command gate stage, and `orch.db` links `active_loop_run_id`, cycle/stage/verdict, and macro frontmatter transitions (`status: running`, `needs_decision`, `failed`). Repeat for every eligible ticket, then end your turn. If the launch fails, set that ticket back to `ready` (`tchelvis ticket update <id> --status ready`). Refused by the concurrency limit while one of your loops is active: wait for its wake-up. Refused with none of yours active, or for any other reason: stop and report it.
 - **On wake-up (one per loop):** Run `tchelvis orch check --run loop_<RUN_ID>` and `tchelvis loop result <RUN_ID>`. On `PASS`, list the changed names in the worktree with `git diff --name-only --no-renames HEAD...<branch>` (`<branch>` is the `BRANCH:` line; the `ARQUIVOS:` line is shortened when long).
   - Line 1 ends with `| SEM SANDBOX`: the loop ran without a sandbox, so its agent could have rewritten this result. Do not merge yet: show the ticket, `RUN_ID` and `BRANCH`, and ask the user. On yes, apply the rules below; on no, set `status: failed`.
   - Every name inside the ticket's `files`: run `git -c core.hooksPath=/dev/null -c core.fsmonitor=false merge --no-ff <branch>` in the worktree, set `status: merged`, launch the tickets it unblocked, and end your turn.

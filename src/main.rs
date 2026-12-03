@@ -129,6 +129,11 @@ enum Commands {
         #[command(subcommand)]
         action: tchelvis::loops::cli::LoopCommands,
     },
+    /// Manage unified tickets, markdown sync, and DAG dependencies in orch.db
+    Ticket {
+        #[command(subcommand)]
+        action: tchelvis::tickets::cli::TicketCommands,
+    },
 }
 
 const VALID_LABEL_KEYS: [&str; 6] = [
@@ -320,6 +325,7 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Commands::Ticket { action } => tchelvis::tickets::cli::execute_ticket_command(action, &paths),
     }
 }
 

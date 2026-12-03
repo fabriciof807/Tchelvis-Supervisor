@@ -156,6 +156,12 @@ pub enum LoopCommands {
         /// Exibe detalhes extras de progresso durante a execução
         #[arg(long)]
         verbose: bool,
+        /// Vincula a execução a um ticket em orch.db (carrega briefing e gate_cmds)
+        #[arg(long)]
+        ticket: Option<String>,
+        /// Comandos extras para injetar na etapa gate do workflow (repetível)
+        #[arg(long = "gate-cmd")]
+        gate_cmds: Vec<String>,
     },
     /// Mostra o status de uma execução
     Status {
@@ -3022,6 +3028,8 @@ async fn cmd_run(
     use_overrides_raw: Vec<String>,
     detach: bool,
     verbose: bool,
+    ticket_id: Option<String>,
+    cli_gate_cmds: Vec<String>,
 ) -> Result<i32, LoopError> {
     if let Some(mc) = max_cycles {
         if !(1..=20).contains(&mc) {
@@ -3029,14 +3037,50 @@ async fn cmd_run(
         }
     }
 
-    let input_prompt = match (prompt_arg, input_file) {
+    let bound_ticket = if let Some(ref tid) = ticket_id {
+        let store =
+            OrchStore::open(&paths.orch_db_file()).map_err(|e| LoopError::err(format!("{e:#}")))?;
+        let found = store
+            .get_ticket(tid)
+            .map_err(|e| LoopError::err(format!("{e:#}")))?
+            .ok_or_else(|| LoopError::usage(format!("ticket '{tid}' não encontrado em orch.db")))?;
+        Some(found)
+    } else if let Some(ref path) = input_file {
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        let canon_str = canon.to_string_lossy().into_owned();
+        OrchStore::open(&paths.orch_db_file())
+            .ok()
+            .and_then(|s| s.get_ticket_by_source_path(&canon_str).ok().flatten())
+    } else {
+        None
+    };
+
+    let input_prompt = match (prompt_arg, input_file.as_ref()) {
         (Some(p), None) => p,
-        (None, Some(path)) => read_regular_file_nofollow(&path, MAX_INPUT_FILE_BYTES)
+        (None, Some(path)) => read_regular_file_nofollow(path, MAX_INPUT_FILE_BYTES)
             .map_err(|e| LoopError::usage(format!("{e:#}")))?,
         (None, None) => {
-            return Err(LoopError::usage(
-                "informe [prompt] ou --input-file <arquivo>",
-            ));
+            if let Some(ref t) = bound_ticket {
+                if let Some(ref src) = t.source_path {
+                    let src_path = Path::new(src);
+                    if src_path.is_file() {
+                        read_regular_file_nofollow(src_path, MAX_INPUT_FILE_BYTES)
+                            .map_err(|e| LoopError::usage(format!("{e:#}")))?
+                    } else if !t.briefing_md.trim().is_empty() {
+                        t.briefing_md.clone()
+                    } else {
+                        t.title.clone()
+                    }
+                } else if !t.briefing_md.trim().is_empty() {
+                    t.briefing_md.clone()
+                } else {
+                    t.title.clone()
+                }
+            } else {
+                return Err(LoopError::usage(
+                    "informe [prompt], --input-file <arquivo> ou --ticket <id>",
+                ));
+            }
         }
         (Some(_), Some(_)) => {
             return Err(LoopError::usage(
@@ -3046,6 +3090,29 @@ async fn cmd_run(
     };
     if input_prompt.trim().is_empty() {
         return Err(LoopError::usage("a tarefa (prompt) não pode estar vazia"));
+    }
+
+    let mut effective_gate_cmds: Vec<String> = Vec::new();
+    if let Some(ref t) = bound_ticket {
+        for cmd in &t.gate_cmds {
+            if !effective_gate_cmds.contains(cmd) {
+                effective_gate_cmds.push(cmd.clone());
+            }
+        }
+    }
+    if input_file.is_some() {
+        if let Ok(parsed) = crate::tickets::markdown::parse_ticket_markdown(&input_prompt) {
+            for cmd in parsed.frontmatter.gate_cmds {
+                if !effective_gate_cmds.contains(&cmd) {
+                    effective_gate_cmds.push(cmd);
+                }
+            }
+        }
+    }
+    for cmd in cli_gate_cmds {
+        if !effective_gate_cmds.contains(&cmd) {
+            effective_gate_cmds.push(cmd);
+        }
     }
 
     let use_overrides = parse_use_overrides(&use_overrides_raw)?;
@@ -3070,7 +3137,7 @@ async fn cmd_run(
         project_models.as_ref(),
         &cfg.defaults,
     );
-    let resolution = resolve_workflow(
+    let mut resolution = resolve_workflow(
         unresolved,
         origin,
         &use_overrides,
@@ -3078,6 +3145,13 @@ async fn cmd_run(
         &cfg.defaults,
     )
     .map_err(|errs| LoopError::usage(errs.join("\n")))?;
+    if !effective_gate_cmds.is_empty() && !resolution.workflow.inject_gate_cmds(&effective_gate_cmds)
+    {
+        eprintln!(
+            "aviso: workflow '{}' não possui etapa gate; gate_cmds ignorados",
+            resolution.workflow.name
+        );
+    }
     // What is confirmed is the repository's choices, the same ones `models confirm` records,
     // whatever `--use` replaces in this run.
     let to_confirm = without_use.as_ref().unwrap_or(&resolution);
@@ -3467,6 +3541,21 @@ async fn cmd_run(
     }
     created.keep = true;
 
+    if let Some(ref t) = bound_ticket {
+        let ws_path_str = frozen.workspace.workspace_path.to_string_lossy().into_owned();
+        let _ = store.link_ticket_loop(&t.id, &run_id, Some(&ws_path_str), now_ms);
+        if let Some(ref src) = t.source_path {
+            let src_path = Path::new(src);
+            if src_path.is_file() {
+                let _ = crate::tickets::markdown::update_ticket_frontmatter_file(
+                    src_path,
+                    Some(crate::tickets::TicketStatus::Running),
+                    Some(&run_id),
+                );
+            }
+        }
+    }
+
     if detach {
         let caller_term = caller
             .as_ref()
@@ -3591,6 +3680,36 @@ fn registered_run(run_id: &str, paths: &CockpitPaths) -> Result<LoopRunRecord, L
         .ok_or_else(|| LoopError::err(format!("execução '{run_id}' não encontrada")))
 }
 
+fn record_ticket_final(store: &OrchStore, st: &RunState) {
+    let mapped_status = match st.status {
+        RunStatus::Pass => crate::tickets::TicketStatus::NeedsDecision,
+        RunStatus::Cancelled => crate::tickets::TicketStatus::Ready,
+        _ => crate::tickets::TicketStatus::Failed,
+    };
+    let last_stage = st.executions.last().map(|e| e.stage_id.as_str());
+    if let Ok(Some(updated)) = store.record_ticket_loop_final(
+        &st.run_id,
+        st.current_cycle,
+        last_stage,
+        st.status.as_str(),
+        mapped_status,
+        unix_now_ms(),
+    ) {
+        if mapped_status.is_macro_transition() {
+            if let Some(ref src) = updated.source_path {
+                let src_path = Path::new(src);
+                if src_path.is_file() {
+                    let _ = crate::tickets::markdown::update_ticket_frontmatter_file(
+                        src_path,
+                        Some(mapped_status),
+                        Some(&st.run_id),
+                    );
+                }
+            }
+        }
+    }
+}
+
 async fn run_frozen_engine_with_cancel(
     run_dir: &Path,
     paths: &CockpitPaths,
@@ -3670,6 +3789,7 @@ async fn run_frozen_engine_with_cancel(
             .with_on_final(move |st| {
                 if let Ok(store) = OrchStore::open(&orch_db_path) {
                     let _ = store.record_loop_final(&st.run_id, st.status.as_str(), unix_now_ms());
+                    record_ticket_final(&store, st);
                 }
             })
             .run()
@@ -3683,6 +3803,7 @@ async fn run_frozen_engine_with_cancel(
             final_state.status.as_str(),
             unix_now_ms(),
         );
+        record_ticket_final(&store, &final_state);
     }
     let req = IpcRequest { op: IpcOp::OrchWake };
     let _ = crate::daemon::query_socket_once::<Value>(&paths.socket_file(), &req).await;
@@ -4209,6 +4330,8 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
             use_overrides,
             detach,
             verbose,
+            ticket,
+            gate_cmds,
         } => {
             cmd_run(
                 paths,
@@ -4221,6 +4344,8 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
                 use_overrides,
                 detach,
                 verbose,
+                ticket,
+                gate_cmds,
             )
             .await
         }
