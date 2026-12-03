@@ -1,8 +1,10 @@
+use crate::orch::legacy_tasks::LegacyDailyTaskStore;
 use crate::orch::{
     generate_orch_id, DispatchContext, DispatchStatus, InboxCheckResult, MessageType, OrchMessage,
     OrchRun, OrchTask, PendingPointerTarget, PointerState, QuestionThread, RunStatus, TaskStatus,
     MAX_DELIVERY_ATTEMPTS, MAX_DISPATCH_FAILURES, MAX_ORCH_DEPTH, POINTER_RETRY_BACKOFF_MS,
 };
+use crate::tickets::{TicketPatch, TicketRecord, TicketStatus, TicketSyncAction};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use std::collections::{BTreeMap, BTreeSet};
@@ -170,6 +172,37 @@ impl OrchStore {
             CREATE INDEX IF NOT EXISTS idx_messages_target_pointer ON messages(target_terminal, pointer_state, run_id);
             CREATE INDEX IF NOT EXISTS idx_loop_runs_status ON loop_runs(status);
             CREATE INDEX IF NOT EXISTS idx_loop_runs_notify ON loop_runs(notify_state);
+            CREATE TABLE IF NOT EXISTS kv_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS tickets (
+                id TEXT PRIMARY KEY,
+                repo_root TEXT NOT NULL DEFAULT '',
+                feature TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL,
+                status TEXT NOT NULL,
+                blocked_by_json TEXT NOT NULL DEFAULT '[]',
+                files_json TEXT NOT NULL DEFAULT '[]',
+                workflow TEXT,
+                gate_cmds_json TEXT NOT NULL DEFAULT '[]',
+                priority TEXT NOT NULL DEFAULT 'normal',
+                source_path TEXT,
+                content_hash TEXT,
+                briefing_md TEXT NOT NULL DEFAULT '',
+                active_loop_run_id TEXT,
+                last_cycle INTEGER,
+                last_stage TEXT,
+                last_verdict TEXT,
+                summary_md TEXT,
+                worktree_path TEXT,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status);
+            CREATE INDEX IF NOT EXISTS idx_tickets_repo_feature ON tickets(repo_root, feature);
+            CREATE INDEX IF NOT EXISTS idx_tickets_source_path ON tickets(source_path);
+            CREATE INDEX IF NOT EXISTS idx_tickets_loop_run ON tickets(active_loop_run_id);
             ",
         )?;
         Ok(())
@@ -2494,6 +2527,521 @@ impl OrchStore {
         tx.commit()?;
         Ok(changed > 0)
     }
+
+    fn map_ticket_row(r: &Row<'_>) -> rusqlite::Result<TicketRecord> {
+        let status_str: String = r.get(4)?;
+        let status = TicketStatus::from_str(&status_str).unwrap_or(TicketStatus::Ready);
+        let blocked_by_json: String = r.get(5)?;
+        let files_json: String = r.get(6)?;
+        let gate_cmds_json: String = r.get(8)?;
+        let last_cycle_i64: Option<i64> = r.get(14)?;
+        Ok(TicketRecord {
+            id: r.get(0)?,
+            repo_root: r.get(1)?,
+            feature: r.get(2)?,
+            title: r.get(3)?,
+            status,
+            blocked_by: serde_json::from_str(&blocked_by_json).unwrap_or_default(),
+            files: serde_json::from_str(&files_json).unwrap_or_default(),
+            workflow: r.get(7)?,
+            gate_cmds: serde_json::from_str(&gate_cmds_json).unwrap_or_default(),
+            priority: r.get(9)?,
+            source_path: r.get(10)?,
+            content_hash: r.get(11)?,
+            briefing_md: r.get(12)?,
+            active_loop_run_id: r.get(13)?,
+            last_cycle: last_cycle_i64.map(|c| c.max(0) as u32),
+            last_stage: r.get(15)?,
+            last_verdict: r.get(16)?,
+            summary_md: r.get(17)?,
+            worktree_path: r.get(18)?,
+            created_at_ms: r.get(19)?,
+            updated_at_ms: r.get(20)?,
+        })
+    }
+
+    pub fn create_ticket(&self, ticket: &TicketRecord) -> Result<TicketRecord> {
+        let conn = self.conn.lock().unwrap();
+        let blocked_by_json = serde_json::to_string(&ticket.blocked_by)?;
+        let files_json = serde_json::to_string(&ticket.files)?;
+        let gate_cmds_json = serde_json::to_string(&ticket.gate_cmds)?;
+        conn.execute(
+            "INSERT INTO tickets (
+                id, repo_root, feature, title, status, blocked_by_json, files_json,
+                workflow, gate_cmds_json, priority, source_path, content_hash, briefing_md,
+                active_loop_run_id, last_cycle, last_stage, last_verdict, summary_md,
+                worktree_path, created_at_ms, updated_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17, ?18,
+                ?19, ?20, ?21
+             )",
+            params![
+                ticket.id,
+                ticket.repo_root,
+                ticket.feature,
+                ticket.title,
+                ticket.status.as_str(),
+                blocked_by_json,
+                files_json,
+                ticket.workflow,
+                gate_cmds_json,
+                ticket.priority,
+                ticket.source_path,
+                ticket.content_hash,
+                ticket.briefing_md,
+                ticket.active_loop_run_id,
+                ticket.last_cycle.map(|c| c as i64),
+                ticket.last_stage,
+                ticket.last_verdict,
+                ticket.summary_md,
+                ticket.worktree_path,
+                ticket.created_at_ms,
+                ticket.updated_at_ms,
+            ],
+        )
+        .with_context(|| format!("failed creating ticket '{}'", ticket.id))?;
+        Ok(ticket.clone())
+    }
+
+    pub fn get_ticket(&self, id: &str) -> Result<Option<TicketRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT id, repo_root, feature, title, status, blocked_by_json, files_json,
+                        workflow, gate_cmds_json, priority, source_path, content_hash, briefing_md,
+                        active_loop_run_id, last_cycle, last_stage, last_verdict, summary_md,
+                        worktree_path, created_at_ms, updated_at_ms
+                 FROM tickets WHERE id = ?1",
+                params![id],
+                Self::map_ticket_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn get_ticket_by_source_path(&self, source_path: &str) -> Result<Option<TicketRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT id, repo_root, feature, title, status, blocked_by_json, files_json,
+                        workflow, gate_cmds_json, priority, source_path, content_hash, briefing_md,
+                        active_loop_run_id, last_cycle, last_stage, last_verdict, summary_md,
+                        worktree_path, created_at_ms, updated_at_ms
+                 FROM tickets WHERE source_path = ?1",
+                params![source_path],
+                Self::map_ticket_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_tickets(
+        &self,
+        repo_root: Option<&str>,
+        feature: Option<&str>,
+        status: Option<TicketStatus>,
+    ) -> Result<Vec<TicketRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, repo_root, feature, title, status, blocked_by_json, files_json,
+                    workflow, gate_cmds_json, priority, source_path, content_hash, briefing_md,
+                    active_loop_run_id, last_cycle, last_stage, last_verdict, summary_md,
+                    worktree_path, created_at_ms, updated_at_ms
+             FROM tickets
+             WHERE (?1 IS NULL OR repo_root = ?1)
+               AND (?2 IS NULL OR feature = ?2)
+               AND (?3 IS NULL OR status = ?3)
+             ORDER BY feature ASC, id ASC",
+        )?;
+        let status_str = status.map(|s| s.as_str().to_string());
+        let rows = stmt
+            .query_map(
+                params![repo_root, feature, status_str],
+                Self::map_ticket_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn upsert_ticket_from_sync(&self, ticket: &TicketRecord) -> Result<TicketSyncAction> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = tx
+            .query_row(
+                "SELECT id, repo_root, feature, title, status, blocked_by_json, files_json,
+                        workflow, gate_cmds_json, priority, source_path, content_hash, briefing_md,
+                        active_loop_run_id, last_cycle, last_stage, last_verdict, summary_md,
+                        worktree_path, created_at_ms, updated_at_ms
+                 FROM tickets WHERE id = ?1",
+                params![ticket.id],
+                Self::map_ticket_row,
+            )
+            .optional()?;
+
+        let blocked_by_json = serde_json::to_string(&ticket.blocked_by)?;
+        let files_json = serde_json::to_string(&ticket.files)?;
+        let gate_cmds_json = serde_json::to_string(&ticket.gate_cmds)?;
+
+        let Some(prev) = existing else {
+            tx.execute(
+                "INSERT INTO tickets (
+                    id, repo_root, feature, title, status, blocked_by_json, files_json,
+                    workflow, gate_cmds_json, priority, source_path, content_hash, briefing_md,
+                    active_loop_run_id, last_cycle, last_stage, last_verdict, summary_md,
+                    worktree_path, created_at_ms, updated_at_ms
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                    ?8, ?9, ?10, ?11, ?12, ?13,
+                    ?14, ?15, ?16, ?17, ?18,
+                    ?19, ?20, ?21
+                 )",
+                params![
+                    ticket.id,
+                    ticket.repo_root,
+                    ticket.feature,
+                    ticket.title,
+                    ticket.status.as_str(),
+                    blocked_by_json,
+                    files_json,
+                    ticket.workflow,
+                    gate_cmds_json,
+                    ticket.priority,
+                    ticket.source_path,
+                    ticket.content_hash,
+                    ticket.briefing_md,
+                    ticket.active_loop_run_id,
+                    ticket.last_cycle.map(|c| c as i64),
+                    ticket.last_stage,
+                    ticket.last_verdict,
+                    ticket.summary_md,
+                    ticket.worktree_path,
+                    ticket.created_at_ms,
+                    ticket.updated_at_ms,
+                ],
+            )?;
+            tx.commit()?;
+            return Ok(TicketSyncAction::Created);
+        };
+
+        let target_status = if prev.status == TicketStatus::Running
+            && prev.active_loop_run_id.is_some()
+            && !ticket.status.is_terminal()
+        {
+            TicketStatus::Running
+        } else {
+            ticket.status
+        };
+
+        let unchanged = prev.repo_root == ticket.repo_root
+            && prev.feature == ticket.feature
+            && prev.title == ticket.title
+            && prev.status == target_status
+            && prev.blocked_by == ticket.blocked_by
+            && prev.files == ticket.files
+            && prev.workflow == ticket.workflow
+            && prev.gate_cmds == ticket.gate_cmds
+            && prev.source_path == ticket.source_path
+            && prev.content_hash == ticket.content_hash
+            && prev.briefing_md == ticket.briefing_md;
+
+        if unchanged {
+            tx.commit()?;
+            return Ok(TicketSyncAction::Unchanged);
+        }
+
+        // Preserve live execution fields (active_loop_run_id, last_cycle, last_stage,
+        // last_verdict, summary_md, worktree_path).
+        tx.execute(
+            "UPDATE tickets
+             SET repo_root = ?2, feature = ?3, title = ?4, status = ?5,
+                 blocked_by_json = ?6, files_json = ?7, workflow = ?8,
+                 gate_cmds_json = ?9, source_path = ?10, content_hash = ?11,
+                 briefing_md = ?12, updated_at_ms = ?13
+             WHERE id = ?1",
+            params![
+                ticket.id,
+                ticket.repo_root,
+                ticket.feature,
+                ticket.title,
+                target_status.as_str(),
+                blocked_by_json,
+                files_json,
+                ticket.workflow,
+                gate_cmds_json,
+                ticket.source_path,
+                ticket.content_hash,
+                ticket.briefing_md,
+                ticket.updated_at_ms,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(TicketSyncAction::Updated)
+    }
+
+    pub fn update_ticket(
+        &self,
+        id: &str,
+        patch: &TicketPatch,
+        now_ms: i64,
+    ) -> Result<TicketRecord> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut current = tx
+            .query_row(
+                "SELECT id, repo_root, feature, title, status, blocked_by_json, files_json,
+                        workflow, gate_cmds_json, priority, source_path, content_hash, briefing_md,
+                        active_loop_run_id, last_cycle, last_stage, last_verdict, summary_md,
+                        worktree_path, created_at_ms, updated_at_ms
+                 FROM tickets WHERE id = ?1",
+                params![id],
+                Self::map_ticket_row,
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("ticket '{}' not found", id))?;
+
+        if let Some(ref title) = patch.title {
+            current.title = title.clone();
+        }
+        if let Some(status) = patch.status {
+            current.status = status;
+        }
+        if let Some(ref blocked_by) = patch.blocked_by {
+            current.blocked_by = blocked_by.clone();
+        }
+        if let Some(ref files) = patch.files {
+            current.files = files.clone();
+        }
+        if let Some(ref workflow) = patch.workflow {
+            current.workflow = workflow.clone();
+        }
+        if let Some(ref gate_cmds) = patch.gate_cmds {
+            current.gate_cmds = gate_cmds.clone();
+        }
+        if let Some(ref priority) = patch.priority {
+            current.priority = priority.clone();
+        }
+        if let Some(ref source_path) = patch.source_path {
+            current.source_path = source_path.clone();
+        }
+        if let Some(ref content_hash) = patch.content_hash {
+            current.content_hash = content_hash.clone();
+        }
+        if let Some(ref briefing_md) = patch.briefing_md {
+            current.briefing_md = briefing_md.clone();
+        }
+        if let Some(ref active_loop_run_id) = patch.active_loop_run_id {
+            current.active_loop_run_id = active_loop_run_id.clone();
+        }
+        if let Some(ref summary_md) = patch.summary_md {
+            current.summary_md = summary_md.clone();
+        }
+        if let Some(ref worktree_path) = patch.worktree_path {
+            current.worktree_path = worktree_path.clone();
+        }
+        current.updated_at_ms = now_ms;
+
+        tx.execute(
+            "UPDATE tickets
+             SET title = ?2, status = ?3, blocked_by_json = ?4, files_json = ?5,
+                 workflow = ?6, gate_cmds_json = ?7, priority = ?8, source_path = ?9,
+                 content_hash = ?10, briefing_md = ?11, active_loop_run_id = ?12,
+                 summary_md = ?13, worktree_path = ?14, updated_at_ms = ?15
+             WHERE id = ?1",
+            params![
+                current.id,
+                current.title,
+                current.status.as_str(),
+                serde_json::to_string(&current.blocked_by)?,
+                serde_json::to_string(&current.files)?,
+                current.workflow,
+                serde_json::to_string(&current.gate_cmds)?,
+                current.priority,
+                current.source_path,
+                current.content_hash,
+                current.briefing_md,
+                current.active_loop_run_id,
+                current.summary_md,
+                current.worktree_path,
+                current.updated_at_ms,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(current)
+    }
+
+    pub fn delete_ticket(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute("DELETE FROM tickets WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn link_ticket_loop(
+        &self,
+        ticket_id: &str,
+        run_id: &str,
+        worktree_path: Option<&str>,
+        now_ms: i64,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE tickets
+             SET active_loop_run_id = ?2,
+                 status = ?3,
+                 worktree_path = COALESCE(?4, worktree_path),
+                 updated_at_ms = ?5
+             WHERE id = ?1",
+            params![
+                ticket_id,
+                run_id,
+                TicketStatus::Running.as_str(),
+                worktree_path,
+                now_ms
+            ],
+        )?;
+        if changed == 0 {
+            bail!("ticket '{}' not found when linking loop '{}'", ticket_id, run_id);
+        }
+        Ok(())
+    }
+
+    pub fn record_ticket_loop_final(
+        &self,
+        run_id: &str,
+        cycle: u32,
+        last_stage: Option<&str>,
+        verdict: &str,
+        mapped_status: TicketStatus,
+        now_ms: i64,
+    ) -> Result<Option<TicketRecord>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ticket_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM tickets WHERE active_loop_run_id = ?1 LIMIT 1",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(ticket_id) = ticket_id else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        tx.execute(
+            "UPDATE tickets
+             SET last_cycle = ?2,
+                 last_stage = ?3,
+                 last_verdict = ?4,
+                 status = ?5,
+                 updated_at_ms = ?6
+             WHERE id = ?1",
+            params![
+                ticket_id,
+                cycle as i64,
+                last_stage,
+                verdict,
+                mapped_status.as_str(),
+                now_ms,
+            ],
+        )?;
+        let updated = tx.query_row(
+            "SELECT id, repo_root, feature, title, status, blocked_by_json, files_json,
+                    workflow, gate_cmds_json, priority, source_path, content_hash, briefing_md,
+                    active_loop_run_id, last_cycle, last_stage, last_verdict, summary_md,
+                    worktree_path, created_at_ms, updated_at_ms
+             FROM tickets WHERE id = ?1",
+            params![ticket_id],
+            Self::map_ticket_row,
+        )?;
+        tx.commit()?;
+        Ok(Some(updated))
+    }
+
+    pub fn migrate_legacy_daily_tasks(&self, legacy_path: &Path, now_ms: i64) -> Result<usize> {
+        {
+            let conn = self.conn.lock().unwrap();
+            let already: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM kv_meta WHERE key = 'legacy_daily_tasks_migrated'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if already.is_some() {
+                return Ok(0);
+            }
+        }
+
+        let Some(legacy_store) = LegacyDailyTaskStore::load(legacy_path)? else {
+            return Ok(0);
+        };
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let already: Option<String> = tx
+            .query_row(
+                "SELECT value FROM kv_meta WHERE key = 'legacy_daily_tasks_migrated'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if already.is_some() {
+            tx.commit()?;
+            return Ok(0);
+        }
+
+        let mut migrated = 0usize;
+        for task in legacy_store.tasks {
+            let id = format!("legacy/{}", task.id);
+            let feature = task.project.unwrap_or_else(|| "daily".to_string());
+            let status = if task.done {
+                TicketStatus::Done
+            } else {
+                TicketStatus::Ready
+            };
+            let priority = if task.priority.trim().is_empty() {
+                "normal".to_string()
+            } else {
+                task.priority
+            };
+            let created_at_ms = (task.created_at as i64).saturating_mul(1000);
+            let updated_at_ms = task
+                .completed_at
+                .map(|t| (t as i64).saturating_mul(1000))
+                .unwrap_or(now_ms);
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO tickets (
+                    id, repo_root, feature, title, status, blocked_by_json, files_json,
+                    workflow, gate_cmds_json, priority, source_path, content_hash, briefing_md,
+                    active_loop_run_id, last_cycle, last_stage, last_verdict, summary_md,
+                    worktree_path, created_at_ms, updated_at_ms
+                 ) VALUES (
+                    ?1, '', ?2, ?3, ?4, '[]', '[]',
+                    NULL, '[]', ?5, NULL, NULL, '',
+                    NULL, NULL, NULL, NULL, NULL,
+                    NULL, ?6, ?7
+                 )",
+                params![
+                    id,
+                    feature,
+                    task.title,
+                    status.as_str(),
+                    priority,
+                    created_at_ms,
+                    updated_at_ms,
+                ],
+            )?;
+            migrated += inserted;
+        }
+
+        tx.execute(
+            "INSERT INTO kv_meta (key, value) VALUES ('legacy_daily_tasks_migrated', ?1)",
+            params![now_ms.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(migrated)
+    }
 }
 
 #[cfg(test)]
@@ -2894,5 +3442,76 @@ mod tests {
         let sup = store.supersede_dispatch("disp_1", 2_700).unwrap();
         assert_eq!(sup.status, DispatchStatus::Superseded);
         assert!(store.supersede_dispatch("disp_1", 2_800).is_err());
+    }
+
+    #[test]
+    fn tickets_crud_loop_binding_and_legacy_migration() {
+        let store = OrchStore::open_in_memory().unwrap();
+        let t = TicketRecord {
+            id: "feat/01".to_string(),
+            repo_root: "/repo".to_string(),
+            feature: "feat".to_string(),
+            title: "First ticket".to_string(),
+            status: TicketStatus::Ready,
+            blocked_by: vec![],
+            files: vec!["src/a.rs".to_string()],
+            workflow: Some("implement-gate-review".to_string()),
+            gate_cmds: vec!["cargo test a".to_string()],
+            priority: "high".to_string(),
+            source_path: Some("/repo/.loops/tickets/feat/01.md".to_string()),
+            content_hash: Some("abc".to_string()),
+            briefing_md: "Do A".to_string(),
+            active_loop_run_id: None,
+            last_cycle: None,
+            last_stage: None,
+            last_verdict: None,
+            summary_md: None,
+            worktree_path: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        };
+        store.create_ticket(&t).unwrap();
+        let fetched = store.get_ticket("feat/01").unwrap().unwrap();
+        assert_eq!(fetched.gate_cmds, vec!["cargo test a"]);
+
+        store
+            .link_ticket_loop("feat/01", "loop_r1", Some("/tmp/wt1"), 200)
+            .unwrap();
+        let updated = store
+            .record_ticket_loop_final(
+                "loop_r1",
+                2,
+                Some("review"),
+                "PASS",
+                TicketStatus::NeedsDecision,
+                300,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.status, TicketStatus::NeedsDecision);
+        assert_eq!(updated.last_cycle, Some(2));
+        assert_eq!(updated.last_stage.as_deref(), Some("review"));
+        assert_eq!(updated.last_verdict.as_deref(), Some("PASS"));
+
+        // One-time migration of daily_tasks.json
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy_path = tmp.path().join("daily_tasks.json");
+        assert_eq!(store.migrate_legacy_daily_tasks(&legacy_path, 400).unwrap(), 0);
+
+        std::fs::write(
+            &legacy_path,
+            r#"{"version":1,"next_id":3,"tasks":[{"id":"t-1","title":"Review PR","project":"infra","priority":"high","done":false,"created_at":10},{"id":"t-2","title":"Old done","done":true,"created_at":5,"completed_at":9}]}"#,
+        )
+        .unwrap();
+        assert_eq!(store.migrate_legacy_daily_tasks(&legacy_path, 500).unwrap(), 2);
+        // Second call is a no-op
+        assert_eq!(store.migrate_legacy_daily_tasks(&legacy_path, 600).unwrap(), 0);
+
+        let leg1 = store.get_ticket("legacy/t-1").unwrap().unwrap();
+        assert_eq!(leg1.feature, "infra");
+        assert_eq!(leg1.status, TicketStatus::Ready);
+        let leg2 = store.get_ticket("legacy/t-2").unwrap().unwrap();
+        assert_eq!(leg2.feature, "daily");
+        assert_eq!(leg2.status, TicketStatus::Done);
     }
 }

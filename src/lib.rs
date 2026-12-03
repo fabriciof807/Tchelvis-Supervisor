@@ -14,6 +14,7 @@ pub mod orch;
 pub mod procs;
 pub mod runtime;
 pub mod setup;
+pub mod tickets;
 pub mod tui;
 pub mod update;
 pub mod version;
