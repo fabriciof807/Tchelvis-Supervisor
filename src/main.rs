@@ -36,10 +36,10 @@ enum Commands {
     Label {
         /// Terminal address or name
         terminal: String,
-        /// Key=value pairs (e.g., cockpit.issue=ENG-42 or issue=ENG-42; `k=` removes key)
+        /// Key=value pairs (e.g., cockpit.agent=claude or agent=claude; `k=` removes key)
         pairs: Vec<String>,
     },
-    /// Verify hc runtime, hook hashes, Herdr mod schema, SQLite store, and provider health
+    /// Verify hc runtime, hook hashes, orch.db, and installed agent skills
     Doctor {
         /// Output DoctorReport JSON
         #[arg(long)]
@@ -48,7 +48,7 @@ enum Commands {
         #[arg(long)]
         bundle: Option<PathBuf>,
     },
-    /// Configure shell helpers, coding agent hooks, and Herdr Desktop mod assets
+    /// Configure shell helpers, coding agent hooks, skills, systemd unit, and default loops
     Setup {
         /// Preview planned file changes without modifying disk
         #[arg(long)]
@@ -62,7 +62,7 @@ enum Commands {
         /// Verify installed asset SHA-256 hashes without modifying files
         #[arg(long)]
         verify: bool,
-        /// Roll back all Cockpit-managed changes using setup-manifest.json
+        /// Roll back all Tchelvis-managed changes using setup-manifest.json
         #[arg(long)]
         undo: bool,
         /// Write ~/.config/systemd/user/tchelvis.service
@@ -71,11 +71,11 @@ enum Commands {
         /// Generate or regenerate global default loops in ~/.config/tchelvis/loops/
         #[arg(long)]
         default_loops: bool,
-        /// When used with --undo, also purge Cockpit directories and remove the tchelvis binary
+        /// When used with --undo, also purge Tchelvis directories and remove the tchelvis binary
         #[arg(long)]
         purge: bool,
     },
-    /// Remove all Cockpit-managed hooks, fenced shell blocks, mod files, and manifest state
+    /// Remove all Tchelvis-managed hooks, fenced shell blocks, skills, and manifest state
     Uninstall {
         /// Preview planned rollback actions without modifying disk
         #[arg(long)]
@@ -192,7 +192,7 @@ async fn main() -> Result<()> {
                 };
                 if !VALID_LABEL_KEYS.contains(&full_k.as_str()) {
                     bail!(
-                        "Unsupported Cockpit label key '{}'. Valid keys: {}",
+                        "Unsupported Tchelvis label key '{}'. Valid keys: {}",
                         full_k,
                         VALID_LABEL_KEYS.join(", ")
                     );
@@ -247,7 +247,7 @@ async fn main() -> Result<()> {
                 let mut stdin = std::io::stdin().lock();
                 confirm_replace_skill_io(path, &mut stdin, &mut err)
             })?;
-            println!("Cockpit {} (dry_run={}):", rep.action, rep.dry_run);
+            println!("Tchelvis {} (dry_run={}):", rep.action, rep.dry_run);
             for line in &rep.planned_or_applied {
                 println!("  - {line}");
             }
@@ -262,7 +262,7 @@ async fn main() -> Result<()> {
             purge,
         } => {
             let rep = run_uninstall(&paths, dry_run, purge, None)?;
-            println!("Cockpit {} (dry_run={}):", rep.action, rep.dry_run);
+            println!("Tchelvis {} (dry_run={}):", rep.action, rep.dry_run);
             for line in &rep.planned_or_applied {
                 println!("  - {line}");
             }
@@ -339,8 +339,8 @@ async fn main() -> Result<()> {
 
 fn print_human_doctor(rep: &tchelvis::doctor::DoctorReport) {
     println!(
-        "Cockpit Doctor v{} — overall: {}",
-        rep.cockpit_version, rep.overall_status
+        "Tchelvis Doctor v{} — overall: {}",
+        rep.tchelvis_version, rep.overall_status
     );
     println!("\nSystem Checks:");
     for c in &rep.checks {

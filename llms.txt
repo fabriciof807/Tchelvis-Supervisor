@@ -1,13 +1,14 @@
-# Tchelvis Supervisor
+# Tchelvis (TUI-First v2)
 
-> Local-first fleet dashboard, TUI/CLI, and durable LLM supervisor for coding agents running through Herdr (`hc`). Ships as a single Rust binary (`tchelvis`), with an optional Herdr Desktop mod and a supervisor LLM served by a managed `llama.cpp` container that is loaded and unloaded on demand. Linux only.
+> Lightweight, TUI-first multi-agent DAG orchestrator, sandboxed loop runner, unified ticket board, and on-demand LLM assistant for coding agents running through Herdr (`hc`). Ships as a single Rust binary (`tchelvis`) backed by SQLite WAL (`orch.db`) and an on-demand relay daemon. Linux only.
 
-AI agents asked to install, update, or partially install this project (for example, only the LLM container when the CLI is already installed) should follow the agent install guide first.
+AI agents asked to install, update, or configure this project should follow the agent install guide first.
 
 ## Docs
 
-- [Agent install guide](https://raw.githubusercontent.com/fabriciof807/Tchelvis-Supervisor/main/docs/agent-install.md): detection steps, components, partial install procedures, verification, and troubleshooting, written for AI agents
-- [README](https://raw.githubusercontent.com/fabriciof807/Tchelvis-Supervisor/main/README.md): full user documentation, CLI reference, configuration reference, and alternative LLM backends
+- [Agent install guide](https://raw.githubusercontent.com/fabriciof807/Tchelvis-Supervisor/main/docs/agent-install.md): detection steps, components, setup/verification procedures, and troubleshooting, written for AI agents
+- [README](https://raw.githubusercontent.com/fabriciof807/Tchelvis-Supervisor/main/README.md): full user documentation, TUI/CLI reference, and assistant configuration
+- [Orchestrator guide](https://raw.githubusercontent.com/fabriciof807/Tchelvis-Supervisor/main/docs/TCHELVIS-ORCH.md): multi-agent DAG orchestration and loop workflows
 - [Changelog](https://raw.githubusercontent.com/fabriciof807/Tchelvis-Supervisor/main/CHANGELOG.md): changes per version
 
 ## Optional

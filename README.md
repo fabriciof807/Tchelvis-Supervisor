@@ -21,8 +21,11 @@ A lightweight, TUI-first multi-agent DAG orchestrator, sandboxed loop runner, un
 ### Quick install & update
 
 ```bash
-# Prebuilt binary (installs to ~/.local/bin/tchelvis and runs `tchelvis setup`)
+# Prebuilt binary (stable channel; installs to ~/.local/bin/tchelvis and runs `tchelvis setup`)
 curl -fsSL https://raw.githubusercontent.com/fabriciof807/Tchelvis-Supervisor/main/install.sh | sh
+
+# Prebuilt nightly build (latest from `main`)
+curl -fsSL https://raw.githubusercontent.com/fabriciof807/Tchelvis-Supervisor/main/install.sh | sh -s -- --channel nightly
 
 # Update
 tchelvis update [--channel stable|nightly] [--check] [--no-setup] [--force]
@@ -42,7 +45,7 @@ tchelvis doctor
 ### Setup, Doctor & Uninstall
 
 - `tchelvis setup` targets: `shell`, `claude`, `opencode`, `pi`, `skills`, `systemd`, `default-loops` (`--only`, `--skip`, `--dry-run`, `--verify`, `--undo`, `--systemd`, `--default-loops`, `--purge`).
-- `tchelvis doctor [--json] [--bundle <path>]` verifies `hc`, hook hashes, `orch.db`, daemon/relay health, and assistant config.
+- `tchelvis doctor [--json] [--bundle <path>]` verifies `hc`, hook hashes, `orch.db`, and installed agent skills.
 - `tchelvis label <terminal> [k=v ...]` attaches or inspects `cockpit.*` provenance labels on a Herdr terminal.
 - `tchelvis logs [--agent <id>] [--provider <name>] [--lines 50]` views redacted structured JSONL logs.
 - `tchelvis uninstall [--dry-run] [--force] [--purge]` rolls back managed hooks, shell blocks, and manifest state (`--purge` also removes config/data/state dirs and the `tchelvis` binary).
