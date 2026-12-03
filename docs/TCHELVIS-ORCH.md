@@ -51,8 +51,7 @@ recovery path described below, not by assuming it finished.
 ## First use, step by step
 
 1. **Install and set up.** Build or install `tchelvis`, then run
-   `tchelvis setup` (add `--set-default-layout` to make it the Herdr Desktop
-   default). The daemon starts by itself when needed. `tchelvis doctor` checks `hc`, `orch.db`, the daemon and the
+   `tchelvis setup`. The on-demand daemon (`tchelvis daemon`, default idle shutdown 300s) starts by itself when needed. `tchelvis doctor` checks `hc`, `orch.db`, the daemon and the
    skill.
 2. **Install the skill.** `tchelvis setup` installs `/orchestration-tchelvis`
    for supported agents. Inside your coordinator agent, run
@@ -168,7 +167,7 @@ anything.
 | Command | Purpose |
 | :--- | :--- |
 | `loop check <workflow>` | Validate workflow, config, sandbox and model plan. Spends no tokens. `--live` also probes models. |
-| `loop run <workflow> [prompt] --detach` | Start the run in a background Herdr terminal and print `RUN_ID`. `--input-file <path>` reads the task from a file instead of a prompt; `--from-head` ignores uncommitted changes; `--use stage=cli[:model]` overrides a model. Exit codes without `--detach`: `0` PASS, `1` ERROR, `2` usage, `3` ESCALATE, `4` CANCELLED. |
+| `loop run <workflow> [prompt] --detach` | Start the run in a background Herdr terminal and print `RUN_ID`. `--ticket <id>` binds a ticket from `orch.db` (loading its briefing and `gate_cmds`); `--gate-cmd <cmd>` injects extra gate commands; `--input-file <path>` reads the task from a file; `--from-head` ignores uncommitted changes; `--strict` requires a clean working tree (overrides `dirty_tree_policy`); `--use stage=cli[:model]` overrides a model. Exit codes without `--detach`: `0` PASS, `1` ERROR, `2` usage, `3` ESCALATE, `4` CANCELLED. |
 | `loop list --active` | Show runs still in progress. `--runs` shows all recorded runs. |
 | `loop status [run_id] --json` | Current or final state (`PASS`, `ERROR`, `ESCALATE`, `CANCELLED`). |
 | `loop result [run_id]` | The five-line summary. |
@@ -208,17 +207,17 @@ anything.
 When a feature is too large for a single session or loop, pair `/to-tickets`
 with `/orchestration-tchelvis`:
 
-1. **Split the spec with `/to-tickets`.** Run `/to-tickets` on your spec (file
+1. **Split the spec with `/to-tickets` and sync to `orch.db`.** Run `/to-tickets` on your spec (file
    path or conversation). It asks about any open decisions, proposes vertical
    slices plus a final `integration` ticket, waits for your approval, and writes
    `.loops/tickets/<feature>/NN-<slug>.md` (or `.tickets/<feature>/` when
-   `.loops/` does not exist).
-2. **Coordinate with `/orchestration-tchelvis`.** Follow **Running Tickets with
+   `.loops/` does not exist). Run `tchelvis ticket sync` (or press `r` in `tchelvis tui`) to index them into `orch.db`.
+2. **Coordinate with `/orchestration-tchelvis` or `tchelvis tui`.** Follow **Running Tickets with
    Loops**: the coordinator asks once to create `integration/<feature>` in its
    own git worktree, checks `tchelvis loop list` and `tchelvis loop check` from
    inside that worktree, launches independent ready tickets with
-   `tchelvis loop run <workflow> --input-file <path> --detach` (up to
-   `max_concurrent`), and ends its turn.
+   `tchelvis loop run <workflow> --ticket <id> --detach` (or `--input-file <path>` / `--gate-cmd <cmd>`, up to
+   `max_concurrent`), and ends its turn. You can also inspect the DAG, cycle statuses, launch (`l`) or stop (`x`) loops, and view logs (`o`) interactively in `tchelvis tui`.
 3. **Merge and review.** On each wake-up, it checks `tchelvis orch check` and
    `tchelvis loop result`, merges `PASS` branches whose changed files stay
    inside the ticket's `files` via `git -c core.hooksPath=/dev/null -c core.fsmonitor=false merge --no-ff <branch>`, stops
@@ -249,13 +248,9 @@ Known limits:
   then follow `send -> retry -> stop`. Attach to its terminal with `hc attach`
   to see what it is doing.
 - **The loop terminal is not shown as a tab.** Loop terminals are background
-  `hc` terminals named `loop-<RUN_ID>`. They have no pane. They appear as
-  working in `tchelvis status` and in the Fleet queue, where clicking one
-  attaches it. The Fleet card shows the active stage and cycle
-  (`worker: pi · 1/3`, `loop · 2/3` between stages, then the final status);
-  when the run's state cannot be read (for example after `loop clean`), the
-  card shows the run id instead. Use
-  `tchelvis loop status <run_id>` to see the state.
+  `hc` terminals named `loop-<RUN_ID>`. They have no pane. Check active and
+  completed runs in `tchelvis tui` (`[1] Board & Runs`, press `o` for raw logs),
+  or run `tchelvis loop status <run_id>` / `tchelvis loop list --runs`.
 - **`loop auth login agy` needs a browser.** If the browser does not open,
   attach to the terminal with `hc attach <addr>` and copy the URL.
 
