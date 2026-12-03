@@ -1,3 +1,4 @@
+pub mod board;
 pub mod markdown;
 pub mod mouse;
 pub mod theme;
@@ -6,6 +7,7 @@ pub mod workflows;
 use crate::config::{CockpitConfig, CockpitPaths};
 use crate::git::resolve_git_workspace;
 use anyhow::{Context, Result};
+use board::BoardTuiState;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -19,11 +21,11 @@ use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use std::io;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use theme::Theme;
 use workflows::{launch_external_editor, InputMode, WorkflowSubTab, WorkflowTuiState};
 
@@ -37,6 +39,32 @@ impl Drop for TerminalGuard {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TopTab {
+    #[default]
+    Board,
+    Workflows,
+    Assistant,
+}
+
+impl TopTab {
+    fn next(self) -> Self {
+        match self {
+            Self::Board => Self::Workflows,
+            Self::Workflows => Self::Assistant,
+            Self::Assistant => Self::Board,
+        }
+    }
+
+    fn prev(self) -> Self {
+        match self {
+            Self::Board => Self::Assistant,
+            Self::Workflows => Self::Board,
+            Self::Assistant => Self::Workflows,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyAction {
     Continue,
@@ -47,6 +75,8 @@ enum KeyAction {
 pub struct TuiApp {
     pub repo_name: String,
     pub git_branch: String,
+    pub active_tab: TopTab,
+    pub board_tui: BoardTuiState,
     pub workflow_tui: WorkflowTuiState,
     pub theme: Theme,
     pub mouse_captured: bool,
@@ -60,6 +90,13 @@ impl TuiApp {
     }
 
     pub fn with_theme(repo_root: PathBuf, theme: Theme) -> Self {
+        let db_path = CockpitPaths::resolve()
+            .map(|p| p.orch_db_file())
+            .unwrap_or_else(|_| repo_root.join(".loops/orch.db"));
+        Self::with_paths(repo_root, db_path, theme)
+    }
+
+    pub fn with_paths(repo_root: PathBuf, db_path: PathBuf, theme: Theme) -> Self {
         let cwd_str = repo_root.to_string_lossy().to_string();
         let ws = resolve_git_workspace(&cwd_str);
         let root_path = ws
@@ -76,6 +113,8 @@ impl TuiApp {
         Self {
             repo_name,
             git_branch,
+            active_tab: TopTab::Board,
+            board_tui: BoardTuiState::new(root_path.clone(), db_path),
             workflow_tui: WorkflowTuiState::new(root_path, None),
             theme,
             mouse_captured: true,
@@ -84,31 +123,53 @@ impl TuiApp {
         }
     }
 
+    pub fn is_normal_mode(&self) -> bool {
+        match self.active_tab {
+            TopTab::Board => self.board_tui.is_normal_mode(),
+            TopTab::Workflows => self.workflow_tui.input_mode == InputMode::Normal,
+            TopTab::Assistant => true,
+        }
+    }
+
     pub fn render(&mut self, frame: &mut Frame) {
         self.hit_map.clear();
         let root_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3),
+                Constraint::Length(4),
                 Constraint::Min(8),
                 Constraint::Length(1),
             ])
             .split(frame.area());
 
         self.render_header(frame, root_chunks[0]);
-        self.workflow_tui.render(frame, root_chunks[1]);
-        self.register_subtab_hits(root_chunks[1]);
+        match self.active_tab {
+            TopTab::Board => {
+                self.board_tui
+                    .render(frame, root_chunks[1], &self.theme, &mut self.hit_map);
+            }
+            TopTab::Workflows => {
+                self.workflow_tui.render(frame, root_chunks[1]);
+                self.register_subtab_hits(root_chunks[1]);
+            }
+            TopTab::Assistant => {
+                self.render_assistant_placeholder(frame, root_chunks[1]);
+            }
+        }
         self.render_footer(frame, root_chunks[2]);
     }
 
     fn render_header(&mut self, frame: &mut Frame, area: Rect) {
+        let (active_loops, running_tickets, ready_tickets, done_tickets) =
+            self.board_tui.header_counts();
         let mouse_label = if self.mouse_captured {
             "Mouse: ON"
         } else {
             "Mouse: OFF"
         };
         let theme_label = format!("Tema: {}", self.theme.name.label());
-        let line = Line::from(vec![
+
+        let line1 = Line::from(vec![
             Span::styled(
                 format!(" {} ", self.repo_name),
                 Style::default()
@@ -122,11 +183,43 @@ impl TuiApp {
             ),
             Span::styled(" │ ", Style::default().fg(self.theme.border)),
             Span::styled(
-                "Workflows & Loops",
-                Style::default()
-                    .fg(self.theme.text)
-                    .add_modifier(Modifier::BOLD),
+                format!("loops ativos: {active_loops}"),
+                Style::default().fg(if active_loops > 0 {
+                    self.theme.info
+                } else {
+                    self.theme.muted
+                }),
             ),
+            Span::styled(" │ ", Style::default().fg(self.theme.border)),
+            Span::styled(
+                format!(
+                    "tickets: {running_tickets} running · {ready_tickets} ready · {done_tickets} done"
+                ),
+                Style::default().fg(self.theme.text),
+            ),
+        ]);
+
+        let tab_style = |active: bool| {
+            if active {
+                Style::default()
+                    .fg(self.theme.accent_fg)
+                    .bg(self.theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(self.theme.muted)
+            }
+        };
+        let t0_lbl = " [1] Board & Runs ";
+        let t1_lbl = " [2] Workflows & Loops ";
+        let t2_lbl = " [3] Assistente ";
+
+        let line2 = Line::from(vec![
+            Span::raw(" "),
+            Span::styled(t0_lbl, tab_style(self.active_tab == TopTab::Board)),
+            Span::raw(" "),
+            Span::styled(t1_lbl, tab_style(self.active_tab == TopTab::Workflows)),
+            Span::raw(" "),
+            Span::styled(t2_lbl, tab_style(self.active_tab == TopTab::Assistant)),
             Span::styled(" │ ", Style::default().fg(self.theme.border)),
             Span::styled(
                 format!("[{theme_label}]"),
@@ -142,7 +235,8 @@ impl TuiApp {
                 }),
             ),
         ]);
-        let header = Paragraph::new(line).block(
+
+        let header = Paragraph::new(vec![line1, line2]).block(
             Block::default()
                 .title(" Tchelvis ")
                 .borders(Borders::ALL)
@@ -150,22 +244,58 @@ impl TuiApp {
         );
         frame.render_widget(header, area);
 
-        // Register clickable header badges on row area.y + 1
-        let inner_y = area.y.saturating_add(1);
-        let prefix_len = format!(
-            " {}  │ branch: {} │ Workflows & Loops │ ",
-            self.repo_name, self.git_branch
-        )
-        .chars()
-        .count() as u16;
+        // Register clickable top-tab and badge rects on line2 (area.y + 2)
+        let row_y = area.y.saturating_add(2);
+        let x0 = area.x.saturating_add(2);
+        let w0 = t0_lbl.chars().count() as u16;
+        let x1 = x0.saturating_add(w0).saturating_add(1);
+        let w1 = t1_lbl.chars().count() as u16;
+        let x2 = x1.saturating_add(w1).saturating_add(1);
+        let w2 = t2_lbl.chars().count() as u16;
+
+        self.hit_map.push(Rect::new(x0, row_y, w0, 1), HitTarget::TopTab(0));
+        self.hit_map.push(Rect::new(x1, row_y, w1, 1), HitTarget::TopTab(1));
+        self.hit_map.push(Rect::new(x2, row_y, w2, 1), HitTarget::TopTab(2));
+
+        let theme_x = x2.saturating_add(w2).saturating_add(3);
         let theme_w = (theme_label.chars().count() + 2) as u16;
-        let mouse_w = (mouse_label.chars().count() + 2) as u16;
-        let theme_x = area.x.saturating_add(1).saturating_add(prefix_len);
-        self.hit_map
-            .push(Rect::new(theme_x, inner_y, theme_w, 1), HitTarget::CycleTheme);
         let mouse_x = theme_x.saturating_add(theme_w).saturating_add(1);
+        let mouse_w = (mouse_label.chars().count() + 2) as u16;
         self.hit_map
-            .push(Rect::new(mouse_x, inner_y, mouse_w, 1), HitTarget::ToggleMouse);
+            .push(Rect::new(theme_x, row_y, theme_w, 1), HitTarget::CycleTheme);
+        self.hit_map
+            .push(Rect::new(mouse_x, row_y, mouse_w, 1), HitTarget::ToggleMouse);
+    }
+
+    fn render_assistant_placeholder(&self, frame: &mut Frame, area: Rect) {
+        let (_, running, ready, done) = self.board_tui.header_counts();
+        let block = Block::default()
+            .title(" [3] Assistente LLM sob demanda ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(self.theme.border));
+        let lines = vec![
+            Line::from(Span::styled(
+                "Assistente Pessoal sob Demanda (em preparação para Fase 6)",
+                Style::default()
+                    .fg(self.theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                format!(
+                    "Contexto carregado do orch.db: {running} em andamento, {ready} prontos, {done} concluídos."
+                ),
+                Style::default().fg(self.theme.text),
+            )),
+            Line::from(Span::styled(
+                "Na Fase 6 esta aba permitirá conversar com um endpoint OpenAI/Anthropic/local para organizar tickets, quebrar specs e gerar resumos.",
+                Style::default().fg(self.theme.muted),
+            )),
+        ];
+        frame.render_widget(
+            Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
+            area,
+        );
     }
 
     fn register_subtab_hits(&mut self, body_area: Rect) {
@@ -190,8 +320,10 @@ impl TuiApp {
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
         let mouse_state = if self.mouse_captured { "ON" } else { "OFF" };
         let mut spans = vec![
+            Span::styled(" [F1-F3/Alt+1-3] Abas", Style::default().fg(self.theme.muted)),
+            Span::styled(" │ ", Style::default().fg(self.theme.border)),
             Span::styled(
-                format!(" [M] Mouse: {mouse_state}"),
+                format!("[M] Mouse: {mouse_state}"),
                 Style::default().fg(self.theme.muted),
             ),
             Span::styled(" │ ", Style::default().fg(self.theme.border)),
@@ -221,20 +353,24 @@ impl TuiApp {
     }
 
     pub fn active_copy_text(&self) -> Option<String> {
-        match self.workflow_tui.sub_tab {
-            WorkflowSubTab::Pipelines => self
-                .workflow_tui
-                .active_workflow()
-                .map(|w| format!("{} ({})", w.name, w.path.display())),
-            WorkflowSubTab::Loops => self.workflow_tui.active_loop().map(|l| {
-                let p = l
-                    .path
-                    .as_ref()
-                    .map(|p| format!(" ({})", p.display()))
-                    .unwrap_or_default();
-                format!("{}{}", l.name, p)
-            }),
-            WorkflowSubTab::Blocos => Some("Blocos (Roles & Gates)".to_string()),
+        match self.active_tab {
+            TopTab::Board => self.board_tui.active_copy_text(),
+            TopTab::Workflows => match self.workflow_tui.sub_tab {
+                WorkflowSubTab::Pipelines => self
+                    .workflow_tui
+                    .active_workflow()
+                    .map(|w| format!("{} ({})", w.name, w.path.display())),
+                WorkflowSubTab::Loops => self.workflow_tui.active_loop().map(|l| {
+                    let p = l
+                        .path
+                        .as_ref()
+                        .map(|p| format!(" ({})", p.display()))
+                        .unwrap_or_default();
+                    format!("{}{}", l.name, p)
+                }),
+                WorkflowSubTab::Blocos => Some("Blocos (Roles & Gates)".to_string()),
+            },
+            TopTab::Assistant => None,
         }
     }
 }
@@ -244,7 +380,7 @@ pub fn run_tui() -> Result<()> {
     let paths = CockpitPaths::resolve()?;
     let cfg = CockpitConfig::load_or_default(&paths)?;
     let theme = Theme::load(cfg.theme.as_deref(), Some(&paths.theme_file()));
-    let mut app = TuiApp::with_theme(cwd, theme);
+    let mut app = TuiApp::with_paths(cwd, paths.orch_db_file(), theme);
 
     enable_raw_mode().context("Failed to enable terminal raw mode")?;
     let mut stdout = io::stdout();
@@ -261,7 +397,16 @@ fn run_tui_loop<B: Backend + io::Write>(
     terminal: &mut Terminal<B>,
     app: &mut TuiApp,
 ) -> Result<()> {
+    let mut last_refresh = Instant::now();
     loop {
+        if app.active_tab == TopTab::Board
+            && app.is_normal_mode()
+            && last_refresh.elapsed() >= Duration::from_secs(2)
+        {
+            let _ = app.board_tui.refresh(false);
+            last_refresh = Instant::now();
+        }
+
         terminal.draw(|frame| app.render(frame))?;
 
         if event::poll(Duration::from_millis(250)).context("Failed to poll terminal events")? {
@@ -284,6 +429,16 @@ fn run_tui_loop<B: Backend + io::Write>(
                     if let Some(req) = app.workflow_tui.pending_editor.take() {
                         let res = launch_external_editor(terminal, &req.path);
                         app.workflow_tui.complete_editor_request(req, res);
+                        if app.mouse_captured {
+                            let _ = execute!(terminal.backend_mut(), EnableMouseCapture);
+                        }
+                    }
+                    if let Some(path) = app.board_tui.pending_editor.take() {
+                        let res = launch_external_editor(terminal, &path);
+                        app.board_tui.complete_editor(res);
+                        if app.mouse_captured {
+                            let _ = execute!(terminal.backend_mut(), EnableMouseCapture);
+                        }
                     }
                 }
                 Event::Mouse(mouse) => {
@@ -304,16 +459,58 @@ fn run_tui_loop<B: Backend + io::Write>(
 
 fn handle_key_event(key: KeyEvent, app: &mut TuiApp) -> Result<KeyAction> {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-        if app.workflow_tui.running_workflow_cancel.is_some() {
-            let quit = app.workflow_tui.handle_key(KeyEvent::from(KeyCode::Char('C')))?;
-            return Ok(if quit { KeyAction::Quit } else { KeyAction::Continue });
+        if app.active_tab == TopTab::Workflows && app.workflow_tui.running_workflow_cancel.is_some()
+        {
+            let quit = app
+                .workflow_tui
+                .handle_key(KeyEvent::from(KeyCode::Char('C')))?;
+            return Ok(if quit {
+                KeyAction::Quit
+            } else {
+                KeyAction::Continue
+            });
         }
         return Ok(KeyAction::Quit);
     }
-    if app.workflow_tui.input_mode == InputMode::Normal {
-        match key.code {
-            KeyCode::Char('q') | KeyCode::Char('Q') => return Ok(KeyAction::Quit),
-            KeyCode::Char('M') => {
+
+    if app.is_normal_mode() {
+        // Tab switching works everywhere via F1-F3, Alt+1..3, or '[' / ']'
+        match (key.modifiers, key.code) {
+            (_, KeyCode::F(1)) | (KeyModifiers::ALT, KeyCode::Char('1')) => {
+                app.active_tab = TopTab::Board;
+                return Ok(KeyAction::Continue);
+            }
+            (_, KeyCode::F(2)) | (KeyModifiers::ALT, KeyCode::Char('2')) => {
+                app.active_tab = TopTab::Workflows;
+                return Ok(KeyAction::Continue);
+            }
+            (_, KeyCode::F(3)) | (KeyModifiers::ALT, KeyCode::Char('3')) => {
+                app.active_tab = TopTab::Assistant;
+                return Ok(KeyAction::Continue);
+            }
+            (KeyModifiers::NONE, KeyCode::Char('[')) => {
+                app.active_tab = app.active_tab.prev();
+                return Ok(KeyAction::Continue);
+            }
+            (KeyModifiers::NONE, KeyCode::Char(']')) => {
+                app.active_tab = app.active_tab.next();
+                return Ok(KeyAction::Continue);
+            }
+            // Plain 1/2/3 switch top tabs when not inside Workflows (where 1/2/3 switch sub-tabs)
+            (KeyModifiers::NONE, KeyCode::Char('1')) if app.active_tab != TopTab::Workflows => {
+                app.active_tab = TopTab::Board;
+                return Ok(KeyAction::Continue);
+            }
+            (KeyModifiers::NONE, KeyCode::Char('2')) if app.active_tab != TopTab::Workflows => {
+                app.active_tab = TopTab::Workflows;
+                return Ok(KeyAction::Continue);
+            }
+            (KeyModifiers::NONE, KeyCode::Char('3')) if app.active_tab != TopTab::Workflows => {
+                app.active_tab = TopTab::Assistant;
+                return Ok(KeyAction::Continue);
+            }
+            (_, KeyCode::Char('q') | KeyCode::Char('Q')) => return Ok(KeyAction::Quit),
+            (_, KeyCode::Char('M')) => {
                 app.mouse_captured = !app.mouse_captured;
                 app.status_toast = Some(if app.mouse_captured {
                     "Mouse: ON".to_string()
@@ -322,11 +519,11 @@ fn handle_key_event(key: KeyEvent, app: &mut TuiApp) -> Result<KeyAction> {
                 });
                 return Ok(KeyAction::SetMouseCapture(app.mouse_captured));
             }
-            KeyCode::Char('T') => {
+            (_, KeyCode::Char('T')) => {
                 app.cycle_theme();
                 return Ok(KeyAction::Continue);
             }
-            KeyCode::Char('y') => {
+            (_, KeyCode::Char('y')) => {
                 if let Some(text) = app.active_copy_text() {
                     let via = copy_to_clipboard(&text)?;
                     app.status_toast = Some(format!("Copiado ({via})"));
@@ -336,12 +533,22 @@ fn handle_key_event(key: KeyEvent, app: &mut TuiApp) -> Result<KeyAction> {
             _ => {}
         }
     }
-    let quit = app.workflow_tui.handle_key(key)?;
-    Ok(if quit {
-        KeyAction::Quit
-    } else {
-        KeyAction::Continue
-    })
+
+    match app.active_tab {
+        TopTab::Board => {
+            app.board_tui.handle_key(key)?;
+            Ok(KeyAction::Continue)
+        }
+        TopTab::Workflows => {
+            let quit = app.workflow_tui.handle_key(key)?;
+            Ok(if quit {
+                KeyAction::Quit
+            } else {
+                KeyAction::Continue
+            })
+        }
+        TopTab::Assistant => Ok(KeyAction::Continue),
+    }
 }
 
 fn handle_mouse_event(mouse: MouseEvent, app: &mut TuiApp) -> Result<KeyAction> {
@@ -349,18 +556,16 @@ fn handle_mouse_event(mouse: MouseEvent, app: &mut TuiApp) -> Result<KeyAction> 
         MouseEventKind::Down(MouseButton::Left) => {
             if let Some(target) = app.hit_map.hit_test(mouse.column, mouse.row).cloned() {
                 match target {
-                    HitTarget::SubTab(0) => {
-                        app.workflow_tui.sub_tab = WorkflowSubTab::Pipelines;
+                    HitTarget::TopTab(0) => app.active_tab = TopTab::Board,
+                    HitTarget::TopTab(1) => app.active_tab = TopTab::Workflows,
+                    HitTarget::TopTab(2) => app.active_tab = TopTab::Assistant,
+                    HitTarget::SubTab(0) => app.workflow_tui.sub_tab = WorkflowSubTab::Pipelines,
+                    HitTarget::SubTab(1) => app.workflow_tui.sub_tab = WorkflowSubTab::Loops,
+                    HitTarget::SubTab(2) => app.workflow_tui.sub_tab = WorkflowSubTab::Blocos,
+                    HitTarget::ListRow(idx) if app.active_tab == TopTab::Board => {
+                        app.board_tui.click_row(idx);
                     }
-                    HitTarget::SubTab(1) => {
-                        app.workflow_tui.sub_tab = WorkflowSubTab::Loops;
-                    }
-                    HitTarget::SubTab(2) => {
-                        app.workflow_tui.sub_tab = WorkflowSubTab::Blocos;
-                    }
-                    HitTarget::CycleTheme => {
-                        app.cycle_theme();
-                    }
+                    HitTarget::CycleTheme => app.cycle_theme(),
                     HitTarget::ToggleMouse => {
                         app.mouse_captured = !app.mouse_captured;
                         return Ok(KeyAction::SetMouseCapture(app.mouse_captured));
@@ -375,12 +580,20 @@ fn handle_mouse_event(mouse: MouseEvent, app: &mut TuiApp) -> Result<KeyAction> 
                 }
             }
         }
-        MouseEventKind::ScrollUp => {
-            let _ = app.workflow_tui.handle_key(KeyEvent::from(KeyCode::Up))?;
-        }
-        MouseEventKind::ScrollDown => {
-            let _ = app.workflow_tui.handle_key(KeyEvent::from(KeyCode::Down))?;
-        }
+        MouseEventKind::ScrollUp => match app.active_tab {
+            TopTab::Board => app.board_tui.scroll_detail(-3),
+            TopTab::Workflows => {
+                let _ = app.workflow_tui.handle_key(KeyEvent::from(KeyCode::Up))?;
+            }
+            TopTab::Assistant => {}
+        },
+        MouseEventKind::ScrollDown => match app.active_tab {
+            TopTab::Board => app.board_tui.scroll_detail(3),
+            TopTab::Workflows => {
+                let _ = app.workflow_tui.handle_key(KeyEvent::from(KeyCode::Down))?;
+            }
+            TopTab::Assistant => {}
+        },
         _ => {}
     }
     Ok(KeyAction::Continue)
@@ -393,15 +606,21 @@ mod tests {
     use theme::ThemeName;
 
     #[test]
-    fn tui_app_renders_clean_header_footer_and_cycles_themes_and_mouse() {
+    fn tui_app_renders_board_by_default_and_switches_tabs_and_themes() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut app = TuiApp::new(tmp.path().to_path_buf());
+        let db_path = tmp.path().join("orch.db");
+        let mut app = TuiApp::with_paths(tmp.path().to_path_buf(), db_path, Theme::default());
+        assert_eq!(app.active_tab, TopTab::Board);
+
         let backend = TestBackend::new(120, 30);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| app.render(f)).unwrap();
         let buf = terminal.backend().buffer();
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
         assert!(text.contains("Tchelvis"));
+        assert!(text.contains("[1] Board & Runs"));
+        assert!(text.contains("[2] Workflows & Loops"));
+        assert!(text.contains("[3] Assistente"));
         assert!(text.contains("[M] Mouse: ON"));
         assert!(text.contains("[T] Tema: Default"));
         assert!(!text.contains("Durable Supervisor"));
@@ -416,14 +635,19 @@ mod tests {
         assert_eq!(act, KeyAction::SetMouseCapture(false));
         assert!(!app.mouse_captured);
 
-        // Mouse click on SubTab(1) switches to Loops
-        let loop_rect = Rect::new(28, 3, 10, 1);
+        // Pressing '2' on Board switches to Workflows tab
+        handle_key_event(KeyEvent::from(KeyCode::Char('2')), &mut app).unwrap();
+        assert_eq!(app.active_tab, TopTab::Workflows);
+
+        // Re-render in Workflows tab and click SubTab(1) to switch to Loops
+        terminal.draw(|f| app.render(f)).unwrap();
+        let loop_rect = Rect::new(28, 4, 10, 1);
         app.hit_map.push(loop_rect, HitTarget::SubTab(1));
         handle_mouse_event(
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
                 column: 30,
-                row: 3,
+                row: 4,
                 modifiers: KeyModifiers::NONE,
             },
             &mut app,
