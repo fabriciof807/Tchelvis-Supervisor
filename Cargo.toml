@@ -22,7 +22,6 @@ serde_json = { version = "1.0", features = ["preserve_order"] }
 sha2 = "0.10"
 shlex = "2.0"
 tar = "0.4"
-thiserror = "2.0"
 tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "process", "io-util", "sync", "time", "signal", "fs"] }
 toml = "0.8"
 toml_edit = "0.22"

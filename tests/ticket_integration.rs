@@ -221,7 +221,7 @@ fn loop_run_with_ticket_injects_gate_cmds_and_updates_orch_db() {
 
     fs::write(
         home.join(".config/tchelvis/loops.toml"),
-        "auto_approve_in_sandbox = true\n\n[sandbox]\nkind = \"inherited\"\n\n[preflight]\nmode = \"free\"\n\n[defaults.worker]\nprovider = \"claude\"\nmodel = \"haiku\"\n",
+        "auto_approve_in_sandbox = true\nallow_unsandboxed = true\n\n[sandbox]\nkind = \"none\"\n\n[preflight]\nmode = \"free\"\n\n[defaults.worker]\nprovider = \"claude\"\nmodel = \"haiku\"\n",
     )
     .unwrap();
 
