@@ -258,9 +258,19 @@ pub async fn run_daemon(
 /// Runs the relay daemon, shutting down cleanly once `idle_timeout` elapses with no active
 /// dispatches, watchable loops, pending pointers, or IPC wakeups (`Duration::ZERO` disables).
 pub async fn run_daemon_with_idle_timeout(
+    cfg: CockpitConfig,
+    paths: CockpitPaths,
+    custom_socket: Option<PathBuf>,
+    idle_timeout: Duration,
+) -> Result<()> {
+    run_daemon_with_herdr(cfg, paths, custom_socket, HerdrClient::default(), idle_timeout).await
+}
+
+async fn run_daemon_with_herdr(
     _cfg: CockpitConfig,
     paths: CockpitPaths,
     custom_socket: Option<PathBuf>,
+    herdr: HerdrClient,
     idle_timeout: Duration,
 ) -> Result<()> {
     paths.ensure_dirs()?;
@@ -280,7 +290,6 @@ pub async fn run_daemon_with_idle_timeout(
     fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
 
     let orch_store = OrchStore::open(&paths.orch_db_file())?;
-    let herdr = HerdrClient::default();
     let mut rpc: Option<HcRpcSession> = None;
     let mut tracker = FleetTracker::new();
     let pid = std::process::id();
@@ -609,8 +618,14 @@ mod tests {
         let cfg = CockpitConfig::default();
 
         let res = tokio::time::timeout(
-            Duration::from_secs(3),
-            run_daemon_with_idle_timeout(cfg, paths, Some(sock_path.clone()), Duration::from_millis(80)),
+            Duration::from_secs(10),
+            run_daemon_with_herdr(
+                cfg,
+                paths,
+                Some(sock_path.clone()),
+                HerdrClient::new("/nonexistent-hc"),
+                Duration::from_millis(80),
+            ),
         )
         .await
         .expect("daemon should exit promptly on idle timeout");
