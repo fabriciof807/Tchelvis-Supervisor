@@ -1716,6 +1716,40 @@ pub fn serialize_gate_template(tpl: &GateTemplate) -> Result<String, String> {
     Ok(raw)
 }
 
+fn can_reach_stage(wf: &UnresolvedWorkflow, from_id: &str, target_id: &str) -> bool {
+    if from_id == target_id {
+        return true;
+    }
+    let mut visited = BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    visited.insert(from_id);
+    queue.push_back(from_id);
+
+    while let Some(cur) = queue.pop_front() {
+        let Some(stage) = wf.stages.iter().find(|s| s.id == cur) else {
+            continue;
+        };
+        let edges = [
+            stage.next.as_deref(),
+            stage.on_pass.as_deref(),
+            stage.on_retry.as_deref(),
+            stage.on_fail.as_deref(),
+        ];
+        for edge in edges.into_iter().flatten() {
+            if edge == "done" {
+                continue;
+            }
+            if edge == target_id {
+                return true;
+            }
+            if visited.insert(edge) {
+                queue.push_back(edge);
+            }
+        }
+    }
+    false
+}
+
 pub fn validate_loop_for_tui(
     raw: &str,
     roles: &BTreeMap<String, String>,
@@ -1795,10 +1829,15 @@ pub fn validate_loop_for_tui(
             let produced_before = wf.stages[..idx]
                 .iter()
                 .any(|prev| prev.writes.as_deref() == Some(r.as_str()));
-            let produced_later = wf.stages[idx + 1..]
+            let later_producers: Vec<&UnresolvedStage> = wf.stages[idx + 1..]
                 .iter()
-                .any(|next| next.writes.as_deref() == Some(r.as_str()));
-            if !produced_before && produced_later {
+                .filter(|next| next.writes.as_deref() == Some(r.as_str()))
+                .collect();
+            let reachable_via_cycle = wf.max_cycles > 1
+                && later_producers
+                    .iter()
+                    .any(|p| can_reach_stage(&wf, &p.id, &st.id));
+            if !produced_before && !later_producers.is_empty() && !reachable_via_cycle {
                 report.warnings.push(ValidationIssue {
                     code: "reads_future_artifact".to_string(),
                     stage_id: Some(st.id.clone()),
@@ -3211,6 +3250,7 @@ name = "warn-loop"
 id = "plan"
 role = "planner"
 edits = false
+reads = ["review.md"]
 writes = "plan.md"
 next = "implement"
 
@@ -3313,5 +3353,62 @@ on_retry = "implement"
 "#;
         let mut wf_ng = parse_workflow(no_gate_raw, &RoleDefaults::default()).unwrap();
         assert!(!wf_ng.inject_gate_cmds(&["cargo test".to_string()]));
+    }
+
+    #[test]
+    fn validate_loop_for_tui_allows_cycle_feedback_artifacts() {
+        let mut roles = BTreeMap::new();
+        for r in ["worker", "reviewer", "critic"] {
+            roles.insert(r.to_string(), "VERDICT: PASS\nVERDICT: RETRY\n".to_string());
+        }
+
+        let wrc = include_str!("../../assets/loops/workflows/worker-reviewer-critic.toml");
+        let rep_wrc = validate_loop_for_tui(wrc, &roles, false);
+        assert!(rep_wrc.errors.is_empty(), "errors: {:?}", rep_wrc.errors);
+        assert!(
+            !rep_wrc.warnings.iter().any(|w| w.code == "reads_future_artifact"),
+            "unexpected reads_future_artifact on worker-reviewer-critic: {:?}",
+            rep_wrc.warnings
+        );
+
+        let igr = include_str!("../../assets/loops/workflows/implement-gate-review.toml");
+        let rep_igr = validate_loop_for_tui(igr, &roles, false);
+        assert!(rep_igr.errors.is_empty(), "errors: {:?}", rep_igr.errors);
+        assert!(
+            !rep_igr.warnings.iter().any(|w| w.code == "reads_future_artifact"),
+            "unexpected reads_future_artifact on implement-gate-review: {:?}",
+            rep_igr.warnings
+        );
+
+        // With max_cycles = 1, there is no subsequent cycle, so reading a future artifact warns.
+        let single_cycle = r#"
+name = "single-cycle"
+max_cycles = 1
+
+[[stages]]
+id = "implement"
+role = "worker"
+reads = ["review.md"]
+edits = true
+next = "review"
+
+[[stages]]
+id = "review"
+role = "reviewer"
+reads = ["current.diff"]
+writes = "review.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
+"#;
+        let rep_single = validate_loop_for_tui(single_cycle, &roles, false);
+        assert!(
+            rep_single
+                .warnings
+                .iter()
+                .any(|w| w.code == "reads_future_artifact"),
+            "expected reads_future_artifact when max_cycles=1: {:?}",
+            rep_single.warnings
+        );
     }
 }

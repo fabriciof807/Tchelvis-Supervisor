@@ -44,7 +44,7 @@ pub const TASK_TEMPLATE_4_SECTIONS: &str = "\
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WorkflowSubTab {
     #[default]
-    Workflows,
+    Pipelines,
     Loops,
     Blocos,
 }
@@ -624,7 +624,7 @@ impl WorkflowTuiState {
         let mut state = Self {
             repo_root,
             global_loops_dir,
-            sub_tab: WorkflowSubTab::Workflows,
+            sub_tab: WorkflowSubTab::Pipelines,
             focus: FocusPane::LeftList,
             input_mode: InputMode::Normal,
             status_message: None,
@@ -954,7 +954,7 @@ impl WorkflowTuiState {
 
     pub fn active_validation_report(&self) -> LoopValidationReport {
         match self.sub_tab {
-            WorkflowSubTab::Workflows => self.workflow_validation_report(),
+            WorkflowSubTab::Pipelines => self.workflow_validation_report(),
             WorkflowSubTab::Loops => self
                 .active_loop()
                 .map(|l| l.validation.clone())
@@ -1027,7 +1027,7 @@ impl WorkflowTuiState {
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') => return Ok(true),
             KeyCode::Char('1') => {
-                self.sub_tab = WorkflowSubTab::Workflows;
+                self.sub_tab = WorkflowSubTab::Pipelines;
                 self.focus = FocusPane::LeftList;
                 self.inspector_field_idx = 0;
                 return Ok(false);
@@ -1277,7 +1277,7 @@ impl WorkflowTuiState {
 
     fn cycle_active_file(&mut self, forward: bool) {
         match self.sub_tab {
-            WorkflowSubTab::Workflows => {
+            WorkflowSubTab::Pipelines => {
                 if self.workflows.is_empty() {
                     return;
                 }
@@ -1311,7 +1311,7 @@ impl WorkflowTuiState {
 
     fn move_left_selection(&mut self, delta: isize) {
         let len = match self.sub_tab {
-            WorkflowSubTab::Workflows => self
+            WorkflowSubTab::Pipelines => self
                 .active_workflow()
                 .map(|w| w.steps.len())
                 .unwrap_or(0),
@@ -1322,7 +1322,7 @@ impl WorkflowTuiState {
             return;
         }
         let cur = match self.sub_tab {
-            WorkflowSubTab::Workflows => self.selected_step_idx,
+            WorkflowSubTab::Pipelines => self.selected_step_idx,
             WorkflowSubTab::Loops => self.selected_stage_idx,
             WorkflowSubTab::Blocos => self.selected_bloco_idx,
         };
@@ -1332,7 +1332,7 @@ impl WorkflowTuiState {
             (cur + 1) % len
         };
         match self.sub_tab {
-            WorkflowSubTab::Workflows => self.selected_step_idx = next,
+            WorkflowSubTab::Pipelines => self.selected_step_idx = next,
             WorkflowSubTab::Loops => self.selected_stage_idx = next,
             WorkflowSubTab::Blocos => {
                 self.selected_bloco_idx = next;
@@ -1344,7 +1344,7 @@ impl WorkflowTuiState {
 
     fn reorder_selected(&mut self, delta: isize) {
         match self.sub_tab {
-            WorkflowSubTab::Workflows => {
+            WorkflowSubTab::Pipelines => {
                 let idx = self.selected_step_idx;
                 let Some(wf) = self.active_workflow_mut() else {
                     return;
@@ -1409,7 +1409,7 @@ impl WorkflowTuiState {
 
     fn open_toml_modal(&mut self) {
         let content = match self.sub_tab {
-            WorkflowSubTab::Workflows => self
+            WorkflowSubTab::Pipelines => self
                 .active_workflow()
                 .map(|w| w.to_toml())
                 .unwrap_or_else(|| "# Nenhum Workflow carregado".to_string()),
@@ -1441,7 +1441,7 @@ impl WorkflowTuiState {
 
     fn save_active_item(&mut self) {
         match self.sub_tab {
-            WorkflowSubTab::Workflows => {
+            WorkflowSubTab::Pipelines => {
                 let Some(wf) = self.workflows.get_mut(self.active_workflow_idx) else {
                     return;
                 };
@@ -1547,7 +1547,7 @@ impl WorkflowTuiState {
 
     fn start_create_new(&mut self) {
         match self.sub_tab {
-            WorkflowSubTab::Workflows => {
+            WorkflowSubTab::Pipelines => {
                 self.begin_text_edit(
                     "Novo Workflow (slug [a-z0-9-]+):".to_string(),
                     String::new(),
@@ -1585,7 +1585,7 @@ impl WorkflowTuiState {
 
     fn start_add_item(&mut self) {
         match self.sub_tab {
-            WorkflowSubTab::Workflows => {
+            WorkflowSubTab::Pipelines => {
                 let Some(wf) = self.active_workflow_mut() else {
                     self.status_message = Some("Crie ou selecione um Workflow primeiro (n).".to_string());
                     return;
@@ -1631,7 +1631,7 @@ impl WorkflowTuiState {
 
     fn request_delete_item(&mut self) {
         match self.sub_tab {
-            WorkflowSubTab::Workflows => {
+            WorkflowSubTab::Pipelines => {
                 let Some(wf) = self.active_workflow() else {
                     return;
                 };
@@ -1714,7 +1714,7 @@ impl WorkflowTuiState {
 
     fn request_open_in_editor(&mut self) {
         match self.sub_tab {
-            WorkflowSubTab::Workflows => {
+            WorkflowSubTab::Pipelines => {
                 let wf_idx = self.active_workflow_idx;
                 let step_idx = self.selected_step_idx;
                 let Some(wf) = self.workflows.get(wf_idx) else {
@@ -1878,7 +1878,7 @@ impl WorkflowTuiState {
 
     fn trigger_run(&mut self) {
         match self.sub_tab {
-            WorkflowSubTab::Workflows => {
+            WorkflowSubTab::Pipelines => {
                 let report = self.workflow_validation_report();
                 if !report.is_ok() {
                     let first = report
@@ -1942,7 +1942,7 @@ impl WorkflowTuiState {
     }
 
     fn trigger_resume_paused(&mut self) {
-        if self.sub_tab != WorkflowSubTab::Workflows {
+        if self.sub_tab != WorkflowSubTab::Pipelines {
             return;
         }
         let Some(wf) = self.active_workflow() else {
@@ -1969,7 +1969,7 @@ impl WorkflowTuiState {
     }
 
     fn request_skip_paused(&mut self) {
-        if self.sub_tab != WorkflowSubTab::Workflows {
+        if self.sub_tab != WorkflowSubTab::Pipelines {
             return;
         }
         let Some(wf) = self.active_workflow() else {
@@ -1993,7 +1993,7 @@ impl WorkflowTuiState {
     }
 
     fn request_abort_paused(&mut self) {
-        if self.sub_tab != WorkflowSubTab::Workflows {
+        if self.sub_tab != WorkflowSubTab::Pipelines {
             return;
         }
         let Some(wf) = self.active_workflow() else {
@@ -2021,7 +2021,7 @@ impl WorkflowTuiState {
 
     fn inspector_field_count(&self) -> usize {
         match self.sub_tab {
-            WorkflowSubTab::Workflows => 7,
+            WorkflowSubTab::Pipelines => 7,
             WorkflowSubTab::Loops => {
                 let stage_fields = self
                     .active_loop()
@@ -2052,7 +2052,7 @@ impl WorkflowTuiState {
 
     fn activate_inspector_field(&mut self) {
         match self.sub_tab {
-            WorkflowSubTab::Workflows => self.activate_workflow_field(),
+            WorkflowSubTab::Pipelines => self.activate_workflow_field(),
             WorkflowSubTab::Loops => self.activate_loop_field(),
             WorkflowSubTab::Blocos => self.activate_bloco_field(),
         }
@@ -3292,7 +3292,7 @@ impl WorkflowTuiState {
         };
         let line = Line::from(vec![
             Span::raw(" Sub-abas: "),
-            Span::styled(" [1] Workflows ", tab_style(self.sub_tab == WorkflowSubTab::Workflows)),
+            Span::styled(" [1] Pipelines ", tab_style(self.sub_tab == WorkflowSubTab::Pipelines)),
             Span::raw(" "),
             Span::styled(" [2] Loops ", tab_style(self.sub_tab == WorkflowSubTab::Loops)),
             Span::raw(" "),
@@ -3320,7 +3320,7 @@ impl WorkflowTuiState {
         };
 
         let file_header = match self.sub_tab {
-            WorkflowSubTab::Workflows => {
+            WorkflowSubTab::Pipelines => {
                 if let Some(wf) = self.active_workflow() {
                     let dirty = if wf.dirty { "*" } else { "" };
                     Line::from(vec![
@@ -3332,7 +3332,7 @@ impl WorkflowTuiState {
                         status_badge,
                     ])
                 } else {
-                    Line::from(" Nenhum Workflow (.loops/pipelines/*.toml) — pressione [n]")
+                    Line::from(" Nenhum Pipeline (.loops/pipelines/*.toml) — pressione [n]")
                 }
             }
             WorkflowSubTab::Loops => {
@@ -3372,7 +3372,7 @@ impl WorkflowTuiState {
         };
 
         match self.sub_tab {
-            WorkflowSubTab::Workflows => {
+            WorkflowSubTab::Pipelines => {
                 let items: Vec<ListItem> = self
                     .active_workflow()
                     .map(|wf| {
@@ -3575,7 +3575,7 @@ impl WorkflowTuiState {
         let focused = self.focus == FocusPane::Inspector;
 
         match self.sub_tab {
-            WorkflowSubTab::Workflows => {
+            WorkflowSubTab::Pipelines => {
                 if let Some(wf) = self.active_workflow() {
                     if let Some(run) = &wf.run_state {
                         if run.status == WorkflowRunStatus::Paused {
@@ -3626,6 +3626,11 @@ impl WorkflowTuiState {
             WorkflowSubTab::Loops => {
                 if let Some(lp) = self.active_loop() {
                     lines.push(Line::from(Span::styled(
+                        "── Fluxo de Transições ──",
+                        Style::default().add_modifier(Modifier::BOLD),
+                    )));
+                    lines.extend(render_loop_flow_diagram(&lp.stages));
+                    lines.push(Line::from(Span::styled(
                         "── Globais do Loop ──",
                         Style::default().add_modifier(Modifier::BOLD),
                     )));
@@ -3645,10 +3650,10 @@ impl WorkflowTuiState {
                         lines.push(field_line(7, "id", st.id.clone(), focused, self.inspector_field_idx));
                         if st.is_gate {
                             lines.push(field_line(8, "gate_mode", st.gate_mode.as_str().to_string(), focused, self.inspector_field_idx));
-                            lines.push(field_line(9, "[x] expect_fail", format!("[{}]", if st.expect_fail { "x" } else { " " }), focused, self.inspector_field_idx));
+                            lines.push(field_line(9, "expect_fail", format!("[{}]", if st.expect_fail { "x" } else { " " }), focused, self.inspector_field_idx));
                             lines.push(field_line(10, "timeout_secs", st.timeout_secs.map(|v| v.to_string()).unwrap_or_else(|| "(padrão)".to_string()), focused, self.inspector_field_idx));
                             lines.push(field_line(11, "writes", st.writes.clone().unwrap_or_else(|| "(nenhum)".to_string()), focused, self.inspector_field_idx));
-                            lines.push(field_line(12, "[x] edits", format!("[{}]", if st.edits { "x" } else { " " }), focused, self.inspector_field_idx));
+                            lines.push(field_line(12, "edits", format!("[{}]", if st.edits { "x" } else { " " }), focused, self.inspector_field_idx));
                             lines.push(field_line(13, "on_pass", st.on_pass.clone().unwrap_or_default(), focused, self.inspector_field_idx));
                             lines.push(field_line(14, "on_fail (max_cycles)", st.on_fail.clone().unwrap_or_default(), focused, self.inspector_field_idx));
                             lines.push(field_line(15, "+ Adicionar check", "[Enter]".to_string(), focused, self.inspector_field_idx));
@@ -3663,8 +3668,8 @@ impl WorkflowTuiState {
                             lines.push(field_line(11, "+ reads", st.reads.join(", "), focused, self.inspector_field_idx));
                             lines.push(field_line(12, "- remover read", format!("{} itens", st.reads.len()), focused, self.inspector_field_idx));
                             lines.push(field_line(13, "writes", st.writes.clone().unwrap_or_else(|| "(nenhum)".to_string()), focused, self.inspector_field_idx));
-                            lines.push(field_line(14, "[x] edits", format!("[{}]", if st.edits { "x" } else { " " }), focused, self.inspector_field_idx));
-                            lines.push(field_line(15, "[x] verdict_gate", format!("[{}]", if st.verdict_gate { "x" } else { " " }), focused, self.inspector_field_idx));
+                            lines.push(field_line(14, "edits", format!("[{}]", if st.edits { "x" } else { " " }), focused, self.inspector_field_idx));
+                            lines.push(field_line(15, "verdict_gate", format!("[{}]", if st.verdict_gate { "x" } else { " " }), focused, self.inspector_field_idx));
                             if st.verdict_gate {
                                 lines.push(field_line(16, "on_pass", st.on_pass.clone().unwrap_or_default(), focused, self.inspector_field_idx));
                                 lines.push(field_line(17, "on_retry", st.on_retry.clone().unwrap_or_default(), focused, self.inspector_field_idx));
@@ -3720,7 +3725,7 @@ impl WorkflowTuiState {
                             lines.push(field_line(0, "name", item.template.name.clone(), focused, self.inspector_field_idx));
                             lines.push(field_line(1, "description", item.template.description.clone(), focused, self.inspector_field_idx));
                             lines.push(field_line(2, "gate_mode", item.template.gate_mode.as_str().to_string(), focused, self.inspector_field_idx));
-                            lines.push(field_line(3, "[x] expect_fail", format!("[{}]", if item.template.expect_fail { "x" } else { " " }), focused, self.inspector_field_idx));
+                            lines.push(field_line(3, "expect_fail", format!("[{}]", if item.template.expect_fail { "x" } else { " " }), focused, self.inspector_field_idx));
                             lines.push(field_line(4, "timeout_secs", item.template.timeout_secs.map(|v| v.to_string()).unwrap_or_else(|| "(padrão)".to_string()), focused, self.inspector_field_idx));
                             lines.push(field_line(5, "writes", item.template.writes.clone().unwrap_or_else(|| "(nenhum)".to_string()), focused, self.inspector_field_idx));
                             lines.push(field_line(6, "+ Adicionar check", "[Enter]".to_string(), focused, self.inspector_field_idx));
@@ -4266,6 +4271,65 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         .split(popup_layout[1])[1]
 }
 
+pub fn render_loop_flow_diagram(stages: &[StageDraft]) -> Vec<Line<'static>> {
+    if stages.is_empty() {
+        return vec![Line::from(Span::styled(
+            "  (nenhuma etapa definida)",
+            Style::default().fg(Color::DarkGray),
+        ))];
+    }
+
+    let mut forward_parts: Vec<String> = Vec::new();
+    let mut return_lines: Vec<Line<'static>> = Vec::new();
+
+    for (idx, st) in stages.iter().enumerate() {
+        if idx == 0 {
+            forward_parts.push(st.id.clone());
+        }
+        let next_target = st
+            .next
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| st.on_pass.as_deref().filter(|s| !s.is_empty()));
+        if let Some(target) = next_target {
+            let label = if st.verdict_gate || st.is_gate {
+                " ─(pass)─> "
+            } else {
+                " ─> "
+            };
+            let next_stage_id = stages.get(idx + 1).map(|s| s.id.as_str());
+            if Some(target) == next_stage_id || target == "done" {
+                forward_parts.push(format!("{label}{target}"));
+            } else {
+                return_lines.push(Line::from(Span::styled(
+                    format!("  ↩ {} ─(pass)─> {}", st.id, target),
+                    Style::default().fg(Color::Cyan),
+                )));
+            }
+        }
+        if let Some(retry) = st.on_retry.as_deref().filter(|s| !s.is_empty()) {
+            return_lines.push(Line::from(Span::styled(
+                format!("  ↩ {} ─(retry)─> {}", st.id, retry),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        if let Some(fail) = st.on_fail.as_deref().filter(|s| !s.is_empty()) {
+            return_lines.push(Line::from(Span::styled(
+                format!("  ↩ {} ─(fail)─> {}", st.id, fail),
+                Style::default().fg(Color::Red),
+            )));
+        }
+    }
+
+    let mut out = Vec::new();
+    out.push(Line::from(Span::styled(
+        format!("  {}", forward_parts.concat()),
+        Style::default().fg(Color::Green),
+    )));
+    out.extend(return_lines.into_iter().take(3));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4301,10 +4365,10 @@ mod tests {
     fn subtab_navigation_and_rendering_across_all_three_subtabs() {
         let tmp = TempDir::new().unwrap();
         let mut state = WorkflowTuiState::new(tmp.path().to_path_buf(), None);
-        assert_eq!(state.sub_tab, WorkflowSubTab::Workflows);
+        assert_eq!(state.sub_tab, WorkflowSubTab::Pipelines);
 
         let text1 = render_state(&state);
-        assert!(text1.contains("[1] Workflows"));
+        assert!(text1.contains("[1] Pipelines"));
         assert!(text1.contains("Steps (Workflow)"));
 
         state.handle_key(key(KeyCode::Char('2'))).unwrap();
@@ -4320,7 +4384,7 @@ mod tests {
         assert!(text3.contains("Preview Markdown"));
 
         state.handle_key(key(KeyCode::Char('1'))).unwrap();
-        assert_eq!(state.sub_tab, WorkflowSubTab::Workflows);
+        assert_eq!(state.sub_tab, WorkflowSubTab::Pipelines);
     }
 
     #[test]
@@ -4714,5 +4778,99 @@ input_file = ".work/task.md"
         );
         assert!(res.is_err());
         assert_eq!(ops.events, vec!["suspend", "restore"]);
+    }
+
+    #[test]
+    fn pipelines_subtab_checkboxes_and_ascii_flow_diagram() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".loops/workflows")).unwrap();
+        std::fs::write(
+            tmp.path().join(".loops/workflows/sample.toml"),
+            r#"name = "sample"
+max_cycles = 3
+
+[[stages]]
+id = "implement"
+role = "worker"
+edits = true
+next = "gate"
+
+[[stages]]
+id = "gate"
+checks = ["cargo test"]
+writes = "gate.log"
+on_pass = "review"
+on_fail = "implement"
+
+[[stages]]
+id = "review"
+role = "reviewer"
+reads = ["current.diff"]
+writes = "review.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
+"#,
+        )
+        .unwrap();
+
+        let mut state = WorkflowTuiState::new(tmp.path().to_path_buf(), None);
+        let backend = ratatui::backend::TestBackend::new(120, 35);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+
+        // Sub-tab [1] is labeled Pipelines
+        terminal.draw(|f| state.render(f, f.area())).unwrap();
+        let text_pipelines: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            text_pipelines.contains("[1] Pipelines"),
+            "missing [1] Pipelines label"
+        );
+
+        // Switch to Loops and select "sample"
+        state.sub_tab = WorkflowSubTab::Loops;
+        if let Some(idx) = state.loops.iter().position(|l| l.name == "sample") {
+            state.active_loop_idx = idx;
+        }
+        state.selected_stage_idx = 0;
+
+        terminal.draw(|f| state.render(f, f.area())).unwrap();
+        let text_loops: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            text_loops.contains("edits: [x]") || text_loops.contains("edits: [ ]"),
+            "expected non-duplicated edits checkbox"
+        );
+        assert!(
+            !text_loops.contains("[x] edits: ["),
+            "found duplicated [x] edits checkbox"
+        );
+        assert!(text_loops.contains("Fluxo de Transições"));
+
+        let lp = state.active_loop().unwrap();
+        let diagram: String = render_loop_flow_diagram(&lp.stages)
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(diagram.contains("implement ─> gate"), "diagram:\n{diagram}");
+        assert!(
+            diagram.contains("↩ gate ─(fail)─> implement"),
+            "diagram:\n{diagram}"
+        );
+        assert!(
+            diagram.contains("↩ review ─(retry)─> implement"),
+            "diagram:\n{diagram}"
+        );
     }
 }
