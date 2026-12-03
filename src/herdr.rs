@@ -1567,8 +1567,40 @@ impl HerdrClient {
             );
         }
         let raw = String::from_utf8_lossy(&out.stdout);
-        crate::supervisor::hc::extract_tail_lines(&raw, lines)
+        extract_tail_lines(&raw, lines)
     }
+}
+
+fn is_blank_or_box_border_only(line: &str) -> bool {
+    line.chars()
+        .all(|c| c.is_whitespace() || ('\u{2500}'..='\u{257F}').contains(&c) || c == '|')
+}
+
+fn clean_tui_line(line: &str) -> &str {
+    let trimmed = line.trim();
+    if trimmed.starts_with('│') || trimmed.ends_with('│') {
+        trimmed.trim_start_matches('│').trim_end_matches('│').trim()
+    } else {
+        line.trim_end()
+    }
+}
+
+/// Extracts the last `max_lines` from either `hc read --json` (`{"text": "..."}`) or raw text,
+/// stripping empty lines and Ratatui/TUI box-drawing border lines.
+pub fn extract_tail_lines(raw_output: &str, max_lines: usize) -> Result<String> {
+    let text = serde_json::from_str::<Value>(raw_output.trim())
+        .ok()
+        .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(ToString::to_string))
+        .unwrap_or_else(|| raw_output.to_string());
+
+    let meaningful_lines: Vec<&str> = text
+        .lines()
+        .map(clean_tui_line)
+        .filter(|line| !is_blank_or_box_border_only(line))
+        .collect();
+
+    let start = meaningful_lines.len().saturating_sub(max_lines);
+    Ok(meaningful_lines[start..].join("\n"))
 }
 
 #[cfg(test)]

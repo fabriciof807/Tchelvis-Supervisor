@@ -168,10 +168,10 @@ case ":${PATH}:" in
         ;;
 esac
 
-"${DIR}/tchelvis" setup --set-default-layout
+"${DIR}/tchelvis" setup
 
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/tchelvis"
 mkdir -p "$STATE_DIR"
 printf '%s\n' "$CHANNEL" > "${STATE_DIR}/update_channel"
 
-printf 'Restart Herdr Desktop to reload the mod.\n'
+printf "Done. Run 'tchelvis tui' inside your terminal or Herdr pane.\n"

@@ -1,8 +1,7 @@
 use crate::assets::{
     asset_sha256, bytes_sha256, CLAUDE_HOOK_MARKER, CLAUDE_HOOK_SH, FENCE_END, FENCE_START,
-    HERDR_LAYOUT_JSON, HERDR_MOD_ICONS, HERDR_MOD_JSON, HERDR_MOD_MAIN_JS, HERDR_TABS_MOD_JSON,
-    HERDR_TABS_MOD_MAIN_JS, OPENCODE_TCHELVIS_JS, PI_TCHELVIS_JS, SHELL_FISH, SHELL_NU, SHELL_SH,
-    SYSTEMD_UNIT_TEMPLATE, TO_TICKETS_SKILL, TO_TICKETS_SKILL_NAME,
+    OPENCODE_TCHELVIS_JS, PI_TCHELVIS_JS, SHELL_FISH, SHELL_NU, SHELL_SH, SYSTEMD_UNIT_TEMPLATE,
+    TO_TICKETS_SKILL, TO_TICKETS_SKILL_NAME,
 };
 use crate::config::CockpitPaths;
 use crate::orch::preamble::{
@@ -17,12 +16,11 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-pub const VALID_TARGETS: [&str; 8] = [
+pub const VALID_TARGETS: [&str; 7] = [
     "shell",
     "claude",
     "opencode",
     "pi",
-    "herdr-mod",
     "skills",
     "systemd",
     "default-loops",
@@ -76,7 +74,6 @@ pub struct SetupOptions {
     pub verify_only: bool,
     pub undo: bool,
     pub purge: bool,
-    pub set_default_layout: bool,
     pub systemd: bool,
     pub default_loops: bool,
 }
@@ -108,7 +105,7 @@ pub fn resolve_active_targets(opts: &SetupOptions) -> Result<BTreeSet<String>> {
         }
         s
     } else {
-        ["shell", "claude", "opencode", "pi", "herdr-mod", "skills"]
+        ["shell", "claude", "opencode", "pi", "skills"]
             .into_iter()
             .map(|s| s.to_string())
             .collect()
@@ -369,79 +366,10 @@ pub fn run_setup_with(
         apply_to_tickets_skill(paths, opts.dry_run, &mut manifest, &mut actions, confirm)?;
     }
 
-    // 5. Herdr Desktop Mod & Layout
-    if targets.contains("herdr-mod") {
-        let herdr_dir = paths.home_dir.join(".config/herdr-app");
-        let had_herdr_dir = herdr_dir.exists();
-        let mod_path = herdr_dir.join("mods/tchelvis/main.js");
-        let mod_json_path = herdr_dir.join("mods/tchelvis/mod.json");
-        let tabs_mod_path = herdr_dir.join("mods/tchelvis-tabs/main.js");
-        let tabs_mod_json_path = herdr_dir.join("mods/tchelvis-tabs/mod.json");
-        let layout_path = herdr_dir.join("layouts/tchelvis.json");
-        apply_created_file(
-            &mod_path,
-            HERDR_MOD_MAIN_JS,
-            0o644,
-            opts.dry_run,
-            &mut manifest,
-            &mut actions,
-        )?;
-        apply_created_file(
-            &mod_json_path,
-            HERDR_MOD_JSON,
-            0o644,
-            opts.dry_run,
-            &mut manifest,
-            &mut actions,
-        )?;
-        apply_created_file(
-            &tabs_mod_path,
-            HERDR_TABS_MOD_MAIN_JS,
-            0o644,
-            opts.dry_run,
-            &mut manifest,
-            &mut actions,
-        )?;
-        apply_created_file(
-            &tabs_mod_json_path,
-            HERDR_TABS_MOD_JSON,
-            0o644,
-            opts.dry_run,
-            &mut manifest,
-            &mut actions,
-        )?;
-        apply_created_file(
-            &layout_path,
-            HERDR_LAYOUT_JSON,
-            0o644,
-            opts.dry_run,
-            &mut manifest,
-            &mut actions,
-        )?;
-        let icons_dir = herdr_dir.join("mods/tchelvis/icons");
-        for (file_name, content) in HERDR_MOD_ICONS {
-            let icon_path = icons_dir.join(file_name);
-            apply_created_file(
-                &icon_path,
-                content,
-                0o644,
-                opts.dry_run,
-                &mut manifest,
-                &mut actions,
-            )?;
-        }
+    // Clean up any legacy Herdr Desktop mods/layouts left over from v1
+    cleanup_legacy_herdr_mods(&paths.home_dir, opts.dry_run, &mut actions);
 
-        if opts.set_default_layout && (had_herdr_dir || opts.only.as_deref() == Some("herdr-mod")) {
-            let herdr_settings = herdr_dir.join("settings.json");
-            apply_herdr_default_layout(&herdr_settings, opts.dry_run, &mut manifest, &mut actions)?;
-            let herdr_shared = herdr_dir.join("shared.json");
-            apply_herdr_shared_layout(&herdr_shared, opts.dry_run, &mut manifest, &mut actions)?;
-        }
-
-        cleanup_legacy_supervisor_mods(&paths.home_dir, opts.dry_run, &mut actions);
-    }
-
-    // 6. Optional systemd user service
+    // 5. Optional systemd user service
     if targets.contains("systemd") {
         let unit_path = paths.home_dir.join(".config/systemd/user/tchelvis.service");
         apply_created_file(
@@ -609,21 +537,6 @@ pub fn run_uninstall(
         }
 
         for extra_file in [
-            paths
-                .home_dir
-                .join(".config/herdr-app/layouts/tchelvis.json"),
-            paths
-                .home_dir
-                .join(".config/herdr-app/mods/tchelvis/main.js"),
-            paths
-                .home_dir
-                .join(".config/herdr-app/mods/tchelvis/mod.json"),
-            paths
-                .home_dir
-                .join(".config/herdr-app/mods/tchelvis-tabs/main.js"),
-            paths
-                .home_dir
-                .join(".config/herdr-app/mods/tchelvis-tabs/mod.json"),
             paths.home_dir.join(".pi/agent/extensions/tchelvis.js"),
             paths.home_dir.join(".config/opencode/plugins/tchelvis.js"),
             paths.home_dir.join(".config/systemd/user/tchelvis.service"),
@@ -698,19 +611,7 @@ pub fn run_uninstall(
             }
         }
 
-        for herdr_mod_dir in [
-            paths.home_dir.join(".config/herdr-app/mods/tchelvis"),
-            paths.home_dir.join(".config/herdr-app/mods/tchelvis-tabs"),
-        ] {
-            if herdr_mod_dir.exists() {
-                actions.push(format!("remove directory {}", herdr_mod_dir.display()));
-                if !dry_run {
-                    let _ = fs::remove_dir_all(&herdr_mod_dir);
-                }
-            }
-        }
-
-        cleanup_legacy_supervisor_mods(&paths.home_dir, dry_run, &mut actions);
+        cleanup_legacy_herdr_mods(&paths.home_dir, dry_run, &mut actions);
 
         for dir in [
             &paths.runtime_dir,
@@ -780,51 +681,6 @@ pub fn verify_installation(paths: &CockpitPaths) -> Result<SetupReport> {
         }
     }
 
-    for (rel_path, expected_content) in [
-        (".config/herdr-app/mods/tchelvis/main.js", HERDR_MOD_MAIN_JS),
-        (".config/herdr-app/mods/tchelvis/mod.json", HERDR_MOD_JSON),
-        (
-            ".config/herdr-app/mods/tchelvis-tabs/main.js",
-            HERDR_TABS_MOD_MAIN_JS,
-        ),
-        (
-            ".config/herdr-app/mods/tchelvis-tabs/mod.json",
-            HERDR_TABS_MOD_JSON,
-        ),
-        (".config/herdr-app/layouts/tchelvis.json", HERDR_LAYOUT_JSON),
-    ] {
-        let p = paths.home_dir.join(rel_path);
-        if p.exists() {
-            let actual = fs::read_to_string(&p).unwrap_or_default();
-            if asset_sha256(&actual) == asset_sha256(expected_content) {
-                checks.push(format!("OK: {} matches embedded SHA-256", p.display()));
-            } else {
-                all_ok = false;
-                checks.push(format!("MISMATCH: {}", p.display()));
-            }
-        } else {
-            all_ok = false;
-            checks.push(format!("MISSING: {}", p.display()));
-        }
-    }
-
-    let icons_dir = paths.home_dir.join(".config/herdr-app/mods/tchelvis/icons");
-    for (file_name, expected_content) in HERDR_MOD_ICONS {
-        let p = icons_dir.join(file_name);
-        if p.exists() {
-            let actual = fs::read_to_string(&p).unwrap_or_default();
-            if asset_sha256(&actual) == asset_sha256(expected_content) {
-                checks.push(format!("OK: {} matches embedded SHA-256", p.display()));
-            } else {
-                all_ok = false;
-                checks.push(format!("MISMATCH: {}", p.display()));
-            }
-        } else {
-            all_ok = false;
-            checks.push(format!("MISSING: {}", p.display()));
-        }
-    }
-
     Ok(SetupReport {
         dry_run: false,
         action: "verify".into(),
@@ -833,9 +689,11 @@ pub fn verify_installation(paths: &CockpitPaths) -> Result<SetupReport> {
     })
 }
 
-fn cleanup_legacy_supervisor_mods(home_dir: &Path, dry_run: bool, actions: &mut Vec<String>) {
+fn cleanup_legacy_herdr_mods(home_dir: &Path, dry_run: bool, actions: &mut Vec<String>) {
     let herdr_dir = home_dir.join(".config/herdr-app");
     for mod_name in [
+        "tchelvis",
+        "tchelvis-tabs",
         "supervisor",
         "supervisor-pill",
         "supervisor-fleet",
@@ -849,11 +707,13 @@ fn cleanup_legacy_supervisor_mods(home_dir: &Path, dry_run: bool, actions: &mut 
             }
         }
     }
-    let legacy_layout = herdr_dir.join("layouts/supervisor.json");
-    if legacy_layout.exists() {
-        actions.push(format!("remove legacy layout {}", legacy_layout.display()));
-        if !dry_run {
-            let _ = fs::remove_file(&legacy_layout);
+    for layout_name in ["tchelvis.json", "supervisor.json"] {
+        let legacy_layout = herdr_dir.join("layouts").join(layout_name);
+        if legacy_layout.exists() {
+            actions.push(format!("remove legacy layout {}", legacy_layout.display()));
+            if !dry_run {
+                let _ = fs::remove_file(&legacy_layout);
+            }
         }
     }
 }
@@ -1347,90 +1207,6 @@ fn revert_claude_hooks_surgically(path: &Path) -> Result<()> {
     atomic_write_file(path, &formatted, 0o644)
 }
 
-fn apply_herdr_default_layout(
-    path: &Path,
-    dry_run: bool,
-    manifest: &mut SetupManifest,
-    actions: &mut Vec<String>,
-) -> Result<()> {
-    let existed = path.exists();
-    let (pre_hash, prev_val, mut root): (Option<String>, Option<Value>, Value) = if existed {
-        let raw = fs::read_to_string(path)?;
-        let val: Value = serde_json::from_str(&raw)
-            .with_context(|| format!("malformed JSON in {}", path.display()))?;
-        (Some(asset_sha256(&raw)), Some(val.clone()), val)
-    } else {
-        (None, None, json!({}))
-    };
-
-    if let Some(obj) = root.as_object_mut() {
-        obj.insert("default_layout".to_string(), json!("tchelvis"));
-    }
-
-    let formatted = serde_json::to_string_pretty(&root)? + "\n";
-    let post_hash = asset_sha256(&formatted);
-    actions.push(format!("set default_layout=tchelvis in {}", path.display()));
-    if !dry_run {
-        atomic_write_file(path, &formatted, 0o644)?;
-        upsert_manifest_entry(
-            manifest,
-            ManifestEntry {
-                path: path.to_string_lossy().to_string(),
-                existed_before: existed,
-                pre_sha256: pre_hash,
-                post_sha256: post_hash,
-                action: ManifestActionKind::JsonMerge {
-                    previous_value: prev_val,
-                },
-                keep_if_modified: false,
-            },
-        );
-    }
-    Ok(())
-}
-
-fn apply_herdr_shared_layout(
-    path: &Path,
-    dry_run: bool,
-    manifest: &mut SetupManifest,
-    actions: &mut Vec<String>,
-) -> Result<()> {
-    let existed = path.exists();
-    let (pre_hash, prev_val, mut root): (Option<String>, Option<Value>, Value) = if existed {
-        let raw = fs::read_to_string(path)?;
-        let val: Value = serde_json::from_str(&raw)
-            .with_context(|| format!("malformed JSON in {}", path.display()))?;
-        (Some(asset_sha256(&raw)), Some(val.clone()), val)
-    } else {
-        (None, None, json!({}))
-    };
-
-    if let Some(obj) = root.as_object_mut() {
-        obj.insert("layout".to_string(), json!("tchelvis"));
-    }
-
-    let formatted = serde_json::to_string_pretty(&root)? + "\n";
-    let post_hash = asset_sha256(&formatted);
-    actions.push(format!("set layout=tchelvis in {}", path.display()));
-    if !dry_run {
-        atomic_write_file(path, &formatted, 0o644)?;
-        upsert_manifest_entry(
-            manifest,
-            ManifestEntry {
-                path: path.to_string_lossy().to_string(),
-                existed_before: existed,
-                pre_sha256: pre_hash,
-                post_sha256: post_hash,
-                action: ManifestActionKind::JsonMerge {
-                    previous_value: prev_val,
-                },
-                keep_if_modified: false,
-            },
-        );
-    }
-    Ok(())
-}
-
 fn upsert_manifest_entry(manifest: &mut SetupManifest, entry: ManifestEntry) {
     if let Some(existing) = manifest.entries.iter_mut().find(|e| e.path == entry.path) {
         // Keep the original pre_sha256 and existed_before from the first time Cockpit touched it
@@ -1624,80 +1400,6 @@ mod tests {
             assert!(!home.join(rel).exists(), "{rel} was not removed");
         }
         assert!(!command_path.exists(), "opencode command was not removed");
-    }
-
-    #[test]
-    fn setup_installs_every_mod_icon() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path();
-        let paths = CockpitPaths {
-            home_dir: home.to_path_buf(),
-            config_dir: home.join(".config/tchelvis"),
-            data_dir: home.join(".local/share/tchelvis"),
-            state_dir: home.join(".local/state/tchelvis"),
-            runtime_dir: home.join(".local/state/tchelvis/run"),
-        };
-
-        let opts = SetupOptions {
-            only: Some("herdr-mod".into()),
-            ..Default::default()
-        };
-        let rep = run_setup(&paths, &opts).unwrap();
-        assert!(rep.verified_ok);
-
-        let icons_dir = home.join(".config/herdr-app/mods/tchelvis/icons");
-        for (name, content) in crate::assets::HERDR_MOD_ICONS {
-            let installed = fs::read_to_string(icons_dir.join(name)).unwrap();
-            assert_eq!(installed, *content, "mismatch for icon {name}");
-        }
-
-        let v_rep = verify_installation(&paths).unwrap();
-        for (name, _) in crate::assets::HERDR_MOD_ICONS {
-            let expected_path = icons_dir.join(name).display().to_string();
-            assert!(
-                v_rep
-                    .planned_or_applied
-                    .iter()
-                    .any(|line| line.starts_with("OK:") && line.contains(&expected_path)),
-                "missing OK verification line for {expected_path}"
-            );
-        }
-    }
-
-    #[test]
-    fn setup_installs_verifies_and_uninstalls_tchelvis_tabs_mod() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path();
-        let paths = test_paths(home);
-
-        let opts = SetupOptions {
-            only: Some("herdr-mod".into()),
-            ..Default::default()
-        };
-        let rep = run_setup(&paths, &opts).unwrap();
-        assert!(rep.verified_ok);
-
-        let tabs_main = home.join(".config/herdr-app/mods/tchelvis-tabs/main.js");
-        let tabs_json = home.join(".config/herdr-app/mods/tchelvis-tabs/mod.json");
-        assert_eq!(fs::read_to_string(&tabs_main).unwrap(), HERDR_TABS_MOD_MAIN_JS);
-        assert_eq!(fs::read_to_string(&tabs_json).unwrap(), HERDR_TABS_MOD_JSON);
-
-        let v_rep = verify_installation(&paths).unwrap();
-        for p in [&tabs_main, &tabs_json] {
-            let expected_path = p.display().to_string();
-            assert!(
-                v_rep
-                    .planned_or_applied
-                    .iter()
-                    .any(|line| line.starts_with("OK:") && line.contains(&expected_path)),
-                "missing OK verification line for {expected_path}"
-            );
-        }
-
-        run_uninstall(&paths, false, true, None).unwrap();
-        assert!(!tabs_main.exists());
-        assert!(!tabs_json.exists());
-        assert!(!home.join(".config/herdr-app/mods/tchelvis-tabs").exists());
     }
 
     fn test_paths(home: &Path) -> CockpitPaths {

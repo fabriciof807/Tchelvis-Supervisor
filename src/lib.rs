@@ -13,7 +13,6 @@ pub mod model;
 pub mod orch;
 pub mod procs;
 pub mod setup;
-pub mod supervisor;
 pub mod tui;
 pub mod update;
 pub mod version;

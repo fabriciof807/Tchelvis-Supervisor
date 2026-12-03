@@ -171,7 +171,11 @@ pub fn restart(procs: &[OurProc], exe: &Path, log_dir: &Path) -> Result<Vec<Stri
         if args.is_empty() {
             continue;
         }
-        if use_systemd && args.first().map(String::as_str) == Some("daemon") {
+        // Legacy `supervisor watch` is no longer restarted; only restart `tchelvis daemon`.
+        if args.first().map(String::as_str) != Some("daemon") {
+            continue;
+        }
+        if use_systemd {
             if !systemd_restarted {
                 let status = Command::new("systemctl")
                     .args(["--user", "restart", "tchelvis.service"])
@@ -289,10 +293,16 @@ mod tests {
         let fake_exe = tmp.path().join("fake-tchelvis");
         crate::test_support::write_executable(&fake_exe, "#!/usr/bin/env sh\nexit 0\n");
 
-        let procs = vec![OurProc {
-            pid: 999999,
-            argv: vec!["tchelvis".into(), "supervisor".into(), "watch".into()],
-        }];
+        let procs = vec![
+            OurProc {
+                pid: 999998,
+                argv: vec!["tchelvis".into(), "supervisor".into(), "watch".into()],
+            },
+            OurProc {
+                pid: 999999,
+                argv: vec!["tchelvis".into(), "daemon".into(), "--socket".into(), "/tmp/test.sock".into()],
+            },
+        ];
         let out = restart(&procs, &fake_exe, &log_dir).unwrap();
         assert_eq!(out.len(), 1);
         assert!(

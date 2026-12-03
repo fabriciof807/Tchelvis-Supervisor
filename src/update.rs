@@ -628,7 +628,7 @@ pub fn run_update(
         let _stopped = procs::stop_processes(&running, Duration::from_secs(3));
 
         let setup_result = Command::new(&exe_path)
-            .args(["setup", "--set-default-layout"])
+            .arg("setup")
             .output();
 
         // Restart whatever we stopped even if setup failed, so an update never leaves the
@@ -645,7 +645,7 @@ pub fn run_update(
 
         let setup_out = setup_result.with_context(|| {
             format!(
-                "failed running `{} setup --set-default-layout`; retry with: tchelvis setup --set-default-layout",
+                "failed running `{} setup`; retry with: tchelvis setup",
                 exe_path.display()
             )
         })?;
@@ -654,12 +654,12 @@ pub fn run_update(
             let detail = stderr.trim();
             if detail.is_empty() {
                 bail!(
-                    "`tchelvis setup --set-default-layout` exited with {}; binary is updated — retry with: tchelvis setup --set-default-layout",
+                    "`tchelvis setup` exited with {}; binary is updated — retry with: tchelvis setup",
                     setup_out.status
                 );
             }
             bail!(
-                "`tchelvis setup --set-default-layout` exited with {} ({detail}); binary is updated — retry with: tchelvis setup --set-default-layout",
+                "`tchelvis setup` exited with {} ({detail}); binary is updated — retry with: tchelvis setup",
                 setup_out.status
             );
         }

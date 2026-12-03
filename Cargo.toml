@@ -3,7 +3,7 @@ name = "tchelvis"
 version = "0.2.0"
 edition = "2021"
 authors = ["notchelvis"]
-description = "Local-first, read-only dashboard and CLI for tracking coding agents running through Herdr (hc)"
+description = "TUI-first multi-agent DAG orchestrator, sandboxed loop runner, and ticket board"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
