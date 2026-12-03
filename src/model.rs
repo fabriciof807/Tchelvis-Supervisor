@@ -32,79 +32,6 @@ pub fn sanitize_terminal_text(s: &str) -> String {
     out.trim().to_string()
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum ProviderId {
-    #[default]
-    Github,
-    Gitlab,
-    Jira,
-    Linear,
-    Slack,
-    Runbooks,
-}
-
-impl ProviderId {
-    pub const ALL: [ProviderId; 6] = [
-        ProviderId::Github,
-        ProviderId::Gitlab,
-        ProviderId::Jira,
-        ProviderId::Linear,
-        ProviderId::Slack,
-        ProviderId::Runbooks,
-    ];
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            ProviderId::Github => "github",
-            ProviderId::Gitlab => "gitlab",
-            ProviderId::Jira => "jira",
-            ProviderId::Linear => "linear",
-            ProviderId::Slack => "slack",
-            ProviderId::Runbooks => "runbooks",
-        }
-    }
-}
-
-impl std::fmt::Display for ProviderId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ProviderStatus {
-    Ready,
-    #[default]
-    Inactive,
-    AuthExpired,
-    MissingScope,
-    RateLimited,
-    Offline,
-    Error,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct ProviderHealth {
-    pub provider: ProviderId,
-    pub status: ProviderStatus,
-    #[serde(default)]
-    pub detail: Option<String>,
-    #[serde(default)]
-    pub quota_remaining: Option<i64>,
-    #[serde(default)]
-    pub quota_limit: Option<i64>,
-    #[serde(default)]
-    pub quota_reset_at: Option<i64>,
-    #[serde(default)]
-    pub cooldown_until: Option<i64>,
-    #[serde(default)]
-    pub last_success_at: Option<i64>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum AgentLifecycle {
@@ -236,35 +163,6 @@ impl AttentionState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum CorrelationTier {
-    Exact,
-    Inferred,
-    Ambiguous,
-    #[default]
-    LocalOnly,
-}
-
-impl CorrelationTier {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            CorrelationTier::Exact => "exact",
-            CorrelationTier::Inferred => "inferred",
-            CorrelationTier::Ambiguous => "ambiguous",
-            CorrelationTier::LocalOnly => "local_only",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProvenanceEdge {
-    pub source: String,
-    pub target: String,
-    pub confidence: CorrelationTier,
-    pub detail: String,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct RemoteRepo {
     pub host: String,
@@ -293,132 +191,6 @@ pub struct WorkspaceInfo {
     pub commit_subject: Option<String>,
     #[serde(default)]
     pub remote_repo: Option<RemoteRepo>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CiCheckItem {
-    pub name: String,
-    pub status: String,
-    #[serde(default)]
-    pub conclusion: Option<String>,
-    #[serde(default)]
-    pub details_url: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct CiSummary {
-    pub overall_state: String,
-    pub total: usize,
-    pub passed: usize,
-    pub failed: usize,
-    pub pending: usize,
-    #[serde(default)]
-    pub failing_checks: Vec<String>,
-    #[serde(default)]
-    pub checks: Vec<CiCheckItem>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct ReviewSummary {
-    pub decision: String,
-    pub approved_count: usize,
-    pub changes_requested_count: usize,
-    pub commented_count: usize,
-    #[serde(default)]
-    pub reviewers: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeployReleaseRef {
-    #[serde(default)]
-    pub environment: Option<String>,
-    #[serde(default)]
-    pub deploy_state: Option<String>,
-    #[serde(default)]
-    pub latest_release_tag: Option<String>,
-    #[serde(default)]
-    pub release_url: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PullRequestRef {
-    pub provider: ProviderId,
-    pub number: u64,
-    pub title: String,
-    pub state: String,
-    pub is_draft: bool,
-    pub url: String,
-    pub head_branch: String,
-    #[serde(default)]
-    pub head_sha: Option<String>,
-    #[serde(default)]
-    pub local_ahead: bool,
-    #[serde(default)]
-    pub body_snippet: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IssueRef {
-    pub provider: ProviderId,
-    pub key: String,
-    pub title: String,
-    pub status: String,
-    #[serde(default)]
-    pub assignee: Option<String>,
-    #[serde(default)]
-    pub priority: Option<String>,
-    pub url: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SlackThreadRef {
-    pub workspace: String,
-    pub channel_id: String,
-    pub thread_ts: String,
-    pub url: String,
-    #[serde(default)]
-    pub title_snippet: Option<String>,
-    #[serde(default)]
-    pub reply_count: Option<u32>,
-    #[serde(default)]
-    pub latest_reply_at: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunbookRef {
-    pub path: String,
-    pub title: String,
-    pub summary: String,
-    #[serde(default)]
-    pub matched_reason: String,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    #[serde(default)]
-    pub service: Option<String>,
-    #[serde(default)]
-    pub ci_job: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct CorrelatedContext {
-    #[serde(default)]
-    pub pull_request: Option<PullRequestRef>,
-    #[serde(default)]
-    pub candidate_prs: Vec<PullRequestRef>,
-    #[serde(default)]
-    pub ci: Option<CiSummary>,
-    #[serde(default)]
-    pub review: Option<ReviewSummary>,
-    #[serde(default)]
-    pub deploy_release: Option<DeployReleaseRef>,
-    #[serde(default)]
-    pub issue: Option<IssueRef>,
-    #[serde(default)]
-    pub candidate_issues: Vec<String>,
-    #[serde(default)]
-    pub slack_threads: Vec<SlackThreadRef>,
-    #[serde(default)]
-    pub runbooks: Vec<RunbookRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -471,11 +243,6 @@ pub struct AgentRow {
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
     pub workspace: WorkspaceInfo,
-    pub correlation_tier: CorrelationTier,
-    #[serde(default)]
-    pub provenance: Vec<ProvenanceEdge>,
-    #[serde(default)]
-    pub context: CorrelatedContext,
     pub updated_at: i64,
 }
 
@@ -556,7 +323,6 @@ pub struct CockpitSnapshot {
     pub herdr_connected: bool,
     pub summary: FleetSummary,
     pub agents: Vec<AgentRow>,
-    pub providers: BTreeMap<ProviderId, ProviderHealth>,
 }
 
 impl Default for CockpitSnapshot {
@@ -570,7 +336,6 @@ impl Default for CockpitSnapshot {
             herdr_connected: false,
             summary: FleetSummary::default(),
             agents: Vec::new(),
-            providers: BTreeMap::new(),
         }
     }
 }
@@ -593,20 +358,6 @@ pub struct AgentSummaryRow {
     pub cwd: String,
     #[serde(default)]
     pub git_branch: Option<String>,
-    pub correlation_tier: CorrelationTier,
-    #[serde(default)]
-    pub ticket_key: Option<String>,
-    #[serde(default)]
-    pub ticket_status: Option<String>,
-    #[serde(default)]
-    pub pr_number: Option<u64>,
-    #[serde(default)]
-    pub pr_state: Option<String>,
-    #[serde(default)]
-    pub ci_state: Option<String>,
-    #[serde(default)]
-    pub review_state: Option<String>,
-    pub runbook_count: usize,
     pub updated_at: i64,
 }
 
@@ -624,19 +375,6 @@ impl AgentSummaryRow {
             active_children: row.active_children.clone(),
             cwd: row.workspace.cwd.clone(),
             git_branch: row.workspace.git_branch.clone(),
-            correlation_tier: row.correlation_tier,
-            ticket_key: row
-                .context
-                .issue
-                .as_ref()
-                .map(|i| i.key.clone())
-                .or_else(|| row.context.candidate_issues.first().cloned()),
-            ticket_status: row.context.issue.as_ref().map(|i| i.status.clone()),
-            pr_number: row.context.pull_request.as_ref().map(|p| p.number),
-            pr_state: row.context.pull_request.as_ref().map(|p| p.state.clone()),
-            ci_state: row.context.ci.as_ref().map(|c| c.overall_state.clone()),
-            review_state: row.context.review.as_ref().map(|r| r.decision.clone()),
-            runbook_count: row.context.runbooks.len(),
             updated_at: row.updated_at,
         }
     }
@@ -652,7 +390,6 @@ pub struct FleetSummaryProjection {
     pub herdr_connected: bool,
     pub summary: FleetSummary,
     pub agents: Vec<AgentSummaryRow>,
-    pub providers: BTreeMap<ProviderId, ProviderHealth>,
 }
 
 impl FleetSummaryProjection {
@@ -680,7 +417,6 @@ impl FleetSummaryProjection {
             herdr_connected: snap.herdr_connected,
             summary: snap.summary.clone(),
             agents,
-            providers: snap.providers.clone(),
         };
 
         // Enforce <256 KiB cap: drop oldest finished rows first, then truncate messages
@@ -739,7 +475,6 @@ pub struct IpcRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InspectResponse {
     pub agent: AgentRow,
-    pub providers: BTreeMap<ProviderId, ProviderHealth>,
 }
 
 #[cfg(test)]

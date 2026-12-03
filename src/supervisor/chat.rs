@@ -2,7 +2,6 @@ use super::fallback::FallbackProvider;
 use super::hc::HcSession;
 use super::ollama::CognitiveBackend;
 use super::state::AgentDurableState;
-use crate::home::DailyTask;
 use chrono::{DateTime, Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -10,6 +9,31 @@ use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyTask {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub priority: TaskPriority,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub completed_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskPriority {
+    High,
+    #[default]
+    Normal,
+    Low,
+}
 
 pub const CONTEXT_BUDGET_CHARS: usize = 4500;
 pub const QUESTION_MAX_CHARS: usize = 1000;
@@ -216,7 +240,7 @@ fn format_task_entry(task: &DailyTask) -> String {
         .unwrap_or_else(|| "Geral".to_string());
     let title = clean_and_cap(&task.title, TASK_TITLE_MAX_CHARS);
     // Title first: LFM2.5-350M copied lines up to the "]" and dropped a trailing title.
-    if matches!(task.priority, crate::home::TaskPriority::High) {
+    if matches!(task.priority, TaskPriority::High) {
         format!("- {title} [{tag}] (prioridade alta)")
     } else {
         format!("- {title} [{tag}]")
@@ -566,7 +590,7 @@ pub fn run_chat(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::home::{DailyTask, TaskPriority};
+    use super::{DailyTask, TaskPriority};
     use crate::supervisor::hc::HcSession;
     use crate::supervisor::state::{
         AgentDurableState, LifecycleState, PendingOperatorAction, Urgency,

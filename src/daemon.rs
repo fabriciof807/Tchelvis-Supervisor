@@ -1,16 +1,13 @@
 use crate::config::{CockpitConfig, CockpitPaths};
-use crate::correlate::{build_initial_agent_row, should_include_terminal};
-use crate::git::resolve_git_head_file;
-use crate::herdr::{parse_hc_event_line, FleetTracker, HcRpcSession, HerdrClient};
+use crate::git::{resolve_git_head_file, resolve_git_workspace};
+use crate::herdr::{parse_hc_event_line, FleetTracker, HcRpcSession, HcTerminal, HerdrClient};
 use crate::model::{
-    AgentRow, CockpitSnapshot, FleetSummary, FleetSummaryProjection, InspectResponse, IpcOp,
-    IpcRequest, LoopProgress, SNAPSHOT_SCHEMA_VERSION,
+    AgentRow, AttentionState, CockpitSnapshot, FleetSummary, FleetSummaryProjection,
+    InspectResponse, IpcOp, IpcRequest, LoopProgress, SNAPSHOT_SCHEMA_VERSION,
 };
 use crate::orch::delivery::{DeliveryScheduler, ScheduleOutcome};
 use crate::orch::reconciler::OrchReconciler;
 use crate::orch::store::OrchStore;
-use crate::providers::ProviderCoordinator;
-use crate::store::CacheStore;
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -37,13 +34,42 @@ struct RefreshRequest {
 
 struct DaemonPublishCtx<'a> {
     cfg: &'a CockpitConfig,
-    paths: &'a CockpitPaths,
-    store: &'a CacheStore,
     orch_store: &'a OrchStore,
-    coord: &'a ProviderCoordinator,
     shared_snap: &'a Arc<RwLock<CockpitSnapshot>>,
     tx: &'a broadcast::Sender<CockpitSnapshot>,
     pid: u32,
+}
+
+fn should_include_terminal(term: &HcTerminal, include_all: bool) -> bool {
+    if include_all || term.reported || term.labels.keys().any(|k| k.starts_with("cockpit.")) {
+        return true;
+    }
+    !term.is_plain_shell_foreground()
+}
+
+fn build_initial_agent_row(
+    term: &HcTerminal,
+    attention_state: AttentionState,
+    blocked_children: Vec<String>,
+    now_sec: i64,
+) -> AgentRow {
+    AgentRow {
+        address: term.address.clone(),
+        name: term.display_name(),
+        parent: FleetTracker::resolved_parent(term).map(ToString::to_string),
+        agent_kind: crate::agents::classify_agent_kind(term),
+        lifecycle: term.lifecycle(),
+        attention_state,
+        prompt_destructive: false,
+        blocked_children,
+        active_children: Vec::new(),
+        loop_progress: None,
+        turn: term.turn,
+        reported: term.reported,
+        labels: term.labels.clone(),
+        workspace: resolve_git_workspace(&term.effective_cwd()),
+        updated_at: term.status_ms.map(|ms| ms / 1000).unwrap_or(now_sec),
+    }
 }
 
 pub async fn ensure_daemon_running(paths: &CockpitPaths) -> Result<()> {
@@ -142,9 +168,7 @@ impl Drop for DaemonLock {
 pub async fn collect_once(
     cfg: &CockpitConfig,
     paths: &CockpitPaths,
-    store: &CacheStore,
     herdr: &HerdrClient,
-    coord: &ProviderCoordinator,
     include_all: bool,
     force_refresh: bool,
 ) -> Result<CockpitSnapshot> {
@@ -165,8 +189,6 @@ pub async fn collect_once(
         &mut tracker,
         cfg,
         paths,
-        store,
-        coord,
         herdr_connected,
         None,
         include_all,
@@ -234,8 +256,6 @@ pub async fn materialize_snapshot(
     tracker: &mut FleetTracker,
     cfg: &CockpitConfig,
     paths: &CockpitPaths,
-    store: &CacheStore,
-    coord: &ProviderCoordinator,
     herdr_connected: bool,
     daemon_pid: Option<u32>,
     include_all: bool,
@@ -246,9 +266,6 @@ pub async fn materialize_snapshot(
     materialize_snapshot_with_orch(
         tracker,
         cfg,
-        paths,
-        store,
-        coord,
         orch.as_ref(),
         herdr_connected,
         daemon_pid,
@@ -262,19 +279,16 @@ pub async fn materialize_snapshot(
 #[allow(clippy::too_many_arguments)]
 async fn materialize_snapshot_with_orch(
     tracker: &mut FleetTracker,
-    cfg: &CockpitConfig,
-    paths: &CockpitPaths,
-    store: &CacheStore,
-    coord: &ProviderCoordinator,
+    _cfg: &CockpitConfig,
     orch: Option<&OrchStore>,
     herdr_connected: bool,
     daemon_pid: Option<u32>,
     include_all: bool,
-    force_refresh: bool,
+    _force_refresh: bool,
     now_ms: i64,
 ) -> CockpitSnapshot {
     let now_sec = now_ms / 1000;
-    let ttl_cutoff_ms = now_ms - (cfg.retention.finished_ttl_hours as i64) * 3600 * 1000;
+    let ttl_cutoff_ms = now_ms - 72 * 3600 * 1000;
     let blocked_children_map = tracker.blocked_children_map(now_ms);
     let active_orch_children = orch
         .and_then(|s| s.active_dispatches_by_parent().ok())
@@ -309,12 +323,8 @@ async fn materialize_snapshot_with_orch(
 
     label_active_children(&mut agents);
 
-    coord
-        .enrich_agents(&mut agents, cfg, store, &paths.home_dir, force_refresh)
-        .await;
     AgentRow::sort_for_attention_queue(&mut agents);
 
-    let providers = coord.check_all_health(cfg, store, &paths.home_dir).await;
     let summary = FleetSummary::from_agents(&agents);
 
     CockpitSnapshot {
@@ -326,7 +336,6 @@ async fn materialize_snapshot_with_orch(
         herdr_connected,
         summary,
         agents,
-        providers,
     }
 }
 
@@ -344,9 +353,6 @@ async fn refresh_and_publish_snapshot(
     let updated = materialize_snapshot_with_orch(
         tracker,
         ctx.cfg,
-        ctx.paths,
-        ctx.store,
-        ctx.coord,
         Some(ctx.orch_store),
         herdr_connected,
         Some(ctx.pid),
@@ -497,10 +503,8 @@ pub async fn run_daemon(
         .with_context(|| format!("failed binding Unix socket at {}", sock_path.display()))?;
     fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
 
-    let store = CacheStore::open(&paths.db_file())?;
     let orch_store = OrchStore::open(&paths.orch_db_file())?;
     let herdr = HerdrClient::default();
-    let coord = ProviderCoordinator::new();
     let mut rpc: Option<HcRpcSession> = None;
     let mut tracker = FleetTracker::new();
     let pid = std::process::id();
@@ -520,9 +524,6 @@ pub async fn run_daemon(
     let initial_snap = materialize_snapshot_with_orch(
         &mut tracker,
         &cfg,
-        &paths,
-        &store,
-        &coord,
         Some(&orch_store),
         herdr_connected,
         Some(pid),
@@ -552,10 +553,7 @@ pub async fn run_daemon(
 
     let pub_ctx = DaemonPublishCtx {
         cfg: &cfg,
-        paths: &paths,
-        store: &store,
         orch_store: &orch_store,
-        coord: &coord,
         shared_snap: &shared_snap,
         tx: &tx,
         pid,
@@ -585,9 +583,7 @@ pub async fn run_daemon(
                     let o_tx = orch_wake_tx.clone();
                     let cfg_c = cfg.clone();
                     let paths_c = paths.clone();
-                    let store_c = store.clone();
                     let herdr_c = herdr.clone();
-                    let coord_c = coord.clone();
                     tokio::spawn(async move {
                         let _ = handle_ipc_client(
                             stream,
@@ -597,9 +593,7 @@ pub async fn run_daemon(
                             o_tx,
                             cfg_c,
                             paths_c,
-                            store_c,
                             herdr_c,
-                            coord_c,
                         ).await;
                     });
                 }
@@ -835,7 +829,6 @@ pub async fn run_daemon(
             }
             _ = reconcile_tick.tick() => {
                 let ts_ms = chrono::Utc::now().timestamp_millis();
-                let _ = store.prune_expired(ts_ms / 1000, cfg.retention.finished_ttl_hours);
                 if event_child_and_reader.is_none() {
                     event_buf.clear();
                     event_child_and_reader = herdr.spawn_events_stream().ok();
@@ -946,9 +939,7 @@ async fn handle_ipc_client(
     orch_wake_tx: mpsc::Sender<()>,
     cfg: CockpitConfig,
     paths: CockpitPaths,
-    store: CacheStore,
     herdr: HerdrClient,
-    coord: ProviderCoordinator,
 ) -> Result<()> {
     handle_ipc_client_with_timeout(
         stream,
@@ -958,9 +949,7 @@ async fn handle_ipc_client(
         orch_wake_tx,
         cfg,
         paths,
-        store,
         herdr,
-        coord,
         IPC_REFRESH_WAIT_TIMEOUT,
     )
     .await
@@ -975,9 +964,7 @@ async fn handle_ipc_client_with_timeout(
     orch_wake_tx: mpsc::Sender<()>,
     cfg: CockpitConfig,
     paths: CockpitPaths,
-    store: CacheStore,
     herdr: HerdrClient,
-    coord: ProviderCoordinator,
     refresh_timeout: Duration,
 ) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
@@ -992,7 +979,7 @@ async fn handle_ipc_client_with_timeout(
     match req.op {
         IpcOp::Status => {
             let snap = if req.include_all {
-                collect_once(&cfg, &paths, &store, &herdr, &coord, true, false).await?
+                collect_once(&cfg, &paths, &herdr, true, false).await?
             } else {
                 let stale =
                     chrono::Utc::now().timestamp() - shared_snap.read().await.generated_at >= 2;
@@ -1025,8 +1012,7 @@ async fn handle_ipc_client_with_timeout(
             let agent = match found {
                 Some(a) => a,
                 None => {
-                    let all_snap =
-                        collect_once(&cfg, &paths, &store, &herdr, &coord, true, false).await?;
+                    let all_snap = collect_once(&cfg, &paths, &herdr, true, false).await?;
                     all_snap
                         .agents
                         .into_iter()
@@ -1034,10 +1020,7 @@ async fn handle_ipc_client_with_timeout(
                         .with_context(|| format!("terminal '{}' not found", target))?
                 }
             };
-            let resp = InspectResponse {
-                agent,
-                providers: snap.providers,
-            };
+            let resp = InspectResponse { agent };
             let mut out = serde_json::to_string(&resp)?;
             out.push('\n');
             write_half.write_all(out.as_bytes()).await?;
@@ -1122,8 +1105,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = make_test_paths(tmp.path());
         let cfg = CockpitConfig::default();
-        let store = CacheStore::open(&paths.db_file()).unwrap();
-        let coord = ProviderCoordinator::new();
 
         let mut tracker = FleetTracker::new();
         let agent_fg = Some(crate::herdr::HcForeground {
@@ -1171,8 +1152,6 @@ mod tests {
             &mut tracker,
             &cfg,
             &paths,
-            &store,
-            &coord,
             true,
             Some(1),
             false,
@@ -1224,8 +1203,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = make_test_paths(tmp.path());
         let cfg = CockpitConfig::default();
-        let store = CacheStore::open(&paths.db_file()).unwrap();
-        let coord = ProviderCoordinator::new();
 
         let agent_fg = Some(crate::herdr::HcForeground {
             name: Some("claude".into()),
@@ -1334,8 +1311,6 @@ mod tests {
             &mut tracker,
             &cfg,
             &paths,
-            &store,
-            &coord,
             true,
             Some(1),
             false,
@@ -1521,9 +1496,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = make_test_paths(tmp.path());
         let cfg = CockpitConfig::default();
-        let store = CacheStore::open(&paths.db_file()).unwrap();
         let herdr = HerdrClient::new("/nonexistent-hc");
-        let coord = ProviderCoordinator::new();
 
         let stale_snap = CockpitSnapshot {
             generated_at: 0,
@@ -1568,9 +1541,7 @@ mod tests {
             orch_wake_tx.clone(),
             cfg.clone(),
             paths.clone(),
-            store.clone(),
             herdr.clone(),
-            coord.clone(),
             Duration::from_secs(2),
         ));
         let (rh, mut wh) = client_stream.into_split();
@@ -1603,9 +1574,7 @@ mod tests {
             orch_wake_tx.clone(),
             cfg.clone(),
             paths.clone(),
-            store.clone(),
             herdr.clone(),
-            coord.clone(),
             Duration::from_secs(2),
         ));
         let (rh, mut wh) = client_stream.into_split();
@@ -1641,9 +1610,7 @@ mod tests {
             orch_wake_tx,
             cfg,
             paths,
-            store,
             herdr,
-            coord,
             Duration::from_millis(15),
         ));
         let (rh, mut wh) = client_stream.into_split();
@@ -1668,10 +1635,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = make_test_paths(tmp.path());
         let cfg = CockpitConfig::default();
-        let store = CacheStore::open(&paths.db_file()).unwrap();
         let orch_store = OrchStore::open(&paths.orch_db_file()).unwrap();
         let herdr = HerdrClient::new("/nonexistent-hc");
-        let coord = ProviderCoordinator::new();
         let shared_snap = Arc::new(RwLock::new(CockpitSnapshot::default()));
         let (tx, mut rx) = broadcast::channel::<CockpitSnapshot>(8);
         let mut tracker = FleetTracker::new();
@@ -1680,10 +1645,7 @@ mod tests {
 
         let pub_ctx = DaemonPublishCtx {
             cfg: &cfg,
-            paths: &paths,
-            store: &store,
             orch_store: &orch_store,
-            coord: &coord,
             shared_snap: &shared_snap,
             tx: &tx,
             pid: 777,

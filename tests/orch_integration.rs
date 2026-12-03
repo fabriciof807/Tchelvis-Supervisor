@@ -28,8 +28,6 @@ use tchelvis::orch::{
     DispatchContext, DispatchStatus, MessageType, OrchRun, OrchTask, PointerState, RunStatus,
     TaskStatus, BLOCKED_SUPERVISOR_GRACE_MS, POINTER_RETRY_BACKOFF_MS, WORKER_DONE_QUIET_MS,
 };
-use tchelvis::providers::ProviderCoordinator;
-use tchelvis::store::CacheStore;
 
 fn make_paths(root: &std::path::Path) -> CockpitPaths {
     let paths = CockpitPaths {
@@ -615,9 +613,7 @@ async fn scenario_7_active_children_map_and_snapshot_projection_exclude_complete
     let tmp = tempfile::tempdir().unwrap();
     let paths = make_paths(tmp.path());
     let cfg = CockpitConfig::default();
-    let cache_store = CacheStore::open(&paths.db_file()).unwrap();
     let orch_store = OrchStore::open(&paths.orch_db_file()).unwrap();
-    let coord = ProviderCoordinator::new();
 
     orch_store.create_run(&sample_run("run_1", "t1")).unwrap();
     orch_store
@@ -710,8 +706,6 @@ async fn scenario_7_active_children_map_and_snapshot_projection_exclude_complete
         &mut tracker,
         &cfg,
         &paths,
-        &cache_store,
-        &coord,
         true,
         None,
         false,

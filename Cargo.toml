@@ -16,7 +16,6 @@ flate2 = "1"
 libc = "0.2"
 ratatui = "0.29"
 regex = "1.10"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }

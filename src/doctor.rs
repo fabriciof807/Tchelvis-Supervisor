@@ -5,15 +5,11 @@ use crate::assets::{
 use crate::config::{CockpitConfig, CockpitPaths};
 use crate::herdr::HerdrClient;
 use crate::logging::redact_secrets;
-use crate::model::{ProviderHealth, ProviderId};
 use crate::orch::preamble::{
     orchestration_opencode_command_markdown, orchestration_skill_file_markdown, ORCH_SKILL_NAME,
 };
-use crate::providers::ProviderCoordinator;
-use crate::store::CacheStore;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -29,11 +25,10 @@ pub struct DoctorReport {
     pub overall_status: String,
     pub cockpit_version: String,
     pub checks: Vec<DoctorCheck>,
-    pub providers: BTreeMap<ProviderId, ProviderHealth>,
 }
 
 pub async fn run_doctor(
-    cfg: &CockpitConfig,
+    _cfg: &CockpitConfig,
     paths: &CockpitPaths,
     bundle_out: Option<&Path>,
 ) -> Result<DoctorReport> {
@@ -147,40 +142,19 @@ pub async fn run_doctor(
         });
     }
 
-    // 4. Check SQLite store & runtime directory
+    // 4. Check Orchestration SQLite store (`orch.db`) & runtime directory
     let _ = paths.ensure_dirs();
-    let store = match CacheStore::open(&paths.db_file()) {
-        Ok(s) => {
-            let sock_exists = paths.socket_file().exists();
-            checks.push(DoctorCheck {
-                name: "storage_ipc".into(),
-                status: "ok".into(),
-                detail: format!(
-                    "SQLite WAL ready at {}; socket_present={sock_exists}; log={}",
-                    paths.db_file().display(),
-                    paths.log_file().display()
-                ),
-            });
-            s
-        }
-        Err(e) => {
-            has_fail = true;
-            checks.push(DoctorCheck {
-                name: "storage_ipc".into(),
-                status: "fail".into(),
-                detail: format!("SQLite error: {e}"),
-            });
-            CacheStore::open_in_memory()?
-        }
-    };
-
-    // 4b. Check Orchestration SQLite store (`orch.db`)
     match crate::orch::store::OrchStore::open(&paths.orch_db_file()) {
         Ok(_) => {
+            let sock_exists = paths.socket_file().exists();
             checks.push(DoctorCheck {
                 name: "orch_db".into(),
                 status: "ok".into(),
-                detail: format!("SQLite WAL ready at {}", paths.orch_db_file().display()),
+                detail: format!(
+                    "SQLite WAL ready at {}; socket_present={sock_exists}; log={}",
+                    paths.orch_db_file().display(),
+                    paths.log_file().display()
+                ),
             });
         }
         Err(e) => {
@@ -279,11 +253,7 @@ pub async fn run_doctor(
         });
     }
 
-    // 5. Check all 6 providers
-    let coord = ProviderCoordinator::new();
-    let providers = coord.check_all_health(cfg, &store, &paths.home_dir).await;
-
-    // 6. Check Durable Supervisor configuration & state
+    // 5. Check Durable Supervisor configuration & state
     let sup_cfg = crate::supervisor::config::SupervisorConfig::load();
     let legacy_state = crate::supervisor::config::SupervisorConfig::legacy_state_file_path();
     let sup_mode = crate::supervisor::state::DurableStateStore::load_or_init_with_fallback(
@@ -339,7 +309,6 @@ pub async fn run_doctor(
         },
         cockpit_version: env!("CARGO_PKG_VERSION").to_string(),
         checks,
-        providers,
     };
 
     if let Some(out_path) = bundle_out {

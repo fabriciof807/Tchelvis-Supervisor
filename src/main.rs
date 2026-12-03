@@ -6,14 +6,11 @@ use tchelvis::config::{CockpitConfig, CockpitPaths};
 use tchelvis::daemon::{collect_once, query_socket_once, run_daemon};
 use tchelvis::doctor::run_doctor;
 use tchelvis::herdr::HerdrClient;
-use tchelvis::home::{self, unix_now_secs, DailyTaskStore, HomeSnapshot, TaskPriority};
 use tchelvis::logging::{init_logging, read_filtered_logs};
 use tchelvis::model::{
     AgentRow, AttentionState, CockpitSnapshot, InspectResponse, IpcOp, IpcRequest,
 };
-use tchelvis::providers::ProviderCoordinator;
 use tchelvis::setup::{run_setup_with, run_uninstall, SetupOptions};
-use tchelvis::store::CacheStore;
 use tchelvis::supervisor::state::SupervisorMode;
 use tchelvis::supervisor::{
     approve_action, current_status, ignore_action, load_model, run_supervisor_daemon,
@@ -164,32 +161,12 @@ enum Commands {
     },
     /// Launch the interactive Ratatui Cockpit & Durable Supervisor TUI dashboard
     Tui,
-    /// Show Projects in Development and Daily Tasks summary
-    Home {
-        /// Output full HomeSnapshot JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Manage Daily Tasks
-    Task {
-        #[command(subcommand)]
-        action: TaskCommand,
-    },
     /// Manage the Pi-Durable FSM Supervisor (tick, status, approve, ignore, mode, unload, watch)
     Supervisor {
         #[command(subcommand)]
         action: SupervisorCommands,
     },
-    /// Show AI account usage limits and quotas via ai-usagebar
-    Usage {
-        /// Output UsageBarSnapshot JSON
-        #[arg(long)]
-        json: bool,
-        /// Auto-detect local provider credentials before fetching (`ai-usagebar detect`)
-        #[arg(long)]
-        detect: bool,
-    },
-    /// Ask read-only questions about active agents and Daily Tasks
+    /// Ask read-only questions about active agents
     Chat {
         #[command(subcommand)]
         action: ChatCommand,
@@ -218,56 +195,6 @@ enum ChatCommand {
         request: Option<String>,
         /// Question text (when --request is not used)
         question: Vec<String>,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum TaskCommand {
-    /// List all daily tasks
-    List {
-        /// Output full HomeSnapshot JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Add a new daily task
-    Add {
-        /// Optional project name to associate with this task
-        #[arg(long)]
-        project: Option<String>,
-        /// Task priority (high, normal, low)
-        #[arg(long, default_value = "normal")]
-        priority: String,
-        /// Output full HomeSnapshot JSON
-        #[arg(long)]
-        json: bool,
-        /// Open $VISUAL / $EDITOR to compose a multi-line task title
-        #[arg(long)]
-        edit: bool,
-        /// Task title
-        #[arg(required_unless_present = "edit")]
-        title: Vec<String>,
-    },
-    /// Toggle a daily task's completed state
-    Toggle {
-        /// Task ID (e.g. t-1)
-        id: String,
-        /// Output full HomeSnapshot JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Remove a daily task by ID
-    Remove {
-        /// Task ID (e.g. t-1)
-        id: String,
-        /// Output full HomeSnapshot JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Remove all completed daily tasks
-    ClearDone {
-        /// Output full HomeSnapshot JSON
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -521,10 +448,8 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Daemon { once, socket } => {
             if once {
-                let store = CacheStore::open(&paths.db_file())?;
                 let herdr = HerdrClient::default();
-                let coord = ProviderCoordinator::new();
-                let snap = collect_once(&cfg, &paths, &store, &herdr, &coord, false, false).await?;
+                let snap = collect_once(&cfg, &paths, &herdr, false, false).await?;
                 println!("{}", serde_json::to_string_pretty(&snap)?);
                 return Ok(());
             }
@@ -598,20 +523,14 @@ async fn main() -> Result<()> {
             let resp: InspectResponse = match query_socket_once(&sock, &req).await {
                 Ok(r) => r,
                 Err(_) => {
-                    let store = CacheStore::open(&paths.db_file())?;
                     let herdr = HerdrClient::default();
-                    let coord = ProviderCoordinator::new();
-                    let snap =
-                        collect_once(&cfg, &paths, &store, &herdr, &coord, true, false).await?;
+                    let snap = collect_once(&cfg, &paths, &herdr, true, false).await?;
                     let agent = snap
                         .agents
                         .into_iter()
                         .find(|a| a.address == terminal || a.name == terminal)
                         .with_context(|| format!("terminal '{}' not found", terminal))?;
-                    InspectResponse {
-                        agent,
-                        providers: snap.providers,
-                    }
+                    InspectResponse { agent }
                 }
             };
             if json {
@@ -1356,15 +1275,12 @@ async fn main() -> Result<()> {
                         &cfg.state_file_path,
                         tchelvis::supervisor::config::SupervisorConfig::legacy_state_file_path(),
                     )?;
-                    let tasks = DailyTaskStore::load_or_init(&DailyTaskStore::default_path(&paths_clone))
-                        .ok()
-                        .map(|s| s.tasks);
                     let slot_lock = tchelvis::supervisor::slot_lock::slot_lock_path(&cfg);
                     let deps = ChatDeps {
                         container_mode,
                         sessions,
                         agents: &store.agents,
-                        tasks,
+                        tasks: None,
                         primary: &primary,
                         primary_label,
                         fallback: Some(&fb),
@@ -1411,178 +1327,6 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Home { json } => {
-            let paths_clone = paths.clone();
-            let snap = tokio::task::spawn_blocking(move || home::build_home_snapshot(&paths_clone))
-                .await
-                .context("home snapshot task panicked")??;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&snap)?);
-            } else {
-                print_human_home(&snap);
-            }
-            Ok(())
-        }
-        Commands::Task { action } => {
-            let paths_clone = paths.clone();
-            let task_path = DailyTaskStore::default_path(&paths);
-            match action {
-                TaskCommand::List { json } => {
-                    let snap = tokio::task::spawn_blocking(move || {
-                        home::build_home_snapshot(&paths_clone)
-                    })
-                    .await
-                    .context("task list task panicked")??;
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&snap)?);
-                    } else {
-                        print_human_tasks(&snap);
-                    }
-                    Ok(())
-                }
-                TaskCommand::Add {
-                    project,
-                    priority,
-                    json,
-                    edit,
-                    title,
-                } => {
-                    let initial = title.join(" ");
-                    let final_title = if edit {
-                        let visual = std::env::var("VISUAL").ok();
-                        let editor_env = std::env::var("EDITOR").ok();
-                        let nvi_available = std::env::var_os("PATH").is_some_and(|paths| {
-                            use std::os::unix::fs::PermissionsExt;
-                            std::env::split_paths(&paths).any(|dir| {
-                                let candidate = dir.join("nvi");
-                                candidate.metadata().is_ok_and(|m| {
-                                    m.is_file() && (m.permissions().mode() & 0o111 != 0)
-                                })
-                            })
-                        });
-                        let editor = home::resolve_editor(
-                            visual.as_deref(),
-                            editor_env.as_deref(),
-                            nvi_available,
-                        );
-                        let temp_dir = std::env::temp_dir();
-                        let edited = tokio::task::spawn_blocking(move || {
-                            home::edit_text_with_editor(&editor, &initial, &temp_dir)
-                        })
-                        .await
-                        .context("task add --edit task panicked")??;
-                        let Some(text) = edited else {
-                            println!("Cancelado: texto vazio");
-                            return Ok(());
-                        };
-                        text
-                    } else {
-                        if initial.trim().is_empty() {
-                            bail!("Task title cannot be empty");
-                        }
-                        initial
-                    };
-                    let prio = TaskPriority::from_str_loose(&priority);
-                    let (task, snap) = tokio::task::spawn_blocking(move || -> Result<_> {
-                        let mut store = DailyTaskStore::load_or_init(&task_path)?;
-                        let task = store.add_task(&final_title, project, prio, unix_now_secs());
-                        store.save(&task_path)?;
-                        let snap = home::build_home_snapshot(&paths_clone)?;
-                        Ok((task, snap))
-                    })
-                    .await
-                    .context("task add task panicked")??;
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&snap)?);
-                    } else {
-                        let proj = task
-                            .project
-                            .as_deref()
-                            .map(|p| format!(" [{p}]"))
-                            .unwrap_or_default();
-                        println!(
-                            "Added {} ({}){} {}",
-                            task.id,
-                            task.priority.as_str(),
-                            proj,
-                            home::table_title(&task.title)
-                        );
-                    }
-                    Ok(())
-                }
-                TaskCommand::Toggle { id, json } => {
-                    let (task, snap) = tokio::task::spawn_blocking(move || -> Result<_> {
-                        let mut store = DailyTaskStore::load_or_init(&task_path)?;
-                        let Some(task) = store.toggle_task(&id, unix_now_secs()) else {
-                            bail!("Task '{}' not found", id);
-                        };
-                        store.save(&task_path)?;
-                        let snap = home::build_home_snapshot(&paths_clone)?;
-                        Ok((task, snap))
-                    })
-                    .await
-                    .context("task toggle task panicked")??;
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&snap)?);
-                    } else {
-                        let mark = if task.done { "x" } else { " " };
-                        println!("[{mark}] {} {}", task.id, task.title);
-                    }
-                    Ok(())
-                }
-                TaskCommand::Remove { id, json } => {
-                    let id_clone = id.clone();
-                    let snap = tokio::task::spawn_blocking(move || -> Result<_> {
-                        let mut store = DailyTaskStore::load_or_init(&task_path)?;
-                        if !store.remove_task(&id_clone) {
-                            bail!("Task '{}' not found", id_clone);
-                        }
-                        store.save(&task_path)?;
-                        home::build_home_snapshot(&paths_clone)
-                    })
-                    .await
-                    .context("task remove task panicked")??;
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&snap)?);
-                    } else {
-                        println!("Removed task {id}");
-                    }
-                    Ok(())
-                }
-                TaskCommand::ClearDone { json } => {
-                    let (cleared, snap) = tokio::task::spawn_blocking(move || -> Result<_> {
-                        let mut store = DailyTaskStore::load_or_init(&task_path)?;
-                        let cleared = store.clear_done();
-                        if cleared > 0 {
-                            store.save(&task_path)?;
-                        }
-                        let snap = home::build_home_snapshot(&paths_clone)?;
-                        Ok((cleared, snap))
-                    })
-                    .await
-                    .context("task clear-done task panicked")??;
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&snap)?);
-                    } else {
-                        println!("Cleared {cleared} completed task(s).");
-                    }
-                    Ok(())
-                }
-            }
-        }
-        Commands::Usage { json, detect } => {
-            let snap = tokio::task::spawn_blocking(move || {
-                tchelvis::usage::collect_usage_snapshot(detect)
-            })
-            .await
-            .context("usage snapshot task panicked")?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&snap)?);
-            } else {
-                println!("{}", tchelvis::usage::format_human_usage(&snap));
-            }
-            Ok(())
-        }
         Commands::Orch { action } => {
             tchelvis::orch::cli::execute_orch_command(action, &cfg, &paths).await
         }
@@ -1625,10 +1369,8 @@ async fn obtain_snapshot(
         }
     }
 
-    let store = CacheStore::open(&paths.db_file())?;
     let herdr = HerdrClient::default();
-    let coord = ProviderCoordinator::new();
-    collect_once(cfg, paths, &store, &herdr, &coord, include_all, refresh).await
+    collect_once(cfg, paths, &herdr, include_all, refresh).await
 }
 
 fn print_human_status(snap: &CockpitSnapshot) {
@@ -1677,17 +1419,11 @@ fn format_human_status_row(row: &AgentRow) -> String {
         .as_deref()
         .unwrap_or("Local / No PR");
     let ticket = row
-        .context
-        .issue
-        .as_ref()
-        .map(|i| format!("{} ({})", i.key, i.status))
-        .or_else(|| row.context.candidate_issues.first().cloned())
+        .labels
+        .get("cockpit.issue")
+        .cloned()
         .unwrap_or_else(|| "-".into());
-    let pr_ci = match (&row.context.pull_request, &row.context.ci) {
-        (Some(pr), Some(ci)) => format!("#{} [{}]", pr.number, ci.overall_state),
-        (Some(pr), None) => format!("#{} ({})", pr.number, pr.state),
-        _ => "-".into(),
-    };
+    let pr_ci = "-".to_string();
     let name_col = if row
         .labels
         .get("cockpit.loop_run")
@@ -1727,50 +1463,6 @@ fn print_human_inspect(resp: &InspectResponse) {
         a.workspace.git_branch.as_deref().unwrap_or("none"),
         a.workspace.git_head_sha.as_deref().unwrap_or("none")
     );
-    println!("Correlation Tier: {}", a.correlation_tier.as_str());
-    if !a.provenance.is_empty() {
-        println!("Provenance:");
-        for edge in &a.provenance {
-            println!(
-                "  - [{}] {} -> {} ({})",
-                edge.confidence.as_str(),
-                edge.source,
-                edge.target,
-                edge.detail
-            );
-        }
-    }
-    if let Some(pr) = &a.context.pull_request {
-        println!(
-            "Pull Request: #{} {} ({}) - {}",
-            pr.number, pr.title, pr.state, pr.url
-        );
-    } else {
-        println!("Pull Request: Local / No PR");
-    }
-    if let Some(ci) = &a.context.ci {
-        println!(
-            "CI Checks: {} (passed={}, failed={}, pending={})",
-            ci.overall_state, ci.passed, ci.failed, ci.pending
-        );
-    }
-    if let Some(iss) = &a.context.issue {
-        println!(
-            "Ticket: {} [{}] {} ({})",
-            iss.key, iss.status, iss.title, iss.url
-        );
-    } else if !a.context.candidate_issues.is_empty() {
-        println!(
-            "Candidate Ticket Keys: {}",
-            a.context.candidate_issues.join(", ")
-        );
-    }
-    if !a.context.runbooks.is_empty() {
-        println!("Matched Local Runbooks:");
-        for rb in &a.context.runbooks {
-            println!("  - {} ({}) [{}]", rb.title, rb.path, rb.matched_reason);
-        }
-    }
 }
 
 fn print_human_doctor(rep: &tchelvis::doctor::DoctorReport) {
@@ -1781,79 +1473,6 @@ fn print_human_doctor(rep: &tchelvis::doctor::DoctorReport) {
     println!("\nSystem Checks:");
     for c in &rep.checks {
         println!("  [{:<13}] {:<14} {}", c.status, c.name, c.detail);
-    }
-    println!("\nProviders:");
-    for (id, h) in &rep.providers {
-        println!(
-            "  [{:?}] {:<10} {}",
-            h.status,
-            id.as_str(),
-            h.detail.as_deref().unwrap_or("")
-        );
-    }
-}
-
-fn print_human_home(snap: &HomeSnapshot) {
-    println!(
-        "Cockpit Home — {} projects ({} active), {} running agents ({} blocked), {} pending / {} done tasks",
-        snap.summary.total_projects,
-        snap.summary.active_projects,
-        snap.summary.running_agents,
-        snap.summary.blocked_agents,
-        snap.summary.tasks_pending,
-        snap.summary.tasks_done,
-    );
-    println!("\nProjects in Development:");
-    if snap.projects.is_empty() {
-        println!("  (none discovered)");
-    } else {
-        for p in &snap.projects {
-            let branch = p.git_branch.as_deref().unwrap_or("-");
-            let dirty = if p.git_dirty_count > 0 {
-                format!(" *{}", p.git_dirty_count)
-            } else {
-                String::new()
-            };
-            println!(
-                "  [{:<10}] {:<20} branch={}{} agents={}/{} tasks={}",
-                p.status_label,
-                truncate_col(&p.name, 20),
-                branch,
-                dirty,
-                p.active_agents,
-                p.blocked_agents,
-                p.open_tasks,
-            );
-        }
-    }
-    println!();
-    print_human_tasks(snap);
-}
-
-fn print_human_tasks(snap: &HomeSnapshot) {
-    println!(
-        "Daily Tasks ({} pending, {} done):",
-        snap.summary.tasks_pending, snap.summary.tasks_done
-    );
-    if snap.tasks.is_empty() {
-        println!("  (no tasks)");
-        return;
-    }
-    for t in &snap.tasks {
-        let mark = if t.done { "x" } else { " " };
-        let proj = t
-            .project
-            .as_deref()
-            .map(|p| format!(" [{p}]"))
-            .unwrap_or_default();
-        println!(
-            "  [{}] {:<5} ({}){:<14} {}",
-            mark,
-            t.id,
-            t.priority.as_str(),
-            proj,
-            home::table_title(&t.title)
-        );
     }
 }
 
@@ -2005,37 +1624,6 @@ mod tests {
     }
 
     #[test]
-    fn task_add_edit_makes_title_optional() {
-        let cli = Cli::try_parse_from(["tchelvis", "task", "add", "--edit"]).unwrap();
-        match cli.command {
-            Commands::Task {
-                action: TaskCommand::Add { edit, title, .. },
-            } => {
-                assert!(edit);
-                assert!(title.is_empty());
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn task_add_edit_accepts_prefill_text() {
-        let cli = Cli::try_parse_from([
-            "tchelvis", "task", "add", "--edit", "--", "rascunho", "longo",
-        ])
-        .unwrap();
-        match cli.command {
-            Commands::Task {
-                action: TaskCommand::Add { edit, title, .. },
-            } => {
-                assert!(edit);
-                assert_eq!(title, vec!["rascunho", "longo"]);
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-    }
-
-    #[test]
     fn supervisor_rules_test_enforces_flag_exclusivity() {
         assert!(Cli::try_parse_from(["tchelvis", "supervisor", "rules"]).is_ok());
         assert!(Cli::try_parse_from(["tchelvis", "supervisor", "rules", "--json"]).is_ok());
@@ -2128,9 +1716,6 @@ mod tests {
                 message: Some("loop 20261124-193000-cafe".to_string()),
             },
             workspace: Default::default(),
-            correlation_tier: tchelvis::model::CorrelationTier::LocalOnly,
-            context: Default::default(),
-            provenance: vec![],
             labels,
             blocked_children: vec![],
             active_children: vec![],

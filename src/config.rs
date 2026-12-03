@@ -1,88 +1,15 @@
-use crate::model::ProviderId;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
-use tokio::process::Command;
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum JiraAuthMode {
-    #[default]
-    Basic,
-    Bearer,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct JiraConfig {
-    #[serde(default)]
-    pub base_url: Option<String>,
-    #[serde(default)]
-    pub email: Option<String>,
-    #[serde(default)]
-    pub auth_mode: JiraAuthMode,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GitlabConfig {
-    #[serde(default = "default_gitlab_url")]
-    pub base_url: String,
-}
-
-fn default_gitlab_url() -> String {
-    "https://gitlab.com".to_string()
-}
-
-impl Default for GitlabConfig {
-    fn default() -> Self {
-        Self {
-            base_url: default_gitlab_url(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ProviderCredentialConfig {
-    #[serde(default)]
-    pub secret_command: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RetentionConfig {
-    #[serde(default = "default_finished_ttl_hours")]
-    pub finished_ttl_hours: u64,
-}
-
-fn default_finished_ttl_hours() -> u64 {
-    72
-}
-
-impl Default for RetentionConfig {
-    fn default() -> Self {
-        Self {
-            finished_ttl_hours: default_finished_ttl_hours(),
-        }
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CockpitConfig {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
-    #[serde(default)]
-    pub jira: JiraConfig,
-    #[serde(default)]
-    pub gitlab: GitlabConfig,
-    #[serde(default)]
-    pub providers: BTreeMap<String, ProviderCredentialConfig>,
-    #[serde(default)]
-    pub retention: RetentionConfig,
 }
 
 fn default_schema_version() -> u32 {
@@ -93,10 +20,6 @@ impl Default for CockpitConfig {
     fn default() -> Self {
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
-            jira: JiraConfig::default(),
-            gitlab: GitlabConfig::default(),
-            providers: BTreeMap::new(),
-            retention: RetentionConfig::default(),
         }
     }
 }
@@ -172,10 +95,6 @@ impl CockpitPaths {
 
     pub fn hooks_dir(&self) -> PathBuf {
         self.config_dir.join("hooks")
-    }
-
-    pub fn db_file(&self) -> PathBuf {
-        self.data_dir.join("state.db")
     }
 
     pub fn orch_db_file(&self) -> PathBuf {
@@ -257,86 +176,6 @@ impl CockpitConfig {
         }
         Ok(())
     }
-
-    pub async fn resolve_token(&self, provider: ProviderId) -> Option<String> {
-        let env_val = match provider {
-            ProviderId::Github => std::env::var("GITHUB_TOKEN").ok(),
-            ProviderId::Gitlab => std::env::var("GITLAB_TOKEN").ok(),
-            ProviderId::Jira => crate::envvars::var("JIRA_TOKEN"),
-            ProviderId::Linear => crate::envvars::var("LINEAR_TOKEN"),
-            ProviderId::Slack => crate::envvars::var("SLACK_TOKEN"),
-            ProviderId::Runbooks => return None,
-        };
-
-        if let Some(val) = env_val {
-            let trimmed = val.trim().to_string();
-            if !trimmed.is_empty() {
-                return Some(trimmed);
-            }
-        }
-
-        if let Some(p_cfg) = self.providers.get(provider.as_str()) {
-            if let Some(cmd_str) = &p_cfg.secret_command {
-                if let Some(tok) = run_secret_command(cmd_str).await {
-                    return Some(tok);
-                }
-            }
-        }
-
-        match provider {
-            ProviderId::Github => {
-                run_cli_token("gh", &["auth", "token"], &[("GH_PROMPT_DISABLED", "1")]).await
-            }
-            ProviderId::Gitlab => {
-                run_cli_token("glab", &["auth", "token"], &[("GLAB_NO_PROMPT", "1")]).await
-            }
-            _ => None,
-        }
-    }
-}
-
-async fn run_secret_command(cmd_str: &str) -> Option<String> {
-    let fut = Command::new("sh")
-        .arg("-c")
-        .arg(cmd_str)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output();
-
-    match tokio::time::timeout(Duration::from_secs(5), fut).await {
-        Ok(Ok(out)) if out.status.success() => {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if s.is_empty() {
-                None
-            } else {
-                Some(s)
-            }
-        }
-        _ => None,
-    }
-}
-
-async fn run_cli_token(bin: &str, args: &[&str], envs: &[(&str, &str)]) -> Option<String> {
-    let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-    match tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
-        Ok(Ok(out)) if out.status.success() => {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if s.is_empty() {
-                None
-            } else {
-                Some(s)
-            }
-        }
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -347,8 +186,7 @@ mod tests {
     fn test_rejects_plaintext_token_in_config_toml() {
         let bad = r#"
             schema_version = 1
-            [jira]
-            base_url = "https://acme.atlassian.net"
+            [assistant]
             token = "secret-value"
         "#;
         let err = CockpitConfig::parse_and_validate(bad).unwrap_err();
@@ -360,19 +198,9 @@ mod tests {
         let ok = r#"
             schema_version = 2
             future_flag = true
-            [jira]
-            base_url = "https://acme.atlassian.net"
-            email = "dev@acme.com"
-            auth_mode = "basic"
-            [providers.jira]
-            secret_command = "echo tok"
         "#;
         let cfg = CockpitConfig::parse_and_validate(ok).unwrap();
-        assert_eq!(
-            cfg.jira.base_url.as_deref(),
-            Some("https://acme.atlassian.net")
-        );
-        assert_eq!(cfg.jira.auth_mode, JiraAuthMode::Basic);
+        assert_eq!(cfg.schema_version, 2);
     }
 
     #[test]
