@@ -10,6 +10,8 @@ pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 pub struct CockpitConfig {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
+    #[serde(default)]
+    pub theme: Option<String>,
 }
 
 fn default_schema_version() -> u32 {
@@ -20,6 +22,7 @@ impl Default for CockpitConfig {
     fn default() -> Self {
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
+            theme: None,
         }
     }
 }
@@ -91,6 +94,10 @@ impl CockpitPaths {
 
     pub fn config_file(&self) -> PathBuf {
         self.config_dir.join("config.toml")
+    }
+
+    pub fn theme_file(&self) -> PathBuf {
+        self.config_dir.join("theme.toml")
     }
 
     pub fn hooks_dir(&self) -> PathBuf {
