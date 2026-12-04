@@ -121,7 +121,7 @@ When spawned or attached as an orchestrated worker, follow the `[TCHELVIS ORCHES
 
 ## Declarative Multi-Agent Loops (`tchelvis loop`)
 
-For repeatable fixed topologies (`designer` / `planner` -> `worker` -> `tester` / `reviewer` -> `critic`), run a headless loop in one Herdr terminal and wake once on completion:
+For repeatable fixed topologies (`planner` -> `worker` -> `gate` -> `reviewer`), run a headless loop in one Herdr terminal and wake once on completion:
 
 ```bash
 tchelvis loop check <workflow>
@@ -149,7 +149,7 @@ Operational limits and guarantees to know before launching or advising a user:
   ```
   Never touch `main` and never push.
 - **Worktree preflight:** Run all loop commands from inside the worktree using each ticket's absolute path. Before the first launch, run `tchelvis loop list` and `tchelvis loop check <workflow>` there; if a workflow/team is missing or model confirmation is pending, stop and ask. Never edit `loops.toml`.
-- **Team:** Use the ticket's `workflow`, or pick: `implement-gate-review` as the default efficient pattern (`implement -> command gate -> single adversarial reviewer`, customized with the repo's build/test command, `gate_retries`, and optional cycle-2 `escalate`), alongside `worker-gate-review` (simple), `worker-reviewer-critic` (delicate), `planner-worker-tester-critic` (test-centric), and `spec-feature` (from spec). Only offer teams whose check passes: before asking for approval, run `tchelvis loop check <workflow>` in the repository, and where it fails (for example, no model for a role) propose another team and say why. Models come from config; the reviewer must not be weaker than the worker.
+- **Team:** Use the ticket's `workflow`, or pick from the 3 default presets (all with a deterministic `gate` right after `worker`): `worker-reviewer` as the default efficient pattern (`implement -> gate -> reviewer`, optionally customized with `gate_retries` and cycle-2 `escalate`), `planner-worker-reviewer` (design/plan before implementing), or `worker` (`implement -> gate` only). Only offer teams whose check passes: before asking for approval, run `tchelvis loop check <workflow>` in the repository, and where it fails (for example, no model for a role) propose another team and say why. Models come from config; the reviewer must not be weaker than the worker.
 - **Launch:** Pick `ready` tickets whose `blocked_by` are all `merged`/`done` and whose `files` do not overlap active tickets, up to `max_concurrent`. Run:
   ```bash
   tchelvis loop run <workflow> --ticket <feature>/<id> --detach
@@ -315,15 +315,13 @@ mod tests {
             "never run the project's code",
             "Only offer teams whose check passes",
             "never push",
-            "worker-gate-review",
-            "implement-gate-review",
+            "worker-reviewer",
+            "planner-worker-reviewer",
             "gate_retries",
             "escalate",
             "--json",
             "--yaml",
-            "worker-reviewer-critic",
-            "planner-worker-tester-critic",
-            "spec-feature",
+            "`worker`",
             "tchelvis orch launch",
             "optional",
             "| SEM SANDBOX",

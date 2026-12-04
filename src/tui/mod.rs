@@ -2,6 +2,7 @@ pub mod assistant;
 pub mod board;
 pub mod markdown;
 pub mod mouse;
+pub mod text_input;
 pub mod theme;
 pub mod workflows;
 
@@ -169,7 +170,7 @@ impl TuiApp {
             }
             TopTab::Assistant => {
                 self.assistant_tui
-                    .render(frame, root_chunks[1], &self.theme);
+                    .render(frame, root_chunks[1], &self.theme, &mut self.hit_map);
             }
         }
         self.render_footer(frame, root_chunks[2]);
@@ -392,6 +393,7 @@ fn run_tui_loop<B: Backend + io::Write>(
     let mut last_refresh = Instant::now();
     loop {
         app.assistant_tui.poll_response();
+        app.assistant_tui.tick();
         if app.active_tab == TopTab::Board
             && app.is_normal_mode()
             && last_refresh.elapsed() >= Duration::from_secs(2)
@@ -402,7 +404,8 @@ fn run_tui_loop<B: Backend + io::Write>(
 
         terminal.draw(|frame| app.render(frame))?;
 
-        if event::poll(Duration::from_millis(250)).context("Failed to poll terminal events")? {
+        let poll_ms = if app.assistant_tui.is_busy() { 100 } else { 250 };
+        if event::poll(Duration::from_millis(poll_ms)).context("Failed to poll terminal events")? {
             match event::read().context("Failed to read terminal event")? {
                 Event::Key(key) => {
                     if key.kind != KeyEventKind::Press {
@@ -578,6 +581,9 @@ fn handle_mouse_event(mouse: MouseEvent, app: &mut TuiApp) -> Result<KeyAction> 
                     HitTarget::ListRow(idx) if app.active_tab == TopTab::Board => {
                         app.board_tui.click_row(idx);
                     }
+                    HitTarget::AssistantInput(rect) if app.active_tab == TopTab::Assistant => {
+                        app.assistant_tui.click_input(mouse.column, mouse.row, rect);
+                    }
                     HitTarget::CycleTheme => app.cycle_theme(),
                     HitTarget::ToggleMouse => {
                         app.mouse_captured = !app.mouse_captured;
@@ -599,7 +605,7 @@ fn handle_mouse_event(mouse: MouseEvent, app: &mut TuiApp) -> Result<KeyAction> 
                 let _ = app.workflow_tui.handle_key(KeyEvent::from(KeyCode::Up))?;
             }
             TopTab::Assistant => {
-                app.assistant_tui.scroll = app.assistant_tui.scroll.saturating_sub(3);
+                app.assistant_tui.scroll_by(-3);
             }
         },
         MouseEventKind::ScrollDown => match app.active_tab {
@@ -608,7 +614,7 @@ fn handle_mouse_event(mouse: MouseEvent, app: &mut TuiApp) -> Result<KeyAction> 
                 let _ = app.workflow_tui.handle_key(KeyEvent::from(KeyCode::Down))?;
             }
             TopTab::Assistant => {
-                app.assistant_tui.scroll = app.assistant_tui.scroll.saturating_add(3);
+                app.assistant_tui.scroll_by(3);
             }
         },
         _ => {}

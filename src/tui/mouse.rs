@@ -10,6 +10,7 @@ pub enum HitTarget {
     SubTab(usize),
     ListRow(usize),
     Action(String),
+    AssistantInput(Rect),
     ToggleMouse,
     CycleTheme,
     CopySelected,

@@ -98,6 +98,7 @@ mod tests {
             stall_secs: 1,
             tool_stall_secs: 1,
             max_duration_secs: 1,
+            commit_on_pass: false,
             stages,
         }
     }

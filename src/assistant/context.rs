@@ -298,7 +298,7 @@ pub fn apply_assistant_actions(
 
 const ACTION_SCHEMA_GUIDE: &str = "\
 If you propose creating or updating tickets in orch.db, append a fenced ```tchelvis-actions block containing a JSON array of objects:\n\
-- {\"action\":\"create_ticket\",\"id\":\"01\",\"feature\":\"feat\",\"title\":\"...\",\"status\":\"ready\",\"blocked_by\":[],\"files\":[],\"workflow\":\"implement-gate-review\",\"gate_cmds\":[],\"briefing_md\":\"...\"}\n\
+- {\"action\":\"create_ticket\",\"id\":\"01\",\"feature\":\"feat\",\"title\":\"...\",\"status\":\"ready\",\"blocked_by\":[],\"files\":[],\"workflow\":\"worker-reviewer\",\"gate_cmds\":[],\"briefing_md\":\"...\"}\n\
 - {\"action\":\"update_ticket\",\"id\":\"feat/01\",\"status\":\"done\",\"summary_md\":\"...\"}\n";
 
 pub fn build_chat_messages(

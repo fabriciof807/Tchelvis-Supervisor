@@ -2236,7 +2236,10 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         .map(|f| sanitize_text(&f, None, extra_secrets))
                         .filter(|f| !f.is_empty())
                         .collect();
-                    if !final_state.files.is_empty() || cur != base {
+                    let should_publish = (!final_state.files.is_empty() || cur != base)
+                        && (!self.config.workflow.commit_on_pass
+                            || final_state.status == RunStatus::Pass);
+                    if should_publish {
                         let commit_msg = format!(
                             "loop({}): {} [{}]",
                             final_state.workflow, final_state.run_id, final_state.status
@@ -5688,5 +5691,75 @@ next = "review"
 
         let state = Engine::new(make_config(&tmp, wf), ws, runner, FakeClock::new()).run();
         assert_eq!(state.status, RunStatus::Pass);
+    }
+
+    #[test]
+    fn commit_on_pass_skips_publish_on_failure_and_publishes_on_pass() {
+        let raw_wf = r#"
+name = "worker-only"
+max_cycles = 1
+commit_on_pass = true
+
+[[stages]]
+id = "implement"
+role = "worker"
+reads = ["input.md", "gate.log"]
+edits = true
+next = "gate"
+
+[[stages]]
+id = "gate"
+command = "true"
+writes = "gate.log"
+on_pass = "done"
+on_fail = "implement"
+"#;
+
+        // 1. Failing run with workspace changes -> must NOT publish branch when commit_on_pass=true
+        let tmp_fail = TempDir::new().unwrap();
+        let ws_fail = FakeWorkspace::new(tmp_fail.path().join("ws"));
+        let wf_fail = parse_workflow(raw_wf, &base_defaults()).unwrap();
+        assert!(wf_fail.commit_on_pass);
+        let mut runner_fail = ScriptedRunner::new();
+        runner_fail.push(|req| {
+            fs::write(req.workspace.join("a.txt"), "dirty").unwrap();
+            StageResult::default()
+        });
+        runner_fail.push(|_| StageResult {
+            outcome: StageOutcome::NonZeroExit(1),
+            ..StageResult::default()
+        });
+        let state_fail =
+            Engine::new(make_config(&tmp_fail, wf_fail), ws_fail, runner_fail, FakeClock::new())
+                .run();
+        assert_eq!(state_fail.status, RunStatus::Escalate);
+        assert!(
+            state_fail.branch.is_none(),
+            "branch must not be published on non-PASS when commit_on_pass=true, got {:?}",
+            state_fail.branch
+        );
+        assert!(!state_fail.files.is_empty());
+
+        // 2. Passing run with workspace changes -> MUST publish branch
+        let tmp_pass = TempDir::new().unwrap();
+        let ws_pass = FakeWorkspace::new(tmp_pass.path().join("ws"));
+        let wf_pass = parse_workflow(raw_wf, &base_defaults()).unwrap();
+        let mut runner_pass = ScriptedRunner::new();
+        runner_pass.push(|req| {
+            fs::write(req.workspace.join("a.txt"), "good").unwrap();
+            StageResult::default()
+        });
+        runner_pass.push(|_| StageResult {
+            outcome: StageOutcome::Ok,
+            ..StageResult::default()
+        });
+        let state_pass =
+            Engine::new(make_config(&tmp_pass, wf_pass), ws_pass, runner_pass, FakeClock::new())
+                .run();
+        assert_eq!(state_pass.status, RunStatus::Pass);
+        assert!(
+            state_pass.branch.is_some(),
+            "branch must be published on PASS when commit_on_pass=true"
+        );
     }
 }
