@@ -1830,17 +1830,17 @@ pub fn build_generated_workflow_and_roles(
 }
 
 pub(crate) fn default_loops_toml_template() -> &'static str {
-    "# Configuração global de tchelvis loop\n\
+    "# Global configuration for tchelvis loop\n\
      max_concurrent = 2\n\
-     # Defina true após revisar que os CLIs rodam com aprovação automática apenas dentro do sandbox.\n\
+     # Set to true after verifying that CLIs run with auto-approval only inside the sandbox.\n\
      auto_approve_in_sandbox = false\n\
      env_pass = []\n\
-     # Pergunta antes de rodar etapas com 'agy' (risco nos termos do Google). false pula a pergunta.\n\
+     # Prompt before running stages with 'agy' (Google consumer terms risk). Set to false to skip.\n\
      agy_warning = true\n\
      \n\
      [sandbox]\n\
      kind = \"bwrap\"\n\
-     # kind = \"none\" roda sem sandbox; exige também allow_unsandboxed = true\n\
+     # kind = \"none\" runs without a sandbox; also requires allow_unsandboxed = true\n\
      \n\
      [sandbox.bwrap]\n\
      home_ro = [\".cargo\", \".rustup\"]\n\
