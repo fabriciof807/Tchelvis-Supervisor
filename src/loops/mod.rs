@@ -6,6 +6,7 @@ pub mod config;
 pub mod engine;
 pub mod evidence;
 pub mod free_check;
+pub mod inspect;
 pub mod models;
 pub mod pipeline;
 pub mod preflight;
