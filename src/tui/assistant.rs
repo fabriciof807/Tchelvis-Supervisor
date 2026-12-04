@@ -4,7 +4,10 @@ use crate::assistant::context::{
     build_plan_tickets_messages, build_summarize_ticket_messages, parse_assistant_actions,
     AssistantAction,
 };
-use crate::config::AssistantConfig;
+use crate::assistant::discover::{
+    apply_discovered_model, discover_local_models, save_assistant_config, DiscoveredModel,
+};
+use crate::config::{AssistantConfig, CockpitPaths};
 use crate::orch::store::OrchStore;
 use crate::tui::markdown::render_markdown;
 use crate::tui::mouse::{HitMap, HitTarget};
@@ -37,6 +40,12 @@ pub struct AssistantTuiState {
     pub follow_bottom: bool,
     pub status_message: Option<String>,
     pub spinner_tick: usize,
+    pub pending_editor: Option<PathBuf>,
+    pub discovered_models: Vec<DiscoveredModel>,
+    pub discovered_idx: usize,
+    discovery_rx: Option<Receiver<Vec<DiscoveredModel>>>,
+    discovery_started: bool,
+    config_file_override: Option<PathBuf>,
     last_input_width: usize,
     last_max_scroll: u16,
     in_flight: Option<Receiver<Result<String>>>,
@@ -69,10 +78,86 @@ impl AssistantTuiState {
             follow_bottom: true,
             status_message: None,
             spinner_tick: 0,
+            pending_editor: None,
+            discovered_models: Vec::new(),
+            discovered_idx: 0,
+            discovery_rx: None,
+            discovery_started: false,
+            config_file_override: None,
             last_input_width: 60,
             last_max_scroll: 0,
             in_flight: None,
         }
+    }
+
+    pub fn request_external_editor(&mut self) -> Result<()> {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "tchelvis-assistant-prompt-{}.md",
+            unix_now_ms()
+        ));
+        std::fs::write(&tmp_path, self.input.text())?;
+        self.pending_editor = Some(tmp_path);
+        Ok(())
+    }
+
+    pub fn complete_editor(&mut self, path: PathBuf, res: Result<()>) {
+        match res {
+            Ok(()) => match std::fs::read_to_string(&path) {
+                Ok(content) => {
+                    let trimmed = content.trim_end_matches('\n').to_string();
+                    self.input.set_text(trimmed);
+                    self.editing_input = true;
+                    self.status_message = Some("✓ Prompt loaded from $EDITOR".to_string());
+                }
+                Err(e) => {
+                    self.status_message = Some(format!("✗ Failed reading editor buffer: {e}"));
+                }
+            },
+            Err(e) => {
+                self.status_message = Some(format!("✗ $EDITOR failed: {e}"));
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    pub fn start_local_discovery(&mut self) {
+        if self.discovery_rx.is_some() {
+            return;
+        }
+        self.discovery_started = true;
+        let (tx, rx) = mpsc::channel();
+        self.discovery_rx = Some(rx);
+        std::thread::spawn(move || {
+            let found = discover_local_models();
+            let _ = tx.send(found);
+        });
+    }
+
+    pub fn maybe_auto_discover(&mut self) {
+        if !self.discovery_started {
+            self.start_local_discovery();
+        }
+    }
+
+    pub fn accept_discovered_model(&mut self) -> Result<bool> {
+        let Some(model) = self.discovered_models.get(self.discovered_idx).cloned() else {
+            return Ok(false);
+        };
+        apply_discovered_model(&mut self.config, &model);
+        let cfg_path = self
+            .config_file_override
+            .clone()
+            .or_else(|| CockpitPaths::resolve().ok().map(|p| p.config_file()));
+        if let Some(path) = cfg_path {
+            save_assistant_config(&path, &self.config)?;
+        }
+        self.status_message = Some(format!(
+            "✓ Assistant configured: {} · {}",
+            model.backend, model.model
+        ));
+        self.discovered_models.clear();
+        self.discovered_idx = 0;
+        Ok(true)
     }
 
     pub fn is_normal_mode(&self) -> bool {
@@ -119,6 +204,26 @@ impl AssistantTuiState {
     }
 
     pub fn poll_response(&mut self) {
+        if let Some(ref rx) = self.discovery_rx {
+            match rx.try_recv() {
+                Ok(models) => {
+                    self.discovery_rx = None;
+                    let filtered: Vec<DiscoveredModel> = models
+                        .into_iter()
+                        .filter(|m| m.base_url != self.config.base_url || m.model != self.config.model)
+                        .collect();
+                    if !filtered.is_empty() {
+                        self.discovered_models = filtered;
+                        self.discovered_idx = 0;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.discovery_rx = None;
+                }
+            }
+        }
+
         let Some(ref rx) = self.in_flight else {
             return;
         };
@@ -241,6 +346,11 @@ impl AssistantTuiState {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, selected_ticket_id: Option<&str>) -> Result<bool> {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('g') {
+            self.request_external_editor()?;
+            return Ok(false);
+        }
+
         if self.editing_input {
             let is_plain_enter = key.code == KeyCode::Enter
                 && !key.modifiers.contains(KeyModifiers::SHIFT)
@@ -286,6 +396,22 @@ impl AssistantTuiState {
                 self.pending_actions.clear();
                 self.status_message = Some("Actions discarded".to_string());
             }
+            KeyCode::Char('L') => {
+                self.discovered_models.clear();
+                self.discovered_idx = 0;
+                self.status_message = Some("Scanning local models (Ollama / LM Studio / llama.cpp)...".to_string());
+                self.start_local_discovery();
+            }
+            KeyCode::Char('Y') if !self.discovered_models.is_empty() => {
+                self.accept_discovered_model()?;
+            }
+            KeyCode::Char('n') if self.discovered_models.len() > 1 => {
+                self.discovered_idx = (self.discovered_idx + 1) % self.discovered_models.len();
+            }
+            KeyCode::Char('x') if !self.discovered_models.is_empty() => {
+                self.discovered_models.clear();
+                self.discovered_idx = 0;
+            }
             KeyCode::Char('c') => {
                 self.messages.clear();
                 self.pending_actions.clear();
@@ -319,6 +445,7 @@ impl AssistantTuiState {
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme, hit_map: &mut HitMap) {
+        let discovery_height = if self.discovered_models.is_empty() { 0 } else { 1 };
         let preview_height = if self.pending_actions.is_empty() {
             0
         } else {
@@ -328,7 +455,7 @@ impl AssistantTuiState {
         self.last_input_width = input_inner_width;
         let max_input_rows = area
             .height
-            .saturating_sub(preview_height + 7)
+            .saturating_sub(preview_height + discovery_height + 7)
             .clamp(1, MAX_INPUT_VISIBLE_ROWS);
         let input_height = self
             .input
@@ -338,6 +465,7 @@ impl AssistantTuiState {
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1),
+                Constraint::Length(discovery_height),
                 Constraint::Min(4),
                 Constraint::Length(preview_height),
                 Constraint::Length(input_height),
@@ -380,6 +508,34 @@ impl AssistantTuiState {
         }
         frame.render_widget(Paragraph::new(Line::from(top_spans)), chunks[0]);
 
+        // 1b. Local model discovery banner (when local Ollama/LM Studio/llama.cpp models are found)
+        if let Some(m) = self.discovered_models.get(self.discovered_idx) {
+            let total = self.discovered_models.len();
+            let counter = if total > 1 {
+                format!(" ({}/{total})", self.discovered_idx + 1)
+            } else {
+                String::new()
+            };
+            let next_hint = if total > 1 { " │ [n] Next" } else { "" };
+            let banner = Line::from(vec![
+                Span::styled(
+                    " ◇ Local model detected: ",
+                    Style::default()
+                        .fg(theme.warning)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{} · {}{counter}", m.backend, m.model),
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" — [Y] Use & save{next_hint} │ [x] Dismiss"),
+                    Style::default().fg(theme.muted),
+                ),
+            ]);
+            frame.render_widget(Paragraph::new(banner), chunks[1]);
+        }
+
         // 2. Conversation pane
         let chat_title = if self.messages.is_empty() {
             " Conversation ".to_string()
@@ -390,8 +546,8 @@ impl AssistantTuiState {
             .title(chat_title)
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.border));
-        let chat_inner = chat_block.inner(chunks[1]);
-        frame.render_widget(chat_block, chunks[1]);
+        let chat_inner = chat_block.inner(chunks[2]);
+        frame.render_widget(chat_block, chunks[2]);
 
         let body_width = chat_inner.width.saturating_sub(3).max(8) as usize;
         let mut lines: Vec<Line<'static>> = Vec::new();
@@ -409,10 +565,11 @@ impl AssistantTuiState {
             )));
             lines.push(Line::from(""));
             for (key_hint, desc) in [
-                ("[i] or click below", "Type a message (Shift+Enter inserts newline)"),
+                ("[i] or click below", "Type a message (Shift+Enter / Ctrl+J newline)"),
+                ("[Ctrl+G]", "Open prompt in $EDITOR for structured editing"),
+                ("[L]", "Scan local models (Ollama, LM Studio, llama.cpp)"),
                 ("[p]", "Start /plan to break a goal into tickets"),
                 ("[s]", "Summarize the ticket selected in Board"),
-                ("[y]", "Copy the latest assistant response"),
             ] {
                 lines.push(Line::from(vec![
                     Span::styled("    ▸ ", Style::default().fg(theme.accent)),
@@ -526,7 +683,7 @@ impl AssistantTuiState {
                     ]),
                 })
                 .collect();
-            frame.render_widget(Paragraph::new(act_lines).block(act_block), chunks[2]);
+            frame.render_widget(Paragraph::new(act_lines).block(act_block), chunks[3]);
         }
 
         // 4. Input bar (multiline, soft-wrapped, mouse-clickable)
@@ -536,18 +693,18 @@ impl AssistantTuiState {
             theme.border
         };
         let input_title = if self.editing_input {
-            " ▸ Message [Enter send │ Shift+Enter newline │ Esc exit] "
+            " ▸ Message [Enter send │ Shift+Enter/Ctrl+J newline │ Ctrl+G $EDITOR │ Esc exit] "
         } else {
-            " [i] Type │ [p] /plan │ [s] Summarize │ [A] Apply │ [c] Clear "
+            " [i] Type │ [Ctrl+G] $EDITOR │ [L] Local models │ [p] /plan │ [s] Summarize │ [c] Clear "
         };
         let input_block = Block::default()
             .title(input_title)
             .borders(Borders::ALL)
             .border_style(Style::default().fg(input_border));
-        let input_inner = input_block.inner(chunks[3]);
-        frame.render_widget(input_block, chunks[3]);
+        let input_inner = input_block.inner(chunks[4]);
+        frame.render_widget(input_block, chunks[4]);
 
-        hit_map.push(chunks[3], HitTarget::AssistantInput(input_inner));
+        hit_map.push(chunks[4], HitTarget::AssistantInput(input_inner));
 
         let rendered_input = self.input.render_lines(
             (input_inner.width as usize).max(1),
@@ -698,5 +855,77 @@ mod tests {
             .handle_key(KeyEvent::from(KeyCode::End), None)
             .unwrap();
         assert!(assistant.input.cursor() > 0);
+    }
+
+    #[test]
+    fn assistant_ctrl_g_editor_ctrl_j_newline_and_local_model_discovery_accept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let db_path = tmp.path().join("orch.db");
+        let _ = OrchStore::open(&db_path).unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+
+        let mut assistant = AssistantTuiState::new(
+            repo,
+            db_path,
+            AssistantConfig::default(),
+            None,
+        );
+        assistant.config_file_override = Some(cfg_path.clone());
+
+        // Ctrl+J inserts newline while editing
+        assistant.editing_input = true;
+        assistant.input.set_text("line1");
+        assistant
+            .handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL), None)
+            .unwrap();
+        assistant
+            .handle_key(KeyEvent::from(KeyCode::Char('2')), None)
+            .unwrap();
+        assert_eq!(assistant.input.text(), "line1\n2");
+
+        // Ctrl+G stages temp file for $EDITOR and complete_editor reloads it
+        assistant
+            .handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL), None)
+            .unwrap();
+        let editor_path = assistant
+            .pending_editor
+            .take()
+            .expect("Ctrl+G should set pending_editor");
+        assert_eq!(fs::read_to_string(&editor_path).unwrap(), "line1\n2");
+        fs::write(&editor_path, "# Structured Prompt\n\nDetails here.\n").unwrap();
+        assistant.complete_editor(editor_path.clone(), Ok(()));
+        assert_eq!(assistant.input.text(), "# Structured Prompt\n\nDetails here.");
+        assert!(!editor_path.exists());
+
+        // Local discovery banner -> cycle with 'n' and accept with 'Y'
+        assistant.editing_input = false;
+        assistant.discovered_models = vec![
+            DiscoveredModel {
+                backend: "Ollama",
+                base_url: "http://127.0.0.1:11434/v1".to_string(),
+                model: "llama3.2:latest".to_string(),
+            },
+            DiscoveredModel {
+                backend: "LM Studio",
+                base_url: "http://127.0.0.1:1234/v1".to_string(),
+                model: "deepseek-coder-v2".to_string(),
+            },
+        ];
+        assistant
+            .handle_key(KeyEvent::from(KeyCode::Char('n')), None)
+            .unwrap();
+        assert_eq!(assistant.discovered_idx, 1);
+
+        assistant
+            .handle_key(KeyEvent::from(KeyCode::Char('Y')), None)
+            .unwrap();
+        assert!(assistant.discovered_models.is_empty());
+        assert_eq!(assistant.config.base_url, "http://127.0.0.1:1234/v1");
+        assert_eq!(assistant.config.model, "deepseek-coder-v2");
+        let saved = fs::read_to_string(&cfg_path).unwrap();
+        assert!(saved.contains("http://127.0.0.1:1234/v1"));
+        assert!(saved.contains("deepseek-coder-v2"));
     }
 }

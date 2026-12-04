@@ -339,6 +339,10 @@ impl TextInput {
                 self.insert_char('\n');
                 true
             }
+            KeyCode::Char('j') if ctrl => {
+                self.insert_char('\n');
+                true
+            }
             KeyCode::Backspace => {
                 self.backspace();
                 true

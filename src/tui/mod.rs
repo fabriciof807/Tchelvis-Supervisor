@@ -14,7 +14,8 @@ use anyhow::{Context, Result};
 use board::{BoardItem, BoardTuiState};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -39,7 +40,12 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, DisableMouseCapture, LeaveAlternateScreen);
+        let _ = execute!(
+            stdout,
+            PopKeyboardEnhancementFlags,
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        );
     }
 }
 
@@ -379,6 +385,10 @@ pub fn run_tui() -> Result<()> {
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)
         .context("Failed to enter alternate screen")?;
+    let _ = execute!(
+        stdout,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    );
     let _guard = TerminalGuard;
 
     let backend = CrosstermBackend::new(stdout);
@@ -394,6 +404,9 @@ fn run_tui_loop<B: Backend + io::Write>(
     loop {
         app.assistant_tui.poll_response();
         app.assistant_tui.tick();
+        if app.active_tab == TopTab::Assistant {
+            app.assistant_tui.maybe_auto_discover();
+        }
         if app.active_tab == TopTab::Board
             && app.is_normal_mode()
             && last_refresh.elapsed() >= Duration::from_secs(2)
@@ -432,6 +445,13 @@ fn run_tui_loop<B: Backend + io::Write>(
                     if let Some(path) = app.board_tui.pending_editor.take() {
                         let res = launch_external_editor(terminal, &path);
                         app.board_tui.complete_editor(res);
+                        if app.mouse_captured {
+                            let _ = execute!(terminal.backend_mut(), EnableMouseCapture);
+                        }
+                    }
+                    if let Some(path) = app.assistant_tui.pending_editor.take() {
+                        let res = launch_external_editor(terminal, &path);
+                        app.assistant_tui.complete_editor(path, res);
                         if app.mouse_captured {
                             let _ = execute!(terminal.backend_mut(), EnableMouseCapture);
                         }
