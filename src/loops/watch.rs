@@ -1,5 +1,5 @@
 use crate::herdr::FleetTracker;
-use crate::loops::state::{load_state, save_state, RunStatus};
+use crate::loops::state::{load_state, save_state, RunState, RunStatus};
 use crate::orch::store::{LoopRunRecord, OrchStore};
 use anyhow::Result;
 use std::fs;
@@ -119,12 +119,62 @@ fn ended_status(rec: &LoopRunRecord, procs: &dyn ProcTable, now_ms: i64) -> Opti
         if st.summary.trim().is_empty() {
             st.summary = "ENGINE_DIED".to_string();
         }
+        st.active_stage = None;
         st.finished_at_ms = Some(now_ms);
         if let Err(err) = save_state(&dir, &st) {
             tracing::warn!(run = %rec.run_id, "could not mark the loop state as dead: {err:#}");
         }
     }
     Some(RunStatus::Error)
+}
+
+/// Reconciles a `RUNNING` `RunState` on disk when its engine process is no longer alive.
+///
+/// If the engine died without writing a final state (crash, `kill -9`, machine reboot),
+/// marks `state.json` as `ERROR` (`ENGINE_DIED`), persists it, and updates `orch.db` if provided.
+pub fn reconcile_run_state(
+    run_dir: &Path,
+    mut state: RunState,
+    store: Option<&OrchStore>,
+    procs: &dyn ProcTable,
+    now_ms: i64,
+) -> RunState {
+    if state.status.is_final() {
+        return state;
+    }
+    let dead = match state.engine_pid {
+        Some(pid) => !procs.is_alive(pid, state.engine_start_ticks),
+        None => now_ms.saturating_sub(state.started_at_ms) > ENGINE_START_GRACE_MS,
+    };
+    if !dead {
+        return state;
+    }
+    // The engine may have saved its final state and exited just before our liveness check.
+    if let Ok(fresh) = load_state(run_dir) {
+        if fresh.status.is_final() {
+            if let Some(st) = store {
+                let _ = st.record_loop_final(&fresh.run_id, fresh.status.as_str(), now_ms);
+            }
+            return fresh;
+        }
+        state = fresh;
+    }
+    state.status = RunStatus::Error;
+    state.reason = Some("ENGINE_DIED".to_string());
+    if state.summary.trim().is_empty() {
+        state.summary = "ENGINE_DIED".to_string();
+    }
+    state.active_stage = None;
+    state.finished_at_ms = Some(now_ms);
+    if let Err(err) = save_state(run_dir, &state) {
+        tracing::warn!(run = %state.run_id, "could not mark the loop state as dead: {err:#}");
+    }
+    if let Some(st) = store {
+        if let Err(err) = st.record_loop_final(&state.run_id, state.status.as_str(), now_ms) {
+            tracing::warn!(run = %state.run_id, "could not record dead loop in orch.db: {err:#}");
+        }
+    }
+    state
 }
 
 fn watch_one(
@@ -867,5 +917,64 @@ mod tests {
             .find(|t| t.run_id == "run_x")
             .expect("non-loop message waits for no grace");
         assert_eq!(target.oldest_pending_created_ms, 130_000);
+    }
+
+    #[test]
+    fn reconcile_run_state_marks_dead_engine_as_error_and_persists() {
+        let store = OrchStore::open_in_memory().unwrap();
+        let tmp = TempDir::new().unwrap();
+        let run_dir = tmp.path();
+        let state = sample_run_state(run_dir, "run_dead_cli", 151_628, 9999, 1_000);
+        save_state(run_dir, &state).unwrap();
+        store
+            .register_loop(&LoopRunRecord {
+                run_id: "run_dead_cli".to_string(),
+                workflow: "wf".to_string(),
+                dir: run_dir.to_string_lossy().to_string(),
+                status: "RUNNING".to_string(),
+                caller_terminal: Some("term1".to_string()),
+                caller_created_ms: Some(1_000),
+                engine_pid: Some(151_628),
+                engine_start_ticks: Some(9999),
+                orch_run_id: None,
+                notify_state: "none".to_string(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            })
+            .unwrap();
+
+        let procs = FakeProcTable {
+            alive: HashMap::new(),
+        };
+        let reconciled = reconcile_run_state(run_dir, state, Some(&store), &procs, 7_200_000);
+
+        assert_eq!(reconciled.status, RunStatus::Error);
+        assert_eq!(reconciled.reason.as_deref(), Some("ENGINE_DIED"));
+        assert_eq!(reconciled.finished_at_ms, Some(7_200_000));
+        assert!(reconciled.active_stage.is_none());
+
+        let on_disk = load_state(run_dir).unwrap();
+        assert_eq!(on_disk.status, RunStatus::Error);
+        assert_eq!(on_disk.reason.as_deref(), Some("ENGINE_DIED"));
+
+        let rec = store.get_loop("run_dead_cli").unwrap().unwrap();
+        assert_eq!(rec.status, "ERROR");
+    }
+
+    #[test]
+    fn reconcile_run_state_keeps_live_engine_running() {
+        let tmp = TempDir::new().unwrap();
+        let run_dir = tmp.path();
+        let state = sample_run_state(run_dir, "run_alive_cli", 4242, 777, 1_000);
+        save_state(run_dir, &state).unwrap();
+
+        let mut alive = HashMap::new();
+        alive.insert(4242, 777);
+        let procs = FakeProcTable { alive };
+
+        let reconciled = reconcile_run_state(run_dir, state, None, &procs, 5_000);
+        assert_eq!(reconciled.status, RunStatus::Running);
+        assert_eq!(reconciled.reason, None);
+        assert_eq!(reconciled.finished_at_ms, None);
     }
 }

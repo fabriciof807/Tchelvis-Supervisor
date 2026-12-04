@@ -39,7 +39,7 @@ use crate::loops::usage_report::{
     compute_loop_stats, load_usage_reports, parse_since_ms, render_loop_stats_table, StatsGroupBy,
 };
 use crate::loops::watch::{
-    current_process_identity, LinuxProcTable, ProcTable, ENGINE_START_GRACE_MS,
+    current_process_identity, reconcile_run_state, LinuxProcTable, ProcTable, ENGINE_START_GRACE_MS,
 };
 use crate::loops::workflow::{
     is_valid_role_name, is_valid_slug, is_valid_stage_id, parse_workflow_unresolved, Provider,
@@ -3888,9 +3888,28 @@ fn ack_notice_on_read(paths: &CockpitPaths, state: &RunState) {
     }
 }
 
+fn load_reconciled_state(paths: &CockpitPaths, run_dir: &Path) -> anyhow::Result<RunState> {
+    let state = load_state(run_dir)?;
+    if state.status.is_final() {
+        return Ok(state);
+    }
+    let db_path = paths.orch_db_file();
+    let store = db_path
+        .exists()
+        .then(|| OrchStore::open(&db_path).ok())
+        .flatten();
+    Ok(reconcile_run_state(
+        run_dir,
+        state,
+        store.as_ref(),
+        &LinuxProcTable,
+        unix_now_ms(),
+    ))
+}
+
 fn cmd_status(paths: &CockpitPaths, run_id: Option<&str>, json: bool) -> Result<(), LoopError> {
     let (resolved_id, run_dir) = find_run_dir(run_id, paths)?;
-    match load_state(&run_dir) {
+    match load_reconciled_state(paths, &run_dir) {
         Ok(state) => {
             if json {
                 let out = serde_json::to_string_pretty(&state)
@@ -3969,7 +3988,7 @@ fn cmd_result(
     yaml: bool,
 ) -> Result<(), LoopError> {
     let (id, run_dir) = find_run_dir(run_id, paths)?;
-    match load_state(&run_dir) {
+    match load_reconciled_state(paths, &run_dir) {
         Ok(state) => {
             if json || yaml {
                 let candidate_report = run_dir.join("report.md");
@@ -4123,12 +4142,13 @@ fn cmd_report(paths: &CockpitPaths, run_id: Option<&str>) -> Result<(), LoopErro
         let md = read_regular_file_nofollow(&report_path, MAX_LOG_PRINT_BYTES)
             .map_err(|e| LoopError::err(format!("{e:#}")))?;
         println!("{}", for_terminal(&md, &extra));
-        if let Ok(state) = load_state(&run_dir) {
+        if let Ok(state) = load_reconciled_state(paths, &run_dir) {
             ack_notice_on_read(paths, &state);
         }
         return Ok(());
     }
-    let state = load_state(&run_dir).map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let state =
+        load_reconciled_state(paths, &run_dir).map_err(|e| LoopError::err(format!("{e:#}")))?;
     print!(
         "{}",
         render_report_with_secrets(&state, &run_dir, &extra_refs)
