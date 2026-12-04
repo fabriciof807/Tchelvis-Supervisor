@@ -16,7 +16,8 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-pub const VALID_TARGETS: [&str; 7] = [
+pub const VALID_TARGETS: [&str; 8] = [
+    "config",
     "shell",
     "claude",
     "opencode",
@@ -105,7 +106,7 @@ pub fn resolve_active_targets(opts: &SetupOptions) -> Result<BTreeSet<String>> {
         }
         s
     } else {
-        ["shell", "claude", "opencode", "pi", "skills"]
+        ["config", "shell", "claude", "opencode", "pi", "skills"]
             .into_iter()
             .map(|s| s.to_string())
             .collect()
@@ -382,6 +383,11 @@ pub fn run_setup_with(
         )?;
     }
 
+    // 0. Default config.toml (~/.config/tchelvis/config.toml)
+    if targets.contains("config") {
+        apply_default_config(paths, opts.dry_run, &mut actions, confirm)?;
+    }
+
     // 7. Optional global default loops (~/.config/tchelvis/loops.toml + loops/{workflows,roles})
     if targets.contains("default-loops") {
         apply_default_loops(paths, opts.dry_run, &mut manifest, &mut actions, confirm)?;
@@ -398,6 +404,46 @@ pub fn run_setup_with(
         planned_or_applied: actions,
         verified_ok: true,
     })
+}
+
+fn apply_default_config(
+    paths: &CockpitPaths,
+    dry_run: bool,
+    actions: &mut Vec<String>,
+    confirm: &mut dyn FnMut(&Path) -> bool,
+) -> Result<()> {
+    let cfg_path = paths.config_file();
+    let template = crate::config::default_config_toml_template();
+    if !cfg_path.exists() {
+        if dry_run {
+            actions.push(format!("[dry-run] create {}", cfg_path.display()));
+            return Ok(());
+        }
+        if let Some(parent) = cfg_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&cfg_path, template)?;
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o644))?;
+        actions.push(format!("create {}", cfg_path.display()));
+        return Ok(());
+    }
+
+    if dry_run {
+        actions.push(format!(
+            "[dry-run] keep {} (already exists; would ask to overwrite)",
+            cfg_path.display()
+        ));
+        return Ok(());
+    }
+
+    if confirm(&cfg_path) {
+        fs::write(&cfg_path, template)?;
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o644))?;
+        actions.push(format!("overwrite {}", cfg_path.display()));
+    } else {
+        actions.push(format!("keep {} (preserved existing)", cfg_path.display()));
+    }
+    Ok(())
 }
 
 pub fn run_uninstall(
@@ -2107,5 +2153,51 @@ mod tests {
         run_setup(&paths, &real_opts).unwrap();
         assert_eq!(fs::read_to_string(&outside).unwrap(), "# outside\n");
         assert!(paths.config_dir.join("loops.toml").exists());
+    }
+
+    #[test]
+    fn setup_generates_default_config_toml_and_asks_before_overwriting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_paths(tmp.path());
+        let opts = SetupOptions {
+            only: Some("config".into()),
+            ..Default::default()
+        };
+
+        // 1. First run creates config.toml with defaults without prompting
+        run_setup_with(&paths, &opts, &mut |_| {
+            panic!("confirm must not be called when config.toml does not exist")
+        })
+        .unwrap();
+        let cfg_path = paths.config_file();
+        assert!(cfg_path.is_file());
+        let initial = fs::read_to_string(&cfg_path).unwrap();
+        assert_eq!(initial, crate::config::default_config_toml_template());
+
+        // 2. Existing config.toml + confirm=false preserves custom content
+        fs::write(&cfg_path, "schema_version = 1\ntheme = \"gruvbox\"\n").unwrap();
+        let mut asked = false;
+        run_setup_with(&paths, &opts, &mut |p| {
+            assert_eq!(p, cfg_path);
+            asked = true;
+            false
+        })
+        .unwrap();
+        assert!(asked);
+        assert!(fs::read_to_string(&cfg_path).unwrap().contains("gruvbox"));
+
+        // 3. Existing config.toml + confirm=true overwrites with defaults
+        let mut asked_yes = false;
+        run_setup_with(&paths, &opts, &mut |p| {
+            assert_eq!(p, cfg_path);
+            asked_yes = true;
+            true
+        })
+        .unwrap();
+        assert!(asked_yes);
+        assert_eq!(
+            fs::read_to_string(&cfg_path).unwrap(),
+            crate::config::default_config_toml_template()
+        );
     }
 }

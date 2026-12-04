@@ -1864,6 +1864,48 @@ fn init_usage_dir(repo: &Path) -> Result<PathBuf, LoopError> {
     Ok(usage_dir)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopsConfigInitOutcome {
+    Created,
+    Overwritten,
+    Kept,
+}
+
+fn prompt_overwrite_loops_config(path: &Path) -> bool {
+    if !std::io::stdin().is_terminal() {
+        return false;
+    }
+    eprint!(
+        "loops.toml already exists at {}. Overwrite with defaults? [y/N] ",
+        path.display()
+    );
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    if std::io::stdin().read_line(&mut answer).is_err() {
+        return false;
+    }
+    matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes" | "s" | "sim"
+    )
+}
+
+fn init_loops_config_with_confirm(
+    global_cfg: &Path,
+    confirm: impl FnOnce(&Path) -> bool,
+) -> Result<LoopsConfigInitOutcome> {
+    let created = write_if_absent_nofollow(global_cfg, default_loops_toml_template(), 0o600)?;
+    if created {
+        return Ok(LoopsConfigInitOutcome::Created);
+    }
+    if confirm(global_cfg) {
+        write_private_atomic(global_cfg, default_loops_toml_template().as_bytes())?;
+        Ok(LoopsConfigInitOutcome::Overwritten)
+    } else {
+        Ok(LoopsConfigInitOutcome::Kept)
+    }
+}
+
 fn cmd_init(paths: &CockpitPaths) -> Result<(), LoopError> {
     fs::create_dir_all(&paths.config_dir).map_err(|e| {
         LoopError::err(format!(
@@ -1872,16 +1914,27 @@ fn cmd_init(paths: &CockpitPaths) -> Result<(), LoopError> {
         ))
     })?;
     let global_cfg = paths.config_dir.join("loops.toml");
-    let created_cfg = write_if_absent_nofollow(&global_cfg, default_loops_toml_template(), 0o600)
-        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let outcome = init_loops_config_with_confirm(&global_cfg, |p| {
+        prompt_overwrite_loops_config(p)
+    })
+    .map_err(|e| LoopError::err(format!("{e:#}")))?;
 
-    if created_cfg {
-        println!(
-            "Criado: {} (defina auto_approve_in_sandbox = true após revisar)",
-            global_cfg.display()
-        );
-    } else {
-        println!("Mantido: {}", global_cfg.display());
+    match outcome {
+        LoopsConfigInitOutcome::Created => {
+            println!(
+                "Created: {} (set auto_approve_in_sandbox = true after reviewing)",
+                global_cfg.display()
+            );
+        }
+        LoopsConfigInitOutcome::Overwritten => {
+            println!(
+                "Overwritten: {} (set auto_approve_in_sandbox = true after reviewing)",
+                global_cfg.display()
+            );
+        }
+        LoopsConfigInitOutcome::Kept => {
+            println!("Kept: {}", global_cfg.display());
+        }
     }
 
     if let Some(repo) = try_find_git_repo_root() {
@@ -6888,5 +6941,36 @@ mod tests {
                 json: true,
             } if id == "r-1"
         ));
+    }
+
+    #[test]
+    fn init_loops_config_creates_then_prompts_before_overwriting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("loops.toml");
+
+        // 1. Absent -> creates without calling confirm
+        let out1 = init_loops_config_with_confirm(&cfg_path, |_| {
+            panic!("confirm must not be called when loops.toml does not exist")
+        })
+        .unwrap();
+        assert_eq!(out1, LoopsConfigInitOutcome::Created);
+        assert_eq!(
+            fs::read_to_string(&cfg_path).unwrap(),
+            default_loops_toml_template()
+        );
+
+        // 2. Exists + confirm=false -> keeps user edits
+        fs::write(&cfg_path, "max_concurrent = 9\n").unwrap();
+        let out2 = init_loops_config_with_confirm(&cfg_path, |_| false).unwrap();
+        assert_eq!(out2, LoopsConfigInitOutcome::Kept);
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), "max_concurrent = 9\n");
+
+        // 3. Exists + confirm=true -> overwrites with defaults
+        let out3 = init_loops_config_with_confirm(&cfg_path, |_| true).unwrap();
+        assert_eq!(out3, LoopsConfigInitOutcome::Overwritten);
+        assert_eq!(
+            fs::read_to_string(&cfg_path).unwrap(),
+            default_loops_toml_template()
+        );
     }
 }

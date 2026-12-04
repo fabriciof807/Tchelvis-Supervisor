@@ -87,6 +87,20 @@ impl Default for CockpitConfig {
     }
 }
 
+pub fn default_config_toml_template() -> &'static str {
+    r#"# Tchelvis configuration (defaults)
+schema_version = 1
+# theme = "default" # "default" | "kanagawa" | "gruvbox" | "custom"
+
+[assistant]
+provider = "open_ai_compat" # "open_ai_compat" | "anthropic" | "headless_cli"
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen2.5-coder:7b"
+# cli_command = "claude -p" # used when provider = "headless_cli"
+timeout_secs = 90
+"#
+}
+
 #[derive(Debug, Clone)]
 pub struct CockpitPaths {
     pub home_dir: PathBuf,
@@ -287,5 +301,14 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn default_config_toml_template_parses_to_defaults() {
+        let cfg = CockpitConfig::parse_and_validate(default_config_toml_template()).unwrap();
+        let def = CockpitConfig::default();
+        assert_eq!(cfg.schema_version, def.schema_version);
+        assert_eq!(cfg.theme, def.theme);
+        assert_eq!(cfg.assistant, def.assistant);
     }
 }
