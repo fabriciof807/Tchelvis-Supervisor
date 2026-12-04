@@ -533,6 +533,7 @@ mod tests {
             stall_secs: 60,
             tool_stall_secs: 1200,
             max_duration_secs: 300,
+            commit_on_pass: false,
             stages: vec![s1, s2, s3, s4],
         };
 
@@ -1194,6 +1195,7 @@ echo $$ > "{}"
             stall_secs: 60,
             tool_stall_secs: 1200,
             max_duration_secs: 300,
+            commit_on_pass: false,
             stages: vec![s1, cmd_stage, s3],
         };
 
@@ -1272,6 +1274,7 @@ echo $$ > "{}"
             stall_secs: 60,
             tool_stall_secs: 1200,
             max_duration_secs: 300,
+            commit_on_pass: false,
             stages: vec![s1, s2],
         };
 

@@ -162,6 +162,9 @@ pub enum LoopCommands {
         /// Comandos extras para injetar na etapa gate do workflow (repetível)
         #[arg(long = "gate-cmd")]
         gate_cmds: Vec<String>,
+        /// Publica/commita a branch do loop apenas se o loop terminar em PASS
+        #[arg(long)]
+        commit_on_pass: bool,
     },
     /// Mostra o status de uma execução
     Status {
@@ -3030,6 +3033,7 @@ async fn cmd_run(
     verbose: bool,
     ticket_id: Option<String>,
     cli_gate_cmds: Vec<String>,
+    commit_on_pass: bool,
 ) -> Result<i32, LoopError> {
     if let Some(mc) = max_cycles {
         if !(1..=20).contains(&mc) {
@@ -3151,6 +3155,9 @@ async fn cmd_run(
             "aviso: workflow '{}' não possui etapa gate; gate_cmds ignorados",
             resolution.workflow.name
         );
+    }
+    if commit_on_pass {
+        resolution.workflow.commit_on_pass = true;
     }
     // What is confirmed is the repository's choices, the same ones `models confirm` records,
     // whatever `--use` replaces in this run.
@@ -4332,6 +4339,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
             verbose,
             ticket,
             gate_cmds,
+            commit_on_pass,
         } => {
             cmd_run(
                 paths,
@@ -4346,6 +4354,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
                 verbose,
                 ticket,
                 gate_cmds,
+                commit_on_pass,
             )
             .await
         }
@@ -4928,6 +4937,7 @@ mod tests {
             stall_secs: 60,
             tool_stall_secs: 1200,
             max_duration_secs: 600,
+            commit_on_pass: false,
             stages: vec![stage(provider)],
         };
         let install = Ok(PiInstall {
@@ -5050,6 +5060,7 @@ mod tests {
             stall_secs: 60,
             tool_stall_secs: 1200,
             max_duration_secs: 600,
+            commit_on_pass: false,
             stages: vec![stage],
         };
         let install = Ok(PiInstall {
@@ -5110,6 +5121,7 @@ mod tests {
             stall_secs: 60,
             tool_stall_secs: 1200,
             max_duration_secs: 600,
+            commit_on_pass: false,
             stages: vec![stage],
         };
         let install = Ok(PiInstall {
@@ -5361,6 +5373,7 @@ mod tests {
             stall_secs: 60,
             tool_stall_secs: 1200,
             max_duration_secs: 300,
+            commit_on_pass: false,
             stages: vec![
                 Stage {
                     id: "implement".to_string(),
@@ -5428,6 +5441,7 @@ mod tests {
             stall_secs: 60,
             tool_stall_secs: 1200,
             max_duration_secs: 300,
+            commit_on_pass: false,
             stages: vec![
                 Stage {
                     id: "implement".to_string(),
@@ -5509,6 +5523,7 @@ mod tests {
             stall_secs: 60,
             tool_stall_secs: 1200,
             max_duration_secs: 300,
+            commit_on_pass: false,
             stages: vec![
                 Stage {
                     id: "implement".to_string(),

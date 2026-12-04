@@ -557,6 +557,7 @@ pub fn resolve_workflow(
             stall_secs: unresolved.stall_secs,
             tool_stall_secs: unresolved.tool_stall_secs,
             max_duration_secs: unresolved.max_duration_secs,
+            commit_on_pass: unresolved.commit_on_pass,
             stages: resolved_stages,
         },
         stages: resolutions,

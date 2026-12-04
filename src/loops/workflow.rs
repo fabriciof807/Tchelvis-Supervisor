@@ -19,43 +19,29 @@ const LIMIT_SECS: u64 = 7 * 24 * 3600;
 
 pub const PRESET_WORKFLOWS: &[(&str, &str)] = &[
     (
-        "worker-reviewer-critic",
-        include_str!("../../assets/loops/workflows/worker-reviewer-critic.toml"),
+        "planner-worker-reviewer",
+        include_str!("../../assets/loops/workflows/planner-worker-reviewer.toml"),
     ),
     (
-        "spec-feature",
-        include_str!("../../assets/loops/workflows/spec-feature.toml"),
+        "worker-reviewer",
+        include_str!("../../assets/loops/workflows/worker-reviewer.toml"),
     ),
     (
-        "planner-worker-tester-critic",
-        include_str!("../../assets/loops/workflows/planner-worker-tester-critic.toml"),
-    ),
-    (
-        "worker-gate-review",
-        include_str!("../../assets/loops/workflows/worker-gate-review.toml"),
-    ),
-    (
-        "implement-gate-review",
-        include_str!("../../assets/loops/workflows/implement-gate-review.toml"),
+        "worker",
+        include_str!("../../assets/loops/workflows/worker.toml"),
     ),
 ];
 
 pub const DEFAULT_ROLES: &[(&str, &str)] = &[
     (
-        "designer",
-        include_str!("../../assets/loops/roles/designer.md"),
-    ),
-    (
         "planner",
         include_str!("../../assets/loops/roles/planner.md"),
     ),
     ("worker", include_str!("../../assets/loops/roles/worker.md")),
-    ("tester", include_str!("../../assets/loops/roles/tester.md")),
     (
         "reviewer",
         include_str!("../../assets/loops/roles/reviewer.md"),
     ),
-    ("critic", include_str!("../../assets/loops/roles/critic.md")),
 ];
 
 const WORKFLOW_KEYS: &[&str] = &[
@@ -66,6 +52,7 @@ const WORKFLOW_KEYS: &[&str] = &[
     "stall_secs",
     "tool_stall_secs",
     "max_duration_secs",
+    "commit_on_pass",
     "stages",
 ];
 
@@ -380,6 +367,8 @@ pub struct Workflow {
     pub stall_secs: u64,
     pub tool_stall_secs: u64,
     pub max_duration_secs: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub commit_on_pass: bool,
     pub stages: Vec<Stage>,
 }
 
@@ -454,6 +443,7 @@ pub struct UnresolvedWorkflow {
     pub stall_secs: u64,
     pub tool_stall_secs: u64,
     pub max_duration_secs: u64,
+    pub commit_on_pass: bool,
     pub stages: Vec<UnresolvedStage>,
 }
 
@@ -705,6 +695,7 @@ pub fn parse_workflow(raw: &str, defaults: &RoleDefaults) -> Result<Workflow, Ve
         stall_secs: unresolved.stall_secs,
         tool_stall_secs: unresolved.tool_stall_secs,
         max_duration_secs: unresolved.max_duration_secs,
+        commit_on_pass: unresolved.commit_on_pass,
         stages: unresolved
             .stages
             .into_iter()
@@ -829,6 +820,14 @@ fn parse_workflow_inner(
         LIMIT_SECS,
         &mut errors,
     );
+    let commit_on_pass = match table.get("commit_on_pass") {
+        None => false,
+        Some(toml::Value::Boolean(b)) => *b,
+        Some(_) => {
+            errors.push("campo 'commit_on_pass' do workflow deve ser booleano".to_string());
+            false
+        }
+    };
 
     let stage_tables: Vec<&toml::map::Map<String, toml::Value>> = match table.get("stages") {
         None => {
@@ -1650,6 +1649,7 @@ fn parse_workflow_inner(
             stall_secs,
             tool_stall_secs,
             max_duration_secs,
+            commit_on_pass,
             stages: parsed_stages.into_iter().map(|m| m.stage).collect(),
         })
     } else {
@@ -2489,8 +2489,8 @@ next = "done"
     #[test]
     fn presets_validate_with_defaults() {
         let defaults = full_defaults();
-        assert_eq!(PRESET_WORKFLOWS.len(), 5);
-        assert_eq!(DEFAULT_ROLES.len(), 6);
+        assert_eq!(PRESET_WORKFLOWS.len(), 3);
+        assert_eq!(DEFAULT_ROLES.len(), 3);
         for (name, raw) in PRESET_WORKFLOWS {
             let wf = parse_workflow(raw, &defaults)
                 .unwrap_or_else(|e| panic!("preset '{name}' failed validation: {e:?}"));
@@ -2520,12 +2520,7 @@ next = "done"
                 gate.is_command(),
                 "preset '{name}' stage after worker must be a command gate"
             );
-            let expected_gate_id = if *name == "implement-gate-review" {
-                "gate"
-            } else {
-                "checks"
-            };
-            assert_eq!(gate.id, expected_gate_id);
+            assert_eq!(gate.id, "gate");
             assert_eq!(gate.writes.as_deref(), Some("gate.log"));
             assert_eq!(gate.on_fail.as_deref(), Some(&*wf.stages[worker_idx].id));
         }
@@ -2548,16 +2543,16 @@ next = "done"
         }
 
         let mut partial = full_defaults();
-        partial.remove("tester");
+        partial.remove("planner");
         let planner_raw = PRESET_WORKFLOWS
             .iter()
-            .find(|(n, _)| *n == "planner-worker-tester-critic")
+            .find(|(n, _)| *n == "planner-worker-reviewer")
             .unwrap()
             .1;
-        let errs = parse_workflow(planner_raw, &partial).expect_err("missing tester must fail");
+        let errs = parse_workflow(planner_raw, &partial).expect_err("missing planner must fail");
         assert!(
-            errs.join("\n").contains("tester"),
-            "expected 'tester' in error: {errs:?}"
+            errs.join("\n").contains("planner"),
+            "expected 'planner' in error: {errs:?}"
         );
     }
 
@@ -3358,27 +3353,19 @@ on_retry = "implement"
     #[test]
     fn validate_loop_for_tui_allows_cycle_feedback_artifacts() {
         let mut roles = BTreeMap::new();
-        for r in ["worker", "reviewer", "critic"] {
+        for r in ["planner", "worker", "reviewer"] {
             roles.insert(r.to_string(), "VERDICT: PASS\nVERDICT: RETRY\n".to_string());
         }
 
-        let wrc = include_str!("../../assets/loops/workflows/worker-reviewer-critic.toml");
-        let rep_wrc = validate_loop_for_tui(wrc, &roles, false);
-        assert!(rep_wrc.errors.is_empty(), "errors: {:?}", rep_wrc.errors);
-        assert!(
-            !rep_wrc.warnings.iter().any(|w| w.code == "reads_future_artifact"),
-            "unexpected reads_future_artifact on worker-reviewer-critic: {:?}",
-            rep_wrc.warnings
-        );
-
-        let igr = include_str!("../../assets/loops/workflows/implement-gate-review.toml");
-        let rep_igr = validate_loop_for_tui(igr, &roles, false);
-        assert!(rep_igr.errors.is_empty(), "errors: {:?}", rep_igr.errors);
-        assert!(
-            !rep_igr.warnings.iter().any(|w| w.code == "reads_future_artifact"),
-            "unexpected reads_future_artifact on implement-gate-review: {:?}",
-            rep_igr.warnings
-        );
+        for (name, raw) in PRESET_WORKFLOWS {
+            let rep = validate_loop_for_tui(raw, &roles, false);
+            assert!(rep.errors.is_empty(), "errors on {name}: {:?}", rep.errors);
+            assert!(
+                !rep.warnings.iter().any(|w| w.code == "reads_future_artifact"),
+                "unexpected reads_future_artifact on {name}: {:?}",
+                rep.warnings
+            );
+        }
 
         // With max_cycles = 1, there is no subsequent cycle, so reading a future artifact warns.
         let single_cycle = r#"
