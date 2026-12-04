@@ -340,12 +340,12 @@ pub fn build_logs_json(
 
 pub fn render_run_inspect_human(inspect: &RunInspect) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "Execução: {}", inspect.run_id);
+    let _ = writeln!(out, "Run: {}", inspect.run_id);
     let _ = writeln!(out, "Workflow: {}", inspect.workflow);
     let _ = writeln!(out, "Status: {}", inspect.status);
     let _ = writeln!(
         out,
-        "Ciclo: {}/{}",
+        "Cycle: {}/{}",
         inspect.current_cycle, inspect.max_cycles
     );
     let _ = writeln!(out, "Sandbox: {}", inspect.sandbox);
@@ -353,42 +353,42 @@ pub fn render_run_inspect_human(inspect: &RunInspect) -> String {
         let _ = writeln!(out, "Branch: {branch}");
     }
     if let Some(base_commit) = &inspect.base_commit {
-        let _ = writeln!(out, "Commit base: {base_commit}");
+        let _ = writeln!(out, "Base commit: {base_commit}");
     }
     if let Some(resumed_from) = &inspect.resumed_from {
-        let _ = writeln!(out, "Retomado de: {resumed_from}");
+        let _ = writeln!(out, "Resumed from: {resumed_from}");
     }
     if let Some(stage) = &inspect.last_stage {
         match &inspect.last_outcome {
             Some(outcome) => {
-                let _ = writeln!(out, "Último estágio: {stage} ({outcome})");
+                let _ = writeln!(out, "Last stage: {stage} ({outcome})");
             }
             None => {
-                let _ = writeln!(out, "Último estágio: {stage}");
+                let _ = writeln!(out, "Last stage: {stage}");
             }
         }
     }
     if let Some(reason) = &inspect.reason {
-        let _ = writeln!(out, "Motivo: {reason}");
+        let _ = writeln!(out, "Reason: {reason}");
     }
     if let Some(stop_hint) = &inspect.stop_hint {
-        let _ = writeln!(out, "Dica de parada: {stop_hint}");
+        let _ = writeln!(out, "Stop hint: {stop_hint}");
     }
     if !inspect.summary.is_empty() {
-        let _ = writeln!(out, "Resumo: {}", inspect.summary);
+        let _ = writeln!(out, "Summary: {}", inspect.summary);
     }
     let _ = writeln!(
         out,
-        "Retomável: {}",
-        if inspect.resumable { "sim" } else { "não" }
+        "Resumable: {}",
+        if inspect.resumable { "yes" } else { "no" }
     );
-    let _ = writeln!(out, "Diretório: {}", inspect.run_dir);
+    let _ = writeln!(out, "Directory: {}", inspect.run_dir);
     if let Some(report_path) = &inspect.report_path {
-        let _ = writeln!(out, "Relatório: {report_path}");
+        let _ = writeln!(out, "Report: {report_path}");
     }
     let _ = writeln!(
         out,
-        "Artefatos: {} | Logs: {} | Execuções: {}",
+        "Artifacts: {} | Logs: {} | Executions: {}",
         inspect.artifacts.len(),
         inspect.logs.len(),
         inspect.executions_count
@@ -591,9 +591,9 @@ mod tests {
         assert!(!hint.contains("TOKEN_SECRETO_123"));
 
         let human = render_run_inspect_human(&inspect);
-        assert!(human.contains("Motivo: falhou com [REDACTED] linha2"));
-        assert!(human.contains("Dica de parada:"));
-        assert!(human.contains("Artefatos: 1 | Logs: 0 | Execuções: 2"));
+        assert!(human.contains("Reason: falhou com [REDACTED] linha2"));
+        assert!(human.contains("Stop hint:"));
+        assert!(human.contains("Artifacts: 1 | Logs: 0 | Executions: 2"));
     }
 
     #[test]

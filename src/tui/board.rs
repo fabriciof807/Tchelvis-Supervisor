@@ -132,7 +132,7 @@ impl BoardTuiState {
                 Ok(rep) => {
                     if !rep.warnings.is_empty() {
                         self.status_message = Some(format!(
-                            "Sync: +{} ~{} ({} avisos)",
+                            "Sync: +{} ~{} ({} warnings)",
                             rep.created,
                             rep.updated,
                             rep.warnings.len()
@@ -145,7 +145,7 @@ impl BoardTuiState {
                     }
                 }
                 Err(e) => {
-                    self.status_message = Some(format!("Erro no sync: {e}"));
+                    self.status_message = Some(format!("Sync error: {e}"));
                 }
             }
         }
@@ -333,10 +333,10 @@ impl BoardTuiState {
         match res {
             Ok(()) => {
                 let _ = self.refresh(true);
-                self.status_message = Some("Briefing atualizado".to_string());
+                self.status_message = Some("Briefing updated".to_string());
             }
             Err(e) => {
-                self.status_message = Some(format!("Editor falhou: {e}"));
+                self.status_message = Some(format!("Editor failed: {e}"));
             }
         }
     }
@@ -487,7 +487,7 @@ impl BoardTuiState {
         record.content_hash = Some(sha256_hex(&raw));
         store.create_ticket(&record)?;
         self.refresh(false)?;
-        self.status_message = Some(format!("Ticket criado: {}", record.id));
+        self.status_message = Some(format!("Ticket created: {}", record.id));
         Ok(())
     }
 
@@ -528,7 +528,7 @@ impl BoardTuiState {
 
     fn open_selected_in_editor(&mut self) -> Result<()> {
         let Some(BoardItem::Ticket(ticket)) = self.selected_item().cloned() else {
-            self.status_message = Some("Selecione um ticket para editar no $EDITOR".to_string());
+            self.status_message = Some("Select a ticket to edit in $EDITOR".to_string());
             return Ok(());
         };
         let path = if let Some(ref src) = ticket.source_path {
@@ -574,13 +574,13 @@ impl BoardTuiState {
 
     fn open_log_modal(&mut self) -> Result<()> {
         let Some((run_id, dir_opt)) = self.selected_run_id_and_dir() else {
-            self.status_message = Some("Nenhum loop associado a este item".to_string());
+            self.status_message = Some("No loop associated with this item".to_string());
             return Ok(());
         };
         let dir = dir_opt.unwrap_or_else(|| self.repo_root.join(".loops/runs").join(&run_id));
         let lines = load_run_logs_on_demand(&dir);
         self.input_mode = BoardInputMode::LogModal {
-            title: format!("Logs do Loop {run_id}"),
+            title: format!("Loop {run_id} Logs"),
             lines,
             scroll: 0,
         };
@@ -608,10 +608,10 @@ impl BoardTuiState {
             .stderr(Stdio::null());
         match cmd.spawn() {
             Ok(_) => {
-                self.status_message = Some(format!("Loop '{workflow}' lançado para {}", ticket.id));
+                self.status_message = Some(format!("Loop '{workflow}' launched for {}", ticket.id));
             }
             Err(e) => {
-                self.status_message = Some(format!("Falha ao lançar loop: {e}"));
+                self.status_message = Some(format!("Failed to launch loop: {e}"));
             }
         }
         Ok(())
@@ -619,7 +619,7 @@ impl BoardTuiState {
 
     fn stop_selected_loop(&mut self) -> Result<()> {
         let Some((run_id, _)) = self.selected_run_id_and_dir() else {
-            self.status_message = Some("Nenhum loop ativo selecionado".to_string());
+            self.status_message = Some("No active loop selected".to_string());
             return Ok(());
         };
         let exe = std::env::current_exe()?;
@@ -633,13 +633,13 @@ impl BoardTuiState {
         match status {
             Ok(st) if st.success() => {
                 self.refresh(false)?;
-                self.status_message = Some(format!("Loop {run_id} interrompido"));
+                self.status_message = Some(format!("Loop {run_id} stopped"));
             }
             Ok(st) => {
-                self.status_message = Some(format!("loop stop saiu com {st}"));
+                self.status_message = Some(format!("loop stop exited with {st}"));
             }
             Err(e) => {
-                self.status_message = Some(format!("Falha ao parar loop: {e}"));
+                self.status_message = Some(format!("Failed to stop loop: {e}"));
             }
         }
         Ok(())
@@ -692,11 +692,11 @@ impl BoardTuiState {
         if self.rows.is_empty() {
             let empty = Paragraph::new(vec![
                 Line::from(Span::styled(
-                    "Nenhum ticket encontrado.",
+                    "No tickets found.",
                     Style::default().fg(theme.muted),
                 )),
                 Line::from(Span::styled(
-                    "Pressione [r] para sincronizar .loops/tickets ou [n] para criar.",
+                    "Press [r] to sync .loops/tickets or [n] to create.",
                     Style::default().fg(theme.muted),
                 )),
             ])
@@ -793,7 +793,7 @@ impl BoardTuiState {
                             ];
                             if !unmet.is_empty() {
                                 spans.push(Span::styled(
-                                    format!(" [aguarda: {}]", unmet.join(",")),
+                                    format!(" [waiting: {}]", unmet.join(",")),
                                     Style::default().fg(theme.warning),
                                 ));
                             } else if let Some(ref rid) = t.active_loop_run_id {
@@ -867,7 +867,7 @@ impl BoardTuiState {
 
     fn render_right_pane(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let block = Block::default()
-            .title(" Detalhes & Progresso ")
+            .title(" Details & Progress ")
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.border));
         let inner = block.inner(area);
@@ -887,7 +887,7 @@ impl BoardTuiState {
         match self.selected_item() {
             None => {
                 lines.push(Line::from(Span::styled(
-                    "Selecione um ticket ou run à esquerda.",
+                    "Select a ticket or run on the left.",
                     Style::default().fg(theme.muted),
                 )));
             }
@@ -919,20 +919,20 @@ impl BoardTuiState {
                     Span::styled(
                         t.workflow
                             .as_deref()
-                            .unwrap_or("(padrão)")
+                            .unwrap_or("(default)")
                             .to_string(),
                         Style::default().fg(theme.text),
                     ),
                 ]));
                 if !t.blocked_by.is_empty() {
                     lines.push(Line::from(vec![
-                        Span::styled("Depende de: ", Style::default().fg(theme.muted)),
+                        Span::styled("Depends on: ", Style::default().fg(theme.muted)),
                         Span::styled(t.blocked_by.join(", "), Style::default().fg(theme.warning)),
                     ]));
                 }
                 if !t.files.is_empty() {
                     lines.push(Line::from(vec![
-                        Span::styled("Arquivos: ", Style::default().fg(theme.muted)),
+                        Span::styled("Files: ", Style::default().fg(theme.muted)),
                         Span::styled(t.files.join(", "), Style::default().fg(theme.text)),
                     ]));
                 }
@@ -968,7 +968,7 @@ impl BoardTuiState {
                     if !summary.trim().is_empty() {
                         lines.push(Line::from(""));
                         lines.push(Line::from(Span::styled(
-                            "── Resumo ──",
+                            "── Summary ──",
                             Style::default()
                                 .fg(theme.accent)
                                 .add_modifier(Modifier::BOLD),
@@ -1022,10 +1022,10 @@ impl BoardTuiState {
 
         let hint = if let Some(ref msg) = self.status_message {
             format!(
-                "[r] Sync [n] Novo [s] Status [e] $EDITOR [l] Loop [x] Stop [o] Log [d] Done │ {msg}"
+                "[r] Sync [n] New [s] Status [e] $EDITOR [l] Loop [x] Stop [o] Log [d] Done │ {msg}"
             )
         } else {
-            "[r] Sync [n] Novo [s] Status [e] $EDITOR [l] Loop [x] Stop [o] Log [d] Done".to_string()
+            "[r] Sync [n] New [s] Status [e] $EDITOR [l] Loop [x] Stop [o] Log [d] Done".to_string()
         };
         frame.render_widget(
             Paragraph::new(Span::styled(hint, Style::default().fg(theme.muted))),
@@ -1101,7 +1101,7 @@ pub fn render_stage_progress_line(st: &RunState, theme: &Theme) -> Line<'static>
 pub fn load_run_logs_on_demand(run_dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
     if !run_dir.is_dir() {
-        return vec![format!("Diretório do run não encontrado: {}", run_dir.display())];
+        return vec![format!("Run directory not found: {}", run_dir.display())];
     }
 
     let report_path = run_dir.join("report.md");
@@ -1125,7 +1125,7 @@ pub fn load_run_logs_on_demand(run_dir: &Path) -> Vec<String> {
     }
 
     if out.is_empty() {
-        out.push(format!("Nenhum log gerado ainda em {}", run_dir.display()));
+        out.push(format!("No logs generated yet in {}", run_dir.display()));
     }
     out
 }
@@ -1158,7 +1158,7 @@ fn render_log_modal(
     let popup = centered_rect(86, 82, area);
     frame.render_widget(Clear, popup);
     let block = Block::default()
-        .title(format!(" {title} [Esc/o fechar | ↑↓ rolar] "))
+        .title(format!(" {title} [Esc/o close | ↑↓ scroll] "))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border_focus));
     let rendered: Vec<Line<'static>> = lines
@@ -1178,12 +1178,12 @@ fn render_new_ticket_modal(frame: &mut Frame, area: Rect, buf: &str, theme: &The
     let popup = centered_rect(64, 22, area);
     frame.render_widget(Clear, popup);
     let block = Block::default()
-        .title(" Novo Ticket [Enter criar | Esc cancelar] ")
+        .title(" New Ticket [Enter create | Esc cancel] ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border_focus));
     let text = vec![
         Line::from(Span::styled(
-            "Título do ticket:",
+            "Ticket title:",
             Style::default().fg(theme.muted),
         )),
         Line::from(Span::styled(
@@ -1336,7 +1336,7 @@ mod tests {
             .collect();
         assert!(text.contains("In Progress (1)"));
         assert!(text.contains("Ready / Blocked (1)"));
-        assert!(text.contains("aguarda: ui/01"));
+        assert!(text.contains("waiting: ui/01"));
         assert!(text.contains("Done (1)"));
         assert!(!text.contains("Init setup"), "Done should be collapsed by default");
         assert!(!text.contains("RAW_GATE_SECRET_LINE"), "Raw logs must not render inline by default");

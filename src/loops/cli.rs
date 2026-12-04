@@ -87,188 +87,188 @@ const OPENCODE_SHELL_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Subcommand)]
 pub enum LoopCommands {
-    /// Inicializa .loops/ e ~/.config/tchelvis/loops.toml (preserva arquivos existentes)
+    /// Initialize .loops/ and ~/.config/tchelvis/loops.toml (preserves existing files)
     Init,
-    /// Cria um novo workflow em .loops/workflows/<nome>.toml
+    /// Create a new workflow in .loops/workflows/<name>.toml
     New {
-        /// Nome do workflow ([a-z0-9-]+)
+        /// Workflow name ([a-z0-9-]+)
         name: String,
-        /// Lista separada por vírgulas de roles das etapas em ordem
+        /// Comma-separated list of stage roles in order
         #[arg(long, required = true, value_delimiter = ',')]
         stages: Vec<String>,
     },
-    /// Lista workflows disponíveis ou execuções registradas (--runs / --active)
+    /// List available workflows or recorded runs (--runs / --active)
     List {
-        /// Lista execuções registradas em vez de workflows
+        /// List recorded runs instead of workflows
         #[arg(long)]
         runs: bool,
-        /// Lista apenas execuções ativas no momento
+        /// List only currently active runs
         #[arg(long)]
         active: bool,
     },
-    /// Valida workflow, configuração, modelos e sandbox (sem gastar tokens, salvo --live)
+    /// Validate workflow, config, models, and sandbox (no tokens spent unless --live)
     Check {
-        /// Nome do workflow
+        /// Workflow name
         workflow: String,
-        /// Executa também o pré-teste real nos modelos do workflow
+        /// Also run live preflight probes on the workflow models
         #[arg(long)]
         live: bool,
-        /// Sobrescreve CLI/modelo de uma etapa (etapa=cli[:modelo])
+        /// Override CLI/model for a stage (stage=cli[:model])
         #[arg(long = "use")]
         use_overrides: Vec<String>,
     },
-    /// Inspeciona ou configura modelos por workflow e role
+    /// Inspect or configure models per workflow and role
     #[command(args_conflicts_with_subcommands = true)]
     Models {
         #[command(subcommand)]
         action: Option<ModelsSubcommand>,
-        /// Nome do workflow (`tchelvis loop models <workflow>`)
+        /// Workflow name (`tchelvis loop models <workflow>`)
         workflow: Option<String>,
     },
-    /// Verifica contas dos CLIs ou abre login oficial via Herdr
+    /// Check CLI accounts or open official login via Herdr
     #[command(args_conflicts_with_subcommands = true)]
     Auth {
         #[command(subcommand)]
         action: Option<AuthSubcommand>,
     },
-    /// Executa um workflow multi-agente em sandbox
+    /// Run a multi-agent workflow in a sandbox
     Run {
-        /// Nome do workflow
+        /// Workflow name
         workflow: String,
-        /// Tarefa/prompt (mutuamente exclusivo com --input-file)
+        /// Task/prompt (mutually exclusive with --input-file)
         prompt: Option<String>,
-        /// Lê a tarefa/prompt de um arquivo (mutuamente exclusivo com prompt)
+        /// Read the task/prompt from a file (mutually exclusive with prompt)
         #[arg(long, conflicts_with = "prompt")]
         input_file: Option<PathBuf>,
-        /// Parte do commit HEAD mesmo com mudanças não commitadas
+        /// Start from HEAD commit even with uncommitted changes
         #[arg(long)]
         from_head: bool,
-        /// Parte de uma referência git específica (branch, tag ou commit)
+        /// Start from a specific git reference (branch, tag, or commit)
         #[arg(long, conflicts_with = "from_head")]
         from_ref: Option<String>,
-        /// Exige working tree totalmente limpo (desabilita dirty_tree_ignore / from_head)
+        /// Require a completely clean working tree (disables dirty_tree_ignore / from_head)
         #[arg(long, conflicts_with = "from_head")]
         strict: bool,
-        /// Número máximo de ciclos (1..=20)
+        /// Maximum number of cycles (1..=20)
         #[arg(long)]
         max_cycles: Option<u32>,
-        /// Sobrescreve CLI/modelo de uma etapa (etapa=cli[:modelo])
+        /// Override CLI/model for a stage (stage=cli[:model])
         #[arg(long = "use")]
         use_overrides: Vec<String>,
-        /// Inicia o motor em um terminal Herdr e retorna apenas o RUN_ID
+        /// Start the engine in a Herdr terminal and return only the RUN_ID
         #[arg(long)]
         detach: bool,
-        /// Exibe detalhes extras de progresso durante a execução
+        /// Show extra progress details during execution
         #[arg(long)]
         verbose: bool,
-        /// Vincula a execução a um ticket em orch.db (carrega briefing e gate_cmds)
+        /// Link the run to a ticket in orch.db (loads briefing and gate_cmds)
         #[arg(long)]
         ticket: Option<String>,
-        /// Comandos extras para injetar na etapa gate do workflow (repetível)
+        /// Extra commands to inject into the workflow gate stage (repeatable)
         #[arg(long = "gate-cmd")]
         gate_cmds: Vec<String>,
     },
-    /// Retoma uma execução não concluída (ESCALATE, ERROR, STALLED ou CANCELLED) a partir da branch/estado salvos
+    /// Resume an unfinished run (ESCALATE, ERROR, STALLED, or CANCELLED) from its saved branch/state
     Resume {
-        /// ID da execução anterior
+        /// Previous run ID
         run_id: String,
-        /// Número de ciclos extras além do limite anterior (conflita com --max-cycles)
+        /// Number of extra cycles beyond the previous limit (conflicts with --max-cycles)
         #[arg(long, conflicts_with = "max_cycles")]
         extra_cycles: Option<u32>,
-        /// Novo limite máximo de ciclos (1..=20; conflita com --extra-cycles)
+        /// New maximum cycle limit (1..=20; conflicts with --extra-cycles)
         #[arg(long, conflicts_with = "extra_cycles")]
         max_cycles: Option<u32>,
-        /// Sobrescreve CLI/modelo de uma etapa (etapa=cli[:modelo])
+        /// Override CLI/model for a stage (stage=cli[:model])
         #[arg(long = "use")]
         use_overrides: Vec<String>,
-        /// Orientação manual para injetar junto ao último feedback (conflita com --note-file)
+        /// Manual guidance to inject alongside the last feedback (conflicts with --note-file)
         #[arg(long, conflicts_with = "note_file")]
         note: Option<String>,
-        /// Arquivo com orientação manual para injetar junto ao último feedback (conflita com --note)
+        /// File with manual guidance to inject alongside the last feedback (conflicts with --note)
         #[arg(long, conflicts_with = "note")]
         note_file: Option<PathBuf>,
-        /// Retoma explicitamente a partir desta etapa do workflow
+        /// Explicitly resume starting from this workflow stage
         #[arg(long)]
         from_stage: Option<String>,
-        /// Inicia o motor em um terminal Herdr e retorna apenas o novo RUN_ID
+        /// Start the engine in a Herdr terminal and return only the new RUN_ID
         #[arg(long)]
         detach: bool,
-        /// Exibe detalhes extras de progresso durante a execução
+        /// Show extra progress details during execution
         #[arg(long)]
         verbose: bool,
     },
-    /// Mostra o status de uma execução
+    /// Show the status of a run
     Status {
-        /// ID da execução (opcional; usa a mais recente se omitido)
+        /// Run ID (optional; uses the most recent run if omitted)
         run_id: Option<String>,
-        /// Saída em JSON
+        /// Output as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Inspeciona estado detalhado, artefatos, logs e diagnóstico de uma execução
+    /// Inspect detailed state, artifacts, logs, and diagnostics for a run
     Inspect {
-        /// ID da execução (opcional; usa a mais recente se omitido)
+        /// Run ID (optional; uses the most recent run if omitted)
         run_id: Option<String>,
-        /// Saída em JSON
+        /// Output as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Imprime a saída resumida de 5 linhas (ou recibo estruturado --json/--yaml) de uma execução
+    /// Print the 5-line summary output (or structured receipt --json/--yaml) for a run
     Result {
-        /// ID da execução (opcional; usa a mais recente se omitido)
+        /// Run ID (optional; uses the most recent run if omitted)
         run_id: Option<String>,
-        /// Emite recibo estruturado compacto em JSON
+        /// Emit compact structured receipt in JSON
         #[arg(long, conflicts_with = "yaml")]
         json: bool,
-        /// Emite recibo estruturado compacto em YAML
+        /// Emit compact structured receipt in YAML
         #[arg(long, conflicts_with = "json")]
         yaml: bool,
     },
-    /// Agrega consumo, custo, cache hit e stalls a partir de .loops/loop-usage/
+    /// Aggregate usage, cost, cache hits, and stalls from .loops/loop-usage/
     Stats {
-        /// Filtra execuções a partir desta data (YYYY-MM-DD ou RFC3339)
+        /// Filter runs starting from this date (YYYY-MM-DD or RFC3339)
         #[arg(long)]
         since: Option<String>,
-        /// Dimensão de agrupamento
+        /// Grouping dimension
         #[arg(long, value_enum, default_value_t = StatsGroupByArg::Workflow)]
         by: StatsGroupByArg,
-        /// Saída em JSON
+        /// Output as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Exibe os logs de uma execução
+    /// Show the logs of a run
     Logs {
-        /// ID da execução (opcional; usa a mais recente se omitido)
+        /// Run ID (optional; uses the most recent run if omitted)
         run_id: Option<String>,
-        /// Filtra por ID do estágio
+        /// Filter by stage ID
         #[arg(long)]
         stage: Option<String>,
-        /// Saída em JSON
+        /// Output as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Exibe o report.md gerado para uma execução
+    /// Show the generated report.md for a run
     Report {
-        /// ID da execução (opcional; usa a mais recente se omitido)
+        /// Run ID (optional; uses the most recent run if omitted)
         run_id: Option<String>,
     },
-    /// Solicita o cancelamento de uma execução em andamento (SIGINT ao motor)
+    /// Request cancellation of an in-progress run (SIGINT to the engine)
     Stop {
-        /// ID da execução (opcional; sem ID, usa a única execução ativa do repositório atual)
+        /// Run ID (optional; if omitted, uses the single active run in the current repository)
         run_id: Option<String>,
     },
-    /// Remove artefatos de disco e workspaces de execuções finalizadas (mantém branches)
+    /// Remove disk artifacts and workspaces of finished runs (keeps branches)
     Clean {
-        /// ID específico para limpar (opcional; limpa todas finalizadas se omitido)
+        /// Specific run ID to clean (optional; cleans all finished runs if omitted)
         run_id: Option<String>,
-        /// Confirma sem pedir confirmação interativa
+        /// Confirm without interactive prompt
         #[arg(long)]
         yes: bool,
     },
-    /// Ponto de entrada interno para execução destacada via Herdr
+    /// Internal entry point for detached execution via Herdr
     #[command(hide = true)]
     Engine {
-        /// ID da execução previamente preparada
+        /// Previously prepared run ID
         run_id: String,
     },
 }
@@ -292,32 +292,32 @@ impl From<StatsGroupByArg> for StatsGroupBy {
 
 #[derive(Debug, Subcommand)]
 pub enum ModelsSubcommand {
-    /// Define o padrão de um role em .loops/models.toml (--project) ou ~/.config/tchelvis/loops.toml (--global)
+    /// Set a role default in .loops/models.toml (--project) or ~/.config/tchelvis/loops.toml (--global)
     Set {
-        /// Especificação role=cli[:modelo]
+        /// Specification role=cli[:model]
         spec: String,
-        /// Grava em <repo>/.loops/models.toml
+        /// Write to <repo>/.loops/models.toml
         #[arg(long, conflicts_with = "global")]
         project: bool,
-        /// Grava em ~/.config/tchelvis/loops.toml
+        /// Write to ~/.config/tchelvis/loops.toml
         #[arg(long, conflicts_with = "project")]
         global: bool,
     },
-    /// Registra confirmação para os modelos vindos do repositório neste workflow
+    /// Record confirmation for repository-defined models in this workflow
     Confirm {
-        /// Nome do workflow
+        /// Workflow name
         workflow: String,
     },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum AuthSubcommand {
-    /// Abre uma sessão de login oficial em um terminal Herdr para <cli> (claude|agy|opencode|pi)
+    /// Open an official login session in a Herdr terminal for <cli> (claude|agy|opencode|pi)
     Login {
-        /// CLI alvo (claude|agy|opencode|pi)
+        /// Target CLI (claude|agy|opencode|pi)
         cli: String,
-        /// Provedor do 'pi' (ex.: opencode-go); exigido só com cli = pi
-        #[arg(value_name = "provedor")]
+        /// Provider for 'pi' (e.g. opencode-go); required only with cli = pi
+        #[arg(value_name = "provider")]
         provider: Option<String>,
     },
 }

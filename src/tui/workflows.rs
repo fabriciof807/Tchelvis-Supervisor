@@ -32,13 +32,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub const TASK_TEMPLATE_4_SECTIONS: &str = "\
-## Objetivo / Sintoma
+## Goal / Symptom
 
-## Hipótese (opcional)
+## Hypothesis (optional)
 
-## Critério de pronto
+## Definition of Done
 
-## Restrições (o que não alterar)
+## Constraints (what not to change)
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -912,7 +912,7 @@ impl WorkflowTuiState {
                 code: "empty_workflow".to_string(),
                 stage_id: None,
                 field: Some("steps".to_string()),
-                message: "Workflow não possui nenhum Step.".to_string(),
+                message: "Workflow has no Steps.".to_string(),
             });
             return report;
         }
@@ -924,7 +924,7 @@ impl WorkflowTuiState {
                         stage_id: Some(step.id.clone()),
                         field: Some("loop".to_string()),
                         message: format!(
-                            "Step '{}': Loop '{}' não encontrado",
+                            "Step '{}': Loop '{}' not found",
                             step.id, step.loop_name
                         ),
                     });
@@ -971,7 +971,7 @@ impl WorkflowTuiState {
                                         code: "no_verdict_marker".to_string(),
                                         stage_id: Some(role.name.clone()),
                                         field: None,
-                                        message: "Role não contém marcador 'VERDICT:' (ok para worker/planner, aviso se usado com verdict_gate=true)".to_string(),
+                                        message: "Role does not contain 'VERDICT:' marker (ok for worker/planner, warning if used with verdict_gate=true)".to_string(),
                                     });
                                 }
                             }
@@ -1187,7 +1187,7 @@ impl WorkflowTuiState {
                 self.input_mode = InputMode::Normal;
                 self.edit_target = None;
                 self.text_input_buf.clear();
-                self.status_message = Some("Edição cancelada.".to_string());
+                self.status_message = Some("Edit cancelled.".to_string());
             }
             KeyCode::Enter => {
                 let val = self.text_input_buf.clone();
@@ -1254,7 +1254,7 @@ impl WorkflowTuiState {
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                 self.confirm_prompt = None;
                 self.input_mode = InputMode::Normal;
-                self.status_message = Some("Ação cancelada.".to_string());
+                self.status_message = Some("Action cancelled.".to_string());
             }
             _ => {}
         }
@@ -1357,7 +1357,7 @@ impl WorkflowTuiState {
                     wf.steps.swap(idx, target);
                     wf.dirty = true;
                     self.selected_step_idx = target;
-                    self.status_message = Some(format!("Step movido para posição {}.", target + 1));
+                    self.status_message = Some(format!("Step moved to position {}.", target + 1));
                 }
             }
             WorkflowSubTab::Loops => {
@@ -1375,7 +1375,7 @@ impl WorkflowTuiState {
                     lp.dirty = true;
                     lp.revalidate(&roles);
                     self.selected_stage_idx = target;
-                    self.status_message = Some(format!("Stage movido para posição {}.", target + 1));
+                    self.status_message = Some(format!("Stage moved to position {}.", target + 1));
                 }
             }
             WorkflowSubTab::Blocos => {}
@@ -1446,7 +1446,7 @@ impl WorkflowTuiState {
                     return;
                 };
                 if let Err(err) = wf.to_pipeline_definition() {
-                    self.status_message = Some(format!("Erro ao validar Workflow: {err}"));
+                    self.status_message = Some(format!("Error validating Workflow: {err}"));
                     return;
                 }
                 let toml_str = wf.to_toml();
@@ -1460,10 +1460,10 @@ impl WorkflowTuiState {
                     Ok(path) => {
                         wf.path = path.clone();
                         wf.dirty = false;
-                        self.status_message = Some(format!("Workflow salvo em {}", path.display()));
+                        self.status_message = Some(format!("Workflow saved to {}", path.display()));
                     }
                     Err(err) => {
-                        self.status_message = Some(format!("Falha ao salvar Workflow: {err}"));
+                        self.status_message = Some(format!("Failed to save Workflow: {err}"));
                     }
                 }
             }
@@ -1474,7 +1474,7 @@ impl WorkflowTuiState {
                 if lp.origin == ItemOrigin::Preset {
                     self.confirm_prompt = Some((
                         format!(
-                            "Preset '{}' será copiado para .loops/workflows/{}.toml. Confirmar? [y/N]",
+                            "Preset '{}' will be copied to .loops/workflows/{}.toml. Confirm? [y/N]",
                             lp.name, lp.name
                         ),
                         ConfirmAction::CopyPresetLoopToRepo(self.active_loop_idx),
@@ -1497,10 +1497,10 @@ impl WorkflowTuiState {
                             lp_mut.origin = ItemOrigin::Repo;
                             lp_mut.dirty = false;
                         }
-                        self.status_message = Some(format!("Loop salvo em {}", path.display()));
+                        self.status_message = Some(format!("Loop saved to {}", path.display()));
                     }
                     Err(err) => {
-                        self.status_message = Some(format!("Falha ao salvar Loop: {err}"));
+                        self.status_message = Some(format!("Failed to save Loop: {err}"));
                     }
                 }
             }
@@ -1526,18 +1526,18 @@ impl WorkflowTuiState {
                                         m.dirty = false;
                                     }
                                     self.status_message = Some(format!(
-                                        "Template de Gate salvo em {}",
+                                        "Gate Template saved to {}",
                                         path.display()
                                     ));
                                 }
                                 Err(err) => {
                                     self.status_message =
-                                        Some(format!("Falha ao salvar template: {err}"));
+                                        Some(format!("Failed to save template: {err}"));
                                 }
                             }
                         }
                         Err(err) => {
-                            self.status_message = Some(format!("Template inválido: {err}"));
+                            self.status_message = Some(format!("Invalid template: {err}"));
                         }
                     }
                 }
@@ -1549,14 +1549,14 @@ impl WorkflowTuiState {
         match self.sub_tab {
             WorkflowSubTab::Pipelines => {
                 self.begin_text_edit(
-                    "Novo Workflow (slug [a-z0-9-]+):".to_string(),
+                    "New Workflow (slug [a-z0-9-]+):".to_string(),
                     String::new(),
                     EditTarget::NewWorkflowName,
                 );
             }
             WorkflowSubTab::Loops => {
                 self.begin_text_edit(
-                    "Novo Loop (slug [a-z0-9-]+):".to_string(),
+                    "New Loop (slug [a-z0-9-]+):".to_string(),
                     String::new(),
                     EditTarget::NewLoopName,
                 );
@@ -1566,14 +1566,14 @@ impl WorkflowTuiState {
                 match entries.get(self.selected_bloco_idx) {
                     Some(BlocoEntry::GateTemplate(_)) => {
                         self.begin_text_edit(
-                            "Novo Template de Gate (slug [a-z0-9-]+):".to_string(),
+                            "New Gate Template (slug [a-z0-9-]+):".to_string(),
                             String::new(),
                             EditTarget::NewGateName,
                         );
                     }
                     _ => {
                         self.begin_text_edit(
-                            "Novo Role (slug [a-z0-9-]+, <= 32):".to_string(),
+                            "New Role (slug [a-z0-9-]+, <= 32):".to_string(),
                             String::new(),
                             EditTarget::NewRoleName,
                         );
@@ -1587,7 +1587,7 @@ impl WorkflowTuiState {
         match self.sub_tab {
             WorkflowSubTab::Pipelines => {
                 let Some(wf) = self.active_workflow_mut() else {
-                    self.status_message = Some("Crie ou selecione um Workflow primeiro (n).".to_string());
+                    self.status_message = Some("Create or select a Workflow first (n).".to_string());
                     return;
                 };
                 let next_num = wf.steps.len() + 1;
@@ -1601,18 +1601,18 @@ impl WorkflowTuiState {
                 });
                 wf.dirty = true;
                 self.selected_step_idx = wf.steps.len() - 1;
-                self.status_message = Some("Novo Step adicionado.".to_string());
+                self.status_message = Some("New Step added.".to_string());
             }
             WorkflowSubTab::Loops => {
                 if self.active_loop().is_none() {
                     return;
                 }
                 self.option_picker = Some(OptionPicker {
-                    title: "Adicionar Stage".to_string(),
+                    title: "Add Stage".to_string(),
                     options: vec![
-                        "Stage LLM (Role)".to_string(),
-                        "Stage Gate (Vazio)".to_string(),
-                        "Stage Gate (A partir de Template)".to_string(),
+                        "LLM Stage (Role)".to_string(),
+                        "Gate Stage (Empty)".to_string(),
+                        "Gate Stage (From Template)".to_string(),
                     ],
                     selected: 0,
                     kind: OptionPickerKind::LoopAddStageKind,
@@ -1621,7 +1621,7 @@ impl WorkflowTuiState {
             }
             WorkflowSubTab::Blocos => {
                 self.begin_text_edit(
-                    "Novo Template de Gate (slug [a-z0-9-]+):".to_string(),
+                    "New Gate Template (slug [a-z0-9-]+):".to_string(),
                     String::new(),
                     EditTarget::NewGateName,
                 );
@@ -1637,13 +1637,13 @@ impl WorkflowTuiState {
                 };
                 if wf.steps.len() <= 1 {
                     self.status_message =
-                        Some("Workflow deve ter pelo menos 1 Step.".to_string());
+                        Some("Workflow must have at least 1 Step.".to_string());
                     return;
                 }
                 let idx = self.selected_step_idx;
                 if let Some(step) = wf.steps.get(idx) {
                     self.confirm_prompt = Some((
-                        format!("Remover Step '{}'? [y/N]", step.id),
+                        format!("Remove Step '{}'? [y/N]", step.id),
                         ConfirmAction::DeleteWorkflowStep(idx),
                     ));
                     self.input_mode = InputMode::ConfirmModal;
@@ -1656,7 +1656,7 @@ impl WorkflowTuiState {
                 let idx = self.selected_stage_idx;
                 if let Some(st) = lp.stages.get(idx) {
                     self.confirm_prompt = Some((
-                        format!("Remover Stage '{}'? [y/N]", st.id),
+                        format!("Remove Stage '{}'? [y/N]", st.id),
                         ConfirmAction::DeleteLoopStage(idx),
                     ));
                     self.input_mode = InputMode::ConfirmModal;
@@ -1671,7 +1671,7 @@ impl WorkflowTuiState {
                         };
                         if role.origin == ItemOrigin::BuiltIn {
                             self.status_message =
-                                Some("Role built-in puro não pode ser removido.".to_string());
+                                Some("Pure built-in Role cannot be removed.".to_string());
                             return;
                         }
                         let referencing: Vec<String> = self
@@ -1685,14 +1685,14 @@ impl WorkflowTuiState {
                             .collect();
                         if !referencing.is_empty() {
                             self.status_message = Some(format!(
-                                "Role '{}' referenciado por Loops: {}",
+                                "Role '{}' referenced by Loops: {}",
                                 role.name,
                                 referencing.join(", ")
                             ));
                             return;
                         }
                         self.confirm_prompt = Some((
-                            format!("Remover Role '{}'? [y/N]", role.name),
+                            format!("Remove Role '{}'? [y/N]", role.name),
                             ConfirmAction::DeleteRole(*idx),
                         ));
                         self.input_mode = InputMode::ConfirmModal;
@@ -1700,7 +1700,7 @@ impl WorkflowTuiState {
                     Some(BlocoEntry::GateTemplate(idx)) => {
                         if let Some(tpl) = self.gate_templates.get(*idx) {
                             self.confirm_prompt = Some((
-                                format!("Remover Template de Gate '{}'? [y/N]", tpl.template.name),
+                                format!("Remove Gate Template '{}'? [y/N]", tpl.template.name),
                                 ConfirmAction::DeleteGateTemplate(*idx),
                             ));
                             self.input_mode = InputMode::ConfirmModal;
@@ -1728,7 +1728,7 @@ impl WorkflowTuiState {
                         let rel = step.input_file.trim();
                         if rel.is_empty() {
                             self.status_message =
-                                Some("Defina um caminho em input_file antes de abrir no $EDITOR.".to_string());
+                                Some("Set a path in input_file before opening in $EDITOR.".to_string());
                             return;
                         }
                         let target_path = self.repo_root.join(rel);
@@ -1746,7 +1746,7 @@ impl WorkflowTuiState {
                                 0o644,
                             ) {
                                 self.status_message =
-                                    Some(format!("Erro ao preparar input_file: {err}"));
+                                    Some(format!("Error preparing input_file: {err}"));
                                 return;
                             }
                         }
@@ -1777,7 +1777,7 @@ impl WorkflowTuiState {
                             }
                             Err(err) => {
                                 self.status_message =
-                                    Some(format!("Falha ao criar arquivo temporário: {err}"));
+                                    Some(format!("Failed to create temporary file: {err}"));
                             }
                         }
                     }
@@ -1805,7 +1805,7 @@ impl WorkflowTuiState {
                             }) {
                             Ok(p) => {
                                 self.status_message = Some(format!(
-                                    "Role '{}' copiado para {} antes de editar.",
+                                    "Role '{}' copied to {} before editing.",
                                     role.name,
                                     p.display()
                                 ));
@@ -1885,17 +1885,17 @@ impl WorkflowTuiState {
                         .errors
                         .first()
                         .map(|e| e.message.clone())
-                        .unwrap_or_else(|| "erro de validação".to_string());
-                    self.status_message = Some(format!("Execução bloqueada: {first}"));
+                        .unwrap_or_else(|| "validation error".to_string());
+                    self.status_message = Some(format!("Execution blocked: {first}"));
                     return;
                 }
                 let Some(wf_name) = self.active_workflow().map(|w| w.name.clone()) else {
-                    self.status_message = Some("Nenhum Workflow selecionado.".to_string());
+                    self.status_message = Some("No Workflow selected.".to_string());
                     return;
                 };
                 if let Some(wf) = self.active_workflow() {
                     if let Err(err) = wf.to_pipeline_definition() {
-                        self.status_message = Some(format!("Workflow inválido: {err}"));
+                        self.status_message = Some(format!("Invalid Workflow: {err}"));
                         return;
                     }
                 }
@@ -1903,13 +1903,13 @@ impl WorkflowTuiState {
                 self.running_workflow_cancel = Some(cancel);
                 self.running_workflow_name = Some(wf_name.clone());
                 self.status_message = Some(format!(
-                    "Workflow '{}' iniciado (use [C] para cancelar).",
+                    "Workflow '{}' started (use [C] to cancel).",
                     wf_name
                 ));
             }
             WorkflowSubTab::Loops => {
                 let Some(lp) = self.active_loop() else {
-                    self.status_message = Some("Nenhum Loop selecionado.".to_string());
+                    self.status_message = Some("No Loop selected.".to_string());
                     return;
                 };
                 if !lp.validation.is_ok() {
@@ -1918,12 +1918,12 @@ impl WorkflowTuiState {
                         .errors
                         .first()
                         .map(|e| e.message.clone())
-                        .unwrap_or_else(|| "erro de validação".to_string());
-                    self.status_message = Some(format!("Execução bloqueada: {first}"));
+                        .unwrap_or_else(|| "validation error".to_string());
+                    self.status_message = Some(format!("Execution blocked: {first}"));
                     return;
                 }
                 self.status_message = Some(format!(
-                    "Loop '{}' validado e pronto para execução avulsa.",
+                    "Loop '{}' validated and ready for standalone run.",
                     lp.name
                 ));
             }
@@ -1934,7 +1934,7 @@ impl WorkflowTuiState {
     fn request_cancel(&mut self) {
         if self.running_workflow_cancel.is_some() {
             self.confirm_prompt = Some((
-                "Cancelar execução do Workflow em andamento? [y/N]".to_string(),
+                "Cancel running Workflow? [y/N]".to_string(),
                 ConfirmAction::CancelRunningWorkflow,
             ));
             self.input_mode = InputMode::ConfirmModal;
@@ -1962,7 +1962,7 @@ impl WorkflowTuiState {
             .unwrap_or_default();
         let run_id = run.pipeline_run_id.clone();
         self.begin_text_edit(
-            format!("Retomar Step {} (editar prompt ou Enter para manter):", step_idx + 1),
+            format!("Resume Step {} (edit prompt or Enter to keep):", step_idx + 1),
             current_prompt,
             EditTarget::ResumeStepPrompt(run_id),
         );
@@ -1983,7 +1983,7 @@ impl WorkflowTuiState {
         }
         self.confirm_prompt = Some((
             format!(
-                "Pular Step {} para Step {} (sem auto-commit)? [y/N]",
+                "Skip Step {} to Step {} (without auto-commit)? [y/N]",
                 run.current_step_index + 1,
                 run.current_step_index + 2
             ),
@@ -2006,7 +2006,7 @@ impl WorkflowTuiState {
             return;
         }
         self.confirm_prompt = Some((
-            "Abortar Workflow pausado? [y/N]".to_string(),
+            "Abort paused Workflow? [y/N]".to_string(),
             ConfirmAction::AbortPausedRun(run.pipeline_run_id.clone()),
         ));
         self.input_mode = InputMode::ConfirmModal;
@@ -2105,19 +2105,19 @@ impl WorkflowTuiState {
             }
             2 => match step.input_kind {
                 StepInputKind::Prompt => self.begin_text_edit(
-                    "Prompt inline do Step:".to_string(),
+                    "Step inline prompt:".to_string(),
                     step.prompt,
                     EditTarget::WorkflowStepPrompt(step_idx),
                 ),
                 StepInputKind::InputFile => self.begin_text_edit(
-                    "Caminho relativo (input_file):".to_string(),
+                    "Relative path (input_file):".to_string(),
                     step.input_file,
                     EditTarget::WorkflowStepInputFile(step_idx),
                 ),
             },
             3 => {
                 let options = vec![
-                    "pause (padrão)".to_string(),
+                    "pause (default)".to_string(),
                     "continue".to_string(),
                     "abort".to_string(),
                 ];
@@ -2127,7 +2127,7 @@ impl WorkflowTuiState {
                     FailurePolicy::Abort => 2,
                 };
                 self.option_picker = Some(OptionPicker {
-                    title: "Política on_escalate".to_string(),
+                    title: "on_escalate policy".to_string(),
                     options,
                     selected,
                     kind: OptionPickerKind::WorkflowStepOnEscalate(step_idx),
@@ -2136,7 +2136,7 @@ impl WorkflowTuiState {
             }
             4 => {
                 let options = vec![
-                    "pause (padrão)".to_string(),
+                    "pause (default)".to_string(),
                     "continue".to_string(),
                     "abort".to_string(),
                 ];
@@ -2146,7 +2146,7 @@ impl WorkflowTuiState {
                     FailurePolicy::Abort => 2,
                 };
                 self.option_picker = Some(OptionPicker {
-                    title: "Política on_error".to_string(),
+                    title: "on_error policy".to_string(),
                     options,
                     selected,
                     kind: OptionPickerKind::WorkflowStepOnError(step_idx),
@@ -2155,7 +2155,7 @@ impl WorkflowTuiState {
             }
             _ => {
                 self.status_message =
-                    Some("on_pass e on_cancelled são fixos (somente leitura).".to_string());
+                    Some("on_pass and on_cancelled are fixed (read-only).".to_string());
             }
         }
     }
@@ -2167,12 +2167,12 @@ impl WorkflowTuiState {
         let roles = self.roles_map();
         match self.inspector_field_idx {
             0 => self.begin_text_edit(
-                "Nome do Loop:".to_string(),
+                "Loop name:".to_string(),
                 lp.name,
                 EditTarget::LoopGlobalName,
             ),
             1 => self.begin_text_edit(
-                "Descrição do Loop:".to_string(),
+                "Loop description:".to_string(),
                 lp.description,
                 EditTarget::LoopGlobalDescription,
             ),
@@ -2233,12 +2233,12 @@ impl WorkflowTuiState {
                             }
                         }
                         3 => self.begin_text_edit(
-                            "timeout_secs (vazio = padrão):".to_string(),
+                            "timeout_secs (empty = default):".to_string(),
                             st.timeout_secs.map(|v| v.to_string()).unwrap_or_default(),
                             EditTarget::StageTimeout(stage_idx),
                         ),
                         4 => self.begin_text_edit(
-                            "writes (arquivo de saída):".to_string(),
+                            "writes (output file):".to_string(),
                             st.writes.unwrap_or_default(),
                             EditTarget::StageWrites(stage_idx),
                         ),
@@ -2254,7 +2254,7 @@ impl WorkflowTuiState {
                         6 => self.open_transition_picker(stage_idx, TransitionField::OnPass, true),
                         7 => self.open_transition_picker(stage_idx, TransitionField::OnFail, false),
                         8 => self.begin_text_edit(
-                            "Adicionar check (comando):".to_string(),
+                            "Add check (command):".to_string(),
                             String::new(),
                             EditTarget::StageAddCheck(stage_idx),
                         ),
@@ -2273,7 +2273,7 @@ impl WorkflowTuiState {
                             let check_idx = c - 10;
                             if let Some(cmd) = st.checks.get(check_idx).cloned() {
                                 self.begin_text_edit(
-                                    format!("Editar check[{}]:", check_idx + 1),
+                                    format!("Edit check[{}]:", check_idx + 1),
                                     cmd,
                                     EditTarget::StageEditCheck(stage_idx, check_idx),
                                 );
@@ -2292,7 +2292,7 @@ impl WorkflowTuiState {
                                 self.roles.iter().map(|r| r.name.clone()).collect();
                             let selected = options.iter().position(|r| r == &st.role).unwrap_or(0);
                             self.option_picker = Some(OptionPicker {
-                                title: "Selecionar Role".to_string(),
+                                title: "Select Role".to_string(),
                                 options,
                                 selected,
                                 kind: OptionPickerKind::StageRole(stage_idx),
@@ -2301,7 +2301,7 @@ impl WorkflowTuiState {
                         }
                         2 => {
                             let options = vec![
-                                "(herdar default)".to_string(),
+                                "(inherit default)".to_string(),
                                 "claude".to_string(),
                                 "agy".to_string(),
                                 "opencode".to_string(),
@@ -2323,7 +2323,7 @@ impl WorkflowTuiState {
                             self.input_mode = InputMode::SelectingOption;
                         }
                         3 => self.begin_text_edit(
-                            "Modelo (vazio = default do role):".to_string(),
+                            "Model (empty = role default):".to_string(),
                             st.model.unwrap_or_default(),
                             EditTarget::StageModel(stage_idx),
                         ),
@@ -2337,9 +2337,9 @@ impl WorkflowTuiState {
                                     }
                                 }
                             }
-                            suggestions.push("<digitar outro...>".to_string());
+                            suggestions.push("<type custom...>".to_string());
                             self.option_picker = Some(OptionPicker {
-                                title: "Adicionar em reads".to_string(),
+                                title: "Add to reads".to_string(),
                                 options: suggestions,
                                 selected: 0,
                                 kind: OptionPickerKind::StageAddRead(stage_idx),
@@ -2349,7 +2349,7 @@ impl WorkflowTuiState {
                         5 => {
                             if !st.reads.is_empty() {
                                 self.option_picker = Some(OptionPicker {
-                                    title: "Remover de reads".to_string(),
+                                    title: "Remove from reads".to_string(),
                                     options: st.reads,
                                     selected: 0,
                                     kind: OptionPickerKind::StageRemoveRead(stage_idx),
@@ -2358,7 +2358,7 @@ impl WorkflowTuiState {
                             }
                         }
                         6 => self.begin_text_edit(
-                            "writes (vazio = nenhum):".to_string(),
+                            "writes (empty = none):".to_string(),
                             st.writes.unwrap_or_default(),
                             EditTarget::StageWrites(stage_idx),
                         ),
@@ -2440,7 +2440,7 @@ impl WorkflowTuiState {
             options.push("done".to_string());
         }
         self.option_picker = Some(OptionPicker {
-            title: "Destino da transição".to_string(),
+            title: "Transition target".to_string(),
             options,
             selected: 0,
             kind: OptionPickerKind::StageTransition { stage_idx, field },
@@ -2459,12 +2459,12 @@ impl WorkflowTuiState {
         };
         match self.inspector_field_idx {
             0 => self.begin_text_edit(
-                "Nome do Template de Gate:".to_string(),
+                "Gate Template name:".to_string(),
                 item.template.name,
                 EditTarget::GateTemplateName(idx),
             ),
             1 => self.begin_text_edit(
-                "Descrição:".to_string(),
+                "Description:".to_string(),
                 item.template.description,
                 EditTarget::GateTemplateDescription(idx),
             ),
@@ -2488,7 +2488,7 @@ impl WorkflowTuiState {
                 }
             }
             4 => self.begin_text_edit(
-                "timeout_secs (vazio = padrão):".to_string(),
+                "timeout_secs (empty = default):".to_string(),
                 item.template
                     .timeout_secs
                     .map(|v| v.to_string())
@@ -2496,7 +2496,7 @@ impl WorkflowTuiState {
                 EditTarget::GateTemplateTimeout(idx),
             ),
             5 => self.begin_text_edit(
-                "writes (opcional):".to_string(),
+                "writes (optional):".to_string(),
                 item.template.writes.unwrap_or_default(),
                 EditTarget::GateTemplateWrites(idx),
             ),
@@ -2524,7 +2524,7 @@ impl WorkflowTuiState {
             EditTarget::NewWorkflowName => {
                 let slug = val.trim().to_string();
                 if !is_valid_slug(&slug, MAX_PIPELINE_NAME_LEN) {
-                    self.status_message = Some(format!("Slug inválido '{slug}'."));
+                    self.status_message = Some(format!("Invalid slug '{slug}'."));
                     return;
                 }
                 let path = self
@@ -2543,12 +2543,12 @@ impl WorkflowTuiState {
                 self.workflows.push(draft);
                 self.active_workflow_idx = self.workflows.len() - 1;
                 self.selected_step_idx = 0;
-                self.status_message = Some(format!("Workflow '{slug}' criado (pressione 's' para salvar)."));
+                self.status_message = Some(format!("Workflow '{slug}' created (press 's' to save)."));
             }
             EditTarget::NewLoopName => {
                 let slug = val.trim().to_string();
                 if !is_valid_slug(&slug, 48) {
-                    self.status_message = Some(format!("Slug inválido '{slug}'."));
+                    self.status_message = Some(format!("Invalid slug '{slug}'."));
                     return;
                 }
                 let mut draft = LoopFileDraft {
@@ -2746,11 +2746,11 @@ impl WorkflowTuiState {
             EditTarget::NewRoleName => {
                 let name = val.trim().to_string();
                 if !is_valid_slug(&name, 32) {
-                    self.status_message = Some(format!("Nome de role inválido '{name}'."));
+                    self.status_message = Some(format!("Invalid role name '{name}'."));
                     return;
                 }
                 self.option_picker = Some(OptionPicker {
-                    title: "Agente / Provedor Base".to_string(),
+                    title: "Base Agent / Provider".to_string(),
                     options: vec![
                         "claude".to_string(),
                         "agy".to_string(),
@@ -2766,8 +2766,8 @@ impl WorkflowTuiState {
                 let model = val.trim().to_string();
                 let model_opt = if model.is_empty() { None } else { Some(model) };
                 self.option_picker = Some(OptionPicker {
-                    title: "Suporta verdict_gate?".to_string(),
-                    options: vec!["Não (padrão)".to_string(), "Sim (VERDICT: PASS / RETRY)".to_string()],
+                    title: "Supports verdict_gate?".to_string(),
+                    options: vec!["No (default)".to_string(), "Yes (VERDICT: PASS / RETRY)".to_string()],
                     selected: 0,
                     kind: OptionPickerKind::NewRoleVerdictGate {
                         name,
@@ -2780,7 +2780,7 @@ impl WorkflowTuiState {
             EditTarget::NewGateName => {
                 let name = val.trim().to_string();
                 if !is_valid_slug(&name, 48) {
-                    self.status_message = Some(format!("Slug inválido '{name}'."));
+                    self.status_message = Some(format!("Invalid slug '{name}'."));
                     return;
                 }
                 let path = self
@@ -2803,7 +2803,7 @@ impl WorkflowTuiState {
                     dirty: true,
                 });
                 self.selected_bloco_idx = self.roles.len() + self.gate_templates.len() - 1;
-                self.status_message = Some(format!("Template '{name}' criado (pressione 's' para salvar)."));
+                self.status_message = Some(format!("Template '{name}' created (press 's' to save)."));
             }
             EditTarget::GateTemplateName(idx) => {
                 if let Some(g) = self.gate_templates.get_mut(idx) {
@@ -2942,7 +2942,7 @@ impl WorkflowTuiState {
                 2 => {
                     if self.gate_templates.is_empty() {
                         self.status_message =
-                            Some("Nenhum Template de Gate encontrado em .loops/gates/.".to_string());
+                            Some("No Gate Template found in .loops/gates/.".to_string());
                         return;
                     }
                     let options = self
@@ -2951,7 +2951,7 @@ impl WorkflowTuiState {
                         .map(|g| g.template.name.clone())
                         .collect();
                     self.option_picker = Some(OptionPicker {
-                        title: "Escolher Template de Gate".to_string(),
+                        title: "Choose Gate Template".to_string(),
                         options,
                         selected: 0,
                         kind: OptionPickerKind::LoopAddGateFromTemplate,
@@ -3026,9 +3026,9 @@ impl WorkflowTuiState {
                 }
             }
             OptionPickerKind::StageAddRead(stage_idx) => {
-                if choice == "<digitar outro...>" {
+                if choice == "<type custom...>" {
                     self.begin_text_edit(
-                        "Nome do artefato em reads:".to_string(),
+                        "Artifact name in reads:".to_string(),
                         String::new(),
                         EditTarget::StageAddRead(stage_idx),
                     );
@@ -3056,7 +3056,7 @@ impl WorkflowTuiState {
             OptionPickerKind::NewRoleProvider { name } => {
                 let provider = choice.parse::<Provider>().unwrap_or(Provider::Claude);
                 self.begin_text_edit(
-                    format!("Modelo opcional para '{name}' ({provider}) (Enter para pular):"),
+                    format!("Optional model for '{name}' ({provider}) (Enter to skip):"),
                     String::new(),
                     EditTarget::NewRoleModel { name, provider },
                 );
@@ -3089,10 +3089,10 @@ impl WorkflowTuiState {
                             reload_target: EditorReloadTarget::Role { name: name.clone() },
                         });
                         self.status_message =
-                            Some(format!("Role '{name}' criado e pronto para $EDITOR."));
+                            Some(format!("Role '{name}' created and ready for $EDITOR."));
                     }
                     Err(err) => {
-                        self.status_message = Some(format!("Falha ao criar Role: {err}"));
+                        self.status_message = Some(format!("Failed to create Role: {err}"));
                     }
                 }
             }
@@ -3128,7 +3128,7 @@ impl WorkflowTuiState {
                     if self.selected_step_idx >= len {
                         self.selected_step_idx = len - 1;
                     }
-                    self.status_message = Some("Step removido.".to_string());
+                    self.status_message = Some("Step removed.".to_string());
                 }
             }
             ConfirmAction::DeleteLoopStage(idx) => {
@@ -3148,7 +3148,7 @@ impl WorkflowTuiState {
                     if self.selected_stage_idx >= len && len > 0 {
                         self.selected_stage_idx = len - 1;
                     }
-                    self.status_message = Some("Stage removido.".to_string());
+                    self.status_message = Some("Stage removed.".to_string());
                 }
             }
             ConfirmAction::DeleteRole(idx) => {
@@ -3157,7 +3157,7 @@ impl WorkflowTuiState {
                         let _ = fs::remove_file(path);
                     }
                     self.load_roles();
-                    self.status_message = Some(format!("Role '{}' removido.", role.name));
+                    self.status_message = Some(format!("Role '{}' removed.", role.name));
                 }
             }
             ConfirmAction::DeleteGateTemplate(idx) => {
@@ -3165,7 +3165,7 @@ impl WorkflowTuiState {
                     let _ = fs::remove_file(&tpl.path);
                     self.load_gate_templates();
                     self.status_message =
-                        Some(format!("Template '{}' removido.", tpl.template.name));
+                        Some(format!("Template '{}' removed.", tpl.template.name));
                 }
             }
             ConfirmAction::SkipPausedStep(run_id) => {
@@ -3191,7 +3191,7 @@ impl WorkflowTuiState {
                             wf.run_state = Some(state);
                         }
                         self.status_message =
-                            Some(format!("Step {} pulado (Skipped).", idx + 1));
+                            Some(format!("Step {} skipped (Skipped).", idx + 1));
                     }
                 }
             }
@@ -3208,7 +3208,7 @@ impl WorkflowTuiState {
                         if let Some(wf) = self.active_workflow_mut() {
                             wf.run_state = Some(state);
                         }
-                        self.status_message = Some("Workflow abortado.".to_string());
+                        self.status_message = Some("Workflow aborted.".to_string());
                     }
                 }
             }
@@ -3218,7 +3218,7 @@ impl WorkflowTuiState {
                 }
                 self.running_workflow_cancel = None;
                 self.running_workflow_name = None;
-                self.status_message = Some("Execução cancelada (CANCELLED).".to_string());
+                self.status_message = Some("Run cancelled (CANCELLED).".to_string());
             }
             ConfirmAction::CopyPresetLoopToRepo(idx) => {
                 if let Some(lp) = self.loops.get(idx).cloned() {
@@ -3233,7 +3233,7 @@ impl WorkflowTuiState {
                                 lp_mut.dirty = false;
                             }
                             self.status_message =
-                                Some(format!("Preset copiado e salvo em {}", path.display()));
+                                Some(format!("Preset copied and saved to {}", path.display()));
                         }
                     }
                 }
@@ -3291,13 +3291,13 @@ impl WorkflowTuiState {
             }
         };
         let line = Line::from(vec![
-            Span::raw(" Sub-abas: "),
+            Span::raw(" Sub-tabs: "),
             Span::styled(" [1] Pipelines ", tab_style(self.sub_tab == WorkflowSubTab::Pipelines)),
             Span::raw(" "),
             Span::styled(" [2] Loops ", tab_style(self.sub_tab == WorkflowSubTab::Loops)),
             Span::raw(" "),
             Span::styled(
-                " [3] Blocos (Roles & Gates) ",
+                " [3] Blocks (Roles & Gates) ",
                 tab_style(self.sub_tab == WorkflowSubTab::Blocos),
             ),
         ]);
@@ -3324,7 +3324,7 @@ impl WorkflowTuiState {
                 if let Some(wf) = self.active_workflow() {
                     let dirty = if wf.dirty { "*" } else { "" };
                     Line::from(vec![
-                        Span::raw(" Arquivo [/]: "),
+                        Span::raw(" File [/]: "),
                         Span::styled(
                             format!("{}.toml{dirty} ", wf.name),
                             Style::default().add_modifier(Modifier::BOLD),
@@ -3332,7 +3332,7 @@ impl WorkflowTuiState {
                         status_badge,
                     ])
                 } else {
-                    Line::from(" Nenhum Pipeline (.loops/pipelines/*.toml) — pressione [n]")
+                    Line::from(" No Pipeline (.loops/pipelines/*.toml) — press [n]")
                 }
             }
             WorkflowSubTab::Loops => {
@@ -3347,7 +3347,7 @@ impl WorkflowTuiState {
                         status_badge,
                     ])
                 } else {
-                    Line::from(" Nenhum Loop — pressione [n]")
+                    Line::from(" No Loop — press [n]")
                 }
             }
             WorkflowSubTab::Blocos => Line::from(vec![
@@ -3382,7 +3382,7 @@ impl WorkflowTuiState {
                             .map(|(i, s)| {
                                 let summary = match s.input_kind {
                                     StepInputKind::Prompt => {
-                                        let first_line = s.prompt.lines().next().unwrap_or("(vazio)");
+                                        let first_line = s.prompt.lines().next().unwrap_or("(empty)");
                                         truncate_str(first_line, 28)
                                     }
                                     StepInputKind::InputFile => format!("file:{}", s.input_file),
@@ -3540,7 +3540,7 @@ impl WorkflowTuiState {
                 let list = List::new(items)
                     .block(
                         Block::default()
-                            .title(" Blocos: ROLES (.md) & TEMPLATES DE GATE (.toml) ")
+                            .title(" Blocks: ROLES (.md) & GATE TEMPLATES (.toml) ")
                             .borders(Borders::ALL)
                             .border_style(border_style),
                     )
@@ -3581,7 +3581,7 @@ impl WorkflowTuiState {
                         if run.status == WorkflowRunStatus::Paused {
                             lines.push(Line::from(Span::styled(
                                 format!(
-                                    "PAUSED no Step {} — [r] Retomar Step {} | [S] Pular N+1 | [X] Abortar",
+                                    "PAUSED at Step {} — [r] Resume Step {} | [S] Skip N+1 | [X] Abort",
                                     run.current_step_index + 1,
                                     run.current_step_index + 1
                                 ),
@@ -3595,28 +3595,28 @@ impl WorkflowTuiState {
                     if let Some(step) = wf.steps.get(self.selected_step_idx) {
                         lines.push(field_line(0, "Loop (.toml)", step.loop_name.clone(), focused, self.inspector_field_idx));
                         let mode_lbl = match step.input_kind {
-                            StepInputKind::Prompt => "Prompt inline",
-                            StepInputKind::InputFile => "Arquivo (input_file)",
+                            StepInputKind::Prompt => "Inline prompt",
+                            StepInputKind::InputFile => "File (input_file)",
                         };
-                        lines.push(field_line(1, "Modo Tarefa", mode_lbl.to_string(), focused, self.inspector_field_idx));
+                        lines.push(field_line(1, "Task Mode", mode_lbl.to_string(), focused, self.inspector_field_idx));
                         let task_val = match step.input_kind {
                             StepInputKind::Prompt => truncate_str(&step.prompt.replace('\n', " "), 40),
                             StepInputKind::InputFile => step.input_file.clone(),
                         };
-                        lines.push(field_line(2, "Tarefa / Input [e=$EDITOR]", task_val, focused, self.inspector_field_idx));
+                        lines.push(field_line(2, "Task / Input [e=$EDITOR]", task_val, focused, self.inspector_field_idx));
                         lines.push(field_line(3, "on_escalate", policy_str(step.on_escalate).to_string(), focused, self.inspector_field_idx));
                         lines.push(field_line(4, "on_error", policy_str(step.on_error).to_string(), focused, self.inspector_field_idx));
                         lines.push(field_line(
                             5,
-                            "on_pass [fixo]",
-                            "auto-commit -> próximo step (no-op se limpo)".to_string(),
+                            "on_pass [fixed]",
+                            "auto-commit -> next step (no-op if clean)".to_string(),
                             focused,
                             self.inspector_field_idx,
                         ));
                         lines.push(field_line(
                             6,
-                            "on_cancelled [fixo]",
-                            "stop imediato [bloqueado]".to_string(),
+                            "on_cancelled [fixed]",
+                            "immediate stop [locked]".to_string(),
                             focused,
                             self.inspector_field_idx,
                         ));
@@ -3626,12 +3626,12 @@ impl WorkflowTuiState {
             WorkflowSubTab::Loops => {
                 if let Some(lp) = self.active_loop() {
                     lines.push(Line::from(Span::styled(
-                        "── Fluxo de Transições ──",
+                        "── Transition Flow ──",
                         Style::default().add_modifier(Modifier::BOLD),
                     )));
                     lines.extend(render_loop_flow_diagram(&lp.stages));
                     lines.push(Line::from(Span::styled(
-                        "── Globais do Loop ──",
+                        "── Loop Globals ──",
                         Style::default().add_modifier(Modifier::BOLD),
                     )));
                     lines.push(field_line(0, "name", lp.name.clone(), focused, self.inspector_field_idx));
@@ -3651,13 +3651,13 @@ impl WorkflowTuiState {
                         if st.is_gate {
                             lines.push(field_line(8, "gate_mode", st.gate_mode.as_str().to_string(), focused, self.inspector_field_idx));
                             lines.push(field_line(9, "expect_fail", format!("[{}]", if st.expect_fail { "x" } else { " " }), focused, self.inspector_field_idx));
-                            lines.push(field_line(10, "timeout_secs", st.timeout_secs.map(|v| v.to_string()).unwrap_or_else(|| "(padrão)".to_string()), focused, self.inspector_field_idx));
-                            lines.push(field_line(11, "writes", st.writes.clone().unwrap_or_else(|| "(nenhum)".to_string()), focused, self.inspector_field_idx));
+                            lines.push(field_line(10, "timeout_secs", st.timeout_secs.map(|v| v.to_string()).unwrap_or_else(|| "(default)".to_string()), focused, self.inspector_field_idx));
+                            lines.push(field_line(11, "writes", st.writes.clone().unwrap_or_else(|| "(none)".to_string()), focused, self.inspector_field_idx));
                             lines.push(field_line(12, "edits", format!("[{}]", if st.edits { "x" } else { " " }), focused, self.inspector_field_idx));
                             lines.push(field_line(13, "on_pass", st.on_pass.clone().unwrap_or_default(), focused, self.inspector_field_idx));
                             lines.push(field_line(14, "on_fail (max_cycles)", st.on_fail.clone().unwrap_or_default(), focused, self.inspector_field_idx));
-                            lines.push(field_line(15, "+ Adicionar check", "[Enter]".to_string(), focused, self.inspector_field_idx));
-                            lines.push(field_line(16, "- Remover último check", "[Enter]".to_string(), focused, self.inspector_field_idx));
+                            lines.push(field_line(15, "+ Add check", "[Enter]".to_string(), focused, self.inspector_field_idx));
+                            lines.push(field_line(16, "- Remove last check", "[Enter]".to_string(), focused, self.inspector_field_idx));
                             for (ci, chk) in st.checks.iter().enumerate() {
                                 lines.push(field_line(17 + ci, &format!("check[{}]", ci + 1), chk.clone(), focused, self.inspector_field_idx));
                             }
@@ -3666,8 +3666,8 @@ impl WorkflowTuiState {
                             lines.push(field_line(9, "provider", st.provider.map(|p| p.as_str().to_string()).unwrap_or_else(|| "(default)".to_string()), focused, self.inspector_field_idx));
                             lines.push(field_line(10, "model", st.model.clone().unwrap_or_else(|| "(default)".to_string()), focused, self.inspector_field_idx));
                             lines.push(field_line(11, "+ reads", st.reads.join(", "), focused, self.inspector_field_idx));
-                            lines.push(field_line(12, "- remover read", format!("{} itens", st.reads.len()), focused, self.inspector_field_idx));
-                            lines.push(field_line(13, "writes", st.writes.clone().unwrap_or_else(|| "(nenhum)".to_string()), focused, self.inspector_field_idx));
+                            lines.push(field_line(12, "- remove read", format!("{} items", st.reads.len()), focused, self.inspector_field_idx));
+                            lines.push(field_line(13, "writes", st.writes.clone().unwrap_or_else(|| "(none)".to_string()), focused, self.inspector_field_idx));
                             lines.push(field_line(14, "edits", format!("[{}]", if st.edits { "x" } else { " " }), focused, self.inspector_field_idx));
                             lines.push(field_line(15, "verdict_gate", format!("[{}]", if st.verdict_gate { "x" } else { " " }), focused, self.inspector_field_idx));
                             if st.verdict_gate {
@@ -3692,29 +3692,29 @@ impl WorkflowTuiState {
                                 .map(|l| l.name.as_str())
                                 .collect();
                             lines.push(Line::from(format!(
-                                "Caminho: {}",
+                                "Path: {}",
                                 role.path
                                     .as_ref()
                                     .map(|p| p.display().to_string())
                                     .unwrap_or_else(|| "<built-in>".to_string())
                             )));
                             lines.push(Line::from(format!(
-                                "Provedor/Modelo: {}",
+                                "Provider/Model: {}",
                                 role.default_provider_model.as_deref().unwrap_or("(default)")
                             )));
                             lines.push(Line::from(format!(
                                 "Tag VERDICT:: {}",
-                                if role.has_verdict_marker { "presente" } else { "ausente" }
+                                if role.has_verdict_marker { "present" } else { "absent" }
                             )));
                             lines.push(Line::from(format!(
-                                "Usado em Loops: {}",
+                                "Used in Loops: {}",
                                 if used_in.is_empty() {
-                                    "(nenhum)".to_string()
+                                    "(none)".to_string()
                                 } else {
                                     used_in.join(", ")
                                 }
                             )));
-                            lines.push(Line::from("── Preview Markdown (somente leitura) ──"));
+                            lines.push(Line::from("── Markdown Preview (read-only) ──"));
                             for md_line in role.content.lines().skip(self.role_preview_scroll as usize) {
                                 lines.push(Line::from(md_line.to_string()));
                             }
@@ -3726,9 +3726,9 @@ impl WorkflowTuiState {
                             lines.push(field_line(1, "description", item.template.description.clone(), focused, self.inspector_field_idx));
                             lines.push(field_line(2, "gate_mode", item.template.gate_mode.as_str().to_string(), focused, self.inspector_field_idx));
                             lines.push(field_line(3, "expect_fail", format!("[{}]", if item.template.expect_fail { "x" } else { " " }), focused, self.inspector_field_idx));
-                            lines.push(field_line(4, "timeout_secs", item.template.timeout_secs.map(|v| v.to_string()).unwrap_or_else(|| "(padrão)".to_string()), focused, self.inspector_field_idx));
-                            lines.push(field_line(5, "writes", item.template.writes.clone().unwrap_or_else(|| "(nenhum)".to_string()), focused, self.inspector_field_idx));
-                            lines.push(field_line(6, "+ Adicionar check", "[Enter]".to_string(), focused, self.inspector_field_idx));
+                            lines.push(field_line(4, "timeout_secs", item.template.timeout_secs.map(|v| v.to_string()).unwrap_or_else(|| "(default)".to_string()), focused, self.inspector_field_idx));
+                            lines.push(field_line(5, "writes", item.template.writes.clone().unwrap_or_else(|| "(none)".to_string()), focused, self.inspector_field_idx));
+                            lines.push(field_line(6, "+ Add check", "[Enter]".to_string(), focused, self.inspector_field_idx));
                             for (ci, chk) in item.template.checks.iter().enumerate() {
                                 lines.push(field_line(7 + ci, &format!("check[{}]", ci + 1), chk.clone(), focused, self.inspector_field_idx));
                             }
@@ -3783,7 +3783,7 @@ impl WorkflowTuiState {
         let para = Paragraph::new(lines)
             .block(
                 Block::default()
-                    .title(" Validação ao vivo ")
+                    .title(" Live Validation ")
                     .borders(Borders::ALL)
                     .border_style(border_style),
             )
@@ -3794,11 +3794,11 @@ impl WorkflowTuiState {
 
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
         let keys = match self.input_mode {
-            InputMode::EditingText => "Editando: digite | Backspace | Enter=Confirmar | Esc=Cancelar",
-            InputMode::SelectingOption => "Seletor: [↑/↓ j/k] Escolher | [Enter] Confirmar | [Esc] Cancelar",
-            InputMode::ConfirmModal => "Confirmação: [y] Sim | [N/Esc] Não",
-            InputMode::TomlModal => "TOML Preview: [↑/↓ j/k] Rolar | [Esc/v/q] Fechar",
-            InputMode::Normal => "[1/2/3] Sub-abas | [[]/[]] Arquivo | [j/k] Nav | [J/K] Reordenar | [Tab/Enter] Inspector | [n/a/d] Novo/Add/Del | [s/v] Salvar/TOML | [e] $EDITOR | [R] Rodar | [F1] Dashboard",
+            InputMode::EditingText => "Editing: type | Backspace | Enter=Confirm | Esc=Cancel",
+            InputMode::SelectingOption => "Picker: [↑/↓ j/k] Choose | [Enter] Confirm | [Esc] Cancel",
+            InputMode::ConfirmModal => "Confirm: [y] Yes | [N/Esc] No",
+            InputMode::TomlModal => "TOML Preview: [↑/↓ j/k] Scroll | [Esc/v/q] Close",
+            InputMode::Normal => "[1/2/3] Sub-tabs | [[]/[]] File | [j/k] Nav | [J/K] Reorder | [Tab/Enter] Inspector | [n/a/d] New/Add/Del | [s/v] Save/TOML | [e] $EDITOR | [R] Run | [F1] Dashboard",
         };
         let text = match &self.status_message {
             Some(msg) => format!("{msg}  |  {keys}"),
@@ -3818,7 +3818,7 @@ impl WorkflowTuiState {
         let para = Paragraph::new(self.toml_modal_content.as_str())
             .block(
                 Block::default()
-                    .title(" Preview TOML (somente leitura) [Esc/v] ")
+                    .title(" TOML Preview (read-only) [Esc/v] ")
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(Color::Cyan)),
             )
@@ -3835,7 +3835,7 @@ impl WorkflowTuiState {
         let para = Paragraph::new(msg.as_str())
             .block(
                 Block::default()
-                    .title(" Confirmar ")
+                    .title(" Confirm ")
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(Color::Yellow)),
             )
@@ -3877,7 +3877,7 @@ impl WorkflowTuiState {
         let para = Paragraph::new(text)
             .block(
                 Block::default()
-                    .title(" Entrada de Texto ")
+                    .title(" Text Input ")
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(Color::Cyan)),
             )
@@ -3898,13 +3898,13 @@ pub fn parse_editor_command(
         .unwrap_or("vi");
 
     if raw.contains('\0') {
-        bail!("comando de editor contém byte nulo");
+        bail!("editor command contains null byte");
     }
 
     let parts = split_shell_words(raw)?;
     let (bin, args) = parts
         .split_first()
-        .context("comando de editor vazio")?;
+        .context("empty editor command")?;
     Ok((bin.clone(), args.to_vec()))
 }
 
@@ -3949,7 +3949,7 @@ fn split_shell_words(input: &str) -> Result<Vec<String>> {
         }
     }
     if escaped || in_single || in_double {
-        bail!("aspas ou escape não fechado no comando do editor");
+        bail!("unclosed quote or escape in editor command");
     }
     if has_token {
         words.push(current);
@@ -4037,9 +4037,9 @@ pub fn launch_external_editor<B: Backend>(terminal: &mut Terminal<B>, file_path:
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
                 .status()
-                .with_context(|| format!("falha ao iniciar editor '{bin}'"))?;
+                .with_context(|| format!("failed to launch editor '{bin}'"))?;
             if !status.success() {
-                bail!("editor '{bin}' retornou status {status}");
+                bail!("editor '{bin}' exited with status {status}");
             }
             Ok(())
         },
@@ -4060,13 +4060,13 @@ pub fn build_role_scaffold(
         format!(
             "# Role: {name}\n\
              <!-- base: {model_note} | verdict_gate: true -->\n\n\
-             ## Responsabilidade\n\
-             Revisar criticamente o trabalho realizado cruzando `input.md` com os **comandos exatos e resumos de saída** realmente executados pelo Gate determinístico, identificando requisitos ou casos de borda sem cobertura de teste.\n\n\
-             ## Regras de Verificação\n\
-             - Confie exclusivamente nas evidências do Gate determinístico (comandos e saídas reais), nunca em afirmações textuais do `worker`.\n\
-             - Não se limite a inspecionar `current.diff`: verifique se todos os requisitos de `input.md` possuem verificação determinística correspondente.\n\n\
-             ## Saída\n\
-             Finalize a resposta com exatamente uma linha:\n\
+             ## Responsibility\n\
+             Critically review the work done by cross-referencing `input.md` against the **exact commands and output summaries** actually executed by the deterministic Gate, identifying requirements or edge cases lacking test coverage.\n\n\
+             ## Verification Rules\n\
+             - Rely exclusively on deterministic Gate evidence (actual commands and outputs), never on textual claims from the `worker`.\n\
+             - Do not limit inspection to `current.diff`: verify that every requirement in `input.md` has a corresponding deterministic check.\n\n\
+             ## Output\n\
+             End your response with exactly one line:\n\
              - `VERDICT: PASS`\n\
              - `VERDICT: RETRY`\n"
         )
@@ -4074,8 +4074,8 @@ pub fn build_role_scaffold(
         format!(
             "# Role: {name}\n\
              <!-- base: {model_note} | verdict_gate: false -->\n\n\
-             ## Responsabilidade\n\
-             Executar a tarefa descrita em `input.md` respeitando as restrições do projeto.\n"
+             ## Responsibility\n\
+             Execute the task described in `input.md` while respecting project constraints.\n"
         )
     }
 }
@@ -4172,15 +4172,15 @@ fn ensure_dir_no_symlink(root: &Path, segments: &[&str]) -> Result<PathBuf> {
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    bail!("recusado atravessar symlink em {}", cur.display());
+                    bail!("refused to traverse symlink at {}", cur.display());
                 }
                 if !meta.is_dir() {
-                    bail!("{} existe e não é diretório", cur.display());
+                    bail!("{} exists and is not a directory", cur.display());
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 fs::create_dir(&cur)
-                    .with_context(|| format!("falha ao criar {}", cur.display()))?;
+                    .with_context(|| format!("failed to create {}", cur.display()))?;
             }
             Err(err) => return Err(err.into()),
         }
@@ -4191,7 +4191,7 @@ fn ensure_dir_no_symlink(root: &Path, segments: &[&str]) -> Result<PathBuf> {
 fn atomic_write_no_symlink(path: &Path, content: &str, mode: u32) -> Result<()> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
-            bail!("recusado sobrescrever symlink {}", path.display());
+            bail!("refused to overwrite symlink {}", path.display());
         }
     }
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
@@ -4202,7 +4202,7 @@ fn atomic_write_no_symlink(path: &Path, content: &str, mode: u32) -> Result<()> 
             .truncate(true)
             .mode(mode)
             .open(&tmp)
-            .with_context(|| format!("falha ao abrir {}", tmp.display()))?;
+            .with_context(|| format!("failed to open {}", tmp.display()))?;
         f.write_all(content.as_bytes())?;
         f.sync_all()?;
     }
@@ -4274,7 +4274,7 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
 pub fn render_loop_flow_diagram(stages: &[StageDraft]) -> Vec<Line<'static>> {
     if stages.is_empty() {
         return vec![Line::from(Span::styled(
-            "  (nenhuma etapa definida)",
+            "  (no stage defined)",
             Style::default().fg(Color::DarkGray),
         ))];
     }
@@ -4375,13 +4375,13 @@ mod tests {
         assert_eq!(state.sub_tab, WorkflowSubTab::Loops);
         let text2 = render_state(&state);
         assert!(text2.contains("Stages ([[stages]])"));
-        assert!(text2.contains("Globais do Loop"));
+        assert!(text2.contains("Loop Globals"));
 
         state.handle_key(key(KeyCode::Char('3'))).unwrap();
         assert_eq!(state.sub_tab, WorkflowSubTab::Blocos);
         let text3 = render_state(&state);
-        assert!(text3.contains("ROLES (.md) & TEMPLATES DE GATE (.toml)"));
-        assert!(text3.contains("Preview Markdown"));
+        assert!(text3.contains("ROLES (.md) & GATE TEMPLATES (.toml)"));
+        assert!(text3.contains("Markdown Preview"));
 
         state.handle_key(key(KeyCode::Char('1'))).unwrap();
         assert_eq!(state.sub_tab, WorkflowSubTab::Pipelines);
@@ -4514,7 +4514,7 @@ on_retry = "impl"
                 .status_message
                 .as_deref()
                 .unwrap_or("")
-                .contains("Execução bloqueada"),
+                .contains("Execution blocked"),
             "status={:?}",
             state.status_message
         );
@@ -4536,7 +4536,7 @@ on_retry = "impl"
                 .status_message
                 .as_deref()
                 .unwrap_or("")
-                .contains("Execução bloqueada"),
+                .contains("Execution blocked"),
             "status={:?}",
             state.status_message
         );
@@ -4678,7 +4678,7 @@ prompt = "Step 2"
 
         let mut state = WorkflowTuiState::new(tmp.path().to_path_buf(), None);
         let rendered = render_state(&state);
-        assert!(rendered.contains("PAUSED no Step 1"), "got:\n{rendered}");
+        assert!(rendered.contains("PAUSED at Step 1"), "got:\n{rendered}");
 
         // Test Skip ('S' + 'y')
         state.handle_key(key(KeyCode::Char('S'))).unwrap();
@@ -4711,7 +4711,7 @@ prompt = "Step 2"
     fn verdict_gate_role_scaffold_and_step_4_section_template_prepopulation() {
         let scaffold = build_role_scaffold("auditor", Provider::Claude, Some("sonnet"), true);
         assert!(scaffold.contains("input.md"));
-        assert!(scaffold.contains("Gate determinístico"));
+        assert!(scaffold.contains("deterministic Gate"));
         assert!(scaffold.contains("VERDICT: PASS"));
         assert!(scaffold.contains("VERDICT: RETRY"));
 
@@ -4734,10 +4734,10 @@ input_file = ".work/task.md"
         state.handle_key(key(KeyCode::Char('e'))).unwrap();
         let req = state.pending_editor.take().expect("pending_editor should be set");
         let seeded = fs::read_to_string(&req.path).unwrap();
-        assert!(seeded.contains("## Objetivo / Sintoma"));
-        assert!(seeded.contains("## Hipótese (opcional)"));
-        assert!(seeded.contains("## Critério de pronto"));
-        assert!(seeded.contains("## Restrições (o que não alterar)"));
+        assert!(seeded.contains("## Goal / Symptom"));
+        assert!(seeded.contains("## Hypothesis (optional)"));
+        assert!(seeded.contains("## Definition of Done"));
+        assert!(seeded.contains("## Constraints (what not to change)"));
     }
 
     #[test]
@@ -4855,7 +4855,7 @@ on_retry = "implement"
             !text_loops.contains("[x] edits: ["),
             "found duplicated [x] edits checkbox"
         );
-        assert!(text_loops.contains("Fluxo de Transições"));
+        assert!(text_loops.contains("Transition Flow"));
 
         let lp = state.active_loop().unwrap();
         let diagram: String = render_loop_flow_diagram(&lp.stages)

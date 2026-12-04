@@ -355,7 +355,7 @@ fn confirm_replace_skill_io(
 ) -> bool {
     let _ = write!(
         writer,
-        "'{}' já existe e não é do tchelvis. Sobrescrever? [y/N]: ",
+        "'{}' already exists and is not managed by tchelvis. Overwrite? [y/N]: ",
         path.display()
     );
     let _ = writer.flush();
@@ -386,7 +386,7 @@ mod tests {
             );
             assert_eq!(
                 String::from_utf8(out).unwrap(),
-                "'/tmp/to-tickets/SKILL.md' já existe e não é do tchelvis. Sobrescrever? [y/N]: "
+                "'/tmp/to-tickets/SKILL.md' already exists and is not managed by tchelvis. Overwrite? [y/N]: "
             );
         }
         for no in ["\n", "n\n", "no\n", "nao\n", ""] {

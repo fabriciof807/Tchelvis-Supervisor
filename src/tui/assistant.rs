@@ -75,7 +75,7 @@ impl AssistantTuiState {
                 self.in_flight = None;
                 let (cleaned, actions) = parse_assistant_actions(&raw);
                 let body = if cleaned.is_empty() {
-                    format!("({} ação(ões) proposta(s))", actions.len())
+                    format!("({} proposed action(s))", actions.len())
                 } else {
                     cleaned
                 };
@@ -85,7 +85,7 @@ impl AssistantTuiState {
                 });
                 if !actions.is_empty() {
                     self.status_message = Some(format!(
-                        "{} ação(ões) proposta(s) — [A] Aplicar | [D] Descartar",
+                        "{} proposed action(s) — [A] Apply | [D] Discard",
                         actions.len()
                     ));
                     self.pending_actions = actions;
@@ -95,12 +95,12 @@ impl AssistantTuiState {
             }
             Ok(Err(e)) => {
                 self.in_flight = None;
-                self.status_message = Some(format!("Erro LLM: {e}"));
+                self.status_message = Some(format!("LLM error: {e}"));
             }
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.in_flight = None;
-                self.status_message = Some("Consulta LLM encerrada inesperadamente".to_string());
+                self.status_message = Some("LLM request terminated unexpectedly".to_string());
             }
         }
     }
@@ -112,7 +112,7 @@ impl AssistantTuiState {
         }
         let context = OrchStore::open(&self.db_path)
             .and_then(|s| build_board_context(&s, &self.repo_root, selected_ticket_id))
-            .unwrap_or_else(|e| format!("(falha ao carregar contexto: {e})"));
+            .unwrap_or_else(|e| format!("(failed to load context: {e})"));
 
         let msgs = if let Some(goal) = trimmed.strip_prefix("/plan ") {
             build_plan_tickets_messages(&context, goal.trim())
@@ -132,11 +132,11 @@ impl AssistantTuiState {
         }
         let context = OrchStore::open(&self.db_path)
             .and_then(|s| build_board_context(&s, &self.repo_root, Some(ticket_id)))
-            .unwrap_or_else(|e| format!("(falha ao carregar contexto: {e})"));
+            .unwrap_or_else(|e| format!("(failed to load context: {e})"));
         let msgs = build_summarize_ticket_messages(&context, ticket_id);
         self.messages.push(ChatMessage {
             role: ChatRole::User,
-            content: format!("Resumir ticket {ticket_id}"),
+            content: format!("Summarize ticket {ticket_id}"),
         });
         self.spawn_request(msgs);
     }
@@ -144,7 +144,7 @@ impl AssistantTuiState {
     fn spawn_request(&mut self, msgs: Vec<ChatMessage>) {
         let (tx, rx) = mpsc::channel();
         self.in_flight = Some(rx);
-        self.status_message = Some("Consultando LLM...".to_string());
+        self.status_message = Some("Querying LLM...".to_string());
         let cfg = self.config.clone();
         let key = self.api_key.clone();
         std::thread::spawn(move || {
@@ -170,9 +170,9 @@ impl AssistantTuiState {
         self.pending_actions.clear();
         self.messages.push(ChatMessage {
             role: ChatRole::Assistant,
-            content: format!("Aplicado no orch.db:\n{}", applied.join("\n")),
+            content: format!("Applied to orch.db:\n{}", applied.join("\n")),
         });
-        self.status_message = Some(format!("{count} ação(ões) aplicada(s) no orch.db"));
+        self.status_message = Some(format!("{count} action(s) applied to orch.db"));
         Ok(count)
     }
 
@@ -221,7 +221,7 @@ impl AssistantTuiState {
                     self.start_summarize_ticket(tid);
                 } else {
                     self.status_message = Some(
-                        "Selecione um ticket na aba [1] Board & Runs para resumir".to_string(),
+                        "Select a ticket in tab [1] Board & Runs to summarize".to_string(),
                     );
                 }
             }
@@ -231,13 +231,13 @@ impl AssistantTuiState {
             }
             KeyCode::Char('D') => {
                 self.pending_actions.clear();
-                self.status_message = Some("Ações descartadas".to_string());
+                self.status_message = Some("Actions discarded".to_string());
             }
             KeyCode::Char('c') => {
                 self.messages.clear();
                 self.pending_actions.clear();
                 self.scroll = 0;
-                self.status_message = Some("Conversa limpa".to_string());
+                self.status_message = Some("Conversation cleared".to_string());
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 self.scroll = self.scroll.saturating_sub(1);
@@ -274,7 +274,7 @@ impl AssistantTuiState {
 
         // 1. Top status bar
         let busy = if self.in_flight.is_some() {
-            " │ ⏳ Consultando LLM..."
+            " │ ⏳ Querying LLM..."
         } else {
             ""
         };
@@ -286,7 +286,7 @@ impl AssistantTuiState {
         let top_line = Line::from(vec![
             Span::styled(
                 format!(
-                    " Assistente ({} • {} • {})",
+                    " Assistant ({} • {} • {})",
                     self.config.provider.as_str(),
                     self.config.model,
                     self.config.base_url
@@ -300,7 +300,7 @@ impl AssistantTuiState {
 
         // 2. Conversation pane
         let chat_block = Block::default()
-            .title(" [3] Assistente LLM sob demanda ")
+            .title(" [3] On-demand LLM Assistant ")
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.border));
         let chat_inner = chat_block.inner(chunks[1]);
@@ -310,15 +310,15 @@ impl AssistantTuiState {
         let mut lines: Vec<Line<'static>> = Vec::new();
         if self.messages.is_empty() {
             lines.push(Line::from(Span::styled(
-                "Pergunte sobre o estado do board, use [p] para quebrar uma meta em tickets, ou [s] para resumir o ticket selecionado.",
+                "Ask about the board state, use [p] to break a goal into tickets, or [s] to summarize the selected ticket.",
                 Style::default().fg(theme.muted),
             )));
         } else {
             for msg in &self.messages {
                 let (who, color) = match msg.role {
-                    ChatRole::User => ("Você", theme.accent),
-                    ChatRole::Assistant => ("Assistente", theme.success),
-                    ChatRole::System => ("Sistema", theme.muted),
+                    ChatRole::User => ("You", theme.accent),
+                    ChatRole::Assistant => ("Assistant", theme.success),
+                    ChatRole::System => ("System", theme.muted),
                 };
                 lines.push(Line::from(Span::styled(
                     format!("── {who} ──"),
@@ -338,7 +338,7 @@ impl AssistantTuiState {
         // 3. Pending actions preview
         if preview_height > 0 {
             let act_block = Block::default()
-                .title(" Ações propostas ([A] Aplicar no orch.db | [D] Descartar) ")
+                .title(" Proposed actions ([A] Apply to orch.db | [D] Discard) ")
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(theme.warning));
             let act_lines: Vec<Line<'static>> = self
@@ -380,9 +380,9 @@ impl AssistantTuiState {
         };
         let input_block = Block::default()
             .title(if self.editing_input {
-                " Mensagem [Enter enviar | Esc sair] "
+                " Message [Enter send | Esc exit] "
             } else {
-                " [i] Digitar | [p] /plan | [s] Resumir ticket | [A] Aplicar | [c] Limpar "
+                " [i] Type | [p] /plan | [s] Summarize ticket | [A] Apply | [c] Clear "
             })
             .borders(Borders::ALL)
             .border_style(Style::default().fg(input_border));
@@ -423,7 +423,7 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         assistant.in_flight = Some(rx);
-        tx.send(Ok(r###"Sugiro criar este ticket:
+        tx.send(Ok(r###"I suggest creating this ticket:
 
 ```tchelvis-actions
 [
