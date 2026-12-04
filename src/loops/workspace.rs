@@ -787,6 +787,15 @@ impl GitWorkspace {
         branch: &str,
         dirty_check: &DirtyTreeCheck,
     ) -> Result<RepoPreflightInfo> {
+        Self::preflight_check_repo_from_ref(repo, branch, None, dirty_check)
+    }
+
+    pub fn preflight_check_repo_from_ref(
+        repo: &Path,
+        branch: &str,
+        base_ref: Option<&str>,
+        dirty_check: &DirtyTreeCheck,
+    ) -> Result<RepoPreflightInfo> {
         if !repo.is_dir() {
             bail!(
                 "caminho do repositório não é um diretório: {}",
@@ -795,6 +804,11 @@ impl GitWorkspace {
         }
         if branch.is_empty() || branch.starts_with('-') {
             bail!("nome de branch inválido: {branch:?}");
+        }
+        if let Some(r) = base_ref {
+            if r.is_empty() || r.starts_with('-') {
+                bail!("referência base inválida: {r:?}");
+            }
         }
 
         let mut check_branch = git();
@@ -815,15 +829,30 @@ impl GitWorkspace {
             bail!("o repositório já possui '.tchelvis-loop'; remova antes de iniciar o loop");
         }
 
-        let mut head_cmd = repo_git_cmd(&repo_root);
-        head_cmd.args(["rev-parse", "--verify", "HEAD"]);
-        let head_out = head_cmd
-            .output()
-            .context("falha ao verificar HEAD do repositório")?;
-        if !head_out.status.success() {
-            bail!("repositório sem commits (HEAD ausente)");
-        }
-        let base_commit = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+        let base_commit = match base_ref {
+            Some(r) => {
+                let mut ref_cmd = repo_git_cmd(&repo_root);
+                ref_cmd.args(["rev-parse", "--verify", &format!("{r}^{{commit}}")]);
+                let ref_out = ref_cmd
+                    .output()
+                    .with_context(|| format!("falha ao verificar referência base '{r}'"))?;
+                if !ref_out.status.success() {
+                    bail!("referência base '{r}' não encontrada ou não é um commit válido");
+                }
+                String::from_utf8_lossy(&ref_out.stdout).trim().to_string()
+            }
+            None => {
+                let mut head_cmd = repo_git_cmd(&repo_root);
+                head_cmd.args(["rev-parse", "--verify", "HEAD"]);
+                let head_out = head_cmd
+                    .output()
+                    .context("falha ao verificar HEAD do repositório")?;
+                if !head_out.status.success() {
+                    bail!("repositório sem commits (HEAD ausente)");
+                }
+                String::from_utf8_lossy(&head_out.stdout).trim().to_string()
+            }
+        };
         validate_object_id(&base_commit, "base_commit")?;
 
         let mut tree_cmd = main_git_dir_cmd(&main_git_dir);
@@ -2721,6 +2750,94 @@ mod tests {
         assert_eq!(
             from_head_info.ignored_dirty_paths,
             vec!["AGENTS.md".to_string()]
+        );
+    }
+
+    #[test]
+    fn preflight_from_ref_resolves_branch_and_commit_and_creates_workspace() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo_with_commit(&repo);
+
+        // Create a side branch with an extra commit
+        git_ok(&repo, &["checkout", "-b", "parent-branch"]);
+        fs::write(repo.join("from_parent.txt"), "parent content\n").unwrap();
+        git_ok(&repo, &["add", "from_parent.txt"]);
+        git_ok(&repo, &["commit", "-m", "parent commit"]);
+        let parent_oid = git_ok(&repo, &["rev-parse", "HEAD"]);
+        git_ok(&repo, &["checkout", "main"]);
+
+        // Resolve via branch name
+        let info_by_branch = GitWorkspace::preflight_check_repo_from_ref(
+            &repo,
+            "loop/resumed-from-branch",
+            Some("parent-branch"),
+            &DirtyTreeCheck::Strict,
+        )
+        .expect("should resolve branch ref");
+        assert_eq!(info_by_branch.base_commit, parent_oid);
+
+        let run_dir = tmp.path().join("run1");
+        let ws_path = run_dir.join("workspace");
+        let ws = GitWorkspace::create_in(info_by_branch, &run_dir, &ws_path)
+            .expect("should create workspace from branch ref");
+        assert!(ws.path().join("from_parent.txt").is_file());
+
+        // Resolve via commit OID
+        let info_by_oid = GitWorkspace::preflight_check_repo_from_ref(
+            &repo,
+            "loop/resumed-from-oid",
+            Some(&parent_oid),
+            &DirtyTreeCheck::Strict,
+        )
+        .expect("should resolve commit OID");
+        assert_eq!(info_by_oid.base_commit, parent_oid);
+    }
+
+    #[test]
+    fn preflight_from_ref_rejects_empty_dash_and_missing_ref() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo_with_commit(&repo);
+
+        let err_empty = GitWorkspace::preflight_check_repo_from_ref(
+            &repo,
+            "loop/test-empty",
+            Some(""),
+            &DirtyTreeCheck::Strict,
+        )
+        .unwrap_err();
+        assert!(
+            err_empty.to_string().contains("referência base inválida"),
+            "{err_empty}"
+        );
+
+        let err_dash = GitWorkspace::preflight_check_repo_from_ref(
+            &repo,
+            "loop/test-dash",
+            Some("--all"),
+            &DirtyTreeCheck::Strict,
+        )
+        .unwrap_err();
+        assert!(
+            err_dash.to_string().contains("referência base inválida"),
+            "{err_dash}"
+        );
+
+        let err_missing = GitWorkspace::preflight_check_repo_from_ref(
+            &repo,
+            "loop/test-missing",
+            Some("refs/heads/does-not-exist"),
+            &DirtyTreeCheck::Strict,
+        )
+        .unwrap_err();
+        assert!(
+            err_missing
+                .to_string()
+                .contains("não encontrada ou não é um commit válido"),
+            "{err_missing}"
         );
     }
 }

@@ -337,6 +337,8 @@ pub struct RunState {
     /// The stage currently executing. Absent between stages and once the run is final.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_stage: Option<ActiveStage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_from: Option<String>,
 }
 
 pub fn loop_progress_from_state(s: &RunState) -> LoopProgress {
@@ -576,6 +578,8 @@ pub struct ResultReceipt {
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_from: Option<String>,
     pub gates: Vec<ResultGateReceipt>,
     pub files: Vec<String>,
     pub summary: String,
@@ -593,6 +597,11 @@ pub fn build_result_receipt(s: &RunState, report_path: Option<&Path>) -> ResultR
     let report_path = report_path
         .map(|p| sanitize_single_line(&p.display().to_string(), None))
         .filter(|p| !p.is_empty());
+    let resumed_from = s
+        .resumed_from
+        .as_deref()
+        .map(|r| sanitize_single_line(r, None))
+        .filter(|r| !r.is_empty());
 
     let mut gates: Vec<ResultGateReceipt> = Vec::new();
     for exec in &s.executions {
@@ -642,6 +651,7 @@ pub fn build_result_receipt(s: &RunState, report_path: Option<&Path>) -> ResultR
         sandbox,
         branch,
         report_path,
+        resumed_from,
         gates,
         files,
         summary,
@@ -723,6 +733,9 @@ pub fn format_result_yaml(receipt: &ResultReceipt) -> String {
     if let Some(report_path) = &receipt.report_path {
         let _ = writeln!(out, "report_path: {}", format_yaml_scalar(report_path));
     }
+    if let Some(resumed_from) = &receipt.resumed_from {
+        let _ = writeln!(out, "resumed_from: {}", format_yaml_scalar(resumed_from));
+    }
     if receipt.gates.is_empty() {
         let _ = writeln!(out, "gates: []");
     } else {
@@ -781,6 +794,7 @@ mod tests {
             files: vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
             summary: "Tudo implementado e verificado.".to_string(),
             active_stage: None,
+            resumed_from: None,
         }
     }
 
@@ -1554,5 +1568,42 @@ mod tests {
         empty_receipt.summary = String::new();
         let empty_yaml = format_result_yaml(&empty_receipt);
         assert!(empty_yaml.contains("summary: \"\""), "{empty_yaml}");
+    }
+
+    #[test]
+    fn resumed_from_deserializes_backward_compatibly_and_serializes_when_some() {
+        let mut s = sample_state(RunStatus::Pass);
+        s.resumed_from = None;
+        let json_without = serde_json::to_string(&s).expect("serialize");
+        assert!(
+            !json_without.contains("resumed_from"),
+            "None resumed_from should be omitted: {json_without}"
+        );
+
+        let parsed_without = parse_state(&json_without).expect("parse without resumed_from");
+        assert_eq!(parsed_without.resumed_from, None);
+
+        s.resumed_from = Some("20261201-120000-prev".to_string());
+        let json_with = serde_json::to_string(&s).expect("serialize with resumed_from");
+        assert!(
+            json_with.contains("\"resumed_from\":\"20261201-120000-prev\""),
+            "{json_with}"
+        );
+        let parsed_with = parse_state(&json_with).expect("parse with resumed_from");
+        assert_eq!(
+            parsed_with.resumed_from.as_deref(),
+            Some("20261201-120000-prev")
+        );
+
+        let receipt = build_result_receipt(&s, None);
+        assert_eq!(
+            receipt.resumed_from.as_deref(),
+            Some("20261201-120000-prev")
+        );
+        let yaml = format_result_yaml(&receipt);
+        assert!(
+            yaml.contains("resumed_from: \"20261201-120000-prev\"\n"),
+            "{yaml}"
+        );
     }
 }

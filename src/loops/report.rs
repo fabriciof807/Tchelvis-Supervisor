@@ -202,6 +202,13 @@ pub fn render_report_with_secrets(state: &RunState, dir: &Path, extra_secrets: &
     let _ = writeln!(out, "## Resumo\n");
     let _ = writeln!(out, "- **Status:** {}", state.status);
     let _ = writeln!(out, "- **Run ID:** `{run_id}`");
+    if let Some(parent_id) = &state.resumed_from {
+        let _ = writeln!(
+            out,
+            "- **Retomado de:** `{}`",
+            sanitize_line(parent_id, None, extra_secrets)
+        );
+    }
     let _ = writeln!(out, "- **Workflow:** `{workflow}`");
     let _ = writeln!(
         out,
@@ -838,6 +845,7 @@ mod tests {
             files: vec![],
             summary: "ok".to_string(),
             active_stage: None,
+            resumed_from: None,
         };
 
         let md = render_report(&state, tmp.path());
@@ -907,6 +915,7 @@ mod tests {
             files: vec![],
             summary: format!("summary saw {secret}"),
             active_stage: None,
+            resumed_from: None,
         };
         let md = render_report_with_secrets(&state, tmp.path(), &[secret]);
         assert!(!md.contains(secret), "secret leaked in report:\n{md}");
@@ -1029,6 +1038,7 @@ mod tests {
             files: vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
             summary: "Tudo corrigido com token glpat-abcdefghijklmn".to_string(),
             active_stage: None,
+            resumed_from: None,
         }
     }
 
@@ -1226,6 +1236,25 @@ mod tests {
                 "c1-g10-gate.log",
                 "c1-review.md",
             ]
+        );
+    }
+
+    #[test]
+    fn report_renders_resumed_from_only_when_present() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = rich_state();
+        state.resumed_from = None;
+        let md_none = render_report(&state, tmp.path());
+        assert!(
+            !md_none.contains("Retomado de:"),
+            "Retomado de: should be omitted when resumed_from is None:\n{md_none}"
+        );
+
+        state.resumed_from = Some("20261123-180000-prev".to_string());
+        let md_some = render_report(&state, tmp.path());
+        assert!(
+            md_some.contains("- **Run ID:** `20261123-182500-a1b2`\n- **Retomado de:** `20261123-180000-prev`\n"),
+            "Retomado de: should appear right after Run ID:\n{md_some}"
         );
     }
 }

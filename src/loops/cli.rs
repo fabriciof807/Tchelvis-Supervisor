@@ -1,9 +1,10 @@
 use crate::config::CockpitPaths;
 use crate::herdr::HerdrClient;
 use crate::loops::agy_notice::{agy_gate, is_yes, workflow_uses_agy, AgyGate, AGY_NOTICE};
+use crate::loops::artifacts::MAX_ARTIFACT_BYTES;
 use crate::loops::config::{
-    allow_unsandboxed_warning, check_home_ro_does_not_reach, parse_loops_config, LoopsConfig,
-    PreflightConfig, PreflightMode, SandboxConfig, DEFAULT_MAX_CONCURRENT,
+    allow_unsandboxed_warning, check_home_ro_does_not_reach, parse_loops_config, DirtyTreeCheck,
+    LoopsConfig, PreflightConfig, PreflightMode, SandboxConfig, DEFAULT_MAX_CONCURRENT,
 };
 use crate::loops::engine::{Engine, EngineConfig, EvidenceRecorder, ProcessStageRunner};
 use crate::loops::evidence::{
@@ -15,6 +16,7 @@ use crate::loops::free_check::{
     PiAccount, PlanAction, PlannedCheck, ProviderFreeOutcome, AGY_ABSENT_REASON,
     AGY_ABSENT_REASON_UNSANDBOXED,
 };
+use crate::loops::inspect::{build_logs_json, build_run_inspect, render_run_inspect_human};
 use crate::loops::models::{
     check_project_models_references, is_confirmed, load_project_models_from_repo, parse_use_flag,
     record_confirmation, resolve_workflow, write_default_in_toml_file, ModelChoice, ModelSource,
@@ -54,7 +56,7 @@ use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
@@ -85,145 +87,188 @@ const OPENCODE_SHELL_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Subcommand)]
 pub enum LoopCommands {
-    /// Inicializa .loops/ e ~/.config/tchelvis/loops.toml (preserva arquivos existentes)
+    /// Initialize .loops/ and ~/.config/tchelvis/loops.toml (preserves existing files)
     Init,
-    /// Cria um novo workflow em .loops/workflows/<nome>.toml
+    /// Create a new workflow in .loops/workflows/<name>.toml
     New {
-        /// Nome do workflow ([a-z0-9-]+)
+        /// Workflow name ([a-z0-9-]+)
         name: String,
-        /// Lista separada por vírgulas de roles das etapas em ordem
+        /// Comma-separated list of stage roles in order
         #[arg(long, required = true, value_delimiter = ',')]
         stages: Vec<String>,
     },
-    /// Lista workflows disponíveis ou execuções registradas (--runs / --active)
+    /// List available workflows or recorded runs (--runs / --active)
     List {
-        /// Lista execuções registradas em vez de workflows
+        /// List recorded runs instead of workflows
         #[arg(long)]
         runs: bool,
-        /// Lista apenas execuções ativas no momento
+        /// List only currently active runs
         #[arg(long)]
         active: bool,
     },
-    /// Valida workflow, configuração, modelos e sandbox (sem gastar tokens, salvo --live)
+    /// Validate workflow, config, models, and sandbox (no tokens spent unless --live)
     Check {
-        /// Nome do workflow
+        /// Workflow name
         workflow: String,
-        /// Executa também o pré-teste real nos modelos do workflow
+        /// Also run live preflight probes on the workflow models
         #[arg(long)]
         live: bool,
-        /// Sobrescreve CLI/modelo de uma etapa (etapa=cli[:modelo])
+        /// Override CLI/model for a stage (stage=cli[:model])
         #[arg(long = "use")]
         use_overrides: Vec<String>,
     },
-    /// Inspeciona ou configura modelos por workflow e role
+    /// Inspect or configure models per workflow and role
     #[command(args_conflicts_with_subcommands = true)]
     Models {
         #[command(subcommand)]
         action: Option<ModelsSubcommand>,
-        /// Nome do workflow (`tchelvis loop models <workflow>`)
+        /// Workflow name (`tchelvis loop models <workflow>`)
         workflow: Option<String>,
     },
-    /// Verifica contas dos CLIs ou abre login oficial via Herdr
+    /// Check CLI accounts or open official login via Herdr
     #[command(args_conflicts_with_subcommands = true)]
     Auth {
         #[command(subcommand)]
         action: Option<AuthSubcommand>,
     },
-    /// Executa um workflow multi-agente em sandbox
+    /// Run a multi-agent workflow in a sandbox
     Run {
-        /// Nome do workflow
+        /// Workflow name
         workflow: String,
-        /// Tarefa/prompt (mutuamente exclusivo com --input-file)
+        /// Task/prompt (mutually exclusive with --input-file)
         prompt: Option<String>,
-        /// Lê a tarefa/prompt de um arquivo (mutuamente exclusivo com prompt)
+        /// Read the task/prompt from a file (mutually exclusive with prompt)
         #[arg(long, conflicts_with = "prompt")]
         input_file: Option<PathBuf>,
-        /// Parte do commit HEAD mesmo com mudanças não commitadas
+        /// Start from HEAD commit even with uncommitted changes
         #[arg(long)]
         from_head: bool,
-        /// Exige working tree totalmente limpo (desabilita dirty_tree_ignore / from_head)
+        /// Start from a specific git reference (branch, tag, or commit)
+        #[arg(long, conflicts_with = "from_head")]
+        from_ref: Option<String>,
+        /// Require a completely clean working tree (disables dirty_tree_ignore / from_head)
         #[arg(long, conflicts_with = "from_head")]
         strict: bool,
-        /// Número máximo de ciclos (1..=20)
+        /// Maximum number of cycles (1..=20)
         #[arg(long)]
         max_cycles: Option<u32>,
-        /// Sobrescreve CLI/modelo de uma etapa (etapa=cli[:modelo])
+        /// Override CLI/model for a stage (stage=cli[:model])
         #[arg(long = "use")]
         use_overrides: Vec<String>,
-        /// Inicia o motor em um terminal Herdr e retorna apenas o RUN_ID
+        /// Start the engine in a Herdr terminal and return only the RUN_ID
         #[arg(long)]
         detach: bool,
-        /// Exibe detalhes extras de progresso durante a execução
+        /// Show extra progress details during execution
         #[arg(long)]
         verbose: bool,
-        /// Vincula a execução a um ticket em orch.db (carrega briefing e gate_cmds)
+        /// Link the run to a ticket in orch.db (loads briefing and gate_cmds)
         #[arg(long)]
         ticket: Option<String>,
-        /// Comandos extras para injetar na etapa gate do workflow (repetível)
+        /// Extra commands to inject into the workflow gate stage (repeatable)
         #[arg(long = "gate-cmd")]
         gate_cmds: Vec<String>,
     },
-    /// Mostra o status de uma execução
+    /// Resume an unfinished run (ESCALATE, ERROR, STALLED, or CANCELLED) from its saved branch/state
+    Resume {
+        /// Previous run ID
+        run_id: String,
+        /// Number of extra cycles beyond the previous limit (conflicts with --max-cycles)
+        #[arg(long, conflicts_with = "max_cycles")]
+        extra_cycles: Option<u32>,
+        /// New maximum cycle limit (1..=20; conflicts with --extra-cycles)
+        #[arg(long, conflicts_with = "extra_cycles")]
+        max_cycles: Option<u32>,
+        /// Override CLI/model for a stage (stage=cli[:model])
+        #[arg(long = "use")]
+        use_overrides: Vec<String>,
+        /// Manual guidance to inject alongside the last feedback (conflicts with --note-file)
+        #[arg(long, conflicts_with = "note_file")]
+        note: Option<String>,
+        /// File with manual guidance to inject alongside the last feedback (conflicts with --note)
+        #[arg(long, conflicts_with = "note")]
+        note_file: Option<PathBuf>,
+        /// Explicitly resume starting from this workflow stage
+        #[arg(long)]
+        from_stage: Option<String>,
+        /// Start the engine in a Herdr terminal and return only the new RUN_ID
+        #[arg(long)]
+        detach: bool,
+        /// Show extra progress details during execution
+        #[arg(long)]
+        verbose: bool,
+    },
+    /// Show the status of a run
     Status {
-        /// ID da execução (opcional; usa a mais recente se omitido)
+        /// Run ID (optional; uses the most recent run if omitted)
         run_id: Option<String>,
-        /// Saída em JSON
+        /// Output as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Imprime a saída resumida de 5 linhas (ou recibo estruturado --json/--yaml) de uma execução
-    Result {
-        /// ID da execução (opcional; usa a mais recente se omitido)
+    /// Inspect detailed state, artifacts, logs, and diagnostics for a run
+    Inspect {
+        /// Run ID (optional; uses the most recent run if omitted)
         run_id: Option<String>,
-        /// Emite recibo estruturado compacto em JSON
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the 5-line summary output (or structured receipt --json/--yaml) for a run
+    Result {
+        /// Run ID (optional; uses the most recent run if omitted)
+        run_id: Option<String>,
+        /// Emit compact structured receipt in JSON
         #[arg(long, conflicts_with = "yaml")]
         json: bool,
-        /// Emite recibo estruturado compacto em YAML
+        /// Emit compact structured receipt in YAML
         #[arg(long, conflicts_with = "json")]
         yaml: bool,
     },
-    /// Agrega consumo, custo, cache hit e stalls a partir de .loops/loop-usage/
+    /// Aggregate usage, cost, cache hits, and stalls from .loops/loop-usage/
     Stats {
-        /// Filtra execuções a partir desta data (YYYY-MM-DD ou RFC3339)
+        /// Filter runs starting from this date (YYYY-MM-DD or RFC3339)
         #[arg(long)]
         since: Option<String>,
-        /// Dimensão de agrupamento
+        /// Grouping dimension
         #[arg(long, value_enum, default_value_t = StatsGroupByArg::Workflow)]
         by: StatsGroupByArg,
-        /// Saída em JSON
+        /// Output as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Exibe os logs de uma execução
+    /// Show the logs of a run
     Logs {
-        /// ID da execução (opcional; usa a mais recente se omitido)
+        /// Run ID (optional; uses the most recent run if omitted)
         run_id: Option<String>,
-        /// Filtra por ID do estágio
+        /// Filter by stage ID
         #[arg(long)]
         stage: Option<String>,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
     },
-    /// Exibe o report.md gerado para uma execução
+    /// Show the generated report.md for a run
     Report {
-        /// ID da execução (opcional; usa a mais recente se omitido)
+        /// Run ID (optional; uses the most recent run if omitted)
         run_id: Option<String>,
     },
-    /// Solicita o cancelamento de uma execução em andamento (SIGINT ao motor)
+    /// Request cancellation of an in-progress run (SIGINT to the engine)
     Stop {
-        /// ID da execução (opcional; sem ID, usa a única execução ativa do repositório atual)
+        /// Run ID (optional; if omitted, uses the single active run in the current repository)
         run_id: Option<String>,
     },
-    /// Remove artefatos de disco e workspaces de execuções finalizadas (mantém branches)
+    /// Remove disk artifacts and workspaces of finished runs (keeps branches)
     Clean {
-        /// ID específico para limpar (opcional; limpa todas finalizadas se omitido)
+        /// Specific run ID to clean (optional; cleans all finished runs if omitted)
         run_id: Option<String>,
-        /// Confirma sem pedir confirmação interativa
+        /// Confirm without interactive prompt
         #[arg(long)]
         yes: bool,
     },
-    /// Ponto de entrada interno para execução destacada via Herdr
+    /// Internal entry point for detached execution via Herdr
     #[command(hide = true)]
     Engine {
-        /// ID da execução previamente preparada
+        /// Previously prepared run ID
         run_id: String,
     },
 }
@@ -247,32 +292,32 @@ impl From<StatsGroupByArg> for StatsGroupBy {
 
 #[derive(Debug, Subcommand)]
 pub enum ModelsSubcommand {
-    /// Define o padrão de um role em .loops/models.toml (--project) ou ~/.config/tchelvis/loops.toml (--global)
+    /// Set a role default in .loops/models.toml (--project) or ~/.config/tchelvis/loops.toml (--global)
     Set {
-        /// Especificação role=cli[:modelo]
+        /// Specification role=cli[:model]
         spec: String,
-        /// Grava em <repo>/.loops/models.toml
+        /// Write to <repo>/.loops/models.toml
         #[arg(long, conflicts_with = "global")]
         project: bool,
-        /// Grava em ~/.config/tchelvis/loops.toml
+        /// Write to ~/.config/tchelvis/loops.toml
         #[arg(long, conflicts_with = "project")]
         global: bool,
     },
-    /// Registra confirmação para os modelos vindos do repositório neste workflow
+    /// Record confirmation for repository-defined models in this workflow
     Confirm {
-        /// Nome do workflow
+        /// Workflow name
         workflow: String,
     },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum AuthSubcommand {
-    /// Abre uma sessão de login oficial em um terminal Herdr para <cli> (claude|agy|opencode|pi)
+    /// Open an official login session in a Herdr terminal for <cli> (claude|agy|opencode|pi)
     Login {
-        /// CLI alvo (claude|agy|opencode|pi)
+        /// Target CLI (claude|agy|opencode|pi)
         cli: String,
-        /// Provedor do 'pi' (ex.: opencode-go); exigido só com cli = pi
-        #[arg(value_name = "provedor")]
+        /// Provider for 'pi' (e.g. opencode-go); required only with cli = pi
+        #[arg(value_name = "provider")]
         provider: Option<String>,
     },
 }
@@ -299,6 +344,14 @@ struct FrozenRunConfig {
     workspace: FrozenWorkspaceMeta,
     /// `PATH` the CLIs were verified with: a Herdr terminal has its own.
     path: Option<String>,
+    #[serde(default)]
+    start_cycle: Option<u32>,
+    #[serde(default)]
+    start_stage: Option<String>,
+    #[serde(default)]
+    resumed_from: Option<String>,
+    #[serde(default)]
+    parent_branch: Option<String>,
 }
 
 struct TempDirGuard(PathBuf);
@@ -3017,12 +3070,234 @@ fn format_ignored_dirty_warning(ignored_paths: &[String]) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+struct ThreeLevelPreflightOutput {
+    preflight_records: Vec<ProbeRecord>,
+    frozen_identities: BTreeMap<Provider, CliIdentity>,
+    frozen_salt: [u8; 32],
+    cancel: Arc<AtomicBool>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_three_level_preflight(
+    paths: &CockpitPaths,
+    cfg: &LoopsConfig,
+    sandbox: &(dyn Sandbox + Sync),
+    workflow: &Workflow,
+    run_id: &str,
+    opencode_key: Option<&str>,
+    extra_secrets: &[String],
+    verbose: bool,
+) -> Result<ThreeLevelPreflightOutput, LoopError> {
+    let ev_path = evidence_store_path(paths);
+    let cancel = install_cancel_signal_flag();
+    let split = probe_targets_split(workflow);
+    let all_targets: Vec<ProbeTarget> = split
+        .required
+        .iter()
+        .chain(split.fallback_only.iter())
+        .cloned()
+        .collect();
+    let providers = distinct_providers(&all_targets);
+    let preflight_dir = TempDirGuard::create(
+        paths
+            .state_dir
+            .join("loops")
+            .join(format!(".preflight-{run_id}")),
+    )
+    .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let clock = SystemClock::new();
+
+    let pi_providers = pi_providers_of(&all_targets);
+    let free_outcomes = run_free_checks_with_options(
+        &providers,
+        sandbox,
+        preflight_dir.path(),
+        &paths.home_dir,
+        &cancel,
+        &clock,
+        opencode_key,
+        &pi_providers,
+    )
+    .map_err(|_| LoopError::cancelled("execução cancelada durante o pré-teste"))?;
+
+    let mut evidence = EvidenceStore::open(&ev_path);
+    if let Some(warn) = evidence.warning() {
+        eprint_redacted(&format!("aviso: {warn}"), extra_secrets);
+    }
+
+    let path_var = std::env::var_os("PATH");
+    let initial_identities = build_cli_identities(
+        &providers,
+        &free_outcomes,
+        &paths.home_dir,
+        sandbox.agy_state_dir(),
+        opencode_key,
+        sandbox.kind(),
+        evidence.salt(),
+        path_var.as_deref(),
+    );
+    let now_ms = unix_now_ms();
+    let fallback_checks = build_free_checks_for_targets(
+        &split.fallback_only,
+        &free_outcomes,
+        &paths.home_dir,
+        sandbox.agy_state_dir(),
+        opencode_key,
+        sandbox.kind(),
+    );
+    let fallback_planned = plan_preflight(
+        &split.fallback_only,
+        &fallback_checks,
+        &evidence,
+        &cfg.preflight,
+        &initial_identities,
+        now_ms,
+    );
+    warn_fallback_free_check_failures(&fallback_planned, extra_secrets);
+
+    let free_checks = build_free_checks_for_targets(
+        &split.required,
+        &free_outcomes,
+        &paths.home_dir,
+        sandbox.agy_state_dir(),
+        opencode_key,
+        sandbox.kind(),
+    );
+    let planned = plan_preflight(
+        &split.required,
+        &free_checks,
+        &evidence,
+        &cfg.preflight,
+        &initial_identities,
+        now_ms,
+    );
+    if let Some(fail_msg) = format_plan_failures(&planned, extra_secrets) {
+        return Err(LoopError::err(fail_msg));
+    }
+
+    let to_probe: Vec<ProbeTarget> = planned
+        .iter()
+        .filter(|p| matches!(p.action, PlanAction::Probe))
+        .map(|p| p.target.clone())
+        .collect();
+
+    if verbose {
+        eprintln!(
+            "Pré-teste: {} modelo(s) via chamada real ({} no total)...",
+            to_probe.len(),
+            split.required.len()
+        );
+    }
+
+    let probed_records = if to_probe.is_empty() {
+        Vec::new()
+    } else {
+        let preflight_res = run_preflight_with_options(
+            &to_probe,
+            sandbox,
+            preflight_dir.path(),
+            &cancel,
+            &clock,
+            opencode_key,
+        );
+        if cancel.load(Ordering::Relaxed) {
+            return Err(LoopError::cancelled(
+                "execução cancelada durante o pré-teste",
+            ));
+        }
+        match preflight_res {
+            Ok(records) => {
+                record_probe_evidence(
+                    &mut evidence,
+                    &records,
+                    &free_outcomes,
+                    &paths.home_dir,
+                    sandbox.agy_state_dir(),
+                    opencode_key,
+                    sandbox.kind(),
+                    unix_now_ms(),
+                    extra_secrets,
+                );
+                records
+            }
+            Err(failures) => {
+                discard_failed_probes(&mut evidence, &failures, extra_secrets);
+                return Err(LoopError::err(format_probe_failures(
+                    &failures,
+                    extra_secrets,
+                )));
+            }
+        }
+    };
+    drop(preflight_dir);
+    let preflight_records = assemble_preflight_records(&planned, probed_records);
+    let frozen_salt = *evidence.salt();
+    let frozen_identities = build_cli_identities(
+        &providers,
+        &free_outcomes,
+        &paths.home_dir,
+        sandbox.agy_state_dir(),
+        opencode_key,
+        sandbox.kind(),
+        &frozen_salt,
+        path_var.as_deref(),
+    );
+
+    Ok(ThreeLevelPreflightOutput {
+        preflight_records,
+        frozen_identities,
+        frozen_salt,
+        cancel,
+    })
+}
+
+async fn launch_detached_engine(
+    caller: Option<&CallerInfo>,
+    repo: &Path,
+    run_id: &str,
+    store: &OrchStore,
+    extra_secrets: &[String],
+) -> Result<(), LoopError> {
+    let caller_term = caller
+        .map(|c| c.terminal.as_str())
+        .ok_or_else(|| LoopError::usage("--detach requer caller Herdr"))?;
+    // The same binary, whatever `PATH` the Herdr terminal has.
+    let exe = std::env::current_exe()
+        .map_err(|e| LoopError::err(format!("falha ao localizar binário tchelvis: {e:#}")))?
+        .to_string_lossy()
+        .into_owned();
+    let herdr = HerdrClient::default();
+    let argv = vec![exe, "loop".to_string(), "engine".to_string()];
+    let term_name = loop_terminal_name(run_id);
+    if let Err(e) = herdr
+        .run_worker_named(
+            caller_term,
+            repo,
+            &[("cockpit.loop_run", run_id)],
+            &argv,
+            run_id,
+            term_name.as_deref(),
+        )
+        .await
+    {
+        let _ = store.mark_loop_launch_failed(run_id, unix_now_ms());
+        let refs: Vec<&str> = extra_secrets.iter().map(|s| s.as_str()).collect();
+        return Err(LoopError::err(redact_loop_text(
+            &format!("falha ao iniciar terminal do loop via Herdr: {e:#}"),
+            &refs,
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn cmd_run(
     paths: &CockpitPaths,
     workflow_name: String,
     prompt_arg: Option<String>,
     input_file: Option<PathBuf>,
     from_head: bool,
+    from_ref: Option<String>,
     strict: bool,
     max_cycles: Option<u32>,
     use_overrides_raw: Vec<String>,
@@ -3294,15 +3569,19 @@ async fn cmd_run(
     // 4. Read-only git check BEFORE preflight so dirty repo runs zero CLIs
     let project_cfg = crate::loops::config::load_project_loops_config(&repo)
         .map_err(|e| LoopError::usage(format!("{e:#}")))?;
-    let dirty_check = crate::loops::config::resolve_dirty_tree_check(
-        &cfg,
-        project_cfg.as_ref(),
-        from_head,
-        strict,
-    );
+    let dirty_check = if from_ref.is_some() && !strict {
+        DirtyTreeCheck::FromHead
+    } else {
+        crate::loops::config::resolve_dirty_tree_check(&cfg, project_cfg.as_ref(), from_head, strict)
+    };
     let branch = format!("loop/{}-{run_id}", resolution.workflow.name);
-    let repo_info = GitWorkspace::preflight_check_repo_with_policy(&repo, &branch, &dirty_check)
-        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let repo_info = GitWorkspace::preflight_check_repo_from_ref(
+        &repo,
+        &branch,
+        from_ref.as_deref(),
+        &dirty_check,
+    )
+    .map_err(|e| LoopError::err(format!("{e:#}")))?;
     if !repo_info.ignored_dirty_paths.is_empty() {
         eprintln!(
             "{}",
@@ -3311,159 +3590,21 @@ async fn cmd_run(
     }
 
     // 5. Three-level preflight: Level 1 (free CLI checks) -> Level 2 (evidence store) -> Level 3 (lean probes)
-    let cancel = install_cancel_signal_flag();
-    let split = probe_targets_split(&resolution.workflow);
-    let all_targets: Vec<ProbeTarget> = split
-        .required
-        .iter()
-        .chain(split.fallback_only.iter())
-        .cloned()
-        .collect();
-    let providers = distinct_providers(&all_targets);
-    let preflight_dir = TempDirGuard::create(
-        paths
-            .state_dir
-            .join("loops")
-            .join(format!(".preflight-{run_id}")),
-    )
-    .map_err(|e| LoopError::err(format!("{e:#}")))?;
-    let clock = SystemClock::new();
-
-    let pi_providers = pi_providers_of(&all_targets);
-    let free_outcomes = run_free_checks_with_options(
-        &providers,
+    let ThreeLevelPreflightOutput {
+        preflight_records,
+        frozen_identities,
+        frozen_salt,
+        cancel,
+    } = run_three_level_preflight(
+        paths,
+        &cfg,
         sandbox.as_ref(),
-        preflight_dir.path(),
-        &paths.home_dir,
-        &cancel,
-        &clock,
+        &resolution.workflow,
+        &run_id,
         opencode_key.as_deref(),
-        &pi_providers,
-    )
-    .map_err(|_| LoopError::cancelled("execução cancelada durante o pré-teste"))?;
-
-    let mut evidence = EvidenceStore::open(&ev_path);
-    if let Some(warn) = evidence.warning() {
-        eprint_redacted(&format!("aviso: {warn}"), &extra_secrets);
-    }
-
-    let path_var = std::env::var_os("PATH");
-    let initial_identities = build_cli_identities(
-        &providers,
-        &free_outcomes,
-        &paths.home_dir,
-        sandbox.agy_state_dir(),
-        opencode_key.as_deref(),
-        sandbox.kind(),
-        evidence.salt(),
-        path_var.as_deref(),
-    );
-    let now_ms = unix_now_ms();
-    let fallback_checks = build_free_checks_for_targets(
-        &split.fallback_only,
-        &free_outcomes,
-        &paths.home_dir,
-        sandbox.agy_state_dir(),
-        opencode_key.as_deref(),
-        sandbox.kind(),
-    );
-    let fallback_planned = plan_preflight(
-        &split.fallback_only,
-        &fallback_checks,
-        &evidence,
-        &cfg.preflight,
-        &initial_identities,
-        now_ms,
-    );
-    warn_fallback_free_check_failures(&fallback_planned, &extra_secrets);
-
-    let free_checks = build_free_checks_for_targets(
-        &split.required,
-        &free_outcomes,
-        &paths.home_dir,
-        sandbox.agy_state_dir(),
-        opencode_key.as_deref(),
-        sandbox.kind(),
-    );
-    let planned = plan_preflight(
-        &split.required,
-        &free_checks,
-        &evidence,
-        &cfg.preflight,
-        &initial_identities,
-        now_ms,
-    );
-    if let Some(fail_msg) = format_plan_failures(&planned, &extra_secrets) {
-        return Err(LoopError::err(fail_msg));
-    }
-
-    let to_probe: Vec<ProbeTarget> = planned
-        .iter()
-        .filter(|p| matches!(p.action, PlanAction::Probe))
-        .map(|p| p.target.clone())
-        .collect();
-
-    if verbose {
-        eprintln!(
-            "Pré-teste: {} modelo(s) via chamada real ({} no total)...",
-            to_probe.len(),
-            split.required.len()
-        );
-    }
-
-    let probed_records = if to_probe.is_empty() {
-        Vec::new()
-    } else {
-        let preflight_res = run_preflight_with_options(
-            &to_probe,
-            sandbox.as_ref(),
-            preflight_dir.path(),
-            &cancel,
-            &clock,
-            opencode_key.as_deref(),
-        );
-        if cancel.load(Ordering::Relaxed) {
-            return Err(LoopError::cancelled(
-                "execução cancelada durante o pré-teste",
-            ));
-        }
-        match preflight_res {
-            Ok(records) => {
-                record_probe_evidence(
-                    &mut evidence,
-                    &records,
-                    &free_outcomes,
-                    &paths.home_dir,
-                    sandbox.agy_state_dir(),
-                    opencode_key.as_deref(),
-                    sandbox.kind(),
-                    unix_now_ms(),
-                    &extra_secrets,
-                );
-                records
-            }
-            Err(failures) => {
-                discard_failed_probes(&mut evidence, &failures, &extra_secrets);
-                return Err(LoopError::err(format_probe_failures(
-                    &failures,
-                    &extra_secrets,
-                )));
-            }
-        }
-    };
-    drop(preflight_dir);
-    let preflight_records = assemble_preflight_records(&planned, probed_records);
-    let frozen_salt = *evidence.salt();
-    let frozen_identities = build_cli_identities(
-        &providers,
-        &free_outcomes,
-        &paths.home_dir,
-        sandbox.agy_state_dir(),
-        opencode_key.as_deref(),
-        sandbox.kind(),
-        &frozen_salt,
-        path_var.as_deref(),
-    );
+        &extra_secrets,
+        verbose,
+    )?;
 
     // 6. Side effects: .loops/runs/.gitignore, run_dir, workspace clone, frozen.json, orch.db row
     let _ =
@@ -3505,6 +3646,10 @@ async fn cmd_run(
         evidence_salt: Some(hex_encode(&frozen_salt)),
         workspace: ws_meta,
         path: std::env::var("PATH").ok(),
+        start_cycle: None,
+        start_stage: None,
+        resumed_from: None,
+        parent_branch: None,
     };
     let frozen_bytes = serde_json::to_vec_pretty(&frozen)
         .map_err(|e| LoopError::err(format!("falha ao serializar frozen.json: {e:#}")))?;
@@ -3557,42 +3702,598 @@ async fn cmd_run(
     }
 
     if detach {
-        let caller_term = caller
-            .as_ref()
-            .map(|c| c.terminal.as_str())
-            .ok_or_else(|| LoopError::usage("--detach requer caller Herdr"))?;
-        // The same binary, whatever `PATH` the Herdr terminal has.
-        let exe = std::env::current_exe()
-            .map_err(|e| LoopError::err(format!("falha ao localizar binário tchelvis: {e:#}")))?
-            .to_string_lossy()
-            .into_owned();
-        let herdr = HerdrClient::default();
-        let argv = vec![exe, "loop".to_string(), "engine".to_string()];
-        let term_name = loop_terminal_name(&run_id);
-        if let Err(e) = herdr
-            .run_worker_named(
-                caller_term,
-                &repo,
-                &[("cockpit.loop_run", run_id.as_str())],
-                &argv,
-                &run_id,
-                term_name.as_deref(),
-            )
-            .await
-        {
-            let _ = store.mark_loop_launch_failed(&run_id, unix_now_ms());
-            let refs: Vec<&str> = extra_secrets.iter().map(|s| s.as_str()).collect();
-            return Err(LoopError::err(redact_loop_text(
-                &format!("falha ao iniciar terminal do loop via Herdr: {e:#}"),
-                &refs,
-            )));
-        }
+        launch_detached_engine(caller.as_ref(), &repo, &run_id, &store, &extra_secrets).await?;
         println!("{run_id}");
         return Ok(EXIT_PASS);
     }
 
     eprintln!("RUN_ID: {run_id}");
     run_frozen_engine_with_cancel(&run_dir, paths, cancel, verbose).await
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResumePoint {
+    start_cycle: u32,
+    start_stage: String,
+    max_cycles: u32,
+}
+
+fn valid_stage_target(target: Option<&str>) -> Option<&str> {
+    target
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "done")
+}
+
+fn compute_resume_point(
+    wf: &Workflow,
+    parent_state: &RunState,
+    from_stage: Option<&str>,
+    extra_cycles: Option<u32>,
+    max_cycles: Option<u32>,
+) -> std::result::Result<ResumePoint, String> {
+    if wf.stages.is_empty() {
+        return Err("workflow não possui etapas".to_string());
+    }
+    let first_stage = wf.stages[0].id.as_str();
+    let parent_cycle = parent_state.current_cycle.max(1);
+    let last_exec = parent_state.executions.last();
+    let cycle_exhausted = last_exec.is_some_and(|e| {
+        matches!(e.outcome.as_str(), "RETRY" | "FAIL") && parent_cycle >= parent_state.max_cycles
+    });
+
+    let (start_stage, start_cycle) = if let Some(stage_id) = from_stage {
+        if !wf.stages.iter().any(|s| s.id == stage_id) {
+            return Err(format!(
+                "etapa '{stage_id}' não existe no workflow '{}'",
+                wf.name
+            ));
+        }
+        let cycle = if cycle_exhausted {
+            parent_cycle.saturating_add(1)
+        } else {
+            parent_cycle
+        };
+        (stage_id.to_string(), cycle)
+    } else if let Some(exec) = last_exec {
+        let stage_def = wf.stages.iter().find(|s| s.id == exec.stage_id);
+        match exec.outcome.as_str() {
+            "RETRY" => {
+                let target = stage_def
+                    .and_then(|s| valid_stage_target(s.on_retry.as_deref()))
+                    .unwrap_or(first_stage);
+                (target.to_string(), parent_cycle.saturating_add(1))
+            }
+            "FAIL" => {
+                let target = stage_def
+                    .and_then(|s| valid_stage_target(s.on_fail.as_deref()))
+                    .unwrap_or(first_stage);
+                (target.to_string(), parent_cycle.saturating_add(1))
+            }
+            "OK" | "PASS" => {
+                let fallback_stage = if stage_def.is_some() {
+                    exec.stage_id.as_str()
+                } else {
+                    first_stage
+                };
+                let target = stage_def
+                    .and_then(|s| {
+                        valid_stage_target(s.next.as_deref())
+                            .or_else(|| valid_stage_target(s.on_pass.as_deref()))
+                    })
+                    .unwrap_or(fallback_stage);
+                (target.to_string(), parent_cycle)
+            }
+            _ => {
+                let target = if stage_def.is_some() {
+                    exec.stage_id.as_str()
+                } else {
+                    first_stage
+                };
+                (target.to_string(), parent_cycle)
+            }
+        }
+    } else {
+        (first_stage.to_string(), 1)
+    };
+
+    let new_max_cycles = match (extra_cycles, max_cycles) {
+        (Some(extra), None) => {
+            if extra < 1 {
+                return Err("extra-cycles deve ser >= 1".to_string());
+            }
+            let base = parent_state
+                .max_cycles
+                .max(start_cycle.saturating_sub(1));
+            let target = base.saturating_add(extra);
+            if target > 20 {
+                return Err(format!(
+                    "limite máximo de ciclos excedido ({target} > 20)"
+                ));
+            }
+            target
+        }
+        (None, Some(mc)) => {
+            if !(1..=20).contains(&mc) {
+                return Err("--max-cycles deve ficar entre 1 e 20".to_string());
+            }
+            if mc < start_cycle {
+                return Err(format!(
+                    "--max-cycles ({mc}) deve ser >= ciclo inicial ({start_cycle})"
+                ));
+            }
+            mc
+        }
+        (None, None) => {
+            if start_cycle > parent_state.max_cycles {
+                if start_cycle > 20 {
+                    return Err(format!(
+                        "ciclo inicial ({start_cycle}) excede o limite máximo de 20"
+                    ));
+                }
+                start_cycle
+            } else {
+                parent_state.max_cycles.max(start_cycle).min(20)
+            }
+        }
+        (Some(_), Some(_)) => {
+            return Err("--extra-cycles e --max-cycles são mutuamente exclusivos".to_string());
+        }
+    };
+
+    Ok(ResumePoint {
+        start_cycle,
+        start_stage,
+        max_cycles: new_max_cycles,
+    })
+}
+
+fn render_resume_md(
+    parent_state: &RunState,
+    user_note: Option<&str>,
+    carried_artifacts: &[String],
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "# Retomada de Execução\n");
+    let _ = writeln!(out, "- Execução anterior: {}", parent_state.run_id);
+    let _ = writeln!(out, "- Status anterior: {}", parent_state.status.as_str());
+    let _ = writeln!(
+        out,
+        "- Ciclos anteriores: {}/{}",
+        parent_state.current_cycle, parent_state.max_cycles
+    );
+    if let Some(branch) = &parent_state.branch {
+        let _ = writeln!(out, "- Branch anterior: {branch}");
+    }
+    if let Some(reason) = &parent_state.reason {
+        let _ = writeln!(out, "- Motivo da parada: {reason}");
+    }
+    if let Some(last_exec) = parent_state.executions.last() {
+        let _ = writeln!(
+            out,
+            "- Última etapa: {} ({})",
+            last_exec.stage_id, last_exec.outcome
+        );
+        if let Some(stop) = &last_exec.stop {
+            let _ = writeln!(out, "- Dica de parada: {}", stop.hint());
+            if let Some(limit) = &stop.limit {
+                let _ = writeln!(out, "- Limite atingido: {limit:?}");
+            }
+            if let Some(limit_secs) = stop.limit_secs {
+                let _ = writeln!(out, "- Tempo limite (s): {limit_secs}");
+            }
+            let _ = writeln!(
+                out,
+                "- Silêncio até parada: {}ms (cli_alive={})",
+                stop.silent_ms, stop.cli_alive
+            );
+        }
+    }
+    if let Some(note) = user_note {
+        let _ = writeln!(out, "\n## Orientação Manual\n\n{note}");
+    }
+    if !carried_artifacts.is_empty() {
+        let _ = writeln!(out, "\n## Artefatos Preservados\n");
+        for art in carried_artifacts {
+            let _ = writeln!(out, "- {art}");
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_resume(
+    paths: &CockpitPaths,
+    parent_run_id: String,
+    extra_cycles: Option<u32>,
+    max_cycles: Option<u32>,
+    use_overrides_raw: Vec<String>,
+    note: Option<String>,
+    note_file: Option<PathBuf>,
+    from_stage: Option<String>,
+    detach: bool,
+    verbose: bool,
+) -> Result<i32, LoopError> {
+    let parent_rec = registered_run(&parent_run_id, paths)?;
+    if is_active(&parent_rec) {
+        return Err(LoopError::err(format!(
+            "execução '{parent_run_id}' ainda está ativa; aguarde ou use 'tchelvis loop stop'"
+        )));
+    }
+    let parent_run_dir = PathBuf::from(&parent_rec.dir);
+    if run_dir_missing(&parent_run_dir) {
+        return Err(LoopError::err(removed_records_message(
+            &parent_rec.run_id,
+            &parent_rec.status,
+        )));
+    }
+
+    let parent_state = load_state(&parent_run_dir).map_err(|e| {
+        LoopError::err(format!(
+            "falha ao ler state.json da execução '{parent_run_id}': {e:#}"
+        ))
+    })?;
+    let parent_frozen_raw =
+        read_regular_file_nofollow(&parent_run_dir.join("frozen.json"), MAX_FROZEN_BYTES).map_err(
+            |e| {
+                LoopError::err(format!(
+                    "falha ao ler frozen.json da execução '{parent_run_id}': {e:#}"
+                ))
+            },
+        )?;
+    let parent_frozen: FrozenRunConfig = serde_json::from_str(&parent_frozen_raw).map_err(|e| {
+        LoopError::err(format!(
+            "frozen.json inválido na execução '{parent_run_id}': {e:#}"
+        ))
+    })?;
+
+    if parent_state.status == RunStatus::Pass {
+        return Err(LoopError::usage(format!(
+            "execução '{parent_run_id}' já concluiu com PASS; use 'tchelvis loop run --from-ref <branch>' para iniciar uma nova tarefa a partir dela"
+        )));
+    }
+
+    let use_overrides = parse_use_overrides(&use_overrides_raw)?;
+    let cfg = load_loops_config_required(paths).map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    if !cfg.auto_approve_in_sandbox {
+        return Err(LoopError::usage(
+            "auto_approve_in_sandbox = true é obrigatório em ~/.config/tchelvis/loops.toml (revise os limites do sandbox antes de ativar)",
+        ));
+    }
+    let repo = find_git_repo_root().map_err(|e| LoopError::usage(format!("{e:#}")))?;
+
+    let mut workflow = parent_frozen.workflow.clone();
+    let mut model_sources = parent_frozen.model_sources.clone();
+    for (stage_id, choice) in &use_overrides {
+        let Some(stage) = workflow.stages.iter_mut().find(|s| s.id == *stage_id) else {
+            return Err(LoopError::usage(format!(
+                "etapa '{stage_id}' não existe no workflow '{}'",
+                workflow.name
+            )));
+        };
+        if stage.is_command() {
+            return Err(LoopError::usage(format!(
+                "etapa '{stage_id}' é do tipo command e não aceita --use"
+            )));
+        }
+        stage.provider = Some(choice.provider);
+        stage.model = choice.model.clone();
+        model_sources.insert(stage_id.clone(), ModelSource::RunFlag);
+    }
+
+    let resume_pt = compute_resume_point(
+        &workflow,
+        &parent_state,
+        from_stage.as_deref(),
+        extra_cycles,
+        max_cycles,
+    )
+    .map_err(LoopError::usage)?;
+    workflow.max_cycles = resume_pt.max_cycles;
+
+    let user_note = match (note, note_file.as_ref()) {
+        (Some(n), None) => {
+            let trimmed = n.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        (None, Some(path)) => {
+            let raw = read_regular_file_nofollow(path, MAX_INPUT_FILE_BYTES)
+                .map_err(|e| LoopError::usage(format!("{e:#}")))?;
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(LoopError::usage(
+                    "arquivo de orientação (--note-file) está vazio",
+                ));
+            }
+            Some(trimmed)
+        }
+        (None, None) => None,
+        (Some(_), Some(_)) => {
+            return Err(LoopError::usage(
+                "--note e --note-file são mutuamente exclusivos",
+            ));
+        }
+    };
+
+    let mut new_run_id = generate_run_id();
+    while repo.join(".loops/runs").join(&new_run_id).exists()
+        || paths.state_dir.join("loops").join(&new_run_id).exists()
+    {
+        new_run_id = generate_run_id();
+    }
+    let new_run_dir = repo.join(".loops/runs").join(&new_run_id);
+    let new_workspace_path = paths
+        .state_dir
+        .join("loops")
+        .join(&new_run_id)
+        .join("workspace");
+    let ev_path = evidence_store_path(paths);
+
+    if let SandboxConfig::Bwrap { ref home_ro } = cfg.sandbox {
+        check_home_ro_does_not_reach(
+            &paths.home_dir,
+            home_ro,
+            &[&new_run_dir, &new_workspace_path, &ev_path],
+        )
+        .map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    }
+
+    let caller = if detach {
+        resolve_caller_info(true).await?
+    } else {
+        None
+    };
+
+    let store =
+        OrchStore::open(&paths.orch_db_file()).map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let active_count = store
+        .list_loops()
+        .map_err(|e| LoopError::err(format!("{e:#}")))?
+        .into_iter()
+        .filter(is_active)
+        .count();
+    if active_count >= cfg.max_concurrent as usize {
+        return Err(LoopError::err(format!(
+            "limite de concorrência atingido ({active_count}/{} loops em execução)",
+            cfg.max_concurrent
+        )));
+    }
+
+    ensure_sandbox_prereqs(&cfg)?;
+    let sandbox = build_sandbox(&cfg, paths);
+    let sandbox_probe_dir = TempDirGuard::create(
+        paths
+            .state_dir
+            .join("loops")
+            .join(format!(".sandbox-check-{new_run_id}")),
+    )
+    .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let exposures = sandbox.check(sandbox_probe_dir.path()).map_err(|e| {
+        LoopError::err(format!(
+            "verificação do sandbox '{}' falhou: {e:#}",
+            sandbox.kind()
+        ))
+    })?;
+    drop(sandbox_probe_dir);
+
+    match agy_gate(
+        workflow_uses_agy(&workflow),
+        cfg.agy_warning,
+        !detach && std::io::stdin().is_terminal(),
+    ) {
+        AgyGate::Proceed => {}
+        AgyGate::Refuse => {
+            return Err(LoopError::err(format!(
+                "{AGY_NOTICE}\n\nSem terminal interativo para confirmar (--detach ou stdin não é TTY): \
+                 execução recusada. Rode em primeiro plano ou defina agy_warning = false."
+            )));
+        }
+        AgyGate::Ask => {
+            eprintln!("{AGY_NOTICE}\n");
+            eprint!("Continuar o loop usando agy? [y/N]: ");
+            let _ = std::io::stderr().flush();
+            let mut answer = String::new();
+            if std::io::stdin().read_line(&mut answer).is_err() || !is_yes(&answer) {
+                return Err(LoopError::err(
+                    "execução cancelada: uso do agy não confirmado",
+                ));
+            }
+        }
+    }
+
+    let opencode_key = opencode_key_for(&workflow);
+    let extra_secrets = collect_extra_secrets(opencode_key.as_deref());
+    let pi_install = pi_managed_install(&paths.home_dir, std::env::var_os("PATH").as_deref());
+    pi_run_gate(&workflow, &pi_install, sandbox.kind()).map_err(LoopError::err)?;
+
+    let (base_ref, parent_branch) = if let Some(ref b) = parent_state.branch {
+        let ref_name = format!("refs/heads/{b}");
+        let exists = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["show-ref", "--verify", "--quiet", &ref_name])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if exists {
+            (Some(ref_name), Some(b.clone()))
+        } else {
+            (
+                parent_state
+                    .base_commit
+                    .clone()
+                    .or_else(|| parent_frozen.base_commit.clone()),
+                None,
+            )
+        }
+    } else {
+        (
+            parent_state
+                .base_commit
+                .clone()
+                .or_else(|| parent_frozen.base_commit.clone()),
+            None,
+        )
+    };
+
+    let new_branch = format!("loop/{}-{new_run_id}", workflow.name);
+    let repo_info = GitWorkspace::preflight_check_repo_from_ref(
+        &repo,
+        &new_branch,
+        base_ref.as_deref(),
+        &DirtyTreeCheck::FromHead,
+    )
+    .map_err(|e| LoopError::err(format!("{e:#}")))?;
+
+    let ThreeLevelPreflightOutput {
+        preflight_records,
+        frozen_identities,
+        frozen_salt,
+        cancel,
+    } = run_three_level_preflight(
+        paths,
+        &cfg,
+        sandbox.as_ref(),
+        &workflow,
+        &new_run_id,
+        opencode_key.as_deref(),
+        &extra_secrets,
+        verbose,
+    )?;
+
+    let _ =
+        ensure_dir_no_symlink(&repo, &[".loops"]).map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let runs_root = ensure_dir_no_symlink(&repo, &[".loops", "runs"])
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let _ = write_if_absent_nofollow(&runs_root.join(".gitignore"), "*\n", 0o644)
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let _ = init_usage_dir(&repo)?;
+
+    if detach {
+        ensure_daemon(paths).await?;
+    }
+    let mut created = CreatedRun {
+        paths: vec![
+            new_run_dir.clone(),
+            paths.state_dir.join("loops").join(&new_run_id),
+        ],
+        keep: false,
+    };
+    let ws = GitWorkspace::create_in(repo_info, &new_run_dir, &new_workspace_path)
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let ws_meta = ws.to_frozen();
+    let base_commit = ws.base_commit().to_string();
+
+    let mut artifact_names = BTreeSet::new();
+    for st in &workflow.stages {
+        for r in &st.reads {
+            if r != "input.md" && r != "current.diff" {
+                artifact_names.insert(r.clone());
+            }
+        }
+        if let Some(ref w) = st.writes {
+            if w != "input.md" && w != "current.diff" {
+                artifact_names.insert(w.clone());
+            }
+        }
+    }
+    let mut carried_artifacts = Vec::new();
+    for name in artifact_names {
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name == "."
+            || name == ".."
+        {
+            continue;
+        }
+        let src = parent_run_dir.join(&name);
+        if src.symlink_metadata().is_ok() {
+            let bytes = read_regular_bytes_nofollow(&src, MAX_ARTIFACT_BYTES).map_err(|e| {
+                LoopError::err(format!(
+                    "falha ao copiar artefato '{name}' de {parent_run_id}: {e:#}"
+                ))
+            })?;
+            write_private_atomic(&new_run_dir.join(&name), &bytes)
+                .map_err(|e| LoopError::err(format!("{e:#}")))?;
+            carried_artifacts.push(name);
+        }
+    }
+
+    let resume_md = render_resume_md(&parent_state, user_note.as_deref(), &carried_artifacts);
+    write_private_atomic(&new_run_dir.join("resume.md"), resume_md.as_bytes())
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+
+    let frozen = FrozenRunConfig {
+        run_id: new_run_id.clone(),
+        workflow,
+        roles: parent_frozen.roles.clone(),
+        input_prompt: parent_frozen.input_prompt.clone(),
+        sandbox_kind: sandbox.kind().to_string(),
+        sandbox: cfg.sandbox.clone(),
+        env_pass: cfg.env_pass.clone(),
+        sandbox_exposures: exposures,
+        branch: new_branch,
+        base_commit: Some(base_commit),
+        caller: caller.clone(),
+        model_sources,
+        preflight: preflight_records,
+        evidence_identities: frozen_identities,
+        evidence_salt: Some(hex_encode(&frozen_salt)),
+        workspace: ws_meta,
+        path: std::env::var("PATH").ok(),
+        start_cycle: Some(resume_pt.start_cycle),
+        start_stage: Some(resume_pt.start_stage),
+        resumed_from: Some(parent_run_id),
+        parent_branch,
+    };
+    let frozen_bytes = serde_json::to_vec_pretty(&frozen)
+        .map_err(|e| LoopError::err(format!("falha ao serializar frozen.json: {e:#}")))?;
+    write_private_atomic(&new_run_dir.join("frozen.json"), &frozen_bytes)
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+
+    let now_ms = unix_now_ms();
+    let record = LoopRunRecord {
+        run_id: new_run_id.clone(),
+        dir: new_run_dir.to_string_lossy().into_owned(),
+        workflow: frozen.workflow.name.clone(),
+        status: "RUNNING".to_string(),
+        caller_terminal: caller.as_ref().map(|c| c.terminal.clone()),
+        caller_created_ms: caller.as_ref().map(|c| c.created_ms),
+        engine_pid: None,
+        engine_start_ticks: None,
+        orch_run_id: None,
+        notify_state: if caller.is_some() {
+            "pending".to_string()
+        } else {
+            "none".to_string()
+        },
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    };
+    let registered = store
+        .register_loop_limited(&record, cfg.max_concurrent as usize, &is_active)
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    if !registered {
+        return Err(LoopError::err(format!(
+            "limite de concorrência atingido ({} loops em execução)",
+            cfg.max_concurrent
+        )));
+    }
+    created.keep = true;
+
+    if detach {
+        launch_detached_engine(caller.as_ref(), &repo, &new_run_id, &store, &extra_secrets)
+            .await?;
+        println!("{new_run_id}");
+        return Ok(EXIT_PASS);
+    }
+
+    eprintln!("RUN_ID: {new_run_id}");
+    run_frozen_engine_with_cancel(&new_run_dir, paths, cancel, verbose).await
 }
 
 fn loop_terminal_name(run_id: &str) -> Option<String> {
@@ -3762,6 +4463,12 @@ async fn run_frozen_engine_with_cancel(
             .with_opencode_api_key(opencode_key)
             .with_extra_secrets(secrets_for_thread.clone());
         let ws = GitWorkspace::from_frozen(frozen.workspace);
+        let resume_cfg = (
+            frozen.resumed_from,
+            frozen.start_cycle,
+            frozen.start_stage,
+            frozen.parent_branch,
+        );
         let cfg = EngineConfig {
             run_id: frozen.run_id,
             workflow: frozen.workflow,
@@ -3781,7 +4488,7 @@ async fn run_frozen_engine_with_cancel(
             salt: frozen.evidence_salt.as_deref().and_then(hex_decode_32),
             identities: frozen.evidence_identities,
         };
-        Engine::new(cfg, ws, runner, SystemClock::new())
+        let mut engine = Engine::new(cfg, ws, runner, SystemClock::new())
             .with_model_sources(frozen.model_sources)
             .with_preflight(frozen.preflight)
             .with_evidence_recorder(recorder)
@@ -3791,8 +4498,16 @@ async fn run_frozen_engine_with_cancel(
                     let _ = store.record_loop_final(&st.run_id, st.status.as_str(), unix_now_ms());
                     record_ticket_final(&store, st);
                 }
-            })
-            .run()
+            });
+        if let (Some(resumed_from), start_cycle, start_stage, parent_branch) = resume_cfg {
+            engine = engine.with_resume(
+                start_cycle.unwrap_or(1),
+                start_stage,
+                resumed_from,
+                parent_branch,
+            );
+        }
+        engine.run()
     })
     .await
     .map_err(|e| LoopError::err(format!("falha interna no motor do loop: {e}")))?;
@@ -4000,6 +4715,7 @@ fn cmd_result(
                     status: sanitize_single_line(&rec.status, None),
                     workflow: sanitize_single_line(&rec.workflow, None),
                     run_id: sanitize_single_line(&rec.run_id, None),
+                    resumed_from: None,
                     current_cycle: 0,
                     max_cycles: 0,
                     sandbox: "bwrap".to_string(),
@@ -4059,10 +4775,10 @@ fn secrets_of_run(run_dir: &Path) -> Vec<String> {
     collect_extra_secrets(key.as_deref())
 }
 
-fn cmd_logs(
+fn cmd_inspect(
     paths: &CockpitPaths,
     run_id: Option<&str>,
-    stage_filter: Option<&str>,
+    json: bool,
 ) -> Result<(), LoopError> {
     let (id, run_dir) = find_run_dir(run_id, paths)?;
     if run_dir_missing(&run_dir) {
@@ -4071,6 +4787,67 @@ fn cmd_logs(
             &rec.run_id,
             &rec.status,
         )));
+    }
+    let state = load_state(&run_dir).map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let is_running = OrchStore::open(&paths.orch_db_file())
+        .ok()
+        .and_then(|s| s.get_loop(&id).ok().flatten())
+        .is_some_and(|rec| is_active(&rec));
+    let extra = secrets_of_run(&run_dir);
+    let extra_refs: Vec<&str> = extra.iter().map(|s| s.as_str()).collect();
+    let inspect = build_run_inspect(
+        &state,
+        state.resumed_from.as_deref(),
+        &run_dir,
+        is_running,
+        &extra_refs,
+    );
+    if json {
+        let out = serde_json::to_string_pretty(&inspect)
+            .map_err(|e| LoopError::err(format!("{e:#}")))?;
+        println!("{out}");
+    } else {
+        print!("{}", render_run_inspect_human(&inspect));
+    }
+    ack_notice_on_read(paths, &state);
+    Ok(())
+}
+
+fn cmd_logs(
+    paths: &CockpitPaths,
+    run_id: Option<&str>,
+    stage_filter: Option<&str>,
+    json: bool,
+) -> Result<(), LoopError> {
+    let (id, run_dir) = find_run_dir(run_id, paths)?;
+    if run_dir_missing(&run_dir) {
+        let rec = registered_run(&id, paths)?;
+        return Err(LoopError::err(removed_records_message(
+            &rec.run_id,
+            &rec.status,
+        )));
+    }
+    if json {
+        let state = load_state(&run_dir).ok();
+        let fallback_status = OrchStore::open(&paths.orch_db_file())
+            .ok()
+            .and_then(|s| s.get_loop(&id).ok().flatten())
+            .map(|rec| rec.status)
+            .unwrap_or_else(|| "UNKNOWN".to_string());
+        let extra = secrets_of_run(&run_dir);
+        let extra_refs: Vec<&str> = extra.iter().map(|s| s.as_str()).collect();
+        let out = build_logs_json(
+            state.as_ref(),
+            &fallback_status,
+            &id,
+            &run_dir,
+            stage_filter,
+            &extra_refs,
+        );
+        let serialized =
+            serde_json::to_string_pretty(&out).map_err(|e| LoopError::err(format!("{e:#}")))?;
+        println!("{serialized}");
+        return Ok(());
     }
     let logs_dir = run_dir.join("logs");
     if !logs_dir.is_dir() {
@@ -4325,6 +5102,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
             prompt,
             input_file,
             from_head,
+            from_ref,
             strict,
             max_cycles,
             use_overrides,
@@ -4339,6 +5117,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
                 prompt,
                 input_file,
                 from_head,
+                from_ref,
                 strict,
                 max_cycles,
                 use_overrides,
@@ -4349,8 +5128,36 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
             )
             .await
         }
+        LoopCommands::Resume {
+            run_id,
+            extra_cycles,
+            max_cycles,
+            use_overrides,
+            note,
+            note_file,
+            from_stage,
+            detach,
+            verbose,
+        } => {
+            cmd_resume(
+                paths,
+                run_id,
+                extra_cycles,
+                max_cycles,
+                use_overrides,
+                note,
+                note_file,
+                from_stage,
+                detach,
+                verbose,
+            )
+            .await
+        }
         LoopCommands::Status { run_id, json } => {
             cmd_status(paths, run_id.as_deref(), json).map(|()| EXIT_PASS)
+        }
+        LoopCommands::Inspect { run_id, json } => {
+            cmd_inspect(paths, run_id.as_deref(), json).map(|()| EXIT_PASS)
         }
         LoopCommands::Result { run_id, json, yaml } => {
             cmd_result(paths, run_id.as_deref(), json, yaml).map(|()| EXIT_PASS)
@@ -4358,9 +5165,11 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
         LoopCommands::Stats { since, by, json } => {
             cmd_stats(since.as_deref(), by, json).map(|()| EXIT_PASS)
         }
-        LoopCommands::Logs { run_id, stage } => {
-            cmd_logs(paths, run_id.as_deref(), stage.as_deref()).map(|()| EXIT_PASS)
-        }
+        LoopCommands::Logs {
+            run_id,
+            stage,
+            json,
+        } => cmd_logs(paths, run_id.as_deref(), stage.as_deref(), json).map(|()| EXIT_PASS),
         LoopCommands::Report { run_id } => cmd_report(paths, run_id.as_deref()).map(|()| EXIT_PASS),
         LoopCommands::Stop { run_id } => cmd_stop(paths, run_id.as_deref()).map(|()| EXIT_PASS),
         LoopCommands::Clean { run_id, yes } => {
@@ -5596,6 +6405,10 @@ mod tests {
                 lfs_enabled: false,
             },
             path: None,
+            start_cycle: None,
+            start_stage: None,
+            resumed_from: None,
+            parent_branch: None,
         };
 
         let json = serde_json::to_string(&frozen).unwrap();
@@ -5682,6 +6495,7 @@ mod tests {
             max_cycles: 3,
             branch: Some("loop/wf-20261201-150000-cd34".to_string()),
             base_commit: Some("abc1234".to_string()),
+            resumed_from: None,
             engine_pid: None,
             engine_start_ticks: None,
             caller: None,
@@ -5762,6 +6576,281 @@ mod tests {
                 by: StatsGroupByArg::Model,
                 json: true
             } if s == "2026-12-01"
+        ));
+    }
+
+    fn test_workflow_for_resume() -> Workflow {
+        use crate::loops::workflow::{GateMode, Stage};
+        Workflow {
+            name: "wf".to_string(),
+            description: String::new(),
+            max_cycles: 2,
+            stage_timeout_secs: DEFAULT_STAGE_TIMEOUT_SECS,
+            stall_secs: DEFAULT_STALL_SECS,
+            tool_stall_secs: DEFAULT_TOOL_STALL_SECS,
+            max_duration_secs: DEFAULT_MAX_DURATION_SECS,
+            stages: vec![
+                Stage {
+                    id: "implement".to_string(),
+                    role: "worker".to_string(),
+                    provider: Some(Provider::Claude),
+                    model: Some("haiku".to_string()),
+                    command: None,
+                    checks: Vec::new(),
+                    gate_mode: GateMode::FailFast,
+                    expect_fail: false,
+                    timeout_secs: None,
+                    max_output_bytes: None,
+                    gate_retries: 0,
+                    reads: Vec::new(),
+                    writes: None,
+                    edits: true,
+                    next: Some("review".to_string()),
+                    verdict_gate: false,
+                    on_pass: None,
+                    on_retry: None,
+                    on_fail: None,
+                    fallback: Vec::new(),
+                    escalate: Vec::new(),
+                },
+                Stage {
+                    id: "review".to_string(),
+                    role: "reviewer".to_string(),
+                    provider: Some(Provider::Claude),
+                    model: Some("haiku".to_string()),
+                    command: None,
+                    checks: Vec::new(),
+                    gate_mode: GateMode::FailFast,
+                    expect_fail: false,
+                    timeout_secs: None,
+                    max_output_bytes: None,
+                    gate_retries: 0,
+                    reads: Vec::new(),
+                    writes: None,
+                    edits: false,
+                    next: None,
+                    verdict_gate: true,
+                    on_pass: Some("done".to_string()),
+                    on_retry: Some("implement".to_string()),
+                    on_fail: Some("implement".to_string()),
+                    fallback: Vec::new(),
+                    escalate: Vec::new(),
+                },
+            ],
+        }
+    }
+
+    fn test_parent_state(cycle: u32, max_cycles: u32, stage_id: &str, outcome: &str) -> RunState {
+        RunState {
+            schema_version: crate::loops::state::LOOP_STATE_SCHEMA_VERSION,
+            run_id: "r-parent".to_string(),
+            workflow: "wf".to_string(),
+            status: crate::loops::state::RunStatus::Escalate,
+            reason: Some("parou".to_string()),
+            sandbox: "inherited".to_string(),
+            sandbox_exposures: Vec::new(),
+            preflight: Vec::new(),
+            current_cycle: cycle,
+            max_cycles,
+            branch: Some("loop/wf-r-parent".to_string()),
+            base_commit: Some("abc1234".to_string()),
+            resumed_from: None,
+            engine_pid: None,
+            engine_start_ticks: None,
+            caller: None,
+            heartbeat_at_ms: 2000,
+            last_activity_at_ms: 2000,
+            started_at_ms: 1000,
+            finished_at_ms: Some(2000),
+            executions: vec![crate::loops::state::Execution {
+                cycle,
+                stage_id: stage_id.to_string(),
+                role: "reviewer".to_string(),
+                provider: Some(Provider::Claude),
+                model: Some("haiku".to_string()),
+                model_source: None,
+                command: None,
+                fallback_from: None,
+                escalated_from_cycle: None,
+                started_at_ms: 1000,
+                finished_at_ms: Some(1100),
+                duration_ms: 100,
+                usage: Usage::default(),
+                verdict: None,
+                outcome: outcome.to_string(),
+                error: None,
+                log_file: Some("logs/001.log".to_string()),
+                stop: None,
+                tool_silence: None,
+                gate_retry: None,
+            }],
+            files: Vec::new(),
+            summary: "resumo".to_string(),
+            active_stage: None,
+        }
+    }
+
+    #[test]
+    fn compute_resume_point_handles_retry_stalled_from_stage_and_bounds() {
+        let wf = test_workflow_for_resume();
+
+        // 1. RETRY with cycle exhausted -> advances cycle + follows on_retry
+        let state_retry = test_parent_state(1, 1, "review", "RETRY");
+        let pt_retry = compute_resume_point(&wf, &state_retry, None, Some(1), None).unwrap();
+        assert_eq!(
+            pt_retry,
+            ResumePoint {
+                start_cycle: 2,
+                start_stage: "implement".to_string(),
+                max_cycles: 2,
+            }
+        );
+
+        // 2. STALLED mid-cycle -> stays on same cycle and same stage
+        let state_stalled = test_parent_state(2, 3, "review", "STALLED");
+        let pt_stalled = compute_resume_point(&wf, &state_stalled, None, None, None).unwrap();
+        assert_eq!(
+            pt_stalled,
+            ResumePoint {
+                start_cycle: 2,
+                start_stage: "review".to_string(),
+                max_cycles: 3,
+            }
+        );
+
+        // 3. --from-stage with exhausted cycle -> advances cycle and uses explicit stage
+        let pt_from_stage =
+            compute_resume_point(&wf, &state_retry, Some("review"), None, None).unwrap();
+        assert_eq!(
+            pt_from_stage,
+            ResumePoint {
+                start_cycle: 2,
+                start_stage: "review".to_string(),
+                max_cycles: 2,
+            }
+        );
+        assert!(compute_resume_point(&wf, &state_retry, Some("unknown"), None, None).is_err());
+
+        // 4. --extra-cycles exceeding 20 -> rejected
+        let state_high = test_parent_state(19, 19, "review", "RETRY");
+        assert!(compute_resume_point(&wf, &state_high, None, Some(2), None).is_err());
+        assert_eq!(
+            compute_resume_point(&wf, &state_high, None, Some(1), None)
+                .unwrap()
+                .max_cycles,
+            20
+        );
+
+        // 5. --max-cycles too small (< start_cycle) -> rejected
+        assert!(compute_resume_point(&wf, &state_retry, None, None, Some(1)).is_err());
+        assert_eq!(
+            compute_resume_point(&wf, &state_retry, None, None, Some(4))
+                .unwrap()
+                .max_cycles,
+            4
+        );
+    }
+
+    #[test]
+    fn resume_from_ref_inspect_and_logs_json_cli_parsing() {
+        use clap::Parser;
+
+        let run_ref = TestLoopCli::try_parse_from([
+            "loop",
+            "run",
+            "wf",
+            "task",
+            "--from-ref",
+            "feature/x",
+        ])
+        .unwrap();
+        assert!(matches!(
+            run_ref.cmd,
+            LoopCommands::Run {
+                from_ref: Some(ref r),
+                from_head: false,
+                ..
+            } if r == "feature/x"
+        ));
+        assert!(TestLoopCli::try_parse_from([
+            "loop",
+            "run",
+            "wf",
+            "task",
+            "--from-ref",
+            "feature/x",
+            "--from-head",
+        ])
+        .is_err());
+
+        let resume_cmd = TestLoopCli::try_parse_from([
+            "loop",
+            "resume",
+            "r-123",
+            "--extra-cycles",
+            "2",
+            "--note",
+            "fix test",
+            "--from-stage",
+            "review",
+            "--use",
+            "review=claude:sonnet",
+            "--detach",
+            "--verbose",
+        ])
+        .unwrap();
+        assert!(matches!(
+            resume_cmd.cmd,
+            LoopCommands::Resume {
+                ref run_id,
+                extra_cycles: Some(2),
+                max_cycles: None,
+                note: Some(ref n),
+                note_file: None,
+                from_stage: Some(ref st),
+                detach: true,
+                verbose: true,
+                ..
+            } if run_id == "r-123" && n == "fix test" && st == "review"
+        ));
+        assert!(TestLoopCli::try_parse_from([
+            "loop",
+            "resume",
+            "r-123",
+            "--extra-cycles",
+            "1",
+            "--max-cycles",
+            "3",
+        ])
+        .is_err());
+        assert!(TestLoopCli::try_parse_from([
+            "loop",
+            "resume",
+            "r-123",
+            "--note",
+            "a",
+            "--note-file",
+            "b.md",
+        ])
+        .is_err());
+
+        let inspect_cmd = TestLoopCli::try_parse_from(["loop", "inspect", "r-1", "--json"]).unwrap();
+        assert!(matches!(
+            inspect_cmd.cmd,
+            LoopCommands::Inspect {
+                run_id: Some(ref id),
+                json: true,
+            } if id == "r-1"
+        ));
+
+        let logs_cmd = TestLoopCli::try_parse_from(["loop", "logs", "r-1", "--json"]).unwrap();
+        assert!(matches!(
+            logs_cmd.cmd,
+            LoopCommands::Logs {
+                run_id: Some(ref id),
+                stage: None,
+                json: true,
+            } if id == "r-1"
         ));
     }
 }
