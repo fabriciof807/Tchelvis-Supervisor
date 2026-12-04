@@ -1199,6 +1199,7 @@ mod tests {
             max_cycles: 3,
             branch: Some("feat/loop".to_string()),
             base_commit: Some("abc1234".to_string()),
+            resumed_from: None,
             engine_pid: None,
             engine_start_ticks: None,
             caller: None,

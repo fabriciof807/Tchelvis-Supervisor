@@ -590,6 +590,10 @@ pub struct Engine<W: Workspace, R: StageRunner, C: Clock> {
     extra_secrets: Vec<String>,
     on_final: Option<FinalHook>,
     evidence: Option<Box<dyn EvidenceRecorder + Send>>,
+    start_cycle: u32,
+    start_stage: Option<String>,
+    resumed_from: Option<String>,
+    parent_branch: Option<String>,
 }
 
 fn sanitize_text(raw: &str, max_chars: Option<usize>, extra_secrets: &[&str]) -> String {
@@ -845,6 +849,10 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             extra_secrets: Vec::new(),
             on_final: None,
             evidence: None,
+            start_cycle: 1,
+            start_stage: None,
+            resumed_from: None,
+            parent_branch: None,
         }
     }
 
@@ -879,6 +887,20 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
         self
     }
 
+    pub fn with_resume(
+        mut self,
+        start_cycle: u32,
+        start_stage: Option<String>,
+        resumed_from: String,
+        parent_branch: Option<String>,
+    ) -> Self {
+        self.start_cycle = start_cycle.max(1);
+        self.start_stage = start_stage;
+        self.resumed_from = Some(resumed_from);
+        self.parent_branch = parent_branch;
+        self
+    }
+
     pub fn run(mut self) -> RunState {
         let extra_refs: Vec<&str> = self.extra_secrets.iter().map(|s| s.as_str()).collect();
         let extra_secrets = extra_refs.as_slice();
@@ -895,7 +917,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             sandbox: self.config.sandbox_kind.clone(),
             sandbox_exposures: self.config.sandbox_exposures.clone(),
             preflight: self.preflight.clone(),
-            current_cycle: 1,
+            current_cycle: self.start_cycle.max(1),
             max_cycles: self.config.workflow.max_cycles,
             branch: None,
             base_commit: self.config.base_commit.clone(),
@@ -910,6 +932,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             files: Vec::new(),
             summary: String::new(),
             active_stage: None,
+            resumed_from: self.resumed_from.clone(),
         };
 
         let shared = Mutex::new(SharedState {
@@ -1055,8 +1078,11 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                 .map(|s| (s.id.as_str(), s))
                 .collect();
 
-            let mut current_stage_id = self.config.workflow.stages[0].id.clone();
-            let mut current_cycle: u32 = 1;
+            let mut current_stage_id = self
+                .start_stage
+                .clone()
+                .unwrap_or_else(|| self.config.workflow.stages[0].id.clone());
+            let mut current_cycle: u32 = self.start_cycle.max(1);
             let mut exec_seq: usize = 0;
             let mut malformed_retried = false;
             let mut failed_models_in_run: BTreeSet<(Provider, Option<String>)> = BTreeSet::new();
@@ -1669,6 +1695,11 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         reads_to_copy.push((name.clone(), path));
                     }
                 }
+                let resume_path = self.config.run_dir.join("resume.md");
+                if resume_path.is_file() && !available_reads.iter().any(|n| n == "resume.md") {
+                    available_reads.push("resume.md".to_string());
+                    reads_to_copy.push(("resume.md".to_string(), resume_path));
+                }
 
                 if let Err(e) = prepare_exchange(self.workspace.path(), &reads_to_copy) {
                     end_run(
@@ -2280,6 +2311,12 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
 
             if let Ok(diff_text) = self.workspace.diff(cur) {
                 let _ = write_text_file(&self.config.run_dir.join("current.diff"), &diff_text);
+            }
+        }
+
+        if final_state.branch.is_none() {
+            if let Some(pb) = &self.parent_branch {
+                final_state.branch = Some(pb.clone());
             }
         }
 
@@ -5761,5 +5798,93 @@ on_fail = "implement"
             state_pass.branch.is_some(),
             "branch must be published on PASS when commit_on_pass=true"
         );
+    }
+
+    #[test]
+    fn engine_with_resume_starts_at_requested_cycle_and_stage_and_injects_resume_md() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let mut runner = ScriptedRunner::new();
+        let wf = wrc_workflow(3);
+        let config = make_config(&tmp, wf);
+        fs::create_dir_all(&config.run_dir).unwrap();
+        fs::write(
+            config.run_dir.join("resume.md"),
+            "## Contexto de Retomada\nContinuar do ciclo 2 na etapa review.\n",
+        )
+        .unwrap();
+
+        // Starts directly at `review` in cycle 2 (skipping `implement`) and sees `resume.md`.
+        runner.push(|req| {
+            assert_eq!(req.stage.id, "review");
+            assert_eq!(req.cycle, 2);
+            assert!(
+                req.prompt.contains("resume.md"),
+                "prompt should list resume.md: {}",
+                req.prompt
+            );
+            let copied_resume = req.workspace.join(".tchelvis-loop/in/resume.md");
+            assert!(
+                copied_resume.is_file(),
+                "resume.md should be copied to .tchelvis-loop/in/resume.md"
+            );
+            write_out(req.workspace, "review.md", "ok\n");
+            StageResult::default()
+        });
+        // Then transitions to `audit` in cycle 2 and passes.
+        runner.push(|req| {
+            assert_eq!(req.stage.id, "audit");
+            assert_eq!(req.cycle, 2);
+            write_out(req.workspace, "critic.md", "VERDICT: PASS\n");
+            StageResult::default()
+        });
+
+        let state = Engine::new(config, ws, runner, FakeClock::new())
+            .with_resume(
+                2,
+                Some("review".to_string()),
+                "20261201-100000-prev".to_string(),
+                Some("loop/parent-branch".to_string()),
+            )
+            .run();
+
+        assert_eq!(state.status, RunStatus::Pass);
+        assert_eq!(state.current_cycle, 2);
+        assert_eq!(state.resumed_from.as_deref(), Some("20261201-100000-prev"));
+        assert_eq!(state.executions.len(), 2);
+        assert_eq!(state.executions[0].stage_id, "review");
+        assert_eq!(state.executions[0].cycle, 2);
+        assert_eq!(state.executions[1].stage_id, "audit");
+        assert_eq!(state.executions[1].cycle, 2);
+    }
+
+    #[test]
+    fn engine_with_resume_preserves_parent_branch_when_no_new_edits() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let mut runner = ScriptedRunner::new();
+        let wf = wrc_workflow(3);
+        let config = make_config(&tmp, wf);
+
+        // Only `audit` runs (no workspace edits), passes immediately.
+        runner.push(|req| {
+            assert_eq!(req.stage.id, "audit");
+            assert_eq!(req.cycle, 2);
+            write_out(req.workspace, "critic.md", "VERDICT: PASS\n");
+            StageResult::default()
+        });
+
+        let state = Engine::new(config, ws, runner, FakeClock::new())
+            .with_resume(
+                2,
+                Some("audit".to_string()),
+                "20261201-100000-prev".to_string(),
+                Some("loop/parent-branch".to_string()),
+            )
+            .run();
+
+        assert_eq!(state.status, RunStatus::Pass);
+        assert_eq!(state.branch.as_deref(), Some("loop/parent-branch"));
+        assert_eq!(state.resumed_from.as_deref(), Some("20261201-100000-prev"));
     }
 }

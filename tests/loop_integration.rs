@@ -4598,3 +4598,145 @@ fn commit_on_pass_flag_only_publishes_branch_on_pass() {
         "expected published branch on PASS with --commit-on-pass, got:\n{pass_stdout}"
     );
 }
+
+#[test]
+fn loop_run_from_ref_starts_from_branch_commit() {
+    let h = LoopHarness::new();
+    h.write_accounts();
+    h.write_default_inherited_config(2, true);
+
+    h.git(&["checkout", "-b", "feature-base"]);
+    fs::write(h.repo.join("from_ref_marker.txt"), "from-ref-content\n").unwrap();
+    h.git(&["add", "from_ref_marker.txt"]);
+    h.git(&["commit", "-m", "feature base commit"]);
+    h.git(&["checkout", "main"]);
+
+    let out = h
+        .cmd()
+        .args([
+            "loop",
+            "run",
+            "--from-ref",
+            "feature-base",
+            "worker-reviewer",
+            "task from ref",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "expected loop run --from-ref to pass; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let run_id = first_run_id_in(&h.repo);
+    let state = load_state(&h.repo.join(".loops/runs").join(&run_id)).unwrap();
+    let branch = state.branch.expect("branch must be recorded");
+    let show = h.git(&["show", &format!("{branch}:from_ref_marker.txt")]);
+    assert_eq!(
+        String::from_utf8_lossy(&show.stdout),
+        "from-ref-content\n"
+    );
+}
+
+#[test]
+fn loop_resume_continues_after_escalate_with_extra_cycles_and_note() {
+    let h = LoopHarness::new();
+    h.write_accounts();
+    h.write_default_inherited_config(2, true);
+
+    let first = h
+        .cmd()
+        .env("LOOP_TEST_GATE_VERDICT", "RETRY")
+        .args([
+            "loop",
+            "run",
+            "worker-reviewer",
+            "implement feature",
+            "--max-cycles",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        first.status.code(),
+        Some(3),
+        "expected ESCALATE (exit 3); stderr={}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    let parent_id = first_run_id_in(&h.repo);
+    let parent_state = load_state(&h.repo.join(".loops/runs").join(&parent_id)).unwrap();
+    assert_eq!(parent_state.current_cycle, 1);
+
+    let resumed = h
+        .cmd()
+        .env("LOOP_TEST_GATE_VERDICT", "PASS")
+        .args([
+            "loop",
+            "resume",
+            &parent_id,
+            "--extra-cycles",
+            "1",
+            "--note",
+            "fix it",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        resumed.status.code(),
+        Some(0),
+        "expected resumed run to PASS; stdout={} stderr={}",
+        String::from_utf8_lossy(&resumed.stdout),
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+
+    let new_id = fs::read_dir(h.repo.join(".loops/runs"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .find(|name| name != ".gitignore" && name != &parent_id)
+        .expect("resumed run_id directory");
+    let new_run_dir = h.repo.join(".loops/runs").join(&new_id);
+
+    let resume_md = fs::read_to_string(new_run_dir.join("resume.md")).unwrap();
+    assert!(resume_md.contains(&parent_id));
+    assert!(resume_md.contains("fix it"));
+
+    let state = load_state(&new_run_dir).unwrap();
+    assert_eq!(state.status.as_str(), "PASS");
+    assert_eq!(state.resumed_from.as_deref(), Some(parent_id.as_str()));
+    assert_eq!(state.current_cycle, 2);
+    assert_eq!(state.max_cycles, 2);
+
+    let inspect_out = h
+        .cmd()
+        .args(["loop", "inspect", &new_id, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(inspect_out.status.code(), Some(0));
+    let inspect_json: serde_json::Value =
+        serde_json::from_slice(&inspect_out.stdout).expect("valid inspect json");
+    assert_eq!(inspect_json["run_id"], new_id);
+    assert_eq!(inspect_json["status"], "PASS");
+    assert_eq!(inspect_json["resumed_from"], parent_id);
+    assert_eq!(inspect_json["current_cycle"], 2);
+    assert_eq!(inspect_json["max_cycles"], 2);
+    assert_eq!(inspect_json["resumable"], false);
+
+    let logs_out = h
+        .cmd()
+        .args(["loop", "logs", &new_id, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(logs_out.status.code(), Some(0));
+    let logs_json: serde_json::Value =
+        serde_json::from_slice(&logs_out.stdout).expect("valid logs json");
+    assert_eq!(logs_json["run_id"], new_id);
+    assert_eq!(logs_json["status"], "PASS");
+    assert!(
+        !logs_json["logs"].as_array().unwrap().is_empty(),
+        "expected non-empty logs array"
+    );
+}

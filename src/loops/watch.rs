@@ -319,6 +319,7 @@ mod tests {
             max_cycles: 3,
             branch: None,
             base_commit: Some("deadbeef".to_string()),
+            resumed_from: None,
             engine_pid: Some(pid),
             engine_start_ticks: Some(ticks),
             caller: Some(CallerInfo {

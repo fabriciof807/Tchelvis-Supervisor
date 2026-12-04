@@ -20,7 +20,7 @@ pub struct DoctorCheck {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub overall_status: String,
-    pub cockpit_version: String,
+    pub tchelvis_version: String,
     pub checks: Vec<DoctorCheck>,
 }
 
@@ -199,7 +199,7 @@ pub async fn run_doctor(
         } else {
             "ok".into()
         },
-        cockpit_version: env!("CARGO_PKG_VERSION").to_string(),
+        tchelvis_version: env!("CARGO_PKG_VERSION").to_string(),
         checks,
     };
 

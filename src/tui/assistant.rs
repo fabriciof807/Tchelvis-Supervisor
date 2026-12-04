@@ -127,7 +127,7 @@ impl AssistantTuiState {
                 self.in_flight = None;
                 let (cleaned, actions) = parse_assistant_actions(&raw);
                 let body = if cleaned.is_empty() {
-                    format!("({} ação(ões) proposta(s))", actions.len())
+                    format!("({} proposed action(s))", actions.len())
                 } else {
                     cleaned
                 };
@@ -138,7 +138,7 @@ impl AssistantTuiState {
                 self.follow_bottom = true;
                 if !actions.is_empty() {
                     self.status_message = Some(format!(
-                        "{} ação(ões) proposta(s) — [A] Aplicar │ [D] Descartar",
+                        "{} proposed action(s) — [A] Apply │ [D] Discard",
                         actions.len()
                     ));
                     self.pending_actions = actions;
@@ -148,13 +148,12 @@ impl AssistantTuiState {
             }
             Ok(Err(e)) => {
                 self.in_flight = None;
-                self.status_message = Some(format!("✗ Erro LLM: {e}"));
+                self.status_message = Some(format!("✗ LLM error: {e}"));
             }
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.in_flight = None;
-                self.status_message =
-                    Some("✗ Consulta LLM encerrada inesperadamente".to_string());
+                self.status_message = Some("✗ LLM request closed unexpectedly".to_string());
             }
         }
     }
@@ -166,7 +165,7 @@ impl AssistantTuiState {
         }
         let context = OrchStore::open(&self.db_path)
             .and_then(|s| build_board_context(&s, &self.repo_root, selected_ticket_id))
-            .unwrap_or_else(|e| format!("(falha ao carregar contexto: {e})"));
+            .unwrap_or_else(|e| format!("(failed to load context: {e})"));
 
         let msgs = if let Some(goal) = trimmed.strip_prefix("/plan ") {
             build_plan_tickets_messages(&context, goal.trim())
@@ -187,11 +186,11 @@ impl AssistantTuiState {
         }
         let context = OrchStore::open(&self.db_path)
             .and_then(|s| build_board_context(&s, &self.repo_root, Some(ticket_id)))
-            .unwrap_or_else(|e| format!("(falha ao carregar contexto: {e})"));
+            .unwrap_or_else(|e| format!("(failed to load context: {e})"));
         let msgs = build_summarize_ticket_messages(&context, ticket_id);
         self.messages.push(ChatMessage {
             role: ChatRole::User,
-            content: format!("Resumir ticket {ticket_id}"),
+            content: format!("Summarize ticket {ticket_id}"),
         });
         self.follow_bottom = true;
         self.spawn_request(msgs);
@@ -226,10 +225,10 @@ impl AssistantTuiState {
         self.pending_actions.clear();
         self.messages.push(ChatMessage {
             role: ChatRole::Assistant,
-            content: format!("Aplicado no orch.db:\n{}", applied.join("\n")),
+            content: format!("Applied to orch.db:\n{}", applied.join("\n")),
         });
         self.follow_bottom = true;
-        self.status_message = Some(format!("✓ {count} ação(ões) aplicada(s) no orch.db"));
+        self.status_message = Some(format!("✓ {count} action(s) applied to orch.db"));
         Ok(count)
     }
 
@@ -275,7 +274,7 @@ impl AssistantTuiState {
                     self.start_summarize_ticket(tid);
                 } else {
                     self.status_message = Some(
-                        "Selecione um ticket na aba [1] Board & Runs para resumir".to_string(),
+                        "Select a ticket in [1] Board & Runs to summarize".to_string(),
                     );
                 }
             }
@@ -285,14 +284,14 @@ impl AssistantTuiState {
             }
             KeyCode::Char('D') => {
                 self.pending_actions.clear();
-                self.status_message = Some("Ações descartadas".to_string());
+                self.status_message = Some("Actions discarded".to_string());
             }
             KeyCode::Char('c') => {
                 self.messages.clear();
                 self.pending_actions.clear();
                 self.scroll = 0;
                 self.follow_bottom = true;
-                self.status_message = Some("Conversa limpa".to_string());
+                self.status_message = Some("Conversation cleared".to_string());
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 self.scroll_by(-1);
@@ -348,7 +347,7 @@ impl AssistantTuiState {
         // 1. Top status bar (no emojis — clean glyphs & animated Braille spinner)
         let mut top_spans = vec![
             Span::styled(
-                " ◆ Assistente ",
+                " ◆ Assistant ",
                 Style::default()
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
@@ -357,13 +356,13 @@ impl AssistantTuiState {
         ];
         if self.in_flight.is_some() {
             top_spans.push(Span::styled(
-                format!("{} Consultando LLM...", self.spinner_glyph()),
+                format!("{} Querying LLM...", self.spinner_glyph()),
                 Style::default()
                     .fg(theme.warning)
                     .add_modifier(Modifier::BOLD),
             ));
         } else {
-            top_spans.push(Span::styled("● Pronto", Style::default().fg(theme.success)));
+            top_spans.push(Span::styled("● Ready", Style::default().fg(theme.success)));
         }
         top_spans.push(Span::styled(" │ ", Style::default().fg(theme.border)));
         top_spans.push(Span::styled(
@@ -383,9 +382,9 @@ impl AssistantTuiState {
 
         // 2. Conversation pane
         let chat_title = if self.messages.is_empty() {
-            " Conversa ".to_string()
+            " Conversation ".to_string()
         } else {
-            format!(" Conversa ({}) ", self.messages.len())
+            format!(" Conversation ({}) ", self.messages.len())
         };
         let chat_block = Block::default()
             .title(chat_title)
@@ -399,21 +398,21 @@ impl AssistantTuiState {
         if self.messages.is_empty() {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "  ◆ Assistente Tchelvis",
+                "  ◆ Tchelvis Assistant",
                 Style::default()
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
             )));
             lines.push(Line::from(Span::styled(
-                "  Converse sobre o board, planeje tickets ou resuma entregas.",
+                "  Ask about board state, plan tickets, or summarize deliveries.",
                 Style::default().fg(theme.muted),
             )));
             lines.push(Line::from(""));
             for (key_hint, desc) in [
-                ("[i] ou clique abaixo", "Digitar mensagem (Shift+Enter quebra linha)"),
-                ("[p]", "Iniciar /plan para quebrar uma meta em tickets"),
-                ("[s]", "Resumir o ticket selecionado na aba Board"),
-                ("[y]", "Copiar última resposta do assistente"),
+                ("[i] or click below", "Type a message (Shift+Enter inserts newline)"),
+                ("[p]", "Start /plan to break a goal into tickets"),
+                ("[s]", "Summarize the ticket selected in Board"),
+                ("[y]", "Copy the latest assistant response"),
             ] {
                 lines.push(Line::from(vec![
                     Span::styled("    ▸ ", Style::default().fg(theme.accent)),
@@ -427,18 +426,16 @@ impl AssistantTuiState {
         } else {
             for msg in &self.messages {
                 let (glyph, who, accent_color, bar_color) = match msg.role {
-                    ChatRole::User => ("▸", "Você", theme.accent, theme.accent),
-                    ChatRole::Assistant => ("◆", "Assistente", theme.success, theme.border),
-                    ChatRole::System => ("◇", "Sistema", theme.muted, theme.border),
+                    ChatRole::User => ("▸", "You", theme.accent, theme.accent),
+                    ChatRole::Assistant => ("◆", "Assistant", theme.success, theme.border),
+                    ChatRole::System => ("◇", "System", theme.muted, theme.border),
                 };
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("{glyph} {who}"),
-                        Style::default()
-                            .fg(accent_color)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]));
+                lines.push(Line::from(vec![Span::styled(
+                    format!("{glyph} {who}"),
+                    Style::default()
+                        .fg(accent_color)
+                        .add_modifier(Modifier::BOLD),
+                )]));
                 for md_line in render_markdown(&msg.content, body_width, theme) {
                     let mut spans = Vec::with_capacity(md_line.spans.len() + 1);
                     spans.push(Span::styled("│ ", Style::default().fg(bar_color)));
@@ -455,10 +452,7 @@ impl AssistantTuiState {
                             .fg(theme.warning)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(
-                        "Assistente pensando...",
-                        Style::default().fg(theme.muted),
-                    ),
+                    Span::styled("Assistant thinking...", Style::default().fg(theme.muted)),
                 ]));
             }
         }
@@ -482,7 +476,7 @@ impl AssistantTuiState {
         // 3. Pending actions preview
         if preview_height > 0 {
             let act_block = Block::default()
-                .title(" ◇ Ações propostas ([A] Aplicar no orch.db │ [D] Descartar) ")
+                .title(" ◇ Proposed actions ([A] Apply to orch.db │ [D] Discard) ")
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(theme.warning));
             let act_lines: Vec<Line<'static>> = self
@@ -542,9 +536,9 @@ impl AssistantTuiState {
             theme.border
         };
         let input_title = if self.editing_input {
-            " ▸ Mensagem [Enter enviar │ Shift+Enter nova linha │ Esc sair] "
+            " ▸ Message [Enter send │ Shift+Enter newline │ Esc exit] "
         } else {
-            " [i] Digitar │ [p] /plan │ [s] Resumir │ [A] Aplicar │ [c] Limpar "
+            " [i] Type │ [p] /plan │ [s] Summarize │ [A] Apply │ [c] Clear "
         };
         let input_block = Block::default()
             .title(input_title)
@@ -559,7 +553,7 @@ impl AssistantTuiState {
             (input_inner.width as usize).max(1),
             (input_inner.height as usize).max(1),
             self.editing_input,
-            "Pressione [i] ou clique aqui para digitar...",
+            "Press [i] or click here to type...",
             theme,
         );
         frame.render_widget(Paragraph::new(rendered_input), input_inner);
@@ -590,7 +584,7 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         assistant.in_flight = Some(rx);
-        tx.send(Ok(r###"Sugiro criar este ticket:
+        tx.send(Ok(r###"I suggest creating this ticket:
 
 ```tchelvis-actions
 [
@@ -664,7 +658,7 @@ mod tests {
         // Long input text wraps across multiple visible rows
         assistant.editing_input = true;
         assistant.input.set_text(
-            "Este texto e propositalmente longo para verificar a quebra de linha automatica na caixa do chat",
+            "This text is deliberately long to verify automatic line wrapping in the chat input box",
         );
 
         let theme = Theme::default();
@@ -683,7 +677,7 @@ mod tests {
             .collect();
         assert!(!text.contains('⏳'));
         assert!(text.contains(second_glyph));
-        assert!(text.contains("caixa do chat"));
+        assert!(text.contains("chat input box"));
 
         // Clicking inside the input box positions cursor and allows editing mid-text
         let input_rect = match hit_map.hit_test(5, 22) {

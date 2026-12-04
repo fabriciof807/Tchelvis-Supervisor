@@ -184,7 +184,7 @@ impl TuiApp {
         } else {
             "Mouse: OFF"
         };
-        let theme_label = format!("Tema: {}", self.theme.name.label());
+        let theme_label = format!("Theme: {}", self.theme.name.label());
 
         let line1 = Line::from(vec![
             Span::styled(
@@ -200,7 +200,7 @@ impl TuiApp {
             ),
             Span::styled(" │ ", Style::default().fg(self.theme.border)),
             Span::styled(
-                format!("loops ativos: {active_loops}"),
+                format!("active loops: {active_loops}"),
                 Style::default().fg(if active_loops > 0 {
                     self.theme.info
                 } else {
@@ -228,7 +228,7 @@ impl TuiApp {
         };
         let t0_lbl = " [1] Board & Runs ";
         let t1_lbl = " [2] Workflows & Loops ";
-        let t2_lbl = " [3] Assistente ";
+        let t2_lbl = " [3] Assistant ";
 
         let line2 = Line::from(vec![
             Span::raw(" "),
@@ -289,10 +289,10 @@ impl TuiApp {
             return;
         }
         let y = body_area.y;
-        let prefix = " Sub-abas: ".chars().count() as u16;
+        let prefix = " Sub-tabs: ".chars().count() as u16;
         let t0 = " [1] Pipelines ".chars().count() as u16;
         let t1 = " [2] Loops ".chars().count() as u16;
-        let t2 = " [3] Blocos (Roles & Gates) ".chars().count() as u16;
+        let t2 = " [3] Blocks (Roles & Gates) ".chars().count() as u16;
 
         let x0 = body_area.x.saturating_add(prefix);
         let x1 = x0.saturating_add(t0).saturating_add(1);
@@ -306,7 +306,7 @@ impl TuiApp {
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
         let mouse_state = if self.mouse_captured { "ON" } else { "OFF" };
         let mut spans = vec![
-            Span::styled(" [F1-F3/Alt+1-3] Abas", Style::default().fg(self.theme.muted)),
+            Span::styled(" [F1-F3/Alt+1-3] Tabs", Style::default().fg(self.theme.muted)),
             Span::styled(" │ ", Style::default().fg(self.theme.border)),
             Span::styled(
                 format!("[M] Mouse: {mouse_state}"),
@@ -314,13 +314,13 @@ impl TuiApp {
             ),
             Span::styled(" │ ", Style::default().fg(self.theme.border)),
             Span::styled(
-                format!("[T] Tema: {}", self.theme.name.label()),
+                format!("[T] Theme: {}", self.theme.name.label()),
                 Style::default().fg(self.theme.muted),
             ),
             Span::styled(" │ ", Style::default().fg(self.theme.border)),
-            Span::styled("[y] Copiar", Style::default().fg(self.theme.muted)),
+            Span::styled("[y] Copy", Style::default().fg(self.theme.muted)),
             Span::styled(" │ ", Style::default().fg(self.theme.border)),
-            Span::styled("[q] Sair", Style::default().fg(self.theme.muted)),
+            Span::styled("[q] Quit", Style::default().fg(self.theme.muted)),
         ];
         if let Some(toast) = &self.status_toast {
             spans.push(Span::styled(" │ ", Style::default().fg(self.theme.border)));
@@ -335,7 +335,7 @@ impl TuiApp {
     pub fn cycle_theme(&mut self) {
         let next = self.theme.name.next_builtin();
         self.theme = Theme::builtin(next);
-        self.status_toast = Some(format!("Tema: {}", self.theme.name.label()));
+        self.status_toast = Some(format!("Theme: {}", self.theme.name.label()));
     }
 
     pub fn active_copy_text(&self) -> Option<String> {
@@ -354,7 +354,7 @@ impl TuiApp {
                         .unwrap_or_default();
                     format!("{}{}", l.name, p)
                 }),
-                WorkflowSubTab::Blocos => Some("Blocos (Roles & Gates)".to_string()),
+                WorkflowSubTab::Blocos => Some("Blocks (Roles & Gates)".to_string()),
             },
             TopTab::Assistant => self.assistant_tui.active_copy_text(),
         }
@@ -511,7 +511,7 @@ fn handle_key_event(key: KeyEvent, app: &mut TuiApp) -> Result<KeyAction> {
                 app.status_toast = Some(if app.mouse_captured {
                     "Mouse: ON".to_string()
                 } else {
-                    "Mouse: OFF (seleção de texto livre)".to_string()
+                    "Mouse: OFF (free text selection)".to_string()
                 });
                 return Ok(KeyAction::SetMouseCapture(app.mouse_captured));
             }
@@ -522,7 +522,7 @@ fn handle_key_event(key: KeyEvent, app: &mut TuiApp) -> Result<KeyAction> {
             (_, KeyCode::Char('y')) => {
                 if let Some(text) = app.active_copy_text() {
                     let via = copy_to_clipboard(&text)?;
-                    app.status_toast = Some(format!("Copiado ({via})"));
+                    app.status_toast = Some(format!("Copied ({via})"));
                 }
                 return Ok(KeyAction::Continue);
             }
@@ -592,7 +592,7 @@ fn handle_mouse_event(mouse: MouseEvent, app: &mut TuiApp) -> Result<KeyAction> 
                     HitTarget::CopySelected => {
                         if let Some(text) = app.active_copy_text() {
                             let via = copy_to_clipboard(&text)?;
-                            app.status_toast = Some(format!("Copiado ({via})"));
+                            app.status_toast = Some(format!("Copied ({via})"));
                         }
                     }
                     _ => {}
@@ -643,9 +643,9 @@ mod tests {
         assert!(text.contains("Tchelvis"));
         assert!(text.contains("[1] Board & Runs"));
         assert!(text.contains("[2] Workflows & Loops"));
-        assert!(text.contains("[3] Assistente"));
+        assert!(text.contains("[3] Assistant"));
         assert!(text.contains("[M] Mouse: ON"));
-        assert!(text.contains("[T] Tema: Default"));
+        assert!(text.contains("[T] Theme: Default"));
         assert!(!text.contains("Durable Supervisor"));
         assert!(!text.contains("VRAM"));
 
@@ -689,6 +689,6 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(ast_text.contains("[i] Digitar"));
+        assert!(ast_text.contains("[i] Type"));
     }
 }
