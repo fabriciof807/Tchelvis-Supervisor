@@ -988,33 +988,13 @@ impl BoardTuiState {
                 )));
             }
             Some(BoardItem::Ticket(t)) => {
-                let (_, status_color) = status_icon_and_color(t.status, theme);
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("{} ", t.id),
-                        Style::default()
-                            .fg(theme.accent)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        t.title.clone(),
-                        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-                    ),
-                ]));
-                lines.push(Line::from(vec![
-                    Span::styled("Status: ", Style::default().fg(theme.muted)),
-                    Span::styled(
-                        t.status.as_str().to_string(),
-                        Style::default()
-                            .fg(status_color)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled("  Workflow: ", Style::default().fg(theme.muted)),
-                    Span::styled(
-                        t.workflow.as_deref().unwrap_or("(default)").to_string(),
-                        Style::default().fg(theme.text),
-                    ),
-                ]));
+                lines.extend(ticket_header_lines(
+                    &t.id,
+                    &t.title,
+                    t.workflow.as_deref(),
+                    content_width,
+                    theme,
+                ));
                 if !t.blocked_by.is_empty() {
                     lines.push(Line::from(vec![
                         Span::styled("Depends on: ", Style::default().fg(theme.muted)),
@@ -1360,6 +1340,57 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     } else {
         "…".to_string()
     }
+}
+
+/// Ticket header: exactly 2 lines (`id title` / workflow), each at most `width` chars.
+fn ticket_header_lines(
+    id: &str,
+    title: &str,
+    workflow: Option<&str>,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    if width == 0 {
+        return vec![Line::from(""), Line::from("")];
+    }
+    let id_chars = id.chars().count();
+    let first = if id_chars >= width {
+        // The id alone fills the line: truncate it and drop the title.
+        vec![Span::styled(
+            truncate_chars(id, width),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )]
+    } else {
+        let budget = width - id_chars - 1;
+        if budget == 0 {
+            vec![Span::styled(
+                id.to_string(),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            )]
+        } else {
+            vec![
+                Span::styled(
+                    format!("{id} "),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    truncate_chars(title, budget),
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                ),
+            ]
+        }
+    };
+    let second = Span::styled(
+        truncate_chars(workflow.unwrap_or("(default)"), width),
+        Style::default().fg(theme.muted),
+    );
+    vec![Line::from(first), Line::from(second)]
 }
 
 #[cfg(test)]
@@ -1964,5 +1995,131 @@ mod tests {
         let store = OrchStore::open(&db_path).unwrap();
         let t = store.get_ticket(&board.tickets[0].id).unwrap().unwrap();
         assert_eq!(t.status, TicketStatus::Ready);
+    }
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    fn header_texts(
+        id: &str,
+        title: &str,
+        workflow: Option<&str>,
+        width: usize,
+    ) -> Vec<String> {
+        let theme = Theme::default();
+        ticket_header_lines(id, title, workflow, width, &theme)
+            .iter()
+            .map(line_text)
+            .collect()
+    }
+
+    #[test]
+    fn ticket_header_wide_shows_title_and_workflow_only() {
+        let h = header_texts(
+            "testes/01",
+            "Verificar se os loops estão funcionando",
+            Some("implement-gate-review"),
+            80,
+        );
+        assert_eq!(h.len(), 2);
+        assert_eq!(h[0], "testes/01 Verificar se os loops estão funcionando");
+        assert_eq!(h[1], "implement-gate-review");
+        assert!(!h.join("\n").contains("Status"));
+        assert!(!h.join("\n").contains("Workflow:"));
+    }
+
+    #[test]
+    fn ticket_header_narrow_truncates_with_ellipsis() {
+        let h = header_texts(
+            "testes/01",
+            "Verificar se os loops estão funcionando",
+            Some("implement-gate-review"),
+            20,
+        );
+        assert_eq!(h.len(), 2);
+        assert!(h[0].chars().count() <= 20);
+        assert!(h[1].chars().count() <= 20);
+        assert!(h[0].ends_with('…'));
+    }
+
+    #[test]
+    fn ticket_header_long_workflow_truncated_at_width_10() {
+        let h = header_texts("a/1", "T", Some("implement-gate-review"), 10);
+        assert_eq!(h.len(), 2);
+        assert_eq!(h[1].chars().count(), 10);
+        assert!(h[1].ends_with('…'));
+    }
+
+    #[test]
+    fn ticket_header_zero_width_does_not_panic() {
+        let h = header_texts("a/1", "Title", Some("wf"), 0);
+        assert_eq!(h, vec![String::new(), String::new()]);
+    }
+
+    #[test]
+    fn ticket_header_zero_title_budget_omits_title_and_space() {
+        let h = header_texts("testes/01", "Title", Some("wf"), 10);
+        assert_eq!(h[0], "testes/01");
+    }
+
+    #[test]
+    fn ticket_header_id_longer_than_width_is_truncated_without_title() {
+        let h = header_texts("testes/0123456789", "Title", None, 8);
+        assert_eq!(h[0].chars().count(), 8);
+        assert!(h[0].ends_with('…'));
+        assert!(!h[0].contains("Title"));
+    }
+
+    #[test]
+    fn ticket_header_missing_workflow_shows_default() {
+        let h = header_texts("a/1", "T", None, 40);
+        assert_eq!(h[1], "(default)");
+    }
+
+    #[test]
+    fn ticket_header_counts_chars_not_bytes() {
+        let h = header_texts("a/1", "ãéîõü ãéîõü ãéîõü", None, 12);
+        assert!(h[0].chars().count() <= 12);
+        assert!(h[0].ends_with('…'));
+        assert!(h[0].starts_with("a/1 ãéîõü"));
+    }
+
+    fn render_rows(board: &mut BoardTuiState, w: u16, h: u16) -> Vec<String> {
+        let theme = Theme::default();
+        let mut hit_map = HitMap::default();
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal
+            .draw(|f| board.render(f, f.area(), &theme, &mut hit_map))
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect()
+    }
+
+    #[test]
+    fn detail_header_has_no_status_or_workflow_label_at_two_widths() {
+        for width in [120u16, 50u16] {
+            let mut t = mk_ticket("general/h", TicketStatus::Ready, None, None);
+            t.title = "Hdr".to_string();
+            t.workflow = Some("implement-gate-review".to_string());
+            let (_t, mut board, _db) = board_with(t);
+            select_ticket(&mut board, "general/h");
+            let rows = render_rows(&mut board, width, 30);
+            let all = rows.join("\n");
+            assert!(!all.contains("Status:"), "width {width}");
+            assert!(!all.contains("Workflow:"), "width {width}");
+            let title_row = rows
+                .iter()
+                .position(|r| r.contains("general/h Hdr"))
+                .unwrap_or_else(|| panic!("title row missing at width {width}"));
+            assert!(
+                rows[title_row + 1].contains("implement-gate-review")
+                    || rows[title_row + 1].contains('…'),
+                "workflow must follow title at width {width}: {:?}",
+                rows[title_row + 1]
+            );
+        }
     }
 }

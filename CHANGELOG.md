@@ -59,6 +59,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **In-app Update card in Doctor.** `tchelvis update --check --json` reports current/latest version, commit, and channel source; the Doctor tab adds an `Atualização` card with update trigger, progress, and restart reminder.
 
 ### Changed
+- **Board ticket detail header is leaner.** The header is now exactly two lines, `<id> <title>` and the workflow in a muted color (`(default)` when unset); the `Status:` line and `Workflow:` label are gone, and long text is truncated with `…` instead of wrapping.
 - **Board `s` opens a status selector.** The blind status cycle is gone: `s` now opens a modal (↑/↓ or j/k, Enter confirms, Esc cancels) with `backlog`, `ready`, `needs_decision (blocked)`, `done` and `cancelled`; each choice is written to `orch.db` and the ticket frontmatter. `running`, `merged` and `failed` are not manual targets, and a ticket whose loop run is `RUNNING` cannot be changed until the loop is stopped.
 - `loop status`, `loop result` and `loop report` run from the caller terminal acknowledge a finished loop's end notice, so no pointer follows a result already read.
 - A loop's end notice waits 30 s before its pointer is sent; a pointer whose oldest message is 5 min or older says how old it is.
