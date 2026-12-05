@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use std::fs;
 use std::io::Read as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -149,7 +149,7 @@ pub fn execute_assistant_command(
 
 fn run_and_print(
     store: &OrchStore,
-    repo: &PathBuf,
+    repo: &Path,
     cfg: &CockpitConfig,
     paths: &CockpitPaths,
     msgs: &[crate::assistant::client::ChatMessage],

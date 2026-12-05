@@ -1,4 +1,5 @@
 use crate::assistant::client::{ChatMessage, ChatRole, HttpLlmClient, LlmClient};
+use crate::tui::keys::{KeyContext, KeyEntry, KeySection};
 use crate::assistant::context::{
     apply_assistant_actions, build_board_context, build_chat_messages_windowed,
     build_plan_tickets_messages, build_summarize_ticket_messages, parse_assistant_actions,
@@ -281,6 +282,32 @@ impl AssistantTuiState {
 
     pub fn is_normal_mode(&self) -> bool {
         !self.editing_input
+    }
+
+    pub fn keybindings(&self) -> KeyContext {
+        let has_pending = !self.pending_actions.is_empty();
+        let has_models = !self.discovered_models.is_empty();
+        KeyContext {
+            screen: "Assistant".to_string(),
+            tab_sections: vec![KeySection::new(
+                "Assistant",
+                vec![
+                    KeyEntry::new("i/Enter", "Type a message"),
+                    KeyEntry::new("Ctrl+G", "Compose in $EDITOR"),
+                    KeyEntry::new("p", "Start a /plan"),
+                    KeyEntry::new("s", "Summarize the selected ticket"),
+                    KeyEntry::new("A", "Apply proposed actions")
+                        .unavailable_if(!has_pending, "no pending actions"),
+                    KeyEntry::new("D", "Discard proposed actions")
+                        .unavailable_if(!has_pending, "no pending actions"),
+                    KeyEntry::new("L", "Scan local models"),
+                    KeyEntry::new("Y", "Accept the discovered model")
+                        .unavailable_if(!has_models, "no discovered models"),
+                    KeyEntry::new("c", "Clear the conversation"),
+                    KeyEntry::new("j/k ↑/↓ PgUp/PgDn", "Scroll"),
+                ],
+            )],
+        }
     }
 
     pub fn is_busy(&self) -> bool {

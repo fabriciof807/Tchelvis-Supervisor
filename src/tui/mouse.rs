@@ -4,13 +4,20 @@ use ratatui::layout::Rect;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
+/// A clickable action. One variant group per tab; each action has an
+/// equivalent key and both paths go through the tab's `handle_action`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionId {
+    Board(crate::tui::board::BoardAction),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HitTarget {
     TopTab(usize),
     SubTab(usize),
     ListRow(usize),
     ProjectTab(usize),
-    Action(String),
+    Action(ActionId),
     AssistantInput(Rect),
     ToggleMouse,
     CycleTheme,

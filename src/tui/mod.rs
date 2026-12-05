@@ -1,10 +1,12 @@
 pub mod assistant;
 pub mod board;
+pub mod keys;
 pub mod markdown;
 pub mod mouse;
 pub mod projects;
 pub mod text_input;
 pub mod theme;
+pub mod ui;
 pub mod workflows;
 
 use crate::assistant::client::resolve_assistant_key;
@@ -22,7 +24,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use mouse::{copy_to_clipboard, HitMap, HitTarget};
+use mouse::{copy_to_clipboard, ActionId, HitMap, HitTarget};
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -33,6 +35,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use theme::Theme;
+use ui::{Clock, Toast};
 use workflows::{launch_external_editor, InputMode, WorkflowSubTab, WorkflowTuiState};
 
 struct TerminalGuard;
@@ -93,7 +96,10 @@ pub struct TuiApp {
     pub theme: Theme,
     pub mouse_captured: bool,
     pub hit_map: HitMap,
-    pub status_toast: Option<String>,
+    pub toast: Option<Toast>,
+    /// Scroll offset of the `?` window while it is open.
+    pub keys_modal: Option<u16>,
+    clock: Clock,
 }
 
 impl TuiApp {
@@ -157,7 +163,72 @@ impl TuiApp {
             theme,
             mouse_captured: true,
             hit_map: HitMap::default(),
-            status_toast: None,
+            toast: None,
+            keys_modal: None,
+            clock: Box::new(Instant::now),
+        }
+    }
+
+    /// Replaces the time source (tests inject a fake clock).
+    pub fn set_clock(&mut self, clock: Clock) {
+        self.clock = clock;
+    }
+
+    pub fn set_toast(&mut self, text: impl Into<String>) {
+        self.toast = Some(Toast::new(text, (self.clock)()));
+    }
+
+    /// Moves the per-tab status messages into the global toast and drops it once expired.
+    fn sync_toast(&mut self) {
+        let board = self.board_tui.status_message.take();
+        let workflows = self.workflow_tui.status_message.take();
+        let assistant = self.assistant_tui.status_message.take();
+        // The active tab's message wins if several arrived in the same frame.
+        let (first, second, third) = match self.active_tab {
+            TopTab::Board => (board, workflows, assistant),
+            TopTab::Workflows => (workflows, board, assistant),
+            TopTab::Assistant => (assistant, board, workflows),
+        };
+        let pending = first.or(second).or(third);
+        if let Some(msg) = pending {
+            self.set_toast(msg);
+        }
+        let now = (self.clock)();
+        if self.toast.as_ref().is_some_and(|t| t.is_expired(now)) {
+            self.toast = None;
+        }
+    }
+
+    /// True while a text field has focus: `?` must be typed, not open the help.
+    pub fn in_text_input(&self) -> bool {
+        match self.active_tab {
+            TopTab::Board => matches!(
+                self.board_tui.input_mode,
+                board::BoardInputMode::NewTicketTitle { .. }
+            ),
+            TopTab::Workflows => self.workflow_tui.input_mode == InputMode::EditingText,
+            TopTab::Assistant => !self.assistant_tui.is_normal_mode(),
+        }
+    }
+
+    /// Screen name and sections (Global + the active screen) for the `?` window.
+    pub fn keybindings(&self) -> (String, Vec<keys::KeySection>) {
+        let ctx = match self.active_tab {
+            TopTab::Board => self.board_tui.keybindings(),
+            TopTab::Workflows => self.workflow_tui.keybindings(),
+            TopTab::Assistant => self.assistant_tui.keybindings(),
+        };
+        let screen = ctx.screen.clone();
+        (screen, keys::keybindings(ctx))
+    }
+
+    /// Single dispatch for clicks on `HitTarget::Action`; the equivalent key reaches the same handler.
+    pub fn handle_action(&mut self, id: ActionId) -> Result<()> {
+        match id {
+            ActionId::Board(action) if self.active_tab == TopTab::Board => {
+                self.board_tui.handle_action(action)
+            }
+            ActionId::Board(_) => Ok(()),
         }
     }
 
@@ -170,6 +241,7 @@ impl TuiApp {
     }
 
     pub fn render(&mut self, frame: &mut Frame) {
+        self.sync_toast();
         self.hit_map.clear();
         let root_chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -196,6 +268,11 @@ impl TuiApp {
             }
         }
         self.render_footer(frame, root_chunks[2]);
+        if let Some(mut scroll) = self.keys_modal {
+            let (screen, sections) = self.keybindings();
+            keys::render_modal(frame, &screen, &sections, &mut scroll, &self.theme);
+            self.keys_modal = Some(scroll);
+        }
     }
 
     fn render_header(&mut self, frame: &mut Frame, area: Rect) {
@@ -324,7 +401,7 @@ impl TuiApp {
 
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
         let mouse_state = if self.mouse_captured { "ON" } else { "OFF" };
-        let mut spans = vec![
+        let spans = vec![
             Span::styled(" [F1-F3/Alt+1-3] Tabs", Style::default().fg(self.theme.muted)),
             Span::styled(" │ ", Style::default().fg(self.theme.border)),
             Span::styled(
@@ -339,22 +416,35 @@ impl TuiApp {
             Span::styled(" │ ", Style::default().fg(self.theme.border)),
             Span::styled("[y] Copy", Style::default().fg(self.theme.muted)),
             Span::styled(" │ ", Style::default().fg(self.theme.border)),
+            Span::styled("[?] Keys", Style::default().fg(self.theme.muted)),
+            Span::styled(" │ ", Style::default().fg(self.theme.border)),
             Span::styled("[q] Quit", Style::default().fg(self.theme.muted)),
         ];
-        if let Some(toast) = &self.status_toast {
-            spans.push(Span::styled(" │ ", Style::default().fg(self.theme.border)));
-            spans.push(Span::styled(
-                toast.clone(),
-                Style::default().fg(self.theme.success),
-            ));
+        let toast_width = self
+            .toast
+            .as_ref()
+            .map(|t| t.text.chars().count() as u16 + 2)
+            .unwrap_or(0)
+            .min(area.width / 2);
+        let [hints_area, toast_area] =
+            Layout::horizontal([Constraint::Min(0), Constraint::Length(toast_width)]).areas(area);
+        frame.render_widget(Paragraph::new(Line::from(spans)), hints_area);
+        if let Some(toast) = &self.toast {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    format!("{} ", toast.text),
+                    Style::default().fg(self.theme.success),
+                )))
+                .alignment(ratatui::layout::Alignment::Right),
+                toast_area,
+            );
         }
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
     pub fn cycle_theme(&mut self) {
         let next = self.theme.name.next_builtin();
         self.theme = Theme::builtin(next);
-        self.status_toast = Some(format!("Theme: {}", self.theme.name.label()));
+        self.set_toast(format!("Theme: {}", self.theme.name.label()));
     }
 
     pub fn active_copy_text(&self) -> Option<String> {
@@ -488,6 +578,22 @@ fn handle_key_event(key: KeyEvent, app: &mut TuiApp) -> Result<KeyAction> {
         return Ok(KeyAction::Quit);
     }
 
+    if let Some(scroll) = app.keys_modal.as_mut() {
+        match key.code {
+            KeyCode::Char('?') | KeyCode::Esc | KeyCode::Char('q') => app.keys_modal = None,
+            KeyCode::Char('j') | KeyCode::Down => *scroll = scroll.saturating_add(1),
+            KeyCode::Char('k') | KeyCode::Up => *scroll = scroll.saturating_sub(1),
+            KeyCode::PageDown => *scroll = scroll.saturating_add(10),
+            KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+            _ => {}
+        }
+        return Ok(KeyAction::Continue);
+    }
+    if key.code == KeyCode::Char('?') && !app.in_text_input() {
+        app.keys_modal = Some(0);
+        return Ok(KeyAction::Continue);
+    }
+
     if app.is_normal_mode() {
         // Tab switching works everywhere via F1-F3, Alt+1..3, or '[' / ']'
         match (key.modifiers, key.code) {
@@ -527,10 +633,10 @@ fn handle_key_event(key: KeyEvent, app: &mut TuiApp) -> Result<KeyAction> {
             (_, KeyCode::Char('q') | KeyCode::Char('Q')) => return Ok(KeyAction::Quit),
             (_, KeyCode::Char('M')) => {
                 app.mouse_captured = !app.mouse_captured;
-                app.status_toast = Some(if app.mouse_captured {
-                    "Mouse: ON".to_string()
+                app.set_toast(if app.mouse_captured {
+                    "Mouse: ON"
                 } else {
-                    "Mouse: OFF (free text selection)".to_string()
+                    "Mouse: OFF (free text selection)"
                 });
                 return Ok(KeyAction::SetMouseCapture(app.mouse_captured));
             }
@@ -541,7 +647,7 @@ fn handle_key_event(key: KeyEvent, app: &mut TuiApp) -> Result<KeyAction> {
             (_, KeyCode::Char('y')) => {
                 if let Some(text) = app.active_copy_text() {
                     let via = copy_to_clipboard(&text)?;
-                    app.status_toast = Some(format!("Copied ({via})"));
+                    app.set_toast(format!("Copied ({via})"));
                 }
                 return Ok(KeyAction::Continue);
             }
@@ -605,6 +711,7 @@ fn handle_mouse_event(mouse: MouseEvent, app: &mut TuiApp) -> Result<KeyAction> 
                     HitTarget::AssistantInput(rect) if app.active_tab == TopTab::Assistant => {
                         app.assistant_tui.click_input(mouse.column, mouse.row, rect);
                     }
+                    HitTarget::Action(id) => app.handle_action(id)?,
                     HitTarget::CycleTheme => app.cycle_theme(),
                     HitTarget::ToggleMouse => {
                         app.mouse_captured = !app.mouse_captured;
@@ -613,7 +720,7 @@ fn handle_mouse_event(mouse: MouseEvent, app: &mut TuiApp) -> Result<KeyAction> 
                     HitTarget::CopySelected => {
                         if let Some(text) = app.active_copy_text() {
                             let via = copy_to_clipboard(&text)?;
-                            app.status_toast = Some(format!("Copied ({via})"));
+                            app.set_toast(format!("Copied ({via})"));
                         }
                     }
                     _ => {}
@@ -807,5 +914,254 @@ mod tests {
         assert_eq!(app.workflow_tui.sub_tab, WorkflowSubTab::Blocks);
         handle_key_event(KeyEvent::from(KeyCode::Char('1')), &mut app).unwrap();
         assert_eq!(app.workflow_tui.sub_tab, WorkflowSubTab::Loops);
+    }
+
+    fn fake_clock() -> (Clock, std::rc::Rc<std::cell::Cell<Duration>>) {
+        let base = Instant::now();
+        let offset = std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO));
+        let o = offset.clone();
+        (Box::new(move || base + o.get()), offset)
+    }
+
+    fn render_text(app: &mut TuiApp, w: u16, h: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn toast_is_right_aligned_and_expires_after_five_seconds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = TuiApp::with_paths(
+            tmp.path().to_path_buf(),
+            tmp.path().join("orch.db"),
+            Theme::default(),
+        );
+        let (clock, offset) = fake_clock();
+        app.set_clock(clock);
+        app.set_toast("Saved");
+
+        let rows = render_text(&mut app, 120, 30);
+        let footer = rows.last().unwrap();
+        assert!(footer.trim_end().ends_with("Saved"), "footer: {footer:?}");
+        let toast_col = footer.find("Saved").unwrap();
+        assert!(
+            toast_col > 100,
+            "toast should sit at the right edge, got col {toast_col}"
+        );
+
+        offset.set(Duration::from_millis(4900));
+        assert!(render_text(&mut app, 120, 30)
+            .last()
+            .unwrap()
+            .contains("Saved"));
+        offset.set(Duration::from_secs(5));
+        assert!(!render_text(&mut app, 120, 30)
+            .last()
+            .unwrap()
+            .contains("Saved"));
+        assert!(app.toast.is_none());
+    }
+
+    #[test]
+    fn board_status_message_moves_to_global_footer_not_hint_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = TuiApp::with_paths(
+            tmp.path().to_path_buf(),
+            tmp.path().join("orch.db"),
+            Theme::default(),
+        );
+        app.board_tui.status_message = Some("Ticket created: t-1".to_string());
+        let rows = render_text(&mut app, 120, 30);
+        assert!(app.board_tui.status_message.is_none());
+        let footer = rows.last().unwrap();
+        assert!(footer.trim_end().ends_with("Ticket created: t-1"));
+        let occurrences = rows
+            .iter()
+            .filter(|r| r.contains("Ticket created: t-1"))
+            .count();
+        assert_eq!(occurrences, 1, "message must only appear in the footer");
+    }
+
+    #[test]
+    fn clicking_an_action_matches_pressing_its_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let new_app = || {
+            TuiApp::with_paths(
+                tmp.path().to_path_buf(),
+                tmp.path().join("orch.db"),
+                Theme::default(),
+            )
+        };
+        let action = board::BoardAction::New;
+
+        let mut by_key = new_app();
+        handle_key_event(KeyEvent::from(KeyCode::Char(action.key())), &mut by_key).unwrap();
+
+        let mut by_click = new_app();
+        by_click.hit_map.push(
+            Rect::new(0, 0, 5, 1),
+            HitTarget::Action(ActionId::Board(action)),
+        );
+        handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 1,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut by_click,
+        )
+        .unwrap();
+
+        assert!(
+            !by_key.board_tui.is_normal_mode(),
+            "key must open the new-ticket input"
+        );
+        assert_eq!(by_click.board_tui.input_mode, by_key.board_tui.input_mode);
+    }
+
+    #[test]
+    fn rendered_chrome_has_no_emoji() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = TuiApp::with_paths(
+            tmp.path().to_path_buf(),
+            tmp.path().join("orch.db"),
+            Theme::default(),
+        );
+        for tab in [TopTab::Board, TopTab::Workflows, TopTab::Assistant] {
+            app.active_tab = tab;
+            ui::assert_no_emoji(&render_text(&mut app, 120, 30).join("\n"));
+        }
+    }
+
+    fn press(app: &mut TuiApp, c: KeyCode) {
+        handle_key_event(KeyEvent::from(c), app).unwrap();
+    }
+
+    fn new_app(tmp: &tempfile::TempDir) -> TuiApp {
+        TuiApp::with_paths(
+            tmp.path().to_path_buf(),
+            tmp.path().join("orch.db"),
+            Theme::default(),
+        )
+    }
+
+    #[test]
+    fn question_mark_opens_and_esc_q_or_question_mark_close_the_keys_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = new_app(&tmp);
+        for closer in [KeyCode::Char('?'), KeyCode::Esc, KeyCode::Char('q')] {
+            press(&mut app, KeyCode::Char('?'));
+            assert!(app.keys_modal.is_some());
+            let text = render_text(&mut app, 120, 40).join("\n");
+            assert!(text.contains("Keybindings — Board & Runs"), "{text}");
+            assert!(text.contains("Global"));
+            press(&mut app, closer);
+            assert!(app.keys_modal.is_none(), "{closer:?} must close");
+        }
+        // `q` closed the window instead of quitting the app.
+        assert_eq!(app.active_tab, TopTab::Board);
+    }
+
+    #[test]
+    fn keys_window_scrolls_with_j_and_k() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = new_app(&tmp);
+        press(&mut app, KeyCode::Char('?'));
+        render_text(&mut app, 120, 14);
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('j'));
+        render_text(&mut app, 120, 14);
+        assert_eq!(app.keys_modal, Some(2));
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.keys_modal, Some(1));
+    }
+
+    #[test]
+    fn question_mark_is_typed_into_the_assistant_input() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = new_app(&tmp);
+        app.active_tab = TopTab::Assistant;
+        press(&mut app, KeyCode::Char('i'));
+        press(&mut app, KeyCode::Char('?'));
+        assert!(app.keys_modal.is_none());
+        assert!(app.assistant_tui.input.text().contains('?'));
+    }
+
+    #[test]
+    fn question_mark_is_typed_into_the_new_ticket_title() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = new_app(&tmp);
+        press(&mut app, KeyCode::Char('n'));
+        press(&mut app, KeyCode::Char('?'));
+        assert!(app.keys_modal.is_none());
+        assert!(matches!(
+            &app.board_tui.input_mode,
+            board::BoardInputMode::NewTicketTitle { buf } if buf == "?"
+        ));
+    }
+
+    #[test]
+    fn keys_window_content_differs_per_screen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = new_app(&tmp);
+        let mut screens = Vec::new();
+        let open = |app: &mut TuiApp| {
+            app.keys_modal = Some(0);
+            let text = render_text(app, 140, 60).join("\n");
+            app.keys_modal = None;
+            text
+        };
+        screens.push(open(&mut app));
+        app.active_tab = TopTab::Workflows;
+        app.workflow_tui.sub_tab = WorkflowSubTab::Loops;
+        screens.push(open(&mut app));
+        app.workflow_tui.sub_tab = WorkflowSubTab::Blocks;
+        screens.push(open(&mut app));
+        app.active_tab = TopTab::Assistant;
+        screens.push(open(&mut app));
+        for needle in [
+            "Keybindings — Board & Runs",
+            "Keybindings — Loops › Loops",
+            "Keybindings — Loops › Blocks",
+            "Keybindings — Assistant",
+        ] {
+            assert_eq!(screens.iter().filter(|t| t.contains(needle)).count(), 1, "{needle}");
+        }
+        assert!(screens[1].contains("Run the selected loop"));
+        assert!(!screens[2].contains("Run the selected loop"));
+    }
+
+    #[test]
+    fn keys_window_shows_the_open_modal_shortcuts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = new_app(&tmp);
+        press(&mut app, KeyCode::Char('n'));
+        app.board_tui.input_mode = board::BoardInputMode::StatusPicker {
+            ticket_id: "x".into(),
+            current: crate::tickets::TicketStatus::Ready,
+            selected: 0,
+        };
+        press(&mut app, KeyCode::Char('?'));
+        let text = render_text(&mut app, 120, 40).join("\n");
+        assert!(text.contains("Keybindings — Board & Runs — Set status"), "{text}");
+    }
+
+    #[test]
+    fn footer_lists_the_keys_shortcut_and_board_hints_come_from_keybindings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = new_app(&tmp);
+        let rows = render_text(&mut app, 140, 30);
+        assert!(rows.last().unwrap().contains("[?] Keys"));
+        let hints = keys::hint_line(&app.board_tui.keybindings().tab_sections);
+        assert_eq!(
+            hints,
+            "[r] Sync [n] New [s] Set status [e] $EDITOR [l] Loop [x] Stop [o] Log [d] Done"
+        );
+        assert!(rows.iter().any(|r| r.contains(&hints)));
     }
 }

@@ -1,4 +1,5 @@
 use crate::loops::models::{write_default_in_toml_file, load_project_models_from_repo};
+use crate::tui::keys::{KeyContext, KeyEntry, KeySection};
 use crate::loops::pipeline::{
     load_pipeline_state, parse_pipeline_toml, save_pipeline_state, FailurePolicy,
     PipelineDefinition, StepInput, StepOutcomeStatus, WorkflowRunState, WorkflowRunStatus,
@@ -2828,6 +2829,83 @@ impl WorkflowTuiState {
     }
 
     /// Renders the `Loops` tab body into `area`.
+    /// Keybindings for the current sub-tab and mode.
+    pub fn keybindings(&self) -> KeyContext {
+        let sub = match self.sub_tab {
+            WorkflowSubTab::Loops => "Loops",
+            WorkflowSubTab::Blocks => "Blocks",
+        };
+        let (suffix, section) = match self.input_mode {
+            InputMode::EditingText => (
+                " — Editing",
+                KeySection::new(
+                    "Editing",
+                    vec![
+                        KeyEntry::new("Enter", "Confirm"),
+                        KeyEntry::new("Backspace", "Delete a character"),
+                        KeyEntry::new("Esc", "Cancel"),
+                    ],
+                ),
+            ),
+            InputMode::SelectingOption => (
+                " — Picker",
+                KeySection::new(
+                    "Picker",
+                    vec![
+                        KeyEntry::new("↑/↓ j/k", "Choose"),
+                        KeyEntry::new("Enter", "Confirm"),
+                        KeyEntry::new("Esc", "Cancel"),
+                    ],
+                ),
+            ),
+            InputMode::ConfirmModal => (
+                " — Confirm",
+                KeySection::new(
+                    "Confirm",
+                    vec![
+                        KeyEntry::new("y", "Yes"),
+                        KeyEntry::new("N/Esc", "No"),
+                    ],
+                ),
+            ),
+            InputMode::TomlModal => (
+                " — TOML preview",
+                KeySection::new(
+                    "TOML preview",
+                    vec![
+                        KeyEntry::new("↑/↓ j/k", "Scroll"),
+                        KeyEntry::new("Esc/v/q", "Close"),
+                    ],
+                ),
+            ),
+            InputMode::Normal => {
+                let mut entries = vec![
+                    KeyEntry::new("1 / 2", "Switch sub-tab (Loops / Blocks)"),
+                    KeyEntry::new("[ / ]", "Previous / next file"),
+                    KeyEntry::new("j/k ↑/↓", "Move selection"),
+                    KeyEntry::new("Tab/Enter/l", "Open the inspector"),
+                    KeyEntry::new("n", "New"),
+                    KeyEntry::new("a", "Add"),
+                    KeyEntry::new("d", "Delete"),
+                    KeyEntry::new("s", "Save"),
+                    KeyEntry::new("v", "Preview TOML"),
+                    KeyEntry::new("e", "Edit in $EDITOR"),
+                ];
+                if self.sub_tab == WorkflowSubTab::Loops {
+                    entries.push(KeyEntry::new("J/K", "Reorder stages"));
+                    entries.push(KeyEntry::new("R", "Run the selected loop"));
+                } else {
+                    entries.push(KeyEntry::new("J/K", "Reorder checks"));
+                }
+                ("", KeySection::new(sub, entries))
+            }
+        };
+        KeyContext {
+            screen: format!("Loops › {sub}{suffix}"),
+            tab_sections: vec![section],
+        }
+    }
+
     pub fn render(&self, frame: &mut Frame, area: Rect) {
         let chunks = Layout::default()
             .direction(Direction::Vertical)

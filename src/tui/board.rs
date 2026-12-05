@@ -6,6 +6,7 @@ use crate::tickets::markdown::{
 use crate::tickets::{
     unmet_dependencies, TicketBoardColumn, TicketPatch, TicketRecord, TicketStatus,
 };
+use crate::tui::keys::{KeyContext, KeyEntry, KeySection};
 use crate::tui::markdown::render_markdown;
 use crate::tui::mouse::{HitMap, HitTarget};
 use crate::tui::projects::{
@@ -28,8 +29,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub enum BoardItem {
-    Ticket(TicketRecord),
-    StandaloneRun(LoopRunRecord),
+    Ticket(Box<TicketRecord>),
+    StandaloneRun(Box<LoopRunRecord>),
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +41,34 @@ pub enum BoardRow {
         collapsible_done: bool,
     },
     Item(usize),
+}
+
+/// Actions that can be triggered by mouse (`HitTarget::Action`) or by key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardAction {
+    Sync,
+    New,
+    SetStatus,
+    Editor,
+    Loop,
+    Stop,
+    Log,
+    Done,
+}
+
+impl BoardAction {
+    pub fn key(self) -> char {
+        match self {
+            Self::Sync => 'r',
+            Self::New => 'n',
+            Self::SetStatus => 's',
+            Self::Editor => 'e',
+            Self::Loop => 'l',
+            Self::Stop => 'x',
+            Self::Log => 'o',
+            Self::Done => 'd',
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -135,6 +164,82 @@ impl BoardTuiState {
 
     pub fn is_normal_mode(&self) -> bool {
         matches!(self.input_mode, BoardInputMode::Normal)
+    }
+
+    /// Keybindings for the current mode; also the source of the footer hint line.
+    pub fn keybindings(&self) -> KeyContext {
+        let (screen, sections) = match &self.input_mode {
+            BoardInputMode::Normal => {
+                let read_only = self.active_key() != self.current_key();
+                const RO: &str = "read-only outside the current repository";
+                (
+                    "Board & Runs".to_string(),
+                    vec![KeySection::new(
+                        "Board",
+                        vec![
+                            KeyEntry::new("j/k ↑/↓", "Move selection"),
+                            KeyEntry::new("J/K PgDn/PgUp", "Scroll details"),
+                            KeyEntry::new("Tab/Shift+Tab ←/→", "Switch project tab"),
+                            KeyEntry::new("Enter", "Fold/unfold the Done group (on its header)"),
+                            KeyEntry::new("r", "Sync tickets").hint("Sync"),
+                            KeyEntry::new("n", "New ticket").hint("New"),
+                            KeyEntry::new("s", "Set ticket status").hint("Set status"),
+                            KeyEntry::new("e", "Edit briefing in $EDITOR").hint("$EDITOR"),
+                            KeyEntry::new("l", "Launch loop for the ticket")
+                                .hint("Loop")
+                                .unavailable_if(read_only, RO),
+                            KeyEntry::new("x", "Stop the active loop")
+                                .hint("Stop")
+                                .unavailable_if(read_only, RO),
+                            KeyEntry::new("o", "Open the run log").hint("Log"),
+                            KeyEntry::new("d", "Fold/unfold the Done group").hint("Done"),
+                            KeyEntry::new("a", "Ask the Assistant to summarize the ticket"),
+                        ],
+                    )],
+                )
+            }
+            BoardInputMode::NewTicketTitle { .. } => (
+                "Board & Runs — New ticket".to_string(),
+                vec![KeySection::new(
+                    "New ticket",
+                    vec![
+                        KeyEntry::new("Enter", "Create the ticket").hint("Create"),
+                        KeyEntry::new("Esc", "Cancel").hint("Cancel"),
+                    ],
+                )],
+            ),
+            BoardInputMode::LogModal { .. } => (
+                "Board & Runs — Run log".to_string(),
+                vec![KeySection::new(
+                    "Run log",
+                    vec![
+                        KeyEntry::new("j/k ↑/↓", "Scroll").hint("Scroll"),
+                        KeyEntry::new("PgUp/PgDn", "Scroll by page"),
+                        KeyEntry::new("Esc/o/q", "Close").hint("Close"),
+                    ],
+                )],
+            ),
+            BoardInputMode::StatusPicker { .. } => (
+                "Board & Runs — Set status".to_string(),
+                vec![KeySection::new(
+                    "Set status",
+                    vec![
+                        KeyEntry::new("j/k ↑/↓", "Choose status").hint("Choose"),
+                        KeyEntry::new("Enter", "Apply").hint("Apply"),
+                        KeyEntry::new("Esc/q", "Cancel").hint("Cancel"),
+                    ],
+                )],
+            ),
+        };
+        KeyContext {
+            screen,
+            tab_sections: sections,
+        }
+    }
+
+    /// Single entry point for an action, whether it came from a click or a key.
+    pub fn handle_action(&mut self, action: BoardAction) -> anyhow::Result<()> {
+        self.handle_key(KeyEvent::from(KeyCode::Char(action.key())))
     }
 
     /// Key of the active tab; the current repo when no tab list exists yet.
@@ -326,7 +431,7 @@ impl BoardTuiState {
             });
             for run in standalone {
                 let idx = self.items.len();
-                self.items.push(BoardItem::StandaloneRun(run));
+                self.items.push(BoardItem::StandaloneRun(Box::new(run)));
                 self.rows.push(BoardRow::Item(idx));
             }
         }
@@ -370,7 +475,7 @@ impl BoardTuiState {
         }
         for t in tickets {
             let idx = self.items.len();
-            self.items.push(BoardItem::Ticket(t));
+            self.items.push(BoardItem::Ticket(Box::new(t)));
             self.rows.push(BoardRow::Item(idx));
         }
     }
@@ -1296,14 +1401,7 @@ impl BoardTuiState {
             chunks[0],
         );
 
-        let hint = if let Some(ref msg) = self.status_message {
-            format!(
-                "[r] Sync [n] New [s] Set status [e] $EDITOR [l] Loop [x] Stop [o] Log [d] Done │ {msg}"
-            )
-        } else {
-            "[r] Sync [n] New [s] Set status [e] $EDITOR [l] Loop [x] Stop [o] Log [d] Done"
-                .to_string()
-        };
+        let hint = crate::tui::keys::hint_line(&self.keybindings().tab_sections);
         frame.render_widget(
             Paragraph::new(Span::styled(hint, Style::default().fg(theme.muted))),
             chunks[1],
