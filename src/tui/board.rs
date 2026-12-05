@@ -2034,7 +2034,9 @@ impl BoardTuiState {
         let mut x = area.x;
         let end = area.x + area.width;
         for id in actions {
-            let ActionId::Board(action) = *id;
+            let ActionId::Board(action) = *id else {
+                continue;
+            };
             let text = format!("[{}] {}", action.key(), action.label(item));
             let w = text.chars().count() as u16;
             let (rect_x, style) = if action == BoardAction::Delete {
@@ -4057,7 +4059,10 @@ mod tests {
     fn ids(actions: Vec<ActionId>) -> Vec<char> {
         actions
             .into_iter()
-            .map(|ActionId::Board(a)| a.key())
+            .filter_map(|id| match id {
+                ActionId::Board(a) => Some(a.key()),
+                ActionId::Loops(_) => None,
+            })
             .collect()
     }
 

@@ -241,7 +241,11 @@ impl TuiApp {
                 }
                 self.board_tui.handle_action(action)
             }
-            ActionId::Board(_) => Ok(()),
+            ActionId::Loops(action) if self.active_tab == TopTab::Workflows => {
+                self.workflow_tui.handle_action(action);
+                Ok(())
+            }
+            ActionId::Board(_) | ActionId::Loops(_) => Ok(()),
         }
     }
 
