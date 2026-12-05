@@ -1,12 +1,12 @@
 ---
 id: "12"
 title: Loops - drill-in de estágio, max_cycles e ações clicáveis
-status: ready
+status: needs_decision
 blocked_by: ["11"]
-files: ["src/tui/workflows.rs"]
+files: ["src/tui/workflows.rs", "src/tui/mouse.rs", "src/tui/mod.rs", "src/tui/board.rs"]
 workflow: planner-worker-reviewer
 gate_cmds: ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"]
-run_id:
+run_id: 20261205-221751-35fe
 ---
 ## Goal
 Editar um loop a partir dos cards: `Enter` abre o editor do estágio, `-`/`+` mudam `max_cycles`, e `+ LLM Stage`/`+ Gate Stage`/`Remove` funcionam por tecla e clique.
