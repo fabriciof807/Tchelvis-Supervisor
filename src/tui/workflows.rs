@@ -11,7 +11,7 @@ use crate::loops::workflow::{
     PRESET_WORKFLOWS,
 };
 use crate::tui::keys::{self, KeyContext, KeyEntry, KeySection};
-use crate::tui::mouse::{HitMap, HitTarget};
+use crate::tui::mouse::{ActionId, HitMap, HitTarget};
 use crate::tui::theme::Theme;
 use anyhow::{bail, Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -71,7 +71,41 @@ pub enum InputMode {
     SelectingOption,
     ConfirmModal,
     TomlModal,
+    /// Stage editor / loop settings modal (see `EditorModal`).
+    EditorModal,
 }
+
+/// Which drill-in modal is open on the Loops sub-tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorModal {
+    Stage,
+    LoopSettings,
+}
+
+/// Clickable actions of the Loops sub-tab; each has an equivalent key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopAction {
+    /// `-`
+    MaxCyclesDec,
+    /// `+`
+    MaxCyclesInc,
+    /// `L`
+    AddLlmStage,
+    /// `G`
+    AddGateStage,
+    /// `d`
+    RemoveStage,
+    /// `v`
+    Toml,
+    /// Click on a stage card.
+    SelectStage(usize),
+    /// Click on the header (name/description).
+    OpenSettings,
+}
+
+const MAX_CYCLES_RANGE: std::ops::RangeInclusive<u32> = 1..=20;
+/// Loop fields (indices of `activate_loop_field`) shown in the `Loop settings` modal.
+const LOOP_SETTINGS_FIELDS: [usize; 6] = [0, 1, 3, 4, 5, 6];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItemOrigin {
@@ -629,6 +663,8 @@ pub struct WorkflowTuiState {
     pub edit_target: Option<EditTarget>,
     pub option_picker: Option<OptionPicker>,
     pub confirm_prompt: Option<(String, ConfirmAction)>,
+    pub editor_modal: Option<EditorModal>,
+    pub modal_cursor: usize,
 
     // Pending external $EDITOR launch
     pub pending_editor: Option<PendingEditorRequest>,
@@ -679,6 +715,8 @@ impl WorkflowTuiState {
             edit_target: None,
             option_picker: None,
             confirm_prompt: None,
+            editor_modal: None,
+            modal_cursor: 0,
             pending_editor: None,
             running_workflow_cancel: None,
             running_workflow_name: None,
@@ -1029,21 +1067,43 @@ impl WorkflowTuiState {
         match self.input_mode {
             InputMode::EditingText => {
                 self.handle_editing_text_key(key);
+                self.return_to_editor_modal();
                 return Ok(false);
             }
             InputMode::SelectingOption => {
                 self.handle_selecting_option_key(key);
+                self.return_to_editor_modal();
                 return Ok(false);
             }
             InputMode::ConfirmModal => {
                 self.handle_confirm_modal_key(key);
+                self.return_to_editor_modal();
                 return Ok(false);
             }
             InputMode::TomlModal => {
                 self.handle_toml_modal_key(key);
+                self.return_to_editor_modal();
+                return Ok(false);
+            }
+            InputMode::EditorModal => {
+                self.handle_editor_modal_key(key);
                 return Ok(false);
             }
             InputMode::Normal => {}
+        }
+
+        if self.sub_tab == WorkflowSubTab::Loops {
+            let action = match key.code {
+                KeyCode::Char('-') => Some(LoopAction::MaxCyclesDec),
+                KeyCode::Char('+') | KeyCode::Char('=') => Some(LoopAction::MaxCyclesInc),
+                KeyCode::Char('L') => Some(LoopAction::AddLlmStage),
+                KeyCode::Char('G') => Some(LoopAction::AddGateStage),
+                _ => None,
+            };
+            if let Some(action) = action {
+                self.handle_action(action);
+                return Ok(false);
+            }
         }
 
         // Normal mode shortcuts
@@ -1141,25 +1201,163 @@ impl WorkflowTuiState {
         self.inspector_field_idx = LOOP_GLOBAL_FIELDS;
     }
 
+    /// `true` when the cards pane has the loop header (not a stage card) selected.
+    fn header_selected(&self) -> bool {
+        self.inspector_field_idx < LOOP_GLOBAL_FIELDS
+    }
+
     fn handle_stage_cards_key(&mut self, key: KeyEvent) {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let len = self.active_loop().map(|l| l.stages.len()).unwrap_or(0);
+        let on_header = self.header_selected();
         match key.code {
             KeyCode::Esc | KeyCode::Tab | KeyCode::Char('h') => self.focus = FocusPane::LeftList,
-            KeyCode::Up if shift => self.reorder_selected(-1),
-            KeyCode::Down if shift => self.reorder_selected(1),
-            KeyCode::Char('K') => self.reorder_selected(-1),
-            KeyCode::Char('J') => self.reorder_selected(1),
-            KeyCode::Up | KeyCode::Char('k') if len > 0 => {
-                self.selected_stage_idx = self.selected_stage_idx.checked_sub(1).unwrap_or(len - 1);
-                self.inspector_field_idx = LOOP_GLOBAL_FIELDS;
+            KeyCode::Up if shift && !on_header => self.reorder_selected(-1),
+            KeyCode::Down if shift && !on_header => self.reorder_selected(1),
+            KeyCode::Char('K') if !on_header => self.reorder_selected(-1),
+            KeyCode::Char('J') if !on_header => self.reorder_selected(1),
+            KeyCode::Up | KeyCode::Char('k') => {
+                if on_header {
+                    if len > 0 {
+                        self.selected_stage_idx = len - 1;
+                        self.inspector_field_idx = LOOP_GLOBAL_FIELDS;
+                    }
+                } else if self.selected_stage_idx == 0 {
+                    self.inspector_field_idx = 0;
+                } else {
+                    self.selected_stage_idx -= 1;
+                }
             }
-            KeyCode::Down | KeyCode::Char('j') if len > 0 => {
-                self.selected_stage_idx = (self.selected_stage_idx + 1) % len;
-                self.inspector_field_idx = LOOP_GLOBAL_FIELDS;
+            KeyCode::Down | KeyCode::Char('j') => {
+                if on_header {
+                    if len > 0 {
+                        self.selected_stage_idx = 0;
+                        self.inspector_field_idx = LOOP_GLOBAL_FIELDS;
+                    }
+                } else if self.selected_stage_idx + 1 >= len {
+                    self.inspector_field_idx = 0;
+                } else {
+                    self.selected_stage_idx += 1;
+                }
             }
-            KeyCode::Enter | KeyCode::Char(' ') => self.activate_inspector_field(),
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if on_header {
+                    self.open_editor_modal(EditorModal::LoopSettings);
+                } else if len > 0 {
+                    self.open_editor_modal(EditorModal::Stage);
+                }
+            }
             _ => {}
+        }
+    }
+
+    fn open_editor_modal(&mut self, modal: EditorModal) {
+        if self.active_loop().is_none() {
+            return;
+        }
+        self.editor_modal = Some(modal);
+        self.modal_cursor = 0;
+        self.input_mode = InputMode::EditorModal;
+    }
+
+    /// After a nested modal (text input, picker, confirm, TOML) closes, reveal the editor again.
+    fn return_to_editor_modal(&mut self) {
+        if self.input_mode == InputMode::Normal && self.editor_modal.is_some() {
+            self.input_mode = InputMode::EditorModal;
+        }
+    }
+
+    fn editor_modal_len(&self) -> usize {
+        match self.editor_modal {
+            Some(EditorModal::LoopSettings) => LOOP_SETTINGS_FIELDS.len(),
+            Some(EditorModal::Stage) => self
+                .active_loop()
+                .and_then(|l| l.stages.get(self.selected_stage_idx))
+                .map(|s| stage_field_rows(s).len())
+                .unwrap_or(0),
+            None => 0,
+        }
+    }
+
+    fn handle_editor_modal_key(&mut self, key: KeyEvent) {
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let len = self.editor_modal_len();
+        let stage = self.editor_modal == Some(EditorModal::Stage);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.editor_modal = None;
+                self.input_mode = InputMode::Normal;
+            }
+            KeyCode::Up | KeyCode::Char('k') if !shift && len > 0 => {
+                self.modal_cursor = self.modal_cursor.checked_sub(1).unwrap_or(len - 1);
+            }
+            KeyCode::Down | KeyCode::Char('j') if !shift && len > 0 => {
+                self.modal_cursor = (self.modal_cursor + 1) % len;
+            }
+            KeyCode::Up if stage => self.reorder_selected(-1),
+            KeyCode::Down if stage => self.reorder_selected(1),
+            KeyCode::Char('K') if stage => self.reorder_selected(-1),
+            KeyCode::Char('J') if stage => self.reorder_selected(1),
+            KeyCode::Char('v') => self.open_toml_modal(),
+            KeyCode::Enter | KeyCode::Char(' ') if self.modal_cursor < len => {
+                self.inspector_field_idx = match self.editor_modal {
+                    Some(EditorModal::LoopSettings) => LOOP_SETTINGS_FIELDS[self.modal_cursor],
+                    _ => LOOP_GLOBAL_FIELDS + self.modal_cursor,
+                };
+                self.activate_loop_field();
+                // Fields that open a nested modal switch `input_mode`; toggles stay here.
+                self.inspector_field_idx = if stage { LOOP_GLOBAL_FIELDS } else { 0 };
+                self.modal_cursor = self
+                    .modal_cursor
+                    .min(self.editor_modal_len().saturating_sub(1));
+            }
+            _ => {}
+        }
+    }
+
+    /// Single dispatch for the Loops actions; keys and clicks both land here.
+    pub fn handle_action(&mut self, action: LoopAction) {
+        if self.sub_tab != WorkflowSubTab::Loops || self.input_mode != InputMode::Normal {
+            return;
+        }
+        match action {
+            LoopAction::MaxCyclesDec | LoopAction::MaxCyclesInc => {
+                let roles = self.roles_map();
+                let Some(lp) = self.active_loop_mut() else {
+                    return;
+                };
+                let next = if action == LoopAction::MaxCyclesDec {
+                    lp.max_cycles.saturating_sub(1)
+                } else {
+                    lp.max_cycles.saturating_add(1)
+                }
+                .clamp(*MAX_CYCLES_RANGE.start(), *MAX_CYCLES_RANGE.end());
+                if next != lp.max_cycles {
+                    lp.max_cycles = next;
+                    lp.dirty = true;
+                    lp.revalidate(&roles);
+                }
+            }
+            LoopAction::AddLlmStage | LoopAction::AddGateStage => {
+                self.start_add_item();
+                if let Some(picker) = self.option_picker.as_mut() {
+                    picker.selected = usize::from(action == LoopAction::AddGateStage);
+                }
+            }
+            LoopAction::RemoveStage => self.request_delete_item(),
+            LoopAction::Toml => self.open_toml_modal(),
+            LoopAction::SelectStage(idx) => {
+                if self.active_loop().is_some_and(|l| idx < l.stages.len()) {
+                    self.selected_stage_idx = idx;
+                    self.focus = FocusPane::Inspector;
+                    self.inspector_field_idx = LOOP_GLOBAL_FIELDS;
+                }
+            }
+            LoopAction::OpenSettings => {
+                self.focus = FocusPane::Inspector;
+                self.inspector_field_idx = 0;
+                self.open_editor_modal(EditorModal::LoopSettings);
+            }
         }
     }
 
@@ -2937,6 +3135,19 @@ impl WorkflowTuiState {
                     ],
                 ),
             ),
+            InputMode::EditorModal => (
+                " — Editor",
+                KeySection::new(
+                    "Editor",
+                    vec![
+                        KeyEntry::new("↑/↓ j/k", "Choose a field").hint("Field"),
+                        KeyEntry::new("Enter", "Edit the field").hint("Edit"),
+                        KeyEntry::new("J/K", "Reorder the stage (stage editor)"),
+                        KeyEntry::new("v", "Preview TOML"),
+                        KeyEntry::new("Esc/q", "Close").hint("Close"),
+                    ],
+                ),
+            ),
             InputMode::Normal => {
                 let mut entries = vec![KeyEntry::new(
                     "1 / 2 / 3",
@@ -2959,6 +3170,13 @@ impl WorkflowTuiState {
                     ]);
                     if self.sub_tab == WorkflowSubTab::Loops {
                         entries.push(KeyEntry::new("J/K", "Reorder stages").hint("Reorder"));
+                        entries.push(KeyEntry::new("-/+", "max_cycles (1..=20)").hint("Cycles"));
+                        entries.push(KeyEntry::new("L", "+ LLM Stage").hint("+LLM"));
+                        entries.push(KeyEntry::new("G", "+ Gate Stage").hint("+Gate"));
+                        entries.push(KeyEntry::new(
+                            "Enter (cards)",
+                            "Edit the selected stage / loop settings",
+                        ));
                         entries.push(KeyEntry::new("R", "Run the selected loop").hint("Run"));
                     } else {
                         entries.push(KeyEntry::new("J/K", "Reorder checks").hint("Reorder"));
@@ -3008,7 +3226,7 @@ impl WorkflowTuiState {
             frame.render_widget(block(" Inspector "), body_chunks[1]);
         } else if self.sub_tab == WorkflowSubTab::Loops {
             self.render_loops_list(frame, body_chunks[0], theme);
-            self.render_loop_inspector(frame, body_chunks[1], theme);
+            self.render_loop_inspector(frame, body_chunks[1], theme, hit_map);
         } else {
             self.render_left_panel(frame, body_chunks[0], theme);
 
@@ -3022,12 +3240,16 @@ impl WorkflowTuiState {
         }
         self.render_footer(frame, chunks[2], theme);
 
+        // The drill-in editor stays underneath nested modals (picker, text input, confirm, TOML).
+        if self.editor_modal.is_some() {
+            self.render_editor_modal(frame, area, theme);
+        }
         match self.input_mode {
             InputMode::TomlModal => self.render_toml_modal(frame, area, theme),
             InputMode::ConfirmModal => self.render_confirm_modal(frame, area, theme),
             InputMode::SelectingOption => self.render_option_picker_modal(frame, area, theme),
             InputMode::EditingText => self.render_text_input_modal(frame, area, theme),
-            InputMode::Normal => {}
+            InputMode::EditorModal | InputMode::Normal => {}
         }
     }
 
@@ -3433,7 +3655,13 @@ impl WorkflowTuiState {
         frame.render_stateful_widget(list, area, &mut state);
     }
 
-    fn render_loop_inspector(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+    fn render_loop_inspector(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        theme: &Theme,
+        hit_map: &mut HitMap,
+    ) {
         let outer = Block::default()
             .title(" Loop Inspector & Validator ")
             .borders(Borders::ALL)
@@ -3466,7 +3694,9 @@ impl WorkflowTuiState {
             .split(inner);
 
         // Header: name + description, max_cycles (display only) on the right.
-        let max_cycles = format!("max_cycles: [-] {} [+]", lp.max_cycles);
+        let cycles_prefix = "max_cycles: ";
+        let cycles_num = format!(" {} ", lp.max_cycles);
+        let max_cycles = format!("{cycles_prefix}[-]{cycles_num}[+]");
         let header = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
@@ -3474,10 +3704,26 @@ impl WorkflowTuiState {
                 Constraint::Length(max_cycles.chars().count() as u16),
             ])
             .split(chunks[0]);
+        let header_on = self.focus == FocusPane::Inspector && self.header_selected();
+        let cycles_x = header[1].x;
+        let dec_x = cycles_x + cycles_prefix.chars().count() as u16;
+        let inc_x = dec_x + 3 + cycles_num.chars().count() as u16;
+        hit_map.push(
+            Rect::new(dec_x, header[1].y, 3, 1),
+            HitTarget::Action(ActionId::Loops(LoopAction::MaxCyclesDec)),
+        );
+        hit_map.push(
+            Rect::new(inc_x, header[1].y, 3, 1),
+            HitTarget::Action(ActionId::Loops(LoopAction::MaxCyclesInc)),
+        );
+        hit_map.push(
+            header[0],
+            HitTarget::Action(ActionId::Loops(LoopAction::OpenSettings)),
+        );
         frame.render_widget(
             Paragraph::new(vec![
                 Line::from(Span::styled(
-                    lp.name.clone(),
+                    format!("{}{}", if header_on { "▶ " } else { "" }, lp.name),
                     Style::default()
                         .fg(theme.accent)
                         .add_modifier(Modifier::BOLD),
@@ -3535,6 +3781,20 @@ impl WorkflowTuiState {
             chunks[1],
         );
 
+        let buttons = [
+            ("[+ LLM Stage]", LoopAction::AddLlmStage),
+            ("[+ Gate Stage]", LoopAction::AddGateStage),
+            ("[Remove]", LoopAction::RemoveStage),
+            ("[TOML]", LoopAction::Toml),
+        ];
+        let buttons_w: u16 = buttons
+            .iter()
+            .map(|(l, _)| l.chars().count() as u16 + 1)
+            .sum();
+        let bar = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(0), Constraint::Length(buttons_w)])
+            .split(chunks[2]);
         frame.render_widget(
             Paragraph::new(Span::styled(
                 format!("STAGES ({})", lp.stages.len()),
@@ -3542,8 +3802,21 @@ impl WorkflowTuiState {
                     .fg(theme.muted)
                     .add_modifier(Modifier::BOLD),
             )),
-            chunks[2],
+            bar[0],
         );
+        let mut spans = Vec::new();
+        let mut bx = bar[1].x;
+        for (label, action) in buttons {
+            let w = label.chars().count() as u16;
+            hit_map.push(
+                Rect::new(bx, bar[1].y, w, 1),
+                HitTarget::Action(ActionId::Loops(action)),
+            );
+            bx += w + 1;
+            spans.push(Span::styled(label, Style::default().fg(theme.accent)));
+            spans.push(Span::raw(" "));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), bar[1]);
 
         // Stage cards (3 rows each), scrolled to keep the selection visible.
         const CARD_H: u16 = 4;
@@ -3575,6 +3848,10 @@ impl WorkflowTuiState {
             } else {
                 theme.border
             };
+            hit_map.push(
+                rect,
+                HitTarget::Action(ActionId::Loops(LoopAction::SelectStage(i))),
+            );
             let block = Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(border));
@@ -3603,6 +3880,67 @@ impl WorkflowTuiState {
                 ),
             area,
         );
+    }
+
+    fn render_editor_modal(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let Some(modal) = self.editor_modal else {
+            return;
+        };
+        let Some(lp) = self.active_loop() else {
+            return;
+        };
+        let (title, rows): (String, Vec<(String, String)>) = match modal {
+            EditorModal::LoopSettings => (
+                " Loop settings ".to_string(),
+                vec![
+                    ("name".to_string(), lp.name.clone()),
+                    ("description".to_string(), lp.description.clone()),
+                    (
+                        "stage_timeout_secs".to_string(),
+                        lp.stage_timeout_secs.to_string(),
+                    ),
+                    ("stall_secs".to_string(), lp.stall_secs.to_string()),
+                    (
+                        "tool_stall_secs".to_string(),
+                        lp.tool_stall_secs.to_string(),
+                    ),
+                    (
+                        "max_duration_secs".to_string(),
+                        lp.max_duration_secs.to_string(),
+                    ),
+                ],
+            ),
+            EditorModal::Stage => {
+                let Some(st) = lp.stages.get(self.selected_stage_idx) else {
+                    return;
+                };
+                (format!(" Edit stage: {} ", st.id), stage_field_rows(st))
+            }
+        };
+        let popup = centered_rect(70, 70, area);
+        frame.render_widget(Clear, popup);
+        let items: Vec<ListItem> = rows
+            .iter()
+            .map(|(label, value)| ListItem::new(format!("{label}: {value}")))
+            .collect();
+        let mut state = ListState::default();
+        if !items.is_empty() {
+            state.select(Some(self.modal_cursor.min(items.len() - 1)));
+        }
+        let list = List::new(items)
+            .block(
+                Block::default()
+                    .title(title)
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(theme.border_focus)),
+            )
+            .highlight_style(
+                Style::default()
+                    .bg(theme.selection_bg)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("▶ ");
+        frame.render_stateful_widget(list, popup, &mut state);
     }
 
     fn render_toml_modal(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
@@ -4116,6 +4454,72 @@ pub fn loop_validation_summary(
     }
 }
 
+/// `(label, value)` rows of the stage editor, in the order `activate_loop_field` handles them
+/// (index `i` here is field `LOOP_GLOBAL_FIELDS + i`).
+fn stage_field_rows(st: &StageDraft) -> Vec<(String, String)> {
+    let opt = |v: &Option<String>| v.clone().unwrap_or_else(|| "(none)".to_string());
+    let flag = |b: bool| if b { "yes" } else { "no" }.to_string();
+    let row = |l: &str, v: String| (l.to_string(), v);
+    if st.is_gate {
+        let mut rows = vec![
+            row("id", st.id.clone()),
+            row(
+                "gate_mode",
+                if st.gate_mode == GateMode::FailFast {
+                    "fail_fast"
+                } else {
+                    "collect_all"
+                }
+                .to_string(),
+            ),
+            row("expect_fail", flag(st.expect_fail)),
+            row(
+                "timeout_secs",
+                st.timeout_secs
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "(default)".to_string()),
+            ),
+            row("writes", opt(&st.writes)),
+            row("edits", flag(st.edits)),
+            row("on_pass", opt(&st.on_pass)),
+            row("on_fail", opt(&st.on_fail)),
+            row("+ add check", String::new()),
+            row("- remove last check", String::new()),
+        ];
+        rows.extend(
+            st.checks
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (format!("check[{}]", i + 1), c.clone())),
+        );
+        rows
+    } else {
+        let mut rows = vec![
+            row("id", st.id.clone()),
+            row("role", st.role.clone()),
+            row(
+                "provider",
+                st.provider
+                    .map(|p| format!("{p:?}").to_lowercase())
+                    .unwrap_or_else(|| "(inherit default)".to_string()),
+            ),
+            row("model", opt(&st.model)),
+            row("+ add read", String::new()),
+            row("- remove read", st.reads.join(", ")),
+            row("writes", opt(&st.writes)),
+            row("edits", flag(st.edits)),
+            row("verdict_gate", flag(st.verdict_gate)),
+        ];
+        if st.verdict_gate {
+            rows.push(row("on_pass", opt(&st.on_pass)));
+            rows.push(row("on_retry", opt(&st.on_retry)));
+        } else {
+            rows.push(row("next", opt(&st.next)));
+        }
+        rows
+    }
+}
+
 fn stage_card_lines(st: &StageDraft, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     let id_color = if st.is_gate {
         theme.warning
@@ -4518,10 +4922,14 @@ on_fail = "repro"
             .to_toml()
             .contains("expect_fail = true"));
 
-        // Focus Inspector and navigate to [x] expect_fail (field idx 9 = 7 globals + 2)
+        // Open the stage editor and toggle expect_fail (row 2).
         state.focus = FocusPane::Inspector;
-        state.inspector_field_idx = 9;
+        state.inspector_field_idx = LOOP_GLOBAL_FIELDS;
+        state.handle_key(key(KeyCode::Enter)).unwrap();
+        state.modal_cursor = 2;
         state.handle_key(key(KeyCode::Char(' '))).unwrap();
+        assert_eq!(state.input_mode, InputMode::EditorModal);
+        state.handle_key(key(KeyCode::Esc)).unwrap();
 
         assert!(state.active_loop().unwrap().stages[0].expect_fail);
         assert!(state
@@ -4541,9 +4949,11 @@ on_fail = "repro"
         state.handle_key(key(KeyCode::Char('2'))).unwrap();
         assert_eq!(state.sub_tab, WorkflowSubTab::Loops);
 
-        // Start editing global description (field 1)
+        // Start editing the description from the loop settings modal (row 1)
         state.focus = FocusPane::Inspector;
-        state.inspector_field_idx = 1;
+        state.inspector_field_idx = 0;
+        state.handle_key(key(KeyCode::Enter)).unwrap();
+        state.modal_cursor = 1;
         state.handle_key(key(KeyCode::Enter)).unwrap();
         assert_eq!(state.input_mode, InputMode::EditingText);
 
@@ -4556,6 +4966,9 @@ on_fail = "repro"
         assert!(state.text_input_buf.ends_with("q123"));
 
         state.handle_key(key(KeyCode::Enter)).unwrap();
+        // Back to the settings modal, then closed.
+        assert_eq!(state.input_mode, InputMode::EditorModal);
+        state.handle_key(key(KeyCode::Esc)).unwrap();
         assert_eq!(state.input_mode, InputMode::Normal);
     }
 
@@ -4966,5 +5379,105 @@ on_retry = "implement"
         assert_eq!(state.active_loop_idx, 0);
         state.handle_key(key(KeyCode::Tab)).unwrap();
         assert_eq!(state.focus, FocusPane::LeftList);
+    }
+
+    fn click_at(state: &mut WorkflowTuiState, label: &str) {
+        let backend = TestBackend::new(160, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut hits = HitMap::default();
+        terminal
+            .draw(|f| state.render(f, f.area(), &Theme::default(), &mut hits))
+            .unwrap();
+        let text = buffer_to_text(terminal.backend());
+        let (row, line) = text
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains(label))
+            .unwrap_or_else(|| panic!("{label} not rendered"));
+        let col = line.chars().take_while(|_| true).collect::<Vec<_>>();
+        let byte = line.find(label).unwrap();
+        let col = line[..byte].chars().count().min(col.len()) as u16;
+        match hits.hit_test(col, row as u16) {
+            Some(HitTarget::Action(ActionId::Loops(a))) => state.handle_action(*a),
+            other => panic!("no loop action at {label}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enter_opens_stage_editor_and_esc_returns_to_cards() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = loop_state_with(&tmp, "sample", SAMPLE_LOOP);
+        state.handle_key(key(KeyCode::Tab)).unwrap();
+        state.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(state.input_mode, InputMode::EditorModal);
+        assert!(render_state(&state).contains("Edit stage: plan"));
+        // Nested picker returns to the editor on Esc.
+        state.handle_key(key(KeyCode::Down)).unwrap();
+        state.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(state.input_mode, InputMode::SelectingOption);
+        state.handle_key(key(KeyCode::Esc)).unwrap();
+        assert_eq!(state.input_mode, InputMode::EditorModal);
+        state.handle_key(key(KeyCode::Esc)).unwrap();
+        assert_eq!(state.input_mode, InputMode::Normal);
+        assert_eq!(state.focus, FocusPane::Inspector);
+        // Header opens loop settings.
+        state.handle_key(key(KeyCode::Up)).unwrap();
+        state.handle_key(key(KeyCode::Enter)).unwrap();
+        assert!(render_state(&state).contains("Loop settings"));
+        state.handle_key(key(KeyCode::Esc)).unwrap();
+        assert_eq!(state.input_mode, InputMode::Normal);
+    }
+
+    #[test]
+    fn max_cycles_saturates_and_marks_dirty() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = loop_state_with(&tmp, "sample", SAMPLE_LOOP);
+        assert!(!state.active_loop().unwrap().dirty);
+        state.handle_key(key(KeyCode::Char('+'))).unwrap();
+        assert_eq!(state.active_loop().unwrap().max_cycles, 4);
+        assert!(state.active_loop().unwrap().dirty);
+        for _ in 0..30 {
+            state.handle_key(key(KeyCode::Char('+'))).unwrap();
+        }
+        assert_eq!(state.active_loop().unwrap().max_cycles, 20);
+        for _ in 0..30 {
+            state.handle_key(key(KeyCode::Char('-'))).unwrap();
+        }
+        assert_eq!(state.active_loop().unwrap().max_cycles, 1);
+    }
+
+    #[test]
+    fn clicks_and_keys_reach_the_same_four_actions() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = loop_state_with(&tmp, "sample", SAMPLE_LOOP);
+        click_at(&mut state, "[+]");
+        assert_eq!(state.active_loop().unwrap().max_cycles, 4);
+        click_at(&mut state, "[-]");
+        assert_eq!(state.active_loop().unwrap().max_cycles, 3);
+
+        click_at(&mut state, "[+ LLM Stage]");
+        assert_eq!(state.input_mode, InputMode::SelectingOption);
+        assert_eq!(state.option_picker.as_ref().unwrap().selected, 0);
+        state.handle_key(key(KeyCode::Esc)).unwrap();
+        state.handle_key(key(KeyCode::Char('L'))).unwrap();
+        assert_eq!(state.option_picker.as_ref().unwrap().selected, 0);
+        state.handle_key(key(KeyCode::Esc)).unwrap();
+
+        click_at(&mut state, "[+ Gate Stage]");
+        assert_eq!(state.option_picker.as_ref().unwrap().selected, 1);
+        state.handle_key(key(KeyCode::Esc)).unwrap();
+        state.handle_key(key(KeyCode::Char('G'))).unwrap();
+        assert_eq!(state.option_picker.as_ref().unwrap().selected, 1);
+        state.handle_key(key(KeyCode::Esc)).unwrap();
+
+        click_at(&mut state, "[Remove]");
+        assert_eq!(state.input_mode, InputMode::ConfirmModal);
+        state.handle_key(key(KeyCode::Char('n'))).unwrap();
+        state.handle_key(key(KeyCode::Char('d'))).unwrap();
+        assert_eq!(state.input_mode, InputMode::ConfirmModal);
+        state.handle_key(key(KeyCode::Char('n'))).unwrap();
+
+        click_at(&mut state, "[TOML]");
+        assert_eq!(state.input_mode, InputMode::TomlModal);
     }
 }
