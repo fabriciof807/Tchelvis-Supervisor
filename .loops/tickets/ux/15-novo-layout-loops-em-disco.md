@@ -1,12 +1,12 @@
 ---
 id: "15"
 title: Novo layout em disco .loops/loops, workflows e workflow-runs
-status: ready
+status: needs_decision
 blocked_by: ["14"]
-files: ["src/loops/cli.rs", "src/loops/workspace.rs", "src/loops/workflow.rs", "src/loops/pipeline.rs", "src/setup.rs", "src/tickets/cli.rs", "src/tui/workflows.rs", "tests/loop_integration.rs", "tests/loop_resume_e2e.rs", "tests/ticket_integration.rs"]
+files: ["src/tui/board.rs", "src/loops/cli.rs", "src/loops/workspace.rs", "src/loops/workflow.rs", "src/loops/pipeline.rs", "src/setup.rs", "src/tickets/cli.rs", "src/tui/workflows.rs", "tests/loop_integration.rs", "tests/loop_resume_e2e.rs", "tests/ticket_integration.rs"]
 workflow: planner-worker-reviewer
 gate_cmds: ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"]
-run_id:
+run_id: 20261205-225610-8ff2
 ---
 ## Goal
 O código lê e grava loops em `.loops/loops/`, workflows em `.loops/workflows/` e runs de workflow em `.loops/workflow-runs/`, e avisa quando encontra o layout antigo.
