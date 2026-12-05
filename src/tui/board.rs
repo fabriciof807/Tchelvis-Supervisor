@@ -398,16 +398,27 @@ impl BoardTuiState {
         let mut done = Vec::new();
 
         let mut groups = group_by_project(&self.tickets, &self.loop_runs);
+        // Runs without ticket live only in General, merged across all repos.
+        let mut all_runs: Vec<LoopRunRecord> = groups
+            .values_mut()
+            .flat_map(|g| std::mem::take(&mut g.standalone_runs))
+            .collect();
+        all_runs.sort_by_key(|r| r.created_at_ms);
+        let recent_runs: Vec<LoopRunRecord> = all_runs.into_iter().rev().take(10).collect();
         self.project_counts = self
             .projects
             .iter()
             .map(|p| {
-                groups
-                    .get(&p.key)
-                    .map_or(0, |g| g.tickets.len() + g.standalone_runs.len())
+                let tickets = groups.get(&p.key).map_or(0, |g| g.tickets.len());
+                if p.key == ProjectKey::General {
+                    tickets + recent_runs.len()
+                } else {
+                    tickets
+                }
             })
             .collect();
-        let active = groups.remove(&self.active_key()).unwrap_or_default();
+        let active_key = self.active_key();
+        let active = groups.remove(&active_key).unwrap_or_default();
 
         for t in active.tickets {
             match t.status.board_column() {
@@ -423,8 +434,11 @@ impl BoardTuiState {
         self.push_ticket_group("Backlog", backlog, false, false);
         self.push_ticket_group("Done", done, true, self.done_collapsed);
 
-        let standalone: Vec<LoopRunRecord> =
-            active.standalone_runs.into_iter().rev().take(10).collect();
+        let standalone = if active_key == ProjectKey::General {
+            recent_runs
+        } else {
+            Vec::new()
+        };
         if !standalone.is_empty() {
             self.rows.push(BoardRow::GroupHeader {
                 label: "Runs without ticket".to_string(),
@@ -2650,20 +2664,25 @@ mod tests {
     }
 
     #[test]
-    fn each_project_tab_shows_only_its_tickets_and_runs() {
+    fn each_project_tab_shows_only_its_tickets_and_runs_without_ticket_only_in_general() {
         let w = two_repos();
         let mut board = BoardTuiState::new(w.current.clone(), w.db.clone());
         let labels: Vec<&str> = board.projects.iter().map(|p| p.label.as_str()).collect();
         assert_eq!(labels, vec!["cur", "oth", "General"]);
-        assert_eq!(visible_ids(&board), vec!["general/cur1", "r-cur"]);
+        assert_eq!(visible_ids(&board), vec!["general/cur1"]);
         let text = render_text(&mut board);
-        assert!(text.contains("Runs without ticket (1)"));
-        assert!(!text.contains("Runs Avulsos"));
+        assert!(!text.contains("Runs without ticket"));
 
         board.select_project(tab_of(&board, "oth"));
-        assert_eq!(visible_ids(&board), vec!["general/oth1", "r-oth"]);
+        assert_eq!(visible_ids(&board), vec!["general/oth1"]);
         board.select_project(tab_of(&board, "General"));
-        assert_eq!(visible_ids(&board), vec!["general/legacy", "r-odd"]);
+        let mut ids = visible_ids(&board);
+        assert_eq!(ids.remove(0), "general/legacy");
+        ids.sort();
+        assert_eq!(ids, vec!["r-cur", "r-odd", "r-oth"]);
+        let text = render_text(&mut board);
+        assert!(text.contains("Runs without ticket (3)"));
+        assert_eq!(board.project_counts, vec![1, 1, 4]);
         // Header counters stay global.
         assert_eq!(board.header_counts().2, 3);
     }
@@ -2704,33 +2723,38 @@ mod tests {
         OrchStore::open(&w.db).unwrap().create_ticket(&t).unwrap();
         board.refresh(false).unwrap();
         assert_eq!(board.projects[board.active_project].label, "oth");
-        assert_eq!(visible_ids(&board), vec!["general/oth1", "r-oth"]);
+        assert_eq!(visible_ids(&board), vec!["general/oth1"]);
     }
 
     #[test]
-    fn standalone_runs_are_capped_per_project() {
+    fn standalone_runs_are_capped_at_ten_in_total_in_general() {
         let w = two_repos();
         let store = OrchStore::open(&w.db).unwrap();
         for i in 0..12 {
+            let repo = if i % 2 == 0 { &w.other } else { &w.current };
             let mut rec = mk_loop(&format!("x-{i:02}"), "PASS");
-            rec.dir = w
-                .other
+            rec.dir = repo
                 .join(format!(".loops/runs/x-{i:02}"))
                 .to_string_lossy()
                 .to_string();
-            rec.created_at_ms = 10 + i;
+            rec.created_at_ms = 1_000_000 + i;
             store.register_loop(&rec).unwrap();
         }
         let mut board = BoardTuiState::new(w.current.clone(), w.db.clone());
         board.select_project(tab_of(&board, "oth"));
-        let runs = visible_ids(&board)
+        assert!(visible_ids(&board)
+            .iter()
+            .all(|id| id.starts_with("general/")));
+        board.select_project(tab_of(&board, "General"));
+        let runs: Vec<String> = visible_ids(&board)
             .into_iter()
             .filter(|id| !id.starts_with("general/"))
-            .count();
-        assert_eq!(runs, 10);
-        // The other tabs keep their own runs regardless.
-        board.select_project(0);
-        assert!(visible_ids(&board).contains(&"r-cur".to_string()));
+            .collect();
+        assert_eq!(runs.len(), 10);
+        // Newest first, mixing both repos.
+        assert_eq!(runs[0], "x-11");
+        assert!(runs.contains(&"x-10".to_string()));
+        assert!(!runs.contains(&"x-01".to_string()));
     }
 
     #[test]
@@ -2750,6 +2774,8 @@ mod tests {
         let mut board = BoardTuiState::new(w.current.clone(), w.db.clone());
         board.select_project(tab_of(&board, "oth"));
         assert_eq!(visible_ids(&board), vec!["general/oth1"]);
+        board.select_project(tab_of(&board, "General"));
+        assert!(!visible_ids(&board).contains(&"r-oth".to_string()));
     }
 
     #[test]
@@ -2821,12 +2847,12 @@ mod tests {
             board.handle_key(key(KeyCode::Char('l'))).unwrap();
             assert_eq!(board.status_message.as_deref(), Some(msg), "l in {tab}");
         }
-        // [x] on a standalone run of another repo.
-        board.select_project(tab_of(&board, "oth"));
+        // [x] on a standalone run of another repo (shown in General).
+        board.select_project(tab_of(&board, "General"));
         let pos = board
             .rows
             .iter()
-            .position(|r| matches!(r, BoardRow::Item(i) if matches!(&board.items[*i], BoardItem::StandaloneRun(_))))
+            .position(|r| matches!(r, BoardRow::Item(i) if matches!(&board.items[*i], BoardItem::StandaloneRun(r) if r.run_id == "r-oth")))
             .unwrap();
         board.selected_row = pos;
         board.status_message = None;
@@ -2834,6 +2860,7 @@ mod tests {
         assert_eq!(board.status_message.as_deref(), Some(msg));
 
         // [s] works in another repo's tab.
+        board.select_project(tab_of(&board, "oth"));
         board.reselect_ticket("general/oth1");
         board.handle_key(key(KeyCode::Char('s'))).unwrap();
         assert!(!board.is_normal_mode());
@@ -2872,9 +2899,9 @@ mod tests {
             .unwrap();
         let buf = terminal.backend().buffer().clone();
         let row1: String = (0..140).map(|x| buf[(x, 1)].symbol()).collect();
-        assert!(row1.contains("cur (2)"), "{row1}");
-        assert!(row1.contains("oth (2)"));
-        assert!(row1.contains("General (2)"));
+        assert!(row1.contains("cur (1)"), "{row1}");
+        assert!(row1.contains("oth (1)"));
+        assert!(row1.contains("General (4)"));
         let x = row1.find("oth").unwrap() as u16;
         assert_eq!(hit_map.hit_test(x, 1), Some(&HitTarget::ProjectTab(1)));
     }
