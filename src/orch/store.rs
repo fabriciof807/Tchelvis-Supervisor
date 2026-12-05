@@ -61,6 +61,11 @@ impl OrchStore {
         })
     }
 
+    /// Locked connection for modules that own their own tables (e.g. assistant history).
+    pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().expect("orch sqlite mutex poisoned")
+    }
+
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         Self::init_schema(&conn)?;
@@ -76,6 +81,15 @@ impl OrchStore {
             PRAGMA synchronous = NORMAL;
             PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
+            CREATE TABLE IF NOT EXISTS assistant_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                actions_json TEXT,
+                outcome TEXT,
+                repo_root TEXT
+            );
             CREATE TABLE IF NOT EXISTS runs (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,

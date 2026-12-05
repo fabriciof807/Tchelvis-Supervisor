@@ -56,7 +56,7 @@ pub enum TicketCommands {
         /// Files owned by this ticket (repeatable)
         #[arg(long = "file")]
         files: Vec<String>,
-        /// Preferred loop workflow name
+        /// Loop (definition in .loops/workflows/) to run
         #[arg(long)]
         workflow: Option<String>,
         /// Targeted gate commands to inject into loop gate stage (repeatable)
@@ -88,7 +88,7 @@ pub enum TicketCommands {
         /// Replace blocked_by dependencies (repeatable)
         #[arg(long = "blocked-by")]
         blocked_by: Option<Vec<String>>,
-        /// Set workflow name
+        /// Loop (definition in .loops/workflows/) to run
         #[arg(long)]
         workflow: Option<String>,
         /// Set summary_md
@@ -412,6 +412,37 @@ pub fn execute_ticket_command(cmd: TicketCommands, paths: &CockpitPaths) -> Resu
                 println!("Migrated {count} legacy daily task(s) into orch.db.");
             }
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::{CommandFactory, Parser};
+
+    #[derive(Parser)]
+    struct TestTicketCli {
+        #[command(subcommand)]
+        cmd: TicketCommands,
+    }
+
+    fn subcommand_help(name: &str) -> String {
+        let mut cmd = TestTicketCli::command();
+        cmd.find_subcommand_mut(name)
+            .expect("subcommand exists")
+            .render_help()
+            .to_string()
+    }
+
+    #[test]
+    fn workflow_flag_help_describes_the_loop_to_run() {
+        for sub in ["create", "update"] {
+            let help = subcommand_help(sub);
+            assert!(
+                help.contains("Loop (definition in .loops/workflows/) to run"),
+                "{sub} help:\n{help}"
+            );
         }
     }
 }

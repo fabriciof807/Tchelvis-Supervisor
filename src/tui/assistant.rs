@@ -1,8 +1,11 @@
 use crate::assistant::client::{ChatMessage, ChatRole, HttpLlmClient, LlmClient};
 use crate::assistant::context::{
-    apply_assistant_actions, build_board_context, build_chat_messages,
+    apply_assistant_actions, build_board_context, build_chat_messages_windowed,
     build_plan_tickets_messages, build_summarize_ticket_messages, parse_assistant_actions,
     AssistantAction,
+};
+use crate::assistant::history::{
+    append_message, clear_history, load_history, set_outcome, Outcome,
 };
 use crate::assistant::discover::{
     apply_discovered_model, discover_local_models, save_assistant_config, DiscoveredModel,
@@ -49,6 +52,14 @@ pub struct AssistantTuiState {
     last_input_width: usize,
     last_max_scroll: u16,
     in_flight: Option<Receiver<Result<String>>>,
+    /// Index in `messages` where the window last sent to the model starts (0 = nothing cut).
+    last_cut: usize,
+    /// Set when history could not be loaded or written; shown in the status bar.
+    pub history_error: Option<String>,
+    /// False after a load failure: persistence stays off until the TUI is reopened.
+    history_enabled: bool,
+    /// Row id of the message that carries the pending actions, if persisted.
+    pending_msg_id: Option<i64>,
 }
 
 fn unix_now_ms() -> i64 {
@@ -87,7 +98,115 @@ impl AssistantTuiState {
             last_input_width: 60,
             last_max_scroll: 0,
             in_flight: None,
+            last_cut: 0,
+            history_error: None,
+            history_enabled: true,
+            pending_msg_id: None,
         }
+    }
+
+    fn repo_key(&self) -> String {
+        std::fs::canonicalize(&self.repo_root)
+            .unwrap_or_else(|_| self.repo_root.clone())
+            .to_string_lossy()
+            .to_string()
+    }
+
+    /// Opens the store for history writes; `None` when persistence is off or the open fails.
+    fn history_store(&mut self) -> Option<OrchStore> {
+        if !self.history_enabled {
+            return None;
+        }
+        match OrchStore::open(&self.db_path) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                self.history_error = Some(format!("✗ History not saved: {e}"));
+                None
+            }
+        }
+    }
+
+    fn persist_message(
+        &mut self,
+        message: &ChatMessage,
+        actions: Option<&[AssistantAction]>,
+        outcome: Option<Outcome>,
+    ) -> Option<i64> {
+        let store = self.history_store()?;
+        match append_message(
+            &store,
+            message,
+            actions,
+            outcome,
+            &self.repo_key(),
+            unix_now_ms(),
+        ) {
+            Ok(id) => {
+                self.history_error = None;
+                Some(id)
+            }
+            Err(e) => {
+                self.history_error = Some(format!("✗ History not saved: {e}"));
+                None
+            }
+        }
+    }
+
+    fn persist_outcome(&mut self, msg_id: i64, outcome: Outcome) {
+        let Some(store) = self.history_store() else {
+            return;
+        };
+        if let Err(e) = set_outcome(&store, msg_id, outcome) {
+            self.history_error = Some(format!("✗ History not saved: {e}"));
+        }
+    }
+
+    /// Loads the saved conversation. Any failure leaves a fresh in-memory conversation,
+    /// sets `history_error` and turns persistence off for this run.
+    pub fn load_persisted_history(&mut self) {
+        let loaded = OrchStore::open(&self.db_path).and_then(|s| load_history(&s));
+        let stored = match loaded {
+            Ok(h) => h,
+            Err(e) => {
+                self.history_enabled = false;
+                self.history_error = Some(format!("✗ History unavailable, starting fresh: {e}"));
+                return;
+            }
+        };
+        let latest_pending = stored
+            .iter()
+            .rposition(|m| m.outcome == Some(Outcome::Pending) && !m.actions.is_empty());
+        let repo_key = self.repo_key();
+        for (idx, m) in stored.iter().enumerate() {
+            self.messages.push(m.message.clone());
+            if m.outcome == Some(Outcome::Pending) && Some(idx) != latest_pending {
+                self.persist_outcome(m.id, Outcome::Discarded);
+            }
+        }
+        if let Some(idx) = latest_pending {
+            let m = &stored[idx];
+            if m.repo_root.as_deref() == Some(repo_key.as_str()) {
+                self.pending_actions = m.actions.clone();
+                self.pending_msg_id = Some(m.id);
+                self.status_message =
+                    Some("pending actions restored; review before applying".to_string());
+            } else {
+                self.status_message = Some(
+                    "pending actions belong to another repository; not restored".to_string(),
+                );
+            }
+        }
+        self.follow_bottom = true;
+    }
+
+    fn push_user_message(&mut self, content: String) {
+        let message = ChatMessage {
+            role: ChatRole::User,
+            content,
+        };
+        self.persist_message(&message, None, None);
+        self.messages.push(message);
+        self.follow_bottom = true;
     }
 
     pub fn request_external_editor(&mut self) -> Result<()> {
@@ -236,12 +355,16 @@ impl AssistantTuiState {
                 } else {
                     cleaned
                 };
-                self.messages.push(ChatMessage {
+                let reply = ChatMessage {
                     role: ChatRole::Assistant,
                     content: body,
-                });
+                };
+                let outcome = (!actions.is_empty()).then_some(Outcome::Pending);
+                let msg_id = self.persist_message(&reply, Some(&actions), outcome);
+                self.messages.push(reply);
                 self.follow_bottom = true;
                 if !actions.is_empty() {
+                    self.pending_msg_id = msg_id;
                     self.status_message = Some(format!(
                         "{} proposed action(s) — [A] Apply │ [D] Discard",
                         actions.len()
@@ -275,13 +398,11 @@ impl AssistantTuiState {
         let msgs = if let Some(goal) = trimmed.strip_prefix("/plan ") {
             build_plan_tickets_messages(&context, goal.trim())
         } else {
-            build_chat_messages(&context, &self.messages, &trimmed)
+            let (msgs, cut) = build_chat_messages_windowed(&context, &self.messages, &trimmed);
+            self.last_cut = cut;
+            msgs
         };
-        self.messages.push(ChatMessage {
-            role: ChatRole::User,
-            content: trimmed,
-        });
-        self.follow_bottom = true;
+        self.push_user_message(trimmed);
         self.spawn_request(msgs);
     }
 
@@ -293,11 +414,7 @@ impl AssistantTuiState {
             .and_then(|s| build_board_context(&s, &self.repo_root, Some(ticket_id)))
             .unwrap_or_else(|e| format!("(failed to load context: {e})"));
         let msgs = build_summarize_ticket_messages(&context, ticket_id);
-        self.messages.push(ChatMessage {
-            role: ChatRole::User,
-            content: format!("Summarize ticket {ticket_id}"),
-        });
-        self.follow_bottom = true;
+        self.push_user_message(format!("Summarize ticket {ticket_id}"));
         self.spawn_request(msgs);
     }
 
@@ -328,10 +445,15 @@ impl AssistantTuiState {
         )?;
         let count = applied.len();
         self.pending_actions.clear();
-        self.messages.push(ChatMessage {
+        if let Some(id) = self.pending_msg_id.take() {
+            self.persist_outcome(id, Outcome::Applied);
+        }
+        let note = ChatMessage {
             role: ChatRole::Assistant,
             content: format!("Applied to orch.db:\n{}", applied.join("\n")),
-        });
+        };
+        self.persist_message(&note, None, None);
+        self.messages.push(note);
         self.follow_bottom = true;
         self.status_message = Some(format!("✓ {count} action(s) applied to orch.db"));
         Ok(count)
@@ -394,6 +516,9 @@ impl AssistantTuiState {
             }
             KeyCode::Char('D') => {
                 self.pending_actions.clear();
+                if let Some(id) = self.pending_msg_id.take() {
+                    self.persist_outcome(id, Outcome::Discarded);
+                }
                 self.status_message = Some("Actions discarded".to_string());
             }
             KeyCode::Char('L') => {
@@ -415,6 +540,13 @@ impl AssistantTuiState {
             KeyCode::Char('c') => {
                 self.messages.clear();
                 self.pending_actions.clear();
+                self.pending_msg_id = None;
+                self.last_cut = 0;
+                if let Some(store) = self.history_store() {
+                    if let Err(e) = clear_history(&store) {
+                        self.history_error = Some(format!("✗ History not cleared: {e}"));
+                    }
+                }
                 self.scroll = 0;
                 self.follow_bottom = true;
                 self.status_message = Some("Conversation cleared".to_string());
@@ -497,6 +629,10 @@ impl AssistantTuiState {
             format!("{} · {}", self.config.provider.as_str(), self.config.model),
             Style::default().fg(theme.muted),
         ));
+        if let Some(err) = self.history_error.as_deref() {
+            top_spans.push(Span::styled(" │ ", Style::default().fg(theme.border)));
+            top_spans.push(Span::styled(err.to_string(), Style::default().fg(theme.danger)));
+        }
         if let Some(status) = self.status_message.as_deref() {
             top_spans.push(Span::styled(" │ ", Style::default().fg(theme.border)));
             let color = if status.starts_with('✗') {
@@ -581,7 +717,14 @@ impl AssistantTuiState {
                 ]));
             }
         } else {
-            for msg in &self.messages {
+            for (idx, msg) in self.messages.iter().enumerate() {
+                if idx > 0 && idx == self.last_cut {
+                    lines.push(Line::from(Span::styled(
+                        "── earlier messages not sent to the model ──",
+                        Style::default().fg(theme.muted),
+                    )));
+                    lines.push(Line::from(""));
+                }
                 let (glyph, who, accent_color, bar_color) = match msg.role {
                     ChatRole::User => ("▸", "You", theme.accent, theme.accent),
                     ChatRole::Assistant => ("◆", "Assistant", theme.success, theme.border),
@@ -927,5 +1070,163 @@ mod tests {
         let saved = fs::read_to_string(&cfg_path).unwrap();
         assert!(saved.contains("http://127.0.0.1:1234/v1"));
         assert!(saved.contains("deepseek-coder-v2"));
+    }
+
+    fn render_text(assistant: &mut AssistantTuiState) -> String {
+        let theme = Theme::default();
+        let mut hit_map = HitMap::default();
+        let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        terminal
+            .draw(|f| assistant.render(f, f.area(), &theme, &mut hit_map))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    const PLAN_REPLY: &str = r###"Plan:
+
+```tchelvis-actions
+[{"action":"create_ticket","id":"01","feature":"api","title":"Persisted","status":"ready"}]
+```"###;
+
+    fn new_state(repo: &std::path::Path, db: &std::path::Path) -> AssistantTuiState {
+        AssistantTuiState::new(
+            repo.to_path_buf(),
+            db.to_path_buf(),
+            AssistantConfig::default(),
+            None,
+        )
+    }
+
+    /// Simulates one exchange without spawning the HTTP client thread.
+    fn exchange(assistant: &mut AssistantTuiState, user: &str, reply: &str) {
+        assistant.push_user_message(user.to_string());
+        let (tx, rx) = mpsc::channel();
+        assistant.in_flight = Some(rx);
+        tx.send(Ok(reply.to_string())).unwrap();
+        assistant.poll_response();
+    }
+
+    fn setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let db = tmp.path().join("orch.db");
+        let _ = OrchStore::open(&db).unwrap();
+        (tmp, repo, db)
+    }
+
+    #[test]
+    fn reopening_restores_conversation_and_latest_pending_actions_then_apply_persists_outcome() {
+        let (_tmp, repo, db) = setup();
+        let mut first = new_state(&repo, &db);
+        exchange(&mut first, "/plan add api", PLAN_REPLY);
+        assert_eq!(first.pending_actions.len(), 1);
+        assert!(first.history_error.is_none());
+
+        let mut second = new_state(&repo, &db);
+        second.load_persisted_history();
+        assert_eq!(second.messages, first.messages);
+        assert_eq!(second.pending_actions.len(), 1);
+        assert!(second
+            .status_message
+            .as_deref()
+            .unwrap()
+            .contains("pending actions restored; review before applying"));
+
+        assert!(second
+            .handle_key(KeyEvent::from(KeyCode::Char('A')), None)
+            .unwrap());
+        assert!(OrchStore::open(&db).unwrap().get_ticket("api/01").unwrap().is_some());
+
+        let mut third = new_state(&repo, &db);
+        third.load_persisted_history();
+        assert!(third.pending_actions.is_empty());
+        assert_eq!(third.messages.len(), 3);
+        assert!(third.messages[2].content.starts_with("Applied to orch.db"));
+    }
+
+    #[test]
+    fn pending_actions_are_not_restored_in_a_different_repo() {
+        let (tmp, repo, db) = setup();
+        let mut first = new_state(&repo, &db);
+        exchange(&mut first, "/plan add api", PLAN_REPLY);
+
+        let other = tmp.path().join("other");
+        fs::create_dir_all(&other).unwrap();
+        let mut second = new_state(&other, &db);
+        second.load_persisted_history();
+        assert_eq!(second.messages.len(), 2);
+        assert!(second.pending_actions.is_empty());
+        assert!(second
+            .status_message
+            .as_deref()
+            .unwrap()
+            .contains("another repository"));
+    }
+
+    #[test]
+    fn discard_persists_outcome_so_it_is_not_restored() {
+        let (_tmp, repo, db) = setup();
+        let mut first = new_state(&repo, &db);
+        exchange(&mut first, "/plan add api", PLAN_REPLY);
+        first
+            .handle_key(KeyEvent::from(KeyCode::Char('D')), None)
+            .unwrap();
+
+        let mut second = new_state(&repo, &db);
+        second.load_persisted_history();
+        assert_eq!(second.messages.len(), 2);
+        assert!(second.pending_actions.is_empty());
+    }
+
+    #[test]
+    fn clear_key_also_clears_stored_history() {
+        let (_tmp, repo, db) = setup();
+        let mut first = new_state(&repo, &db);
+        exchange(&mut first, "hello", "hi there");
+        first
+            .handle_key(KeyEvent::from(KeyCode::Char('c')), None)
+            .unwrap();
+        assert!(first.messages.is_empty());
+
+        let mut second = new_state(&repo, &db);
+        second.load_persisted_history();
+        assert!(second.messages.is_empty());
+    }
+
+    #[test]
+    fn corrupted_db_reports_error_starts_fresh_and_does_not_panic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let db = tmp.path().join("orch.db");
+        fs::write(&db, vec![0xABu8; 4096]).unwrap();
+
+        let mut assistant = new_state(&repo, &db);
+        assistant.load_persisted_history();
+        assert!(assistant.messages.is_empty());
+        assert!(assistant.history_error.is_some());
+
+        // Chat keeps working in memory with persistence off.
+        assistant.push_user_message("still works".to_string());
+        assert_eq!(assistant.messages.len(), 1);
+        assert!(render_text(&mut assistant).contains("History unavailable"));
+    }
+
+    #[test]
+    fn separator_marks_where_older_messages_stop_being_sent_to_the_model() {
+        let (_tmp, repo, db) = setup();
+        let mut assistant = new_state(&repo, &db);
+        exchange(&mut assistant, "one", "two");
+        assistant.last_cut = 1;
+        assert!(render_text(&mut assistant).contains("earlier messages not sent to the model"));
+        assistant.last_cut = 0;
+        assert!(!render_text(&mut assistant).contains("earlier messages not sent to the model"));
     }
 }

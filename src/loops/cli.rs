@@ -89,40 +89,40 @@ const OPENCODE_SHELL_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum LoopCommands {
     /// Initialize .loops/ and ~/.config/tchelvis/loops.toml (preserves existing files)
     Init,
-    /// Create a new workflow in .loops/workflows/<name>.toml
+    /// Create a new loop in .loops/workflows/<name>.toml
     New {
-        /// Workflow name ([a-z0-9-]+)
+        /// Loop name ([a-z0-9-]+)
         name: String,
         /// Comma-separated list of stage roles in order
         #[arg(long, required = true, value_delimiter = ',')]
         stages: Vec<String>,
     },
-    /// List available workflows or recorded runs (--runs / --active)
+    /// List available loops or recorded runs (--runs / --active)
     List {
-        /// List recorded runs instead of workflows
+        /// List recorded runs instead of loops
         #[arg(long)]
         runs: bool,
         /// List only currently active runs
         #[arg(long)]
         active: bool,
     },
-    /// Validate workflow, config, models, and sandbox (no tokens spent unless --live)
+    /// Validate loop, config, models, and sandbox (no tokens spent unless --live)
     Check {
-        /// Workflow name
+        /// Loop name
         workflow: String,
-        /// Also run live preflight probes on the workflow models
+        /// Also run live preflight probes on the loop models
         #[arg(long)]
         live: bool,
         /// Override CLI/model for a stage (stage=cli[:model])
         #[arg(long = "use")]
         use_overrides: Vec<String>,
     },
-    /// Inspect or configure models per workflow and role
+    /// Inspect or configure models per loop and role
     #[command(args_conflicts_with_subcommands = true)]
     Models {
         #[command(subcommand)]
         action: Option<ModelsSubcommand>,
-        /// Workflow name (`tchelvis loop models <workflow>`)
+        /// Loop name (`tchelvis loop models <workflow>`)
         workflow: Option<String>,
     },
     /// Check CLI accounts or open official login via Herdr
@@ -131,9 +131,9 @@ pub enum LoopCommands {
         #[command(subcommand)]
         action: Option<AuthSubcommand>,
     },
-    /// Run a multi-agent workflow in a sandbox
+    /// Run a multi-agent loop in a sandbox
     Run {
-        /// Workflow name
+        /// Loop name
         workflow: String,
         /// Task/prompt (mutually exclusive with --input-file)
         prompt: Option<String>,
@@ -164,7 +164,7 @@ pub enum LoopCommands {
         /// Link the run to a ticket in orch.db (loads briefing and gate_cmds)
         #[arg(long)]
         ticket: Option<String>,
-        /// Extra commands to inject into the workflow gate stage (repeatable)
+        /// Extra commands to inject into the loop gate stage (repeatable)
         #[arg(long = "gate-cmd")]
         gate_cmds: Vec<String>,
         /// Publica/commita a branch do loop apenas se o loop terminar em PASS
@@ -190,7 +190,7 @@ pub enum LoopCommands {
         /// File with manual guidance to inject alongside the last feedback (conflicts with --note)
         #[arg(long, conflicts_with = "note")]
         note_file: Option<PathBuf>,
-        /// Explicitly resume starting from this workflow stage
+        /// Explicitly resume starting from this loop stage
         #[arg(long)]
         from_stage: Option<String>,
         /// Start the engine in a Herdr terminal and return only the new RUN_ID
@@ -306,9 +306,9 @@ pub enum ModelsSubcommand {
         #[arg(long, conflicts_with = "project")]
         global: bool,
     },
-    /// Record confirmation for repository-defined models in this workflow
+    /// Record confirmation for repository-defined models in this loop
     Confirm {
-        /// Workflow name
+        /// Loop name
         workflow: String,
     },
 }
@@ -6606,6 +6606,26 @@ mod tests {
     struct TestLoopCli {
         #[command(subcommand)]
         cmd: LoopCommands,
+    }
+
+    #[test]
+    fn loop_help_text_calls_the_unit_a_loop_and_keeps_argument_names() {
+        use clap::CommandFactory;
+        let help_of = |name: &str| {
+            let mut cmd = TestLoopCli::command();
+            cmd.find_subcommand_mut(name)
+                .expect("subcommand exists")
+                .render_help()
+                .to_string()
+        };
+        let new_help = help_of("new");
+        assert!(new_help.contains("Create a new loop"), "{new_help}");
+        let run_help = help_of("run");
+        assert!(run_help.contains("Run a multi-agent loop"), "{run_help}");
+        assert!(run_help.contains("Loop name"), "{run_help}");
+        // The positional argument keeps its name (only help text changes).
+        assert!(run_help.contains("<WORKFLOW>"), "{run_help}");
+        assert!(help_of("list").contains("List available loops"));
     }
 
     #[test]
