@@ -5313,6 +5313,8 @@ prompt = "Step 2"
             current_step_index: 0,
             started_at_ms: 1000,
             finished_at_ms: None,
+            active_loop_run_id: None,
+            runner_pid: None,
             steps: vec![
                 StepRunRecord {
                     step_index: 0,
