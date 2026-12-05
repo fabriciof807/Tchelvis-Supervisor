@@ -135,7 +135,8 @@ Removed v1 subsystems that added runtime weight and tight coupling to Herdr Desk
 ### M14 — Interactive Ratatui TUI (Done)
 `tchelvis tui`: keyboard- and mouse-friendly terminal dashboard with three top-level tabs:
 - **`[1] Board & Runs`:** grouped DAG ticket board (`In Progress`, `Ready / Blocked`, `Backlog`,
-  collapsible `Done`, `Runs Avulsos`), Markdown briefing/summary pane, ticket creation/status/sync,
+  collapsible `Done`, `Runs without ticket`) with one tab per project (repository, plus `General`),
+  Markdown briefing/summary pane, ticket creation/status/sync,
   `$EDITOR` integration, loop launch/stop, and on-demand raw log modal.
 - **`[2] Loops`:** sub-tabs `[1] Loops` (with cycle-aware validator and ASCII flow diagram) and
   `[2] Blocks` (Roles & Gates); pipelines are hidden from the TUI while in development.

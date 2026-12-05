@@ -63,6 +63,12 @@ impl Default for AssistantConfig {
     }
 }
 
+/// A repository to always show as a board tab (`[[projects]]` in config.toml).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectConfig {
+    pub path: PathBuf,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CockpitConfig {
     #[serde(default = "default_schema_version")]
@@ -71,6 +77,8 @@ pub struct CockpitConfig {
     pub theme: Option<String>,
     #[serde(default)]
     pub assistant: AssistantConfig,
+    #[serde(default)]
+    pub projects: Vec<ProjectConfig>,
 }
 
 fn default_schema_version() -> u32 {
@@ -83,6 +91,7 @@ impl Default for CockpitConfig {
             schema_version: CONFIG_SCHEMA_VERSION,
             theme: None,
             assistant: AssistantConfig::default(),
+            projects: Vec::new(),
         }
     }
 }
@@ -98,6 +107,10 @@ base_url = "http://127.0.0.1:11434/v1"
 model = "qwen2.5-coder:7b"
 # cli_command = "claude -p" # used when provider = "headless_cli"
 timeout_secs = 90
+
+# Extra repositories to show as board tabs (besides the ones already in orch.db):
+# [[projects]]
+# path = "/home/you/projects/my-repo"
 "#
 }
 
@@ -310,5 +323,27 @@ mod tests {
         assert_eq!(cfg.schema_version, def.schema_version);
         assert_eq!(cfg.theme, def.theme);
         assert_eq!(cfg.assistant, def.assistant);
+        assert_eq!(cfg.projects, def.projects);
+    }
+
+    #[test]
+    fn projects_section_is_optional_and_parses_when_present() {
+        let none = CockpitConfig::parse_and_validate("schema_version = 1\n").unwrap();
+        assert!(none.projects.is_empty());
+        let some = CockpitConfig::parse_and_validate(
+            "[[projects]]\npath = \"/a/b\"\n[[projects]]\npath = \"/c\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            some.projects,
+            vec![
+                ProjectConfig {
+                    path: PathBuf::from("/a/b")
+                },
+                ProjectConfig {
+                    path: PathBuf::from("/c")
+                }
+            ]
+        );
     }
 }

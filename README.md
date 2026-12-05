@@ -83,7 +83,8 @@ tchelvis tui
 Switch tabs with `F1`–`F3`, `Alt+1`–`Alt+3`, `[` / `]`, or `1`–`3` (outside `[2] Loops`, where `1`–`2` switch sub-tabs and `3` is ignored):
 
 - **`[1] Board & Runs`**:
-  - Grouped DAG ticket board: `In Progress`, `Ready / Blocked`, `Backlog`, collapsible `Done` (toggle with `d` or `Enter`), plus `Runs Avulsos` for standalone loop runs.
+  - Grouped DAG ticket board: `In Progress`, `Ready / Blocked`, `Backlog`, collapsible `Done` (toggle with `d` or `Enter`), plus `Runs without ticket` for loop runs with no linked ticket.
+  - One tab per project (repository) above the list: the current repo first, the others alphabetical, `General` last for tickets without a repo. Switch with `Tab` / `Shift+Tab`, `←` / `→` or a click; header counters stay global. Projects come from `orch.db` plus optional `[[projects]]` entries (`path = "..."`) in `config.toml`. Outside the current repo the board is read-only for `l` / `x` (`read-only outside the current repository`); `n`, `r` and `e` act on the repo of the active tab, and `General` tickets exist only in `orch.db` (`e` answers `no file for General tickets`). Legacy tickets with an empty `repo_root` now sit in `General`: to reassign one, put its `.md` under `.loops/tickets/` of the right repo and press `r` (or run `tchelvis ticket sync`) there.
   - Visual stage/cycle progress, Markdown briefing/summary pane, quick ticket creation (`n`), status selector modal (`s`: pick backlog, ready, needs_decision, done or cancelled; Esc cancels), ticket sync (`r`), open in `$EDITOR` (`e`), launch/stop loop (`l` / `x`), and on-demand raw log modal (`o`).
 - **`[2] Loops`**:
   - Sub-tabs `[1] Loops` (with cycle-aware validator and ASCII transition diagram) and `[2] Blocks` (Roles & Gates). See the [glossary](GLOSSARY.md) for the terms block, loop, workflow and pipeline.

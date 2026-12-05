@@ -2,6 +2,7 @@ pub mod assistant;
 pub mod board;
 pub mod markdown;
 pub mod mouse;
+pub mod projects;
 pub mod text_input;
 pub mod theme;
 pub mod workflows;
@@ -108,7 +109,14 @@ impl TuiApp {
     }
 
     pub fn with_paths(repo_root: PathBuf, db_path: PathBuf, theme: Theme) -> Self {
-        Self::with_config(repo_root, db_path, theme, AssistantConfig::default(), None)
+        Self::with_config(
+            repo_root,
+            db_path,
+            theme,
+            AssistantConfig::default(),
+            None,
+            Vec::new(),
+        )
     }
 
     pub fn with_config(
@@ -117,6 +125,7 @@ impl TuiApp {
         theme: Theme,
         assistant_cfg: AssistantConfig,
         assistant_key: Option<String>,
+        project_paths: Vec<PathBuf>,
     ) -> Self {
         let cwd_str = repo_root.to_string_lossy().to_string();
         let ws = resolve_git_workspace(&cwd_str);
@@ -135,7 +144,11 @@ impl TuiApp {
             repo_name,
             git_branch,
             active_tab: TopTab::Board,
-            board_tui: BoardTuiState::new(root_path.clone(), db_path.clone()),
+            board_tui: BoardTuiState::with_projects(
+                root_path.clone(),
+                db_path.clone(),
+                project_paths,
+            ),
             workflow_tui: WorkflowTuiState::new(root_path.clone(), None),
             assistant_tui: AssistantTuiState::new(root_path, db_path, assistant_cfg, assistant_key),
             theme,
@@ -372,6 +385,7 @@ pub fn run_tui() -> Result<()> {
         theme,
         cfg.assistant.clone(),
         assistant_key,
+        cfg.projects.iter().map(|p| p.path.clone()).collect(),
     );
 
     enable_raw_mode().context("Failed to enable terminal raw mode")?;
@@ -582,6 +596,9 @@ fn handle_mouse_event(mouse: MouseEvent, app: &mut TuiApp) -> Result<KeyAction> 
                     HitTarget::ListRow(idx) if app.active_tab == TopTab::Board => {
                         app.board_tui.click_row(idx);
                     }
+                    HitTarget::ProjectTab(idx) if app.active_tab == TopTab::Board => {
+                        app.board_tui.select_project(idx);
+                    }
                     HitTarget::AssistantInput(rect) if app.active_tab == TopTab::Assistant => {
                         app.assistant_tui.click_input(mouse.column, mouse.row, rect);
                     }
@@ -692,6 +709,29 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(ast_text.contains("[i] Type"));
+    }
+
+    #[test]
+    fn clicking_a_project_tab_switches_board_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("orch.db");
+        let mut app = TuiApp::with_paths(tmp.path().to_path_buf(), db_path, Theme::default());
+        assert_eq!(app.board_tui.active_project, 0);
+        app.hit_map
+            .push(Rect::new(0, 0, 5, 1), HitTarget::ProjectTab(1));
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 1,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse_event(click, &mut app).unwrap();
+        assert_eq!(app.board_tui.active_project, 1);
+        // Only the Board tab reacts.
+        app.active_tab = TopTab::Workflows;
+        app.board_tui.select_project(0);
+        handle_mouse_event(click, &mut app).unwrap();
+        assert_eq!(app.board_tui.active_project, 0);
     }
 
     #[test]

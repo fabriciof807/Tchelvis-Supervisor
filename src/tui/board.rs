@@ -8,15 +8,19 @@ use crate::tickets::{
 };
 use crate::tui::markdown::render_markdown;
 use crate::tui::mouse::{HitMap, HitTarget};
+use crate::tui::projects::{
+    canonical_or_normalized, discover_projects, group_by_project, project_of_run,
+    project_of_ticket, Project, ProjectKey,
+};
 use crate::tui::theme::Theme;
 use anyhow::Result;
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -73,6 +77,11 @@ pub struct BoardTuiState {
     pub tickets: Vec<TicketRecord>,
     pub loop_runs: Vec<LoopRunRecord>,
     pub run_states: BTreeMap<String, RunState>,
+    pub projects: Vec<Project>,
+    pub active_project: usize,
+    /// Tickets plus standalone runs per project, parallel to `projects`.
+    pub project_counts: Vec<usize>,
+    configured_projects: Vec<PathBuf>,
     pub items: Vec<BoardItem>,
     pub rows: Vec<BoardRow>,
     pub selected_row: usize,
@@ -92,12 +101,25 @@ fn unix_now_ms() -> i64 {
 
 impl BoardTuiState {
     pub fn new(repo_root: PathBuf, db_path: PathBuf) -> Self {
+        Self::with_projects(repo_root, db_path, Vec::new())
+    }
+
+    /// `configured_projects` are the `[[projects]]` paths from `config.toml`.
+    pub fn with_projects(
+        repo_root: PathBuf,
+        db_path: PathBuf,
+        configured_projects: Vec<PathBuf>,
+    ) -> Self {
         let mut state = Self {
             repo_root,
             db_path,
             tickets: Vec::new(),
             loop_runs: Vec::new(),
             run_states: BTreeMap::new(),
+            projects: Vec::new(),
+            active_project: 0,
+            project_counts: Vec::new(),
+            configured_projects,
             items: Vec::new(),
             rows: Vec::new(),
             selected_row: 0,
@@ -113,6 +135,50 @@ impl BoardTuiState {
 
     pub fn is_normal_mode(&self) -> bool {
         matches!(self.input_mode, BoardInputMode::Normal)
+    }
+
+    /// Key of the active tab; the current repo when no tab list exists yet.
+    pub fn active_key(&self) -> ProjectKey {
+        self.projects
+            .get(self.active_project)
+            .map(|p| p.key.clone())
+            .unwrap_or_else(|| self.current_key())
+    }
+
+    fn current_key(&self) -> ProjectKey {
+        ProjectKey::Repo(canonical_or_normalized(&self.repo_root))
+    }
+
+    pub fn select_project(&mut self, idx: usize) {
+        if idx >= self.projects.len() {
+            return;
+        }
+        self.active_project = idx;
+        self.selected_row = 0;
+        self.detail_scroll = 0;
+        self.rebuild_rows();
+    }
+
+    fn cycle_project(&mut self, forward: bool) {
+        let n = self.projects.len();
+        if n == 0 {
+            return;
+        }
+        let next = if forward {
+            (self.active_project + 1) % n
+        } else {
+            (self.active_project + n - 1) % n
+        };
+        self.select_project(next);
+    }
+
+    /// Loops can only be launched or stopped in the repository the TUI runs in.
+    fn guard_current_repo(&mut self, key: &ProjectKey) -> bool {
+        if *key == self.current_key() {
+            return true;
+        }
+        self.status_message = Some("read-only outside the current repository".to_string());
+        false
     }
 
     pub fn header_counts(&self) -> (usize, usize, usize, usize) {
@@ -143,40 +209,64 @@ impl BoardTuiState {
         let store = OrchStore::open(&self.db_path)?;
         let now_ms = unix_now_ms();
         if sync_fs {
-            match sync_repo_tickets(&store, &self.repo_root, now_ms) {
-                Ok(rep) => {
-                    if !rep.warnings.is_empty() {
-                        self.status_message = Some(format!(
-                            "Sync: +{} ~{} ({} warnings)",
-                            rep.created,
-                            rep.updated,
-                            rep.warnings.len()
-                        ));
-                    } else {
-                        self.status_message = Some(format!(
-                            "Sync: +{} ~{} ={}",
-                            rep.created, rep.updated, rep.unchanged
-                        ));
+            // [r] syncs the repository of the active tab; General has no repo
+            // and only reloads from the database.
+            let sync_root = match self.active_key() {
+                ProjectKey::Repo(p) if p.is_dir() => Some(p),
+                ProjectKey::Repo(_) => None,
+                ProjectKey::General => None,
+            };
+            match sync_root {
+                None => {
+                    self.status_message = Some(
+                        match self.active_key() {
+                            ProjectKey::General => "Reloaded from orch.db (General has no files)",
+                            ProjectKey::Repo(_) => {
+                                "Repository not found on disk; reloaded from orch.db"
+                            }
+                        }
+                        .to_string(),
+                    );
+                }
+                Some(root) => match sync_repo_tickets(&store, &root, now_ms) {
+                    Ok(rep) => {
+                        if !rep.warnings.is_empty() {
+                            self.status_message = Some(format!(
+                                "Sync: +{} ~{} ({} warnings)",
+                                rep.created,
+                                rep.updated,
+                                rep.warnings.len()
+                            ));
+                        } else {
+                            self.status_message = Some(format!(
+                                "Sync: +{} ~{} ={}",
+                                rep.created, rep.updated, rep.unchanged
+                            ));
+                        }
                     }
-                }
-                Err(e) => {
-                    self.status_message = Some(format!("Sync error: {e}"));
-                }
+                    Err(e) => {
+                        self.status_message = Some(format!("Sync error: {e}"));
+                    }
+                },
             }
         }
 
-        let canon_root =
-            fs::canonicalize(&self.repo_root).unwrap_or_else(|_| self.repo_root.clone());
-        let root_str = canon_root.to_string_lossy().to_string();
-        let mut tickets = store.list_tickets(Some(&root_str), None, None)?;
-        let legacy = store.list_tickets(Some(""), None, None)?;
-        for t in legacy {
-            if !tickets.iter().any(|x| x.id == t.id) {
-                tickets.push(t);
-            }
-        }
-        self.tickets = tickets;
+        self.tickets = store.list_tickets(None, None, None)?;
         self.loop_runs = store.list_loops()?;
+        let previous_key = self.active_key();
+        let ticket_roots: Vec<String> = self.tickets.iter().map(|t| t.repo_root.clone()).collect();
+        let run_dirs: Vec<String> = self.loop_runs.iter().map(|r| r.dir.clone()).collect();
+        self.projects = discover_projects(
+            &self.repo_root,
+            &ticket_roots,
+            &run_dirs,
+            &self.configured_projects,
+        );
+        self.active_project = self
+            .projects
+            .iter()
+            .position(|p| p.key == previous_key)
+            .unwrap_or(0);
         self.run_states.clear();
         for rec in &self.loop_runs {
             let dir = Path::new(&rec.dir);
@@ -199,17 +289,25 @@ impl BoardTuiState {
         let mut ready_blocked = Vec::new();
         let mut backlog = Vec::new();
         let mut done = Vec::new();
-        let mut linked_runs = BTreeSet::new();
 
-        for t in &self.tickets {
-            if let Some(ref rid) = t.active_loop_run_id {
-                linked_runs.insert(rid.clone());
-            }
+        let mut groups = group_by_project(&self.tickets, &self.loop_runs);
+        self.project_counts = self
+            .projects
+            .iter()
+            .map(|p| {
+                groups
+                    .get(&p.key)
+                    .map_or(0, |g| g.tickets.len() + g.standalone_runs.len())
+            })
+            .collect();
+        let active = groups.remove(&self.active_key()).unwrap_or_default();
+
+        for t in active.tickets {
             match t.status.board_column() {
-                TicketBoardColumn::InProgress => in_progress.push(t.clone()),
-                TicketBoardColumn::ReadyOrBlocked => ready_blocked.push(t.clone()),
-                TicketBoardColumn::Backlog => backlog.push(t.clone()),
-                TicketBoardColumn::Done => done.push(t.clone()),
+                TicketBoardColumn::InProgress => in_progress.push(t),
+                TicketBoardColumn::ReadyOrBlocked => ready_blocked.push(t),
+                TicketBoardColumn::Backlog => backlog.push(t),
+                TicketBoardColumn::Done => done.push(t),
             }
         }
 
@@ -218,17 +316,11 @@ impl BoardTuiState {
         self.push_ticket_group("Backlog", backlog, false, false);
         self.push_ticket_group("Done", done, true, self.done_collapsed);
 
-        let standalone: Vec<LoopRunRecord> = self
-            .loop_runs
-            .iter()
-            .rev()
-            .filter(|r| !linked_runs.contains(&r.run_id))
-            .take(10)
-            .cloned()
-            .collect();
+        let standalone: Vec<LoopRunRecord> =
+            active.standalone_runs.into_iter().rev().take(10).collect();
         if !standalone.is_empty() {
             self.rows.push(BoardRow::GroupHeader {
-                label: "Runs Avulsos".to_string(),
+                label: "Runs without ticket".to_string(),
                 count: standalone.len(),
                 collapsible_done: false,
             });
@@ -454,6 +546,18 @@ impl BoardTuiState {
             KeyCode::PageUp | KeyCode::Char('K') => {
                 self.detail_scroll = self.detail_scroll.saturating_sub(5);
             }
+            KeyCode::Tab if !key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.cycle_project(true);
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.cycle_project(false);
+            }
+            KeyCode::Right => {
+                self.cycle_project(true);
+            }
+            KeyCode::Left => {
+                self.cycle_project(false);
+            }
             KeyCode::Char('d') => {
                 self.done_collapsed = !self.done_collapsed;
                 self.rebuild_rows();
@@ -499,13 +603,24 @@ impl BoardTuiState {
     fn create_quick_ticket(&mut self, title: &str) -> Result<()> {
         let store = OrchStore::open(&self.db_path)?;
         let now_ms = unix_now_ms();
-        let canon_root =
-            fs::canonicalize(&self.repo_root).unwrap_or_else(|_| self.repo_root.clone());
+        // The ticket belongs to the repository of the active tab; General has
+        // no repository, so its tickets live only in the database.
+        let target_root = match self.active_key() {
+            ProjectKey::Repo(p) if p.is_dir() => Some(p),
+            ProjectKey::Repo(p) => {
+                self.status_message = Some(format!("Repository not found: {}", p.display()));
+                return Ok(());
+            }
+            ProjectKey::General => None,
+        };
         let local_id = format!("t-{}", now_ms % 1_000_000);
         let id = format!("general/{local_id}");
         let mut record = TicketRecord {
             id,
-            repo_root: canon_root.to_string_lossy().to_string(),
+            repo_root: target_root
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
             feature: "general".to_string(),
             title: title.to_string(),
             status: TicketStatus::Ready,
@@ -526,10 +641,12 @@ impl BoardTuiState {
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
-        let path = materialize_ticket_file(&canon_root, &record)?;
-        let raw = fs::read_to_string(&path)?;
-        record.source_path = Some(path.to_string_lossy().to_string());
-        record.content_hash = Some(sha256_hex(&raw));
+        if let Some(root) = &target_root {
+            let path = materialize_ticket_file(root, &record)?;
+            let raw = fs::read_to_string(&path)?;
+            record.source_path = Some(path.to_string_lossy().to_string());
+            record.content_hash = Some(sha256_hex(&raw));
+        }
         store.create_ticket(&record)?;
         self.refresh(false)?;
         self.status_message = Some(format!("Ticket created: {}", record.id));
@@ -629,15 +746,28 @@ impl BoardTuiState {
             self.status_message = Some("Select a ticket to edit in $EDITOR".to_string());
             return Ok(());
         };
-        let path = if let Some(ref src) = ticket.source_path {
-            let p = PathBuf::from(src);
-            if p.is_file() {
-                p
-            } else {
-                materialize_ticket_file(&self.repo_root, &ticket)?
-            }
-        } else {
-            let p = materialize_ticket_file(&self.repo_root, &ticket)?;
+        // Always the ticket's own repository, never the repo the TUI runs in:
+        // materializing elsewhere would move the ticket to another tab on sync.
+        let existing = ticket
+            .source_path
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file());
+        if let Some(p) = existing {
+            self.pending_editor = Some(p);
+            return Ok(());
+        }
+        if matches!(project_of_ticket(&ticket.repo_root), ProjectKey::General) {
+            self.status_message = Some("no file for General tickets".to_string());
+            return Ok(());
+        }
+        let ticket_root = PathBuf::from(&ticket.repo_root);
+        if !ticket_root.is_dir() {
+            self.status_message = Some(format!("Repository not found: {}", ticket_root.display()));
+            return Ok(());
+        }
+        let p = materialize_ticket_file(&ticket_root, &ticket)?;
+        if ticket.source_path.is_none() {
             let store = OrchStore::open(&self.db_path)?;
             let raw = fs::read_to_string(&p).unwrap_or_default();
             let _ = store.update_ticket(
@@ -649,9 +779,8 @@ impl BoardTuiState {
                 },
                 unix_now_ms(),
             );
-            p
-        };
-        self.pending_editor = Some(path);
+        }
+        self.pending_editor = Some(p);
         Ok(())
     }
 
@@ -689,6 +818,9 @@ impl BoardTuiState {
         let Some(BoardItem::Ticket(ticket)) = self.selected_item().cloned() else {
             return Ok(());
         };
+        if !self.guard_current_repo(&project_of_ticket(&ticket.repo_root)) {
+            return Ok(());
+        }
         let workflow = ticket
             .workflow
             .clone()
@@ -716,10 +848,19 @@ impl BoardTuiState {
     }
 
     fn stop_selected_loop(&mut self) -> Result<()> {
-        let Some((run_id, _)) = self.selected_run_id_and_dir() else {
+        let Some((run_id, run_dir)) = self.selected_run_id_and_dir() else {
             self.status_message = Some("No active loop selected".to_string());
             return Ok(());
         };
+        let owner = match self.selected_item() {
+            Some(BoardItem::Ticket(t)) => project_of_ticket(&t.repo_root),
+            _ => run_dir.as_deref().map_or(ProjectKey::General, |d| {
+                project_of_run(&d.to_string_lossy())
+            }),
+        };
+        if !self.guard_current_repo(&owner) {
+            return Ok(());
+        }
         let exe = std::env::current_exe()?;
         let status = Command::new(exe)
             .current_dir(&self.repo_root)
@@ -777,8 +918,19 @@ impl BoardTuiState {
             .title(" Tickets & DAG ")
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.border_focus));
-        let inner = block.inner(area);
+        let full_inner = block.inner(area);
         frame.render_widget(block, area);
+        if full_inner.height == 0 {
+            return;
+        }
+        let tabs_rect = Rect::new(full_inner.x, full_inner.y, full_inner.width, 1);
+        self.render_project_tabs(frame, tabs_rect, theme, hit_map);
+        let inner = Rect::new(
+            full_inner.x,
+            full_inner.y + 1,
+            full_inner.width,
+            full_inner.height - 1,
+        );
 
         if self.rows.is_empty() {
             let empty = Paragraph::new(vec![
@@ -959,6 +1111,59 @@ impl BoardTuiState {
             }
         }
         frame.render_widget(Paragraph::new(lines), inner);
+    }
+
+    /// One tab per project; when they do not fit, the leading tabs scroll out
+    /// so the active one stays visible.
+    fn render_project_tabs(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        theme: &Theme,
+        hit_map: &mut HitMap,
+    ) {
+        let width = area.width as usize;
+        let labels: Vec<String> = self
+            .projects
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let count = self.project_counts.get(i).copied().unwrap_or(0);
+                format!(" {} ({count}) ", p.label)
+            })
+            .collect();
+        let widths: Vec<usize> = labels.iter().map(|l| l.chars().count() + 1).collect();
+        let mut start = 0;
+        while start < self.active_project
+            && widths[start..=self.active_project].iter().sum::<usize>() > width
+        {
+            start += 1;
+        }
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut x = 0usize;
+        for (i, label) in labels.iter().enumerate().skip(start) {
+            if x >= width {
+                break;
+            }
+            let text = truncate_chars(label, width - x);
+            let w = text.chars().count();
+            let style = if i == self.active_project {
+                Style::default()
+                    .fg(theme.selection_fg)
+                    .bg(theme.selection_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.muted)
+            };
+            hit_map.push(
+                Rect::new(area.x + x as u16, area.y, w as u16, 1),
+                HitTarget::ProjectTab(i),
+            );
+            spans.push(Span::styled(text, style));
+            spans.push(Span::raw(" "));
+            x += w + 1;
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
     fn render_right_pane(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
@@ -1995,6 +2200,299 @@ mod tests {
         let store = OrchStore::open(&db_path).unwrap();
         let t = store.get_ticket(&board.tickets[0].id).unwrap().unwrap();
         assert_eq!(t.status, TicketStatus::Ready);
+    }
+
+    struct TwoRepos {
+        _tmp: tempfile::TempDir,
+        current: PathBuf,
+        other: PathBuf,
+        db: PathBuf,
+    }
+
+    /// Current repo `cur` and another repo `oth`, both known to the db, plus a
+    /// legacy ticket (empty repo_root) and runs of each repo.
+    fn two_repos() -> TwoRepos {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let current = base.join("cur");
+        let other = base.join("oth");
+        fs::create_dir_all(&current).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let db = base.join("orch.db");
+        let store = OrchStore::open(&db).unwrap();
+        let s = |p: &Path| p.to_string_lossy().to_string();
+        for (id, root) in [
+            ("general/cur1", s(&current)),
+            ("general/oth1", s(&other)),
+            ("general/legacy", String::new()),
+        ] {
+            let mut t = mk_ticket(id, TicketStatus::Ready, None, None);
+            t.repo_root = root;
+            store.create_ticket(&t).unwrap();
+        }
+        for (id, repo) in [("r-cur", &current), ("r-oth", &other)] {
+            let mut rec = mk_loop(id, "PASS");
+            rec.dir = s(&repo.join(".loops/runs").join(id));
+            store.register_loop(&rec).unwrap();
+        }
+        let mut odd = mk_loop("r-odd", "PASS");
+        odd.dir = "/nowhere/r-odd".to_string();
+        store.register_loop(&odd).unwrap();
+        TwoRepos {
+            _tmp: tmp,
+            current,
+            other,
+            db,
+        }
+    }
+
+    fn tab_of(board: &BoardTuiState, label: &str) -> usize {
+        board
+            .projects
+            .iter()
+            .position(|p| p.label == label)
+            .unwrap_or_else(|| panic!("no tab {label}"))
+    }
+
+    fn visible_ids(board: &BoardTuiState) -> Vec<String> {
+        board
+            .items
+            .iter()
+            .map(|i| match i {
+                BoardItem::Ticket(t) => t.id.clone(),
+                BoardItem::StandaloneRun(r) => r.run_id.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_project_tab_shows_only_its_tickets_and_runs() {
+        let w = two_repos();
+        let mut board = BoardTuiState::new(w.current.clone(), w.db.clone());
+        let labels: Vec<&str> = board.projects.iter().map(|p| p.label.as_str()).collect();
+        assert_eq!(labels, vec!["cur", "oth", "General"]);
+        assert_eq!(visible_ids(&board), vec!["general/cur1", "r-cur"]);
+        let text = render_text(&mut board);
+        assert!(text.contains("Runs without ticket (1)"));
+        assert!(!text.contains("Runs Avulsos"));
+
+        board.select_project(tab_of(&board, "oth"));
+        assert_eq!(visible_ids(&board), vec!["general/oth1", "r-oth"]);
+        board.select_project(tab_of(&board, "General"));
+        assert_eq!(visible_ids(&board), vec!["general/legacy", "r-odd"]);
+        // Header counters stay global.
+        assert_eq!(board.header_counts().2, 3);
+    }
+
+    #[test]
+    fn tab_and_backtab_cycle_projects_and_reset_selection() {
+        let w = two_repos();
+        let mut board = BoardTuiState::new(w.current.clone(), w.db.clone());
+        board.handle_key(key(KeyCode::Down)).unwrap();
+        assert!(board.selected_row > 0);
+        board.handle_key(key(KeyCode::Tab)).unwrap();
+        assert_eq!(board.active_project, 1);
+        assert_eq!(board.selected_row, 1); // first item, below the group header
+        board.handle_key(key(KeyCode::Right)).unwrap();
+        assert_eq!(board.projects[board.active_project].label, "General");
+        board.handle_key(key(KeyCode::Tab)).unwrap();
+        assert_eq!(board.active_project, 0);
+        board.handle_key(key(KeyCode::BackTab)).unwrap();
+        assert_eq!(board.projects[board.active_project].label, "General");
+        board.handle_key(key(KeyCode::Left)).unwrap();
+        assert_eq!(board.active_project, 1);
+        let mut shift_tab = KeyEvent::from(KeyCode::Tab);
+        shift_tab.modifiers = KeyModifiers::SHIFT;
+        board.handle_key(shift_tab).unwrap();
+        assert_eq!(board.active_project, 0);
+    }
+
+    #[test]
+    fn active_project_is_preserved_by_key_across_refresh() {
+        let w = two_repos();
+        let mut board = BoardTuiState::new(w.current.clone(), w.db.clone());
+        board.select_project(tab_of(&board, "oth"));
+        // A new repo sorting before `oth` shifts the indices.
+        let fresh = w.current.parent().unwrap().join("aaa");
+        fs::create_dir_all(&fresh).unwrap();
+        let mut t = mk_ticket("general/aaa1", TicketStatus::Ready, None, None);
+        t.repo_root = fresh.to_string_lossy().to_string();
+        OrchStore::open(&w.db).unwrap().create_ticket(&t).unwrap();
+        board.refresh(false).unwrap();
+        assert_eq!(board.projects[board.active_project].label, "oth");
+        assert_eq!(visible_ids(&board), vec!["general/oth1", "r-oth"]);
+    }
+
+    #[test]
+    fn standalone_runs_are_capped_per_project() {
+        let w = two_repos();
+        let store = OrchStore::open(&w.db).unwrap();
+        for i in 0..12 {
+            let mut rec = mk_loop(&format!("x-{i:02}"), "PASS");
+            rec.dir = w
+                .other
+                .join(format!(".loops/runs/x-{i:02}"))
+                .to_string_lossy()
+                .to_string();
+            rec.created_at_ms = 10 + i;
+            store.register_loop(&rec).unwrap();
+        }
+        let mut board = BoardTuiState::new(w.current.clone(), w.db.clone());
+        board.select_project(tab_of(&board, "oth"));
+        let runs = visible_ids(&board)
+            .into_iter()
+            .filter(|id| !id.starts_with("general/"))
+            .count();
+        assert_eq!(runs, 10);
+        // The other tabs keep their own runs regardless.
+        board.select_project(0);
+        assert!(visible_ids(&board).contains(&"r-cur".to_string()));
+    }
+
+    #[test]
+    fn run_linked_to_ticket_of_another_project_is_not_standalone() {
+        let w = two_repos();
+        let store = OrchStore::open(&w.db).unwrap();
+        store
+            .update_ticket(
+                "general/cur1",
+                &TicketPatch {
+                    active_loop_run_id: Some(Some("r-oth".to_string())),
+                    ..Default::default()
+                },
+                5,
+            )
+            .unwrap();
+        let mut board = BoardTuiState::new(w.current.clone(), w.db.clone());
+        board.select_project(tab_of(&board, "oth"));
+        assert_eq!(visible_ids(&board), vec!["general/oth1"]);
+    }
+
+    #[test]
+    fn n_in_general_creates_db_only_and_in_repo_tab_writes_file_there() {
+        let w = two_repos();
+        let mut board = BoardTuiState::new(w.current.clone(), w.db.clone());
+        let create = |board: &mut BoardTuiState, title: &str| {
+            board.handle_key(key(KeyCode::Char('n'))).unwrap();
+            for ch in title.chars() {
+                board.handle_key(key(KeyCode::Char(ch))).unwrap();
+            }
+            board.handle_key(key(KeyCode::Enter)).unwrap();
+        };
+        board.select_project(tab_of(&board, "General"));
+        create(&mut board, "Orphan");
+        let orphan = board.tickets.iter().find(|t| t.title == "Orphan").unwrap();
+        assert_eq!(orphan.repo_root, "");
+        assert!(orphan.source_path.is_none());
+        assert!(visible_ids(&board).contains(&orphan.id));
+
+        board.select_project(tab_of(&board, "oth"));
+        create(&mut board, "Elsewhere");
+        let t = board
+            .tickets
+            .iter()
+            .find(|t| t.title == "Elsewhere")
+            .unwrap();
+        assert_eq!(t.repo_root, w.other.to_string_lossy());
+        let src = PathBuf::from(t.source_path.as_ref().unwrap());
+        assert!(src.starts_with(&w.other) && src.is_file());
+        assert!(!w.current.join(".loops").exists());
+    }
+
+    #[test]
+    fn e_uses_ticket_repo_and_refuses_general_without_file() {
+        let w = two_repos();
+        let mut board = BoardTuiState::new(w.current.clone(), w.db.clone());
+        board.select_project(tab_of(&board, "General"));
+        board.reselect_ticket("general/legacy");
+        board.handle_key(key(KeyCode::Char('e'))).unwrap();
+        assert_eq!(
+            board.status_message.as_deref(),
+            Some("no file for General tickets")
+        );
+        assert!(board.pending_editor.is_none());
+
+        board.select_project(tab_of(&board, "oth"));
+        board.reselect_ticket("general/oth1");
+        board.handle_key(key(KeyCode::Char('e'))).unwrap();
+        let path = board.pending_editor.take().unwrap();
+        assert!(path.starts_with(&w.other), "{path:?}");
+        assert!(!w.current.join(".loops").exists());
+    }
+
+    #[test]
+    fn l_and_x_are_read_only_outside_current_repo_but_s_works() {
+        let w = two_repos();
+        let mut board = BoardTuiState::new(w.current.clone(), w.db.clone());
+        let msg = "read-only outside the current repository";
+        for tab in ["oth", "General"] {
+            board.select_project(tab_of(&board, tab));
+            let id = if tab == "oth" {
+                "general/oth1"
+            } else {
+                "general/legacy"
+            };
+            board.reselect_ticket(id);
+            board.status_message = None;
+            board.handle_key(key(KeyCode::Char('l'))).unwrap();
+            assert_eq!(board.status_message.as_deref(), Some(msg), "l in {tab}");
+        }
+        // [x] on a standalone run of another repo.
+        board.select_project(tab_of(&board, "oth"));
+        let pos = board
+            .rows
+            .iter()
+            .position(|r| matches!(r, BoardRow::Item(i) if matches!(&board.items[*i], BoardItem::StandaloneRun(_))))
+            .unwrap();
+        board.selected_row = pos;
+        board.status_message = None;
+        board.handle_key(key(KeyCode::Char('x'))).unwrap();
+        assert_eq!(board.status_message.as_deref(), Some(msg));
+
+        // [s] works in another repo's tab.
+        board.reselect_ticket("general/oth1");
+        board.handle_key(key(KeyCode::Char('s'))).unwrap();
+        assert!(!board.is_normal_mode());
+        board.handle_key(key(KeyCode::Up)).unwrap();
+        board.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(db_status(&w.db, "general/oth1"), TicketStatus::Backlog);
+    }
+
+    #[test]
+    fn r_syncs_the_repo_of_the_active_tab() {
+        let w = two_repos();
+        let dir = w.other.join(".loops/tickets/feat");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("01-x.md"),
+            "---\nid: \"01\"\ntitle: Synced\nstatus: ready\nblocked_by: []\nfiles: []\n---\n## Goal\nx\n",
+        )
+        .unwrap();
+        let mut board = BoardTuiState::new(w.current.clone(), w.db.clone());
+        board.handle_key(key(KeyCode::Char('r'))).unwrap();
+        assert!(!board.tickets.iter().any(|t| t.title == "Synced"));
+        board.select_project(tab_of(&board, "oth"));
+        board.handle_key(key(KeyCode::Char('r'))).unwrap();
+        assert!(board.tickets.iter().any(|t| t.title == "Synced"));
+    }
+
+    #[test]
+    fn tab_bar_renders_labels_counts_and_registers_hits() {
+        let w = two_repos();
+        let mut board = BoardTuiState::new(w.current.clone(), w.db.clone());
+        let theme = Theme::default();
+        let mut hit_map = HitMap::default();
+        let mut terminal = Terminal::new(TestBackend::new(140, 20)).unwrap();
+        terminal
+            .draw(|f| board.render(f, f.area(), &theme, &mut hit_map))
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let row1: String = (0..140).map(|x| buf[(x, 1)].symbol()).collect();
+        assert!(row1.contains("cur (2)"), "{row1}");
+        assert!(row1.contains("oth (2)"));
+        assert!(row1.contains("General (2)"));
+        let x = row1.find("oth").unwrap() as u16;
+        assert_eq!(hit_map.hit_test(x, 1), Some(&HitTarget::ProjectTab(1)));
     }
 
     fn line_text(line: &Line<'_>) -> String {

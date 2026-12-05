@@ -9,6 +9,7 @@ pub enum HitTarget {
     TopTab(usize),
     SubTab(usize),
     ListRow(usize),
+    ProjectTab(usize),
     Action(String),
     AssistantInput(Rect),
     ToggleMouse,
