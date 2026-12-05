@@ -17,21 +17,30 @@ pub enum FormField {
     Feature,
     Loop,
     BlockedBy,
+    Priority,
+    Files,
+    GateCmds,
     Briefing,
 }
 
 impl FormField {
-    const ORDER: [FormField; 5] = [
+    const NEW_ORDER: [FormField; 5] = [
         FormField::Title,
         FormField::Feature,
         FormField::Loop,
         FormField::BlockedBy,
         FormField::Briefing,
     ];
-
-    fn index(self) -> usize {
-        Self::ORDER.iter().position(|f| *f == self).unwrap_or(0)
-    }
+    /// Feature is read-only when editing, so it is not focusable.
+    const EDIT_ORDER: [FormField; 7] = [
+        FormField::Title,
+        FormField::Loop,
+        FormField::Priority,
+        FormField::BlockedBy,
+        FormField::Files,
+        FormField::GateCmds,
+        FormField::Briefing,
+    ];
 
     fn label(self) -> &'static str {
         match self {
@@ -39,6 +48,9 @@ impl FormField {
             FormField::Feature => "Feature",
             FormField::Loop => "Loop",
             FormField::BlockedBy => "Blocked by",
+            FormField::Priority => "Priority",
+            FormField::Files => "Files (one per line)",
+            FormField::GateCmds => "Gate cmds (one per line)",
             FormField::Briefing => "Briefing",
         }
     }
@@ -61,6 +73,17 @@ pub struct TicketDraft {
     pub workflow: Option<String>,
     pub blocked_by: Vec<String>,
     pub briefing: String,
+    pub priority: String,
+    pub files: Vec<String>,
+    pub gate_cmds: Vec<String>,
+}
+
+/// Read-only data and identity of the ticket being edited.
+#[derive(Debug, Clone)]
+struct EditTarget {
+    id: String,
+    /// Feature as stored on the ticket (may be empty for General tickets).
+    feature: String,
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +95,10 @@ pub struct TicketForm {
     loop_choice: Option<usize>,
     blocked_by: TextInput,
     briefing: TextInput,
+    priority: TextInput,
+    files: TextInput,
+    gate_cmds: TextInput,
+    edit: Option<EditTarget>,
     focus: FormField,
     existing_ids: Vec<String>,
     pub error: Option<String>,
@@ -88,6 +115,10 @@ impl PartialEq for TicketForm {
             && self.loop_choice == other.loop_choice
             && self.blocked_by.text() == other.blocked_by.text()
             && self.briefing.text() == other.briefing.text()
+            && self.priority.text() == other.priority.text()
+            && self.files.text() == other.files.text()
+            && self.gate_cmds.text() == other.gate_cmds.text()
+            && self.editing_id() == other.editing_id()
             && self.focus == other.focus
     }
 }
@@ -105,11 +136,59 @@ impl TicketForm {
             loop_choice: None,
             blocked_by: TextInput::new(),
             briefing: TextInput::new(),
+            priority: TextInput::new(),
+            files: TextInput::new(),
+            gate_cmds: TextInput::new(),
+            edit: None,
             focus: FormField::Title,
             existing_ids,
             error: None,
             editor_path: None,
             editor_request: None,
+        }
+    }
+
+    /// Form pre-filled from an existing ticket. `existing_ids` must not
+    /// contain the ticket itself.
+    pub fn for_edit(
+        ticket: &crate::tickets::TicketRecord,
+        mut loops: Vec<String>,
+        existing_ids: Vec<String>,
+    ) -> Self {
+        if let Some(wf) = ticket.workflow.as_ref().filter(|w| !w.is_empty()) {
+            if !loops.contains(wf) {
+                loops.push(wf.clone());
+            }
+        }
+        let mut form = Self::new(loops, existing_ids);
+        form.title.set_text(ticket.title.clone());
+        form.feature.set_text(ticket.feature.clone());
+        form.loop_choice = ticket
+            .workflow
+            .as_ref()
+            .and_then(|wf| form.loops.iter().position(|l| l == wf));
+        form.priority.set_text(ticket.priority.clone());
+        form.blocked_by.set_text(ticket.blocked_by.join(", "));
+        form.files.set_text(ticket.files.join("\n"));
+        form.gate_cmds.set_text(ticket.gate_cmds.join("\n"));
+        form.briefing
+            .set_text(ticket.briefing_md.trim_end().to_string());
+        form.edit = Some(EditTarget {
+            id: ticket.id.clone(),
+            feature: ticket.feature.clone(),
+        });
+        form
+    }
+
+    pub fn editing_id(&self) -> Option<&str> {
+        self.edit.as_ref().map(|e| e.id.as_str())
+    }
+
+    fn order(&self) -> &'static [FormField] {
+        if self.edit.is_some() {
+            &FormField::EDIT_ORDER
+        } else {
+            &FormField::NEW_ORDER
         }
     }
 
@@ -136,9 +215,11 @@ impl TicketForm {
     }
 
     fn move_focus(&mut self, delta: isize) {
-        let n = FormField::ORDER.len() as isize;
-        let next = (self.focus.index() as isize + delta).rem_euclid(n) as usize;
-        self.focus = FormField::ORDER[next];
+        let order = self.order();
+        let n = order.len() as isize;
+        let cur = order.iter().position(|f| *f == self.focus).unwrap_or(0);
+        let next = (cur as isize + delta).rem_euclid(n) as usize;
+        self.focus = order[next];
     }
 
     fn cycle_loop(&mut self, forward: bool) {
@@ -185,6 +266,12 @@ impl TicketForm {
             FormField::Briefing => {
                 self.briefing.handle_key(key, FIELD_WIDTH);
             }
+            FormField::Files => {
+                self.files.handle_key(key, FIELD_WIDTH);
+            }
+            FormField::GateCmds => {
+                self.gate_cmds.handle_key(key, FIELD_WIDTH);
+            }
             field => {
                 if key.code == KeyCode::Enter && !key.modifiers.contains(KeyModifiers::SHIFT) {
                     self.move_focus(1);
@@ -199,6 +286,7 @@ impl TicketForm {
                 let input = match field {
                     FormField::Title => &mut self.title,
                     FormField::Feature => &mut self.feature,
+                    FormField::Priority => &mut self.priority,
                     _ => &mut self.blocked_by,
                 };
                 input.handle_key(key, FIELD_WIDTH);
@@ -248,8 +336,11 @@ impl TicketForm {
         if title.is_empty() {
             return self.fail(FormField::Title, "Title is required");
         }
-        let feature = self.feature.text().trim().to_string();
-        let feature = if feature.is_empty() {
+        let feature = match &self.edit {
+            Some(target) => target.feature.clone(),
+            None => self.feature.text().trim().to_string(),
+        };
+        let feature = if feature.is_empty() && self.edit.is_none() {
             "general".to_string()
         } else {
             feature
@@ -268,6 +359,9 @@ impl TicketForm {
                 continue;
             }
             match self.resolve_id(raw) {
+                Ok(id) if Some(id.as_str()) == self.editing_id() => {
+                    return self.fail(FormField::BlockedBy, "A ticket cannot block itself");
+                }
                 Ok(id) => {
                     if !blocked_by.contains(&id) {
                         blocked_by.push(id);
@@ -282,6 +376,12 @@ impl TicketForm {
             workflow: self.loop_choice().map(str::to_string),
             blocked_by,
             briefing: self.briefing.text().trim_end().to_string(),
+            priority: match self.priority.text().trim() {
+                "" => "normal".to_string(),
+                p => p.to_string(),
+            },
+            files: split_lines(self.files.text()),
+            gate_cmds: split_lines(self.gate_cmds.text()),
         })
     }
 
@@ -323,6 +423,24 @@ impl TicketForm {
         let width = inner_width.max(2);
         let mut out = Vec::new();
 
+        if let Some(target) = &self.edit {
+            let muted = Style::default().fg(theme.muted);
+            out.push(Line::from(Span::styled(
+                format!("ID: {}", target.id),
+                muted,
+            )));
+            out.push(Line::from(Span::styled(
+                format!(
+                    "Feature: {}",
+                    if target.feature.is_empty() {
+                        "general"
+                    } else {
+                        &target.feature
+                    }
+                ),
+                muted,
+            )));
+        }
         out.push(label_line(FormField::Title));
         out.extend(self.title.render_lines(
             width,
@@ -331,14 +449,16 @@ impl TicketForm {
             "(required)",
             theme,
         ));
-        out.push(label_line(FormField::Feature));
-        out.extend(self.feature.render_lines(
-            width,
-            1,
-            focus == FormField::Feature,
-            "general",
-            theme,
-        ));
+        if self.edit.is_none() {
+            out.push(label_line(FormField::Feature));
+            out.extend(self.feature.render_lines(
+                width,
+                1,
+                focus == FormField::Feature,
+                "general",
+                theme,
+            ));
+        }
         out.push(label_line(FormField::Loop));
         let loop_text = match self.loop_choice() {
             Some(name) => format!("< {name} >"),
@@ -350,6 +470,16 @@ impl TicketForm {
             Style::default().fg(theme.text)
         };
         out.push(Line::from(Span::styled(loop_text, loop_style)));
+        if self.edit.is_some() {
+            out.push(label_line(FormField::Priority));
+            out.extend(self.priority.render_lines(
+                width,
+                1,
+                focus == FormField::Priority,
+                "normal",
+                theme,
+            ));
+        }
         out.push(label_line(FormField::BlockedBy));
         out.extend(self.blocked_by.render_lines(
             width,
@@ -358,6 +488,24 @@ impl TicketForm {
             "ids separated by commas",
             theme,
         ));
+        if self.edit.is_some() {
+            out.push(label_line(FormField::Files));
+            out.extend(self.files.render_lines(
+                width,
+                2,
+                focus == FormField::Files,
+                "(none)",
+                theme,
+            ));
+            out.push(label_line(FormField::GateCmds));
+            out.extend(self.gate_cmds.render_lines(
+                width,
+                2,
+                focus == FormField::GateCmds,
+                "(none)",
+                theme,
+            ));
+        }
         out.push(label_line(FormField::Briefing));
         out.extend(self.briefing.render_lines(
             width,
@@ -377,6 +525,14 @@ impl TicketForm {
         }
         out
     }
+}
+
+fn split_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 #[cfg(test)]

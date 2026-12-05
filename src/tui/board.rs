@@ -3,7 +3,8 @@ use crate::loops::verdict::Verdict;
 use crate::loops::workflow::parse_workflow_unresolved;
 use crate::orch::store::{LoopRunRecord, OrchStore};
 use crate::tickets::markdown::{
-    materialize_ticket_file, sha256_hex, sync_repo_tickets, update_ticket_frontmatter_file,
+    local_dependency_id, materialize_ticket_file, patch_ticket_file, sha256_hex, sync_repo_tickets,
+    update_ticket_frontmatter_file, TicketFilePatch,
 };
 use crate::tickets::{
     detect_ticket_cycles, unmet_dependencies, TicketBoardColumn, TicketPatch, TicketRecord,
@@ -137,6 +138,8 @@ pub fn board_actions(item: &BoardItem, ctx: &ActionCtx) -> Vec<ActionId> {
     out.into_iter().map(ActionId::Board).collect()
 }
 
+const RUNNING_EDIT_MSG: &str = "ticket is running; stop the loop first";
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum BoardInputMode {
     #[default]
@@ -261,7 +264,8 @@ impl BoardTuiState {
                                     loop_active,
                                     "loop running: stop it with [x] first",
                                 ),
-                            KeyEntry::new("e", "Edit briefing in $EDITOR").hint("$EDITOR"),
+                            KeyEntry::new("e", "Edit the ticket").hint("Edit"),
+                            KeyEntry::new("Ctrl+G", "Open the ticket file in $EDITOR"),
                             KeyEntry::new("l", "Launch loop for the ticket")
                                 .hint("Loop")
                                 .unavailable_if(read_only, RO),
@@ -286,7 +290,7 @@ impl BoardTuiState {
                     "New ticket",
                     vec![
                         KeyEntry::new("Tab / Shift+Tab", "Next / previous field"),
-                        KeyEntry::new("Ctrl+S", "Create the ticket").hint("Create"),
+                        KeyEntry::new("Ctrl+S", "Save the ticket").hint("Save"),
                         KeyEntry::new("Ctrl+G", "Edit the Briefing in $EDITOR"),
                         KeyEntry::new("←/→", "Pick the loop (Loop field)"),
                         KeyEntry::new("Esc", "Cancel").hint("Cancel"),
@@ -743,8 +747,15 @@ impl BoardTuiState {
                     }
                     FormOutcome::Submit => {
                         if let Some(draft) = form.validate() {
+                            let editing = form.editing_id().map(str::to_string);
+                            if let Some(p) = form.editor_path.take() {
+                                let _ = fs::remove_file(p);
+                            }
                             self.input_mode = BoardInputMode::Normal;
-                            self.create_ticket(draft)?;
+                            match editing {
+                                Some(id) => self.apply_ticket_edit(&id, draft)?,
+                                None => self.create_ticket(draft)?,
+                            }
                         }
                     }
                 }
@@ -849,6 +860,9 @@ impl BoardTuiState {
                 self.open_status_picker();
             }
             KeyCode::Char('e') => {
+                self.open_edit_form();
+            }
+            KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.open_selected_in_editor()?;
             }
             KeyCode::Char('o') => {
@@ -931,6 +945,106 @@ impl BoardTuiState {
             BoardInputMode::NewTicket(Box::new(TicketForm::new(list_loop_names(&repo), ids)));
     }
 
+    fn open_edit_form(&mut self) {
+        let Some(BoardItem::Ticket(ticket)) = self.selected_item().cloned() else {
+            self.status_message = Some("Select a ticket to edit".to_string());
+            return;
+        };
+        if self.ticket_loop_active(&ticket) {
+            self.status_message = Some(RUNNING_EDIT_MSG.to_string());
+            return;
+        }
+        let repo = match project_of_ticket(&ticket.repo_root) {
+            ProjectKey::Repo(p) => p,
+            ProjectKey::General => self.repo_root.clone(),
+        };
+        let ids = self
+            .tickets
+            .iter()
+            .filter(|t| t.id != ticket.id)
+            .map(|t| t.id.clone())
+            .collect();
+        self.input_mode = BoardInputMode::NewTicket(Box::new(TicketForm::for_edit(
+            &ticket,
+            list_loop_names(&repo),
+            ids,
+        )));
+    }
+
+    /// Persists an edit to the DB and patches the ticket file key by key, so
+    /// unknown frontmatter keys, comments and formatting survive.
+    fn apply_ticket_edit(&mut self, ticket_id: &str, draft: TicketDraft) -> Result<()> {
+        let store = OrchStore::open(&self.db_path)?;
+        let Some(current) = store.get_ticket(ticket_id)? else {
+            self.status_message = Some(format!("Ticket not found: {ticket_id}"));
+            return Ok(());
+        };
+        if self.ticket_loop_active(&current) {
+            self.status_message = Some(RUNNING_EDIT_MSG.to_string());
+            return Ok(());
+        }
+        let briefing_changed = draft.briefing.trim_end() != current.briefing_md.trim_end();
+        let briefing = format!("{}\n", draft.briefing.trim_end());
+        let mut patch = TicketPatch::default();
+        let mut file_patch = TicketFilePatch::default();
+        if draft.title != current.title {
+            patch.title = Some(draft.title.clone());
+            file_patch.title = Some(draft.title.clone());
+        }
+        if draft.workflow != current.workflow {
+            patch.workflow = Some(draft.workflow.clone());
+            file_patch.workflow = Some(draft.workflow.clone());
+        }
+        if draft.priority != current.priority {
+            patch.priority = Some(draft.priority.clone());
+            file_patch.priority = Some(draft.priority.clone());
+        }
+        if draft.blocked_by != current.blocked_by {
+            patch.blocked_by = Some(draft.blocked_by.clone());
+            file_patch.blocked_by = Some(
+                draft
+                    .blocked_by
+                    .iter()
+                    .map(|d| local_dependency_id(&current.feature, d))
+                    .collect(),
+            );
+        }
+        if draft.files != current.files {
+            patch.files = Some(draft.files.clone());
+            file_patch.files = Some(draft.files.clone());
+        }
+        if draft.gate_cmds != current.gate_cmds {
+            patch.gate_cmds = Some(draft.gate_cmds.clone());
+            file_patch.gate_cmds = Some(draft.gate_cmds.clone());
+        }
+        if briefing_changed {
+            patch.briefing_md = Some(briefing.clone());
+            file_patch.body = Some(briefing);
+        }
+
+        let mut warning = None;
+        if let Some(src) = current.source_path.as_deref() {
+            let p = Path::new(src);
+            if p.is_file() {
+                match patch_ticket_file(p, &file_patch) {
+                    Ok(()) => {
+                        let raw = fs::read_to_string(p).unwrap_or_default();
+                        patch.content_hash = Some(Some(sha256_hex(&raw)));
+                    }
+                    Err(e) => warning = Some(format!("file not updated: {e}")),
+                }
+            }
+        }
+        store.update_ticket(ticket_id, &patch, unix_now_ms())?;
+        self.refresh(false)?;
+        self.reselect_ticket(ticket_id);
+        self.status_message = Some(match warning {
+            Some(w) => format!("Ticket updated: {ticket_id} ({w})"),
+            None => format!("Ticket updated: {ticket_id}"),
+        });
+        Ok(())
+    }
+
     fn create_ticket(&mut self, draft: TicketDraft) -> Result<()> {
         let title = draft.title.as_str();
         let store = OrchStore::open(&self.db_path)?;
@@ -957,15 +1071,15 @@ impl BoardTuiState {
             title: title.to_string(),
             status: TicketStatus::Ready,
             blocked_by: draft.blocked_by.clone(),
-            files: Vec::new(),
+            files: draft.files.clone(),
             workflow: Some(
                 draft
                     .workflow
                     .clone()
                     .unwrap_or_else(|| "implement-gate-review".to_string()),
             ),
-            gate_cmds: Vec::new(),
-            priority: "normal".to_string(),
+            gate_cmds: draft.gate_cmds.clone(),
+            priority: draft.priority.clone(),
             source_path: None,
             content_hash: None,
             briefing_md: if draft.briefing.trim().is_empty() {
@@ -2231,7 +2345,11 @@ fn render_new_ticket_modal(frame: &mut Frame, area: Rect, form: &TicketForm, the
     let popup = centered_rect(70, 80, area);
     frame.render_widget(Clear, popup);
     let block = Block::default()
-        .title(" New Ticket [Tab next | Ctrl+S create | Esc cancel] ")
+        .title(if form.editing_id().is_some() {
+            " Edit Ticket [Tab next | Ctrl+S save | Esc cancel] "
+        } else {
+            " New Ticket [Tab next | Ctrl+S create | Esc cancel] "
+        })
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border_focus));
     let inner_width = popup.width.saturating_sub(2) as usize;
@@ -3315,12 +3433,12 @@ mod tests {
     }
 
     #[test]
-    fn e_uses_ticket_repo_and_refuses_general_without_file() {
+    fn ctrl_g_uses_ticket_repo_and_refuses_general_without_file() {
         let w = two_repos();
         let mut board = BoardTuiState::new(w.current.clone(), w.db.clone());
         board.select_project(tab_of(&board, "General"));
         board.reselect_ticket("general/legacy");
-        board.handle_key(key(KeyCode::Char('e'))).unwrap();
+        board.handle_key(ctrl_g()).unwrap();
         assert_eq!(
             board.status_message.as_deref(),
             Some("no file for General tickets")
@@ -3329,10 +3447,118 @@ mod tests {
 
         board.select_project(tab_of(&board, "oth"));
         board.reselect_ticket("general/oth1");
-        board.handle_key(key(KeyCode::Char('e'))).unwrap();
+        board.handle_key(ctrl_g()).unwrap();
         let path = board.pending_editor.take().unwrap();
         assert!(path.starts_with(&w.other), "{path:?}");
         assert!(!w.current.join(".loops").exists());
+    }
+
+    fn ctrl_g() -> KeyEvent {
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn e_edit_modal_patches_db_and_file_preserving_unknown_keys_and_body() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let dir = repo.join(".loops/tickets/feat");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("01-x.md");
+        fs::write(
+            &file,
+            "---\nid: \"01\"\ntitle: Old\nstatus: ready\nblocked_by: []\nfiles: []\nowner: bob  # keep\nworkflow: fast\ngate_cmds: []\nrun_id:\n---\n## Goal\nold body\n\n## Extra\nkeep\n",
+        )
+        .unwrap();
+        let db = tmp.path().join("orch.db");
+        let mut board = BoardTuiState::new(repo.clone(), db.clone());
+        board.handle_key(key(KeyCode::Char('r'))).unwrap();
+        board.reselect_ticket("feat/01");
+        board.handle_key(key(KeyCode::Char('e'))).unwrap();
+        let BoardInputMode::NewTicket(form) = &board.input_mode else {
+            panic!("edit form expected");
+        };
+        assert_eq!(form.editing_id(), Some("feat/01"));
+        for _ in 0.."Old".len() {
+            board.handle_key(key(KeyCode::Backspace)).unwrap();
+        }
+        type_text(&mut board, "New title");
+        board.handle_key(key(KeyCode::Tab)).unwrap(); // Loop
+        board.handle_key(key(KeyCode::Tab)).unwrap(); // Priority
+        for _ in 0.."normal".len() {
+            board.handle_key(key(KeyCode::Backspace)).unwrap();
+        }
+        type_text(&mut board, "high");
+        board.handle_key(key(KeyCode::Tab)).unwrap(); // Blocked by
+        board.handle_key(key(KeyCode::Tab)).unwrap(); // Files
+        type_text(&mut board, "src/a.rs");
+        board.handle_key(key(KeyCode::Tab)).unwrap(); // Gate cmds
+        type_text(&mut board, "cargo test");
+        board.handle_key(key(KeyCode::Tab)).unwrap(); // Briefing
+        board.handle_key(ctrl_s()).unwrap();
+
+        assert!(board.is_normal_mode());
+        let t = OrchStore::open(&db)
+            .unwrap()
+            .get_ticket("feat/01")
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.title, "New title");
+        assert_eq!(t.priority, "high");
+        assert_eq!(t.files, vec!["src/a.rs"]);
+        assert_eq!(t.gate_cmds, vec!["cargo test"]);
+        let raw = fs::read_to_string(&file).unwrap();
+        assert!(raw.contains("title: New title\n"), "{raw}");
+        assert!(raw.contains("owner: bob  # keep\n"), "{raw}");
+        assert!(raw.contains("files: [src/a.rs]\n"), "{raw}");
+        assert!(raw.contains("gate_cmds: [cargo test]\n"), "{raw}");
+        assert!(raw.contains("priority: high\n"), "{raw}");
+        assert!(
+            raw.ends_with("## Goal\nold body\n\n## Extra\nkeep\n"),
+            "{raw}"
+        );
+        assert_eq!(t.id, "feat/01");
+        assert!(file.is_file());
+    }
+
+    #[test]
+    fn e_is_refused_while_the_ticket_loop_is_running() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let mut board = BoardTuiState::new(repo, tmp.path().join("orch.db"));
+        board.handle_key(key(KeyCode::Char('n'))).unwrap();
+        type_text(&mut board, "Busy");
+        board.handle_key(ctrl_s()).unwrap();
+        let mut t = board.tickets[0].clone();
+        t.active_loop_run_id = Some("run-1".to_string());
+        board.tickets[0] = t.clone();
+        board.items = vec![BoardItem::Ticket(Box::new(t))];
+        board.loop_runs = vec![LoopRunRecord {
+            run_id: "run-1".to_string(),
+            dir: String::new(),
+            workflow: "fast".to_string(),
+            status: "RUNNING".to_string(),
+            caller_terminal: None,
+            caller_created_ms: None,
+            engine_pid: None,
+            engine_start_ticks: None,
+            orch_run_id: None,
+            notify_state: String::new(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        }];
+        board.rebuild_rows();
+        board.selected_row = board
+            .rows
+            .iter()
+            .position(|r| matches!(r, BoardRow::Item(_)))
+            .unwrap();
+        board.handle_key(key(KeyCode::Char('e'))).unwrap();
+        assert!(board.is_normal_mode());
+        assert_eq!(
+            board.status_message.as_deref(),
+            Some("ticket is running; stop the loop first")
+        );
     }
 
     #[test]
