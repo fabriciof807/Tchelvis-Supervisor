@@ -1,4 +1,5 @@
 use crate::loops::state::{load_state, RunState, RunStatus};
+use crate::loops::workflow::parse_workflow_unresolved;
 use crate::orch::store::{LoopRunRecord, OrchStore};
 use crate::tickets::markdown::{
     materialize_ticket_file, sha256_hex, sync_repo_tickets, update_ticket_frontmatter_file,
@@ -1409,6 +1410,33 @@ impl BoardTuiState {
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
+    fn run_dir(&self, run_id: &str) -> PathBuf {
+        self.loop_runs
+            .iter()
+            .find(|r| r.run_id == run_id)
+            .map(|r| PathBuf::from(&r.dir))
+            .unwrap_or_else(|| self.repo_root.join(".loops/runs").join(run_id))
+    }
+
+    fn progress_box(
+        &self,
+        run_id: &str,
+        st: &RunState,
+        width: usize,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
+        let mut logs = Vec::new();
+        collect_log_files(&self.run_dir(run_id), &mut logs);
+        let defined = load_stage_ids(&self.repo_root, &st.workflow);
+        progress_box_lines(
+            st,
+            &progress_stage_ids(st, defined),
+            logs.len(),
+            width,
+            theme,
+        )
+    }
+
     fn render_right_pane(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let block = Block::default()
             .title(" Details & Progress ")
@@ -1447,14 +1475,34 @@ impl BoardTuiState {
                     &t.id,
                     &t.title,
                     t.workflow.as_deref(),
+                    &t.priority,
                     content_width,
                     theme,
                 ));
                 if !t.blocked_by.is_empty() {
-                    lines.push(Line::from(vec![
-                        Span::styled("Depends on: ", Style::default().fg(theme.muted)),
-                        Span::styled(t.blocked_by.join(", "), Style::default().fg(theme.warning)),
-                    ]));
+                    let mut spans = vec![Span::styled(
+                        "Depends on: ",
+                        Style::default().fg(theme.muted),
+                    )];
+                    for (i, dep) in t.blocked_by.iter().enumerate() {
+                        if i > 0 {
+                            spans.push(Span::raw(" "));
+                        }
+                        let done = self
+                            .tickets
+                            .iter()
+                            .any(|d| d.id == *dep && d.status.is_complete());
+                        let (sym, color) = if done {
+                            ("✓", theme.success)
+                        } else {
+                            ("◌", theme.warning)
+                        };
+                        spans.push(Span::styled(
+                            format!("{sym} {dep}"),
+                            Style::default().fg(color),
+                        ));
+                    }
+                    lines.push(Line::from(spans));
                 }
                 if !t.files.is_empty() {
                     lines.push(Line::from(vec![
@@ -1472,7 +1520,8 @@ impl BoardTuiState {
                 // Stage progress line
                 if let Some(ref rid) = t.active_loop_run_id {
                     if let Some(st) = self.run_states.get(rid) {
-                        lines.push(render_stage_progress_line(st, theme));
+                        lines.push(Line::from(""));
+                        lines.extend(self.progress_box(rid, st, content_width, theme));
                     } else {
                         let cycle = t
                             .last_cycle
@@ -1493,24 +1542,14 @@ impl BoardTuiState {
                 if let Some(ref summary) = t.summary_md {
                     if !summary.trim().is_empty() {
                         lines.push(Line::from(""));
-                        lines.push(Line::from(Span::styled(
-                            "── Summary ──",
-                            Style::default()
-                                .fg(theme.accent)
-                                .add_modifier(Modifier::BOLD),
-                        )));
+                        lines.extend(section_header("SUMMARY", content_width, theme));
                         lines.extend(render_markdown(summary, content_width, theme));
                     }
                 }
 
                 if !t.briefing_md.trim().is_empty() {
                     lines.push(Line::from(""));
-                    lines.push(Line::from(Span::styled(
-                        "── Briefing ──",
-                        Style::default()
-                            .fg(theme.accent)
-                            .add_modifier(Modifier::BOLD),
-                    )));
+                    lines.extend(section_header("BRIEFING", content_width, theme));
                     lines.extend(render_markdown(&t.briefing_md, content_width, theme));
                 }
             }
@@ -1525,7 +1564,7 @@ impl BoardTuiState {
                     Span::styled(format!("({})", r.workflow), Style::default().fg(theme.text)),
                 ]));
                 if let Some(st) = self.run_states.get(&r.run_id) {
-                    lines.push(render_stage_progress_line(st, theme));
+                    lines.extend(self.progress_box(&r.run_id, st, content_width, theme));
                     if !st.summary.trim().is_empty() {
                         lines.push(Line::from(""));
                         lines.extend(render_markdown(&st.summary, content_width, theme));
@@ -1569,56 +1608,152 @@ pub(crate) fn status_icon_and_color(
     }
 }
 
-pub fn render_stage_progress_line(st: &RunState, theme: &Theme) -> Line<'static> {
-    let mut spans = vec![Span::styled(
-        format!("Ciclo {}/{} ", st.current_cycle, st.max_cycles),
-        Style::default().fg(theme.muted),
-    )];
+/// Section title in muted bold followed by a full-width rule.
+fn section_header(title: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    vec![
+        Line::from(Span::styled(
+            title.to_string(),
+            Style::default()
+                .fg(theme.muted)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "─".repeat(width),
+            Style::default().fg(theme.border),
+        )),
+    ]
+}
 
-    let mut seen_stages: Vec<String> = Vec::new();
-    for ex in &st.executions {
-        if !seen_stages.contains(&ex.stage_id) {
-            seen_stages.push(ex.stage_id.clone());
+/// Stage ids of the loop definition (`.loops/workflows/<name>.toml` under `repo`).
+fn load_stage_ids(repo: &Path, workflow: &str) -> Option<Vec<String>> {
+    if workflow.is_empty()
+        || !workflow
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return None;
+    }
+    let raw = fs::read_to_string(
+        repo.join(".loops/workflows")
+            .join(format!("{workflow}.toml")),
+    )
+    .ok()?;
+    let wf = parse_workflow_unresolved(&raw).ok()?;
+    Some(wf.stages.into_iter().map(|s| s.id).collect())
+}
+
+/// Stages to show: the definition's stages (plus any executed extras), or only the
+/// executed/active ones when the definition is unavailable.
+fn progress_stage_ids(st: &RunState, defined: Option<Vec<String>>) -> Vec<String> {
+    let mut ids = defined.unwrap_or_default();
+    let executed = st
+        .executions
+        .iter()
+        .map(|e| &e.stage_id)
+        .chain(st.active_stage.iter().map(|a| &a.stage_id));
+    for id in executed {
+        if !ids.contains(id) {
+            ids.push(id.clone());
         }
     }
-    if let Some(ref active) = st.active_stage {
-        if !seen_stages.contains(&active.stage_id) {
-            seen_stages.push(active.stage_id.clone());
-        }
-    }
+    ids
+}
 
-    for (idx, stage_id) in seen_stages.iter().enumerate() {
-        if idx > 0 {
-            spans.push(Span::styled(" → ", Style::default().fg(theme.muted)));
-        }
-        let is_active = st
-            .active_stage
-            .as_ref()
-            .is_some_and(|a| a.stage_id == *stage_id);
-        let (sym, color) = if is_active {
-            ("●", theme.info)
-        } else {
-            ("✓", theme.success)
-        };
-        spans.push(Span::styled(
-            format!("{sym} {stage_id}"),
-            Style::default().fg(color),
-        ));
-    }
-
-    let verdict_color = match st.status {
+fn verdict_color(status: RunStatus, theme: &Theme) -> ratatui::style::Color {
+    match status {
         RunStatus::Pass => theme.success,
         RunStatus::Running => theme.info,
         RunStatus::Escalate => theme.warning,
         RunStatus::Error | RunStatus::Cancelled => theme.danger,
+    }
+}
+
+/// Bordered progress box: header (`[VERDICT] run cycle X/Y` + raw logs button) and
+/// the stage chips, wrapped to the available width.
+fn progress_box_lines(
+    st: &RunState,
+    stage_ids: &[String],
+    log_count: usize,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let inner = width.saturating_sub(4).max(1);
+    let border = Style::default().fg(theme.border);
+    let pad_line = |mut spans: Vec<Span<'static>>, used: usize| {
+        spans.insert(0, Span::styled("│ ", border));
+        spans.push(Span::raw(" ".repeat(inner.saturating_sub(used))));
+        spans.push(Span::styled(" │", border));
+        Line::from(spans)
     };
-    spans.push(Span::styled(
-        format!("  [{}]", st.status.as_str()),
-        Style::default()
-            .fg(verdict_color)
-            .add_modifier(Modifier::BOLD),
-    ));
-    Line::from(spans)
+
+    let verdict = format!("[{}]", st.status.as_str().to_uppercase());
+    let left = format!(
+        " {} cycle {}/{}",
+        st.run_id, st.current_cycle, st.max_cycles
+    );
+    let button = format!("[o] Raw logs ({log_count})");
+    let left_len = verdict.chars().count() + left.chars().count();
+    let gap = inner
+        .saturating_sub(left_len + button.chars().count())
+        .max(1);
+    let head = pad_line(
+        vec![
+            Span::styled(
+                verdict.clone(),
+                Style::default()
+                    .fg(verdict_color(st.status, theme))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(left.clone(), Style::default().fg(theme.muted)),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(button.clone(), Style::default().fg(theme.accent)),
+        ],
+        left_len + gap + button.chars().count(),
+    );
+
+    let mut out = vec![
+        Line::from(Span::styled(
+            format!("┌{}┐", "─".repeat(width.saturating_sub(2))),
+            border,
+        )),
+        head,
+    ];
+
+    let mut cur: Vec<Span<'static>> = Vec::new();
+    let mut cur_len = 0usize;
+    for id in stage_ids {
+        let active = st.active_stage.as_ref().is_some_and(|a| a.stage_id == *id);
+        let ran = st.executions.iter().any(|e| e.stage_id == *id);
+        let (sym, color) = if active {
+            ("●", theme.info)
+        } else if ran {
+            ("✓", theme.success)
+        } else {
+            ("○", theme.muted)
+        };
+        let chip = format!("[{sym} {id}]");
+        let chip_len = chip.chars().count();
+        let sep = " ─▶ ";
+        let sep_len = sep.chars().count();
+        if cur_len > 0 && cur_len + sep_len + chip_len > inner {
+            out.push(pad_line(std::mem::take(&mut cur), cur_len));
+            cur_len = 0;
+        }
+        if cur_len > 0 {
+            cur.push(Span::styled(sep, Style::default().fg(theme.muted)));
+            cur_len += sep_len;
+        }
+        cur_len += chip_len;
+        cur.push(Span::styled(chip, Style::default().fg(color)));
+    }
+    if !cur.is_empty() {
+        out.push(pad_line(cur, cur_len));
+    }
+    out.push(Line::from(Span::styled(
+        format!("└{}┘", "─".repeat(width.saturating_sub(2))),
+        border,
+    )));
+    out
 }
 
 pub fn load_run_logs_on_demand(run_dir: &Path) -> Vec<String> {
@@ -1790,11 +1925,13 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Ticket header: exactly 2 lines (`id title` / workflow), each at most `width` chars.
+/// Ticket header: exactly 2 lines (`id title` / `Loop: <name>` [+ `Priority: <p>`]),
+/// each at most `width` chars.
 fn ticket_header_lines(
     id: &str,
     title: &str,
     workflow: Option<&str>,
+    priority: &str,
     width: usize,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
@@ -1834,8 +1971,12 @@ fn ticket_header_lines(
             ]
         }
     };
+    let mut second_text = format!("Loop: {}", workflow.unwrap_or("(default)"));
+    if !priority.is_empty() && priority != "normal" {
+        second_text.push_str(&format!("  Priority: {priority}"));
+    }
     let second = Span::styled(
-        truncate_chars(workflow.unwrap_or("(default)"), width),
+        truncate_chars(&second_text, width),
         Style::default().fg(theme.muted),
     );
     vec![Line::from(first), Line::from(second)]
@@ -2744,7 +2885,7 @@ mod tests {
 
     fn header_texts(id: &str, title: &str, workflow: Option<&str>, width: usize) -> Vec<String> {
         let theme = Theme::default();
-        ticket_header_lines(id, title, workflow, width, &theme)
+        ticket_header_lines(id, title, workflow, "normal", width, &theme)
             .iter()
             .map(line_text)
             .collect()
@@ -2760,7 +2901,7 @@ mod tests {
         );
         assert_eq!(h.len(), 2);
         assert_eq!(h[0], "testes/01 Verificar se os loops estão funcionando");
-        assert_eq!(h[1], "implement-gate-review");
+        assert_eq!(h[1], "Loop: implement-gate-review");
         assert!(!h.join("\n").contains("Status"));
         assert!(!h.join("\n").contains("Workflow:"));
     }
@@ -2810,7 +2951,7 @@ mod tests {
     #[test]
     fn ticket_header_missing_workflow_shows_default() {
         let h = header_texts("a/1", "T", None, 40);
-        assert_eq!(h[1], "(default)");
+        assert_eq!(h[1], "Loop: (default)");
     }
 
     #[test]
@@ -2819,6 +2960,97 @@ mod tests {
         assert!(h[0].chars().count() <= 12);
         assert!(h[0].ends_with('…'));
         assert!(h[0].starts_with("a/1 ãéîõü"));
+    }
+
+    #[test]
+    fn ticket_header_line2_shows_priority_only_when_not_normal() {
+        let theme = Theme::default();
+        let l = |p: &str| line_text(&ticket_header_lines("a/1", "T", Some("wf"), p, 60, &theme)[1]);
+        assert_eq!(l("normal"), "Loop: wf");
+        assert_eq!(l("high"), "Loop: wf  Priority: high");
+    }
+
+    fn mk_state(status: &str, executed: &[&str], active: Option<&str>) -> RunState {
+        let exec: Vec<serde_json::Value> = executed
+            .iter()
+            .map(|id| {
+                serde_json::json!({"cycle":1,"stage_id":id,"role":"r","model":null,
+                "started_at_ms":0,"finished_at_ms":1,"duration_ms":1,
+                "usage":{},"verdict":null,"outcome":"ok"})
+            })
+            .collect();
+        let v = serde_json::json!({"schema_version":1,"run_id":"r1","workflow":"wf",
+            "status":status,"sandbox":"none","current_cycle":1,"max_cycles":3,
+            "heartbeat_at_ms":0,"last_activity_at_ms":0,"started_at_ms":0,
+            "executions":exec,
+            "active_stage":active.map(|a| serde_json::json!({"stage_id":a,"role":"r","started_at_ms":0}))});
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn progress_box_shows_header_button_and_pending_stages_as_circles() {
+        let theme = Theme::default();
+        let st = mk_state("RUNNING", &["plan"], Some("implement"));
+        let ids = progress_stage_ids(
+            &st,
+            Some(vec!["plan".into(), "implement".into(), "gate".into()]),
+        );
+        let text: Vec<String> = progress_box_lines(&st, &ids, 4, 60, &theme)
+            .iter()
+            .map(line_text)
+            .collect();
+        assert!(text[1].contains("[RUNNING] r1 cycle 1/3"), "{text:?}");
+        assert!(text[1].contains("[o] Raw logs (4)"));
+        assert!(
+            text[2].contains("[✓ plan] ─▶ [● implement] ─▶ [○ gate]"),
+            "{text:?}"
+        );
+        assert!(text.iter().all(|l| l.chars().count() == 60));
+    }
+
+    #[test]
+    fn progress_box_wraps_stages_and_falls_back_to_executed_only() {
+        let theme = Theme::default();
+        let st = mk_state("PASS", &["plan", "implement"], None);
+        assert_eq!(progress_stage_ids(&st, None), vec!["plan", "implement"]);
+        let ids = progress_stage_ids(
+            &st,
+            Some(vec!["plan".into(), "implement".into(), "gate".into()]),
+        );
+        let text: Vec<String> = progress_box_lines(&st, &ids, 0, 24, &theme)
+            .iter()
+            .map(line_text)
+            .collect();
+        assert!(text.len() >= 5, "{text:?}");
+    }
+
+    #[test]
+    fn dependency_chips_and_raw_logs_count_in_detail() {
+        let mut dep_done = mk_ticket("ux/01", TicketStatus::Done, None, None);
+        dep_done.title = "d".into();
+        let dep_open = mk_ticket("ux/02", TicketStatus::Ready, None, None);
+        let mut t = mk_ticket("ux/03", TicketStatus::Ready, None, Some("r1"));
+        t.blocked_by = vec!["ux/01".into(), "ux/02".into()];
+        let (tmp, mut board, _db) = board_with(t);
+        let run_dir = tmp.path().join("runs/r1");
+        fs::create_dir_all(run_dir.join("c1")).unwrap();
+        fs::write(run_dir.join("a.log"), "x").unwrap();
+        fs::write(run_dir.join("c1/review.md"), "x").unwrap();
+        fs::write(run_dir.join("c1/other.txt"), "x").unwrap();
+        with_extra(&mut board, vec![dep_done, dep_open]);
+        board.loop_runs.push(LoopRunRecord {
+            dir: run_dir.to_string_lossy().to_string(),
+            ..mk_loop("r1", "running")
+        });
+        board
+            .run_states
+            .insert("r1".into(), mk_state("RUNNING", &["plan"], None));
+        select_ticket(&mut board, "ux/03");
+        let all = render_rows(&mut board, 100, 30).join("\n");
+        assert!(all.contains("✓ ux/01"), "{all}");
+        assert!(all.contains("◌ ux/02"), "{all}");
+        assert!(all.contains("[o] Raw logs (2)"), "{all}");
+        assert!(all.contains("cycle 1/3"));
     }
 
     fn render_rows(board: &mut BoardTuiState, w: u16, h: u16) -> Vec<String> {
