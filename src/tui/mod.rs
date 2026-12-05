@@ -146,8 +146,12 @@ impl TuiApp {
             .unwrap_or("workspace")
             .to_string();
         let git_branch = ws.git_branch.unwrap_or_else(|| "detached".to_string());
-        let mut assistant_tui =
-            AssistantTuiState::new(root_path.clone(), db_path.clone(), assistant_cfg, assistant_key);
+        let mut assistant_tui = AssistantTuiState::new(
+            root_path.clone(),
+            db_path.clone(),
+            assistant_cfg,
+            assistant_key,
+        );
         assistant_tui.load_persisted_history();
         Self {
             repo_name,
@@ -369,9 +373,12 @@ impl TuiApp {
         let x2 = x1.saturating_add(w1).saturating_add(1);
         let w2 = t2_lbl.chars().count() as u16;
 
-        self.hit_map.push(Rect::new(x0, row_y, w0, 1), HitTarget::TopTab(0));
-        self.hit_map.push(Rect::new(x1, row_y, w1, 1), HitTarget::TopTab(1));
-        self.hit_map.push(Rect::new(x2, row_y, w2, 1), HitTarget::TopTab(2));
+        self.hit_map
+            .push(Rect::new(x0, row_y, w0, 1), HitTarget::TopTab(0));
+        self.hit_map
+            .push(Rect::new(x1, row_y, w1, 1), HitTarget::TopTab(1));
+        self.hit_map
+            .push(Rect::new(x2, row_y, w2, 1), HitTarget::TopTab(2));
 
         let theme_x = x2.saturating_add(w2).saturating_add(3);
         let theme_w = (theme_label.chars().count() + 2) as u16;
@@ -379,8 +386,10 @@ impl TuiApp {
         let mouse_w = (mouse_label.chars().count() + 2) as u16;
         self.hit_map
             .push(Rect::new(theme_x, row_y, theme_w, 1), HitTarget::CycleTheme);
-        self.hit_map
-            .push(Rect::new(mouse_x, row_y, mouse_w, 1), HitTarget::ToggleMouse);
+        self.hit_map.push(
+            Rect::new(mouse_x, row_y, mouse_w, 1),
+            HitTarget::ToggleMouse,
+        );
     }
 
     fn register_subtab_hits(&mut self, body_area: Rect) {
@@ -395,14 +404,19 @@ impl TuiApp {
         let x0 = body_area.x.saturating_add(prefix);
         let x1 = x0.saturating_add(t0).saturating_add(1);
 
-        self.hit_map.push(Rect::new(x0, y, t0, 1), HitTarget::SubTab(0));
-        self.hit_map.push(Rect::new(x1, y, t1, 1), HitTarget::SubTab(1));
+        self.hit_map
+            .push(Rect::new(x0, y, t0, 1), HitTarget::SubTab(0));
+        self.hit_map
+            .push(Rect::new(x1, y, t1, 1), HitTarget::SubTab(1));
     }
 
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
         let mouse_state = if self.mouse_captured { "ON" } else { "OFF" };
         let spans = vec![
-            Span::styled(" [F1-F3/Alt+1-3] Tabs", Style::default().fg(self.theme.muted)),
+            Span::styled(
+                " [F1-F3/Alt+1-3] Tabs",
+                Style::default().fg(self.theme.muted),
+            ),
             Span::styled(" │ ", Style::default().fg(self.theme.border)),
             Span::styled(
                 format!("[M] Mouse: {mouse_state}"),
@@ -517,7 +531,11 @@ fn run_tui_loop<B: Backend + io::Write>(
 
         terminal.draw(|frame| app.render(frame))?;
 
-        let poll_ms = if app.assistant_tui.is_busy() { 100 } else { 250 };
+        let poll_ms = if app.assistant_tui.is_busy() {
+            100
+        } else {
+            250
+        };
         if event::poll(Duration::from_millis(poll_ms)).context("Failed to poll terminal events")? {
             match event::read().context("Failed to read terminal event")? {
                 Event::Key(key) => {
@@ -887,8 +905,10 @@ mod tests {
         let mut app = TuiApp::with_paths(tmp.path().to_path_buf(), db_path, Theme::default());
         app.active_tab = TopTab::Workflows;
         app.workflow_tui.sub_tab = WorkflowSubTab::Blocks;
-        app.hit_map.push(Rect::new(0, 0, 5, 1), HitTarget::SubTab(0));
-        app.hit_map.push(Rect::new(10, 0, 5, 1), HitTarget::SubTab(1));
+        app.hit_map
+            .push(Rect::new(0, 0, 5, 1), HitTarget::SubTab(0));
+        app.hit_map
+            .push(Rect::new(10, 0, 5, 1), HitTarget::SubTab(1));
         let click = |col| MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: col,
@@ -1130,7 +1150,11 @@ mod tests {
             "Keybindings — Loops › Blocks",
             "Keybindings — Assistant",
         ] {
-            assert_eq!(screens.iter().filter(|t| t.contains(needle)).count(), 1, "{needle}");
+            assert_eq!(
+                screens.iter().filter(|t| t.contains(needle)).count(),
+                1,
+                "{needle}"
+            );
         }
         assert!(screens[1].contains("Run the selected loop"));
         assert!(!screens[2].contains("Run the selected loop"));
@@ -1148,7 +1172,10 @@ mod tests {
         };
         press(&mut app, KeyCode::Char('?'));
         let text = render_text(&mut app, 120, 40).join("\n");
-        assert!(text.contains("Keybindings — Board & Runs — Set status"), "{text}");
+        assert!(
+            text.contains("Keybindings — Board & Runs — Set status"),
+            "{text}"
+        );
     }
 
     #[test]

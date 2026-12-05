@@ -164,7 +164,8 @@ fn build_totals(executions: &[&Execution]) -> UsageTotalsJson {
     let owned: Vec<Execution> = executions.iter().map(|e| (*e).clone()).collect();
     let summed = sum_usage(&owned);
     let duration_ms: u64 = executions.iter().map(|e| e.duration_ms).sum();
-    let cache_hit_pct = compute_cache_hit_pct(summed.input_tokens.value, summed.cache_read_tokens.value);
+    let cache_hit_pct =
+        compute_cache_hit_pct(summed.input_tokens.value, summed.cache_read_tokens.value);
     UsageTotalsJson {
         executions: executions.len(),
         turns: summed.turns.value,
@@ -384,10 +385,16 @@ fn format_cost_total(cost: Option<f64>, partial: bool) -> String {
 }
 
 fn format_opt_u64(v: Option<u64>) -> String {
-    v.map(|n| n.to_string()).unwrap_or_else(|| "N/A".to_string())
+    v.map(|n| n.to_string())
+        .unwrap_or_else(|| "N/A".to_string())
 }
 
-fn render_group_table(out: &mut String, heading: &str, col_header: &str, groups: &[UsageGroupJson]) {
+fn render_group_table(
+    out: &mut String,
+    heading: &str,
+    col_header: &str,
+    groups: &[UsageGroupJson],
+) {
     let _ = writeln!(out, "\n### {heading}\n");
     if groups.is_empty() {
         let _ = writeln!(out, "(nenhum dado)");
@@ -499,7 +506,11 @@ pub fn render_usage_markdown(state: &RunState, extra_secrets: &[&str]) -> String
     let _ = writeln!(out, "\n## Totais Agregados\n");
     let _ = writeln!(out, "### Geral\n");
     let _ = writeln!(out, "- **Execuções:** {}", t.executions);
-    let _ = writeln!(out, "- **Turnos:** {}", format_total(t.turns, t.turns_partial));
+    let _ = writeln!(
+        out,
+        "- **Turnos:** {}",
+        format_total(t.turns, t.turns_partial)
+    );
     let _ = writeln!(
         out,
         "- **Tokens de entrada:** {}",
@@ -612,8 +623,12 @@ fn ensure_usage_dir_nofollow(usage_dir: &Path) -> Result<OwnedFd> {
     let raw_dir = usage_dir
         .to_str()
         .with_context(|| format!("caminho não UTF-8 para usage_dir: {}", usage_dir.display()))?;
-    let c_dir = CString::new(raw_dir)
-        .with_context(|| format!("caminho inválido (NUL) para usage_dir: {}", usage_dir.display()))?;
+    let c_dir = CString::new(raw_dir).with_context(|| {
+        format!(
+            "caminho inválido (NUL) para usage_dir: {}",
+            usage_dir.display()
+        )
+    })?;
     // SAFETY: c_dir is NUL-terminated; O_DIRECTORY | O_NOFOLLOW refuses symlinks and non-directories.
     let fd = unsafe {
         libc::open(
@@ -636,8 +651,8 @@ fn ensure_usage_dir_nofollow(usage_dir: &Path) -> Result<OwnedFd> {
 }
 
 fn write_file_nofollow(dir_fd: BorrowedFd<'_>, filename: &str, bytes: &[u8]) -> Result<()> {
-    let c_name = CString::new(filename)
-        .with_context(|| format!("nome de arquivo inválido: {filename}"))?;
+    let c_name =
+        CString::new(filename).with_context(|| format!("nome de arquivo inválido: {filename}"))?;
     // SAFETY: dir_fd is an open directory fd, c_name is NUL-terminated, O_NOFOLLOW refuses symlinks.
     let fd = unsafe {
         libc::openat(
@@ -675,7 +690,11 @@ fn write_file_nofollow(dir_fd: BorrowedFd<'_>, filename: &str, bytes: &[u8]) -> 
 
 /// Writes `<run_id>.md` and `<run_id>.json` inside `usage_dir`, creating `usage_dir` if absent
 /// and refusing symlinks on both the directory and the target files.
-pub fn write_usage_report(usage_dir: &Path, state: &RunState, extra_secrets: &[&str]) -> Result<()> {
+pub fn write_usage_report(
+    usage_dir: &Path,
+    state: &RunState,
+    extra_secrets: &[&str],
+) -> Result<()> {
     validate_run_id(&state.run_id)?;
     let dir_fd = ensure_usage_dir_nofollow(usage_dir)?;
 
@@ -882,7 +901,10 @@ pub fn load_usage_reports(usage_dir: &Path) -> Result<(Vec<UsageReportJson>, usi
     match fs::symlink_metadata(usage_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                bail!("'{}' é um link simbólico e foi recusado", usage_dir.display());
+                bail!(
+                    "'{}' é um link simbólico e foi recusado",
+                    usage_dir.display()
+                );
             }
             if !meta.file_type().is_dir() {
                 bail!("'{}' não é um diretório", usage_dir.display());
@@ -892,7 +914,8 @@ pub fn load_usage_reports(usage_dir: &Path) -> Result<(Vec<UsageReportJson>, usi
             return Ok((Vec::new(), 0));
         }
         Err(err) => {
-            return Err(err).with_context(|| format!("falha ao inspecionar {}", usage_dir.display()));
+            return Err(err)
+                .with_context(|| format!("falha ao inspecionar {}", usage_dir.display()));
         }
     }
 
@@ -900,7 +923,8 @@ pub fn load_usage_reports(usage_dir: &Path) -> Result<(Vec<UsageReportJson>, usi
     for entry in fs::read_dir(usage_dir)
         .with_context(|| format!("falha ao listar {}", usage_dir.display()))?
     {
-        let entry = entry.with_context(|| format!("falha ao ler entrada em {}", usage_dir.display()))?;
+        let entry =
+            entry.with_context(|| format!("falha ao ler entrada em {}", usage_dir.display()))?;
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) == Some("json") {
             paths.push(path);
@@ -1168,9 +1192,7 @@ pub fn render_loop_stats_table(stats: &LoopStats) -> String {
     let _ = writeln!(
         out,
         "\nStalls: stall={}, tool_stall={}, zero_output={}",
-        stats.totals.stalls.stall,
-        stats.totals.stalls.tool_stall,
-        stats.totals.stalls.zero_output,
+        stats.totals.stalls.stall, stats.totals.stalls.tool_stall, stats.totals.stalls.zero_output,
     );
 
     out
@@ -1455,7 +1477,11 @@ mod tests {
         fs::write(&target_file, "keep").unwrap();
         let bad_md_dir = tmp.path().join("bad_md");
         fs::create_dir(&bad_md_dir).unwrap();
-        symlink(&target_file, bad_md_dir.join(format!("{}.md", state.run_id))).unwrap();
+        symlink(
+            &target_file,
+            bad_md_dir.join(format!("{}.md", state.run_id)),
+        )
+        .unwrap();
         let err = write_usage_report(&bad_md_dir, &state, &[]).unwrap_err();
         assert!(err.to_string().contains("link simbólico"), "{err}");
         assert_eq!(fs::read_to_string(&target_file).unwrap(), "keep");
@@ -1554,11 +1580,23 @@ mod tests {
         let before_cutoff = parse_since_ms("2026-12-02").unwrap();
         let after_cutoff = parse_since_ms("2026-12-03").unwrap();
         assert_eq!(
-            compute_loop_stats(&[report.clone()], Some(before_cutoff), Some("2026-12-02"), StatsGroupBy::Workflow).total_runs,
+            compute_loop_stats(
+                &[report.clone()],
+                Some(before_cutoff),
+                Some("2026-12-02"),
+                StatsGroupBy::Workflow
+            )
+            .total_runs,
             1
         );
         assert_eq!(
-            compute_loop_stats(&[report], Some(after_cutoff), Some("2026-12-03"), StatsGroupBy::Workflow).total_runs,
+            compute_loop_stats(
+                &[report],
+                Some(after_cutoff),
+                Some("2026-12-03"),
+                StatsGroupBy::Workflow
+            )
+            .total_runs,
             0
         );
     }
@@ -1763,7 +1801,10 @@ mod tests {
         let mut stats = compute_loop_stats(&[report], None, None, StatsGroupBy::Provider);
         stats.skipped_files = 2;
         let table = render_loop_stats_table(&stats);
-        assert!(table.contains("Loop Stats (por provider), 2 arquivos ignorados"), "{table}");
+        assert!(
+            table.contains("Loop Stats (por provider), 2 arquivos ignorados"),
+            "{table}"
+        );
         assert!(table.contains("Provider"), "{table}");
         assert!(table.contains("opencode"), "{table}");
         assert!(table.contains("claude"), "{table}");

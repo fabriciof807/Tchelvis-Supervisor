@@ -1078,7 +1078,8 @@ input_file = "/etc/passwd"
         );
         assert_eq!(exec.requests[1].base_tree, "tree-1");
 
-        let gitignore = fs::read_to_string(dir.path().join(".loops/pipeline-runs/.gitignore")).unwrap();
+        let gitignore =
+            fs::read_to_string(dir.path().join(".loops/pipeline-runs/.gitignore")).unwrap();
         assert_eq!(gitignore, "*\n");
         let loaded = load_pipeline_state(&dir.path().join(".loops/pipeline-runs/run-001")).unwrap();
         assert_eq!(loaded, state);
@@ -1317,7 +1318,8 @@ prompt = "step 2"
         assert_eq!(ops.head_commit().unwrap(), initial_head);
 
         let base_tree = ops.commit_tree(&initial_head).unwrap();
-        ops.create_branch("workflow/demo-r1", &initial_head).unwrap();
+        ops.create_branch("workflow/demo-r1", &initial_head)
+            .unwrap();
 
         let new_commit = ops
             .commit_step_tree(

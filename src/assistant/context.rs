@@ -96,10 +96,7 @@ pub fn build_board_context(
     if !loops.is_empty() {
         out.push_str("\nRecent Loop Runs:\n");
         for r in loops.iter().rev().take(10) {
-            out.push_str(&format!(
-                "- {} ({}) [{}]\n",
-                r.run_id, r.workflow, r.status
-            ));
+            out.push_str(&format!("- {} ({}) [{}]\n", r.run_id, r.workflow, r.status));
         }
     }
 
@@ -288,7 +285,11 @@ pub fn apply_assistant_actions(
                         }
                     }
                 }
-                applied.push(format!("Updated ticket {} [{}]", updated.id, updated.status.as_str()));
+                applied.push(format!(
+                    "Updated ticket {} [{}]",
+                    updated.id,
+                    updated.status.as_str()
+                ));
             }
         }
     }
@@ -476,7 +477,9 @@ mod tests {
 
     #[test]
     fn window_history_limits_message_count() {
-        let h: Vec<ChatMessage> = (0..5).map(|i| msg(ChatRole::User, &i.to_string())).collect();
+        let h: Vec<ChatMessage> = (0..5)
+            .map(|i| msg(ChatRole::User, &i.to_string()))
+            .collect();
         let (w, cut) = window_history(&h, 1000, 2);
         assert_eq!(cut, 3);
         assert_eq!(w, h[3..].to_vec());
@@ -484,7 +487,10 @@ mod tests {
 
     #[test]
     fn window_history_keeps_and_truncates_last_message_when_alone_too_big() {
-        let h = vec![msg(ChatRole::User, "old"), msg(ChatRole::User, "abcdefghij")];
+        let h = vec![
+            msg(ChatRole::User, "old"),
+            msg(ChatRole::User, "abcdefghij"),
+        ];
         let (w, cut) = window_history(&h, 5, 10);
         assert_eq!(cut, 1);
         assert_eq!(w.len(), 1);

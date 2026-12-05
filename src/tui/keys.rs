@@ -113,7 +113,9 @@ pub fn render_lines(sections: &[KeySection], theme: &Theme) -> Vec<Line<'static>
             let pad = " ".repeat(key_w - e.key.chars().count());
             let (key_style, desc_style) = if e.available {
                 (
-                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
                     Style::default().fg(theme.text),
                 )
             } else {
@@ -167,7 +169,10 @@ pub fn render_modal(
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border_focus))
         .style(Style::default().bg(theme.bg));
-    frame.render_widget(Paragraph::new(lines).block(block).scroll((*scroll, 0)), popup);
+    frame.render_widget(
+        Paragraph::new(lines).block(block).scroll((*scroll, 0)),
+        popup,
+    );
 }
 
 #[cfg(test)]

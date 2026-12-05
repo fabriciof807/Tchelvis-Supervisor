@@ -330,7 +330,9 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Commands::Ticket { action } => tchelvis::tickets::cli::execute_ticket_command(action, &paths),
+        Commands::Ticket { action } => {
+            tchelvis::tickets::cli::execute_ticket_command(action, &paths)
+        }
         Commands::Assistant { action } => {
             tchelvis::assistant::cli::execute_assistant_command(action, &cfg, &paths)
         }

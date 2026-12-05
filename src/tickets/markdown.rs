@@ -210,7 +210,8 @@ pub fn parse_ticket_markdown(raw: &str) -> Result<ParsedTicketMarkdown> {
         let key = key_raw.trim();
         let val_trimmed = strip_unquoted_comment(val_raw).trim();
 
-        if val_trimmed.is_empty() && matches!(key, "blocked_by" | "depends_on" | "files" | "gate_cmds")
+        if val_trimmed.is_empty()
+            && matches!(key, "blocked_by" | "depends_on" | "files" | "gate_cmds")
         {
             current_list_key = Some(key.to_string());
             continue;
@@ -380,22 +381,18 @@ pub fn sync_repo_tickets(
         let raw = match fs::read_to_string(&file_path) {
             Ok(s) => s,
             Err(err) => {
-                report.warnings.push(format!(
-                    "failed reading {}: {}",
-                    file_path.display(),
-                    err
-                ));
+                report
+                    .warnings
+                    .push(format!("failed reading {}: {}", file_path.display(), err));
                 continue;
             }
         };
         let parsed = match parse_ticket_markdown(&raw) {
             Ok(p) => p,
             Err(err) => {
-                report.warnings.push(format!(
-                    "failed parsing {}: {}",
-                    file_path.display(),
-                    err
-                ));
+                report
+                    .warnings
+                    .push(format!("failed parsing {}: {}", file_path.display(), err));
                 continue;
             }
         };
@@ -471,13 +468,17 @@ pub fn update_ticket_frontmatter_file(
     if lines.first().map(|l| l.trim()) != Some("---") {
         bail!("missing opening '---' in {}", path.display());
     }
-    let Some(close_idx) = lines.iter().enumerate().skip(1).find_map(|(idx, l)| {
-        if l.trim() == "---" {
-            Some(idx)
-        } else {
-            None
-        }
-    }) else {
+    let Some(close_idx) =
+        lines.iter().enumerate().skip(1).find_map(
+            |(idx, l)| {
+                if l.trim() == "---" {
+                    Some(idx)
+                } else {
+                    None
+                }
+            },
+        )
+    else {
         bail!("missing closing '---' in {}", path.display());
     };
 
@@ -510,7 +511,10 @@ pub fn update_ticket_frontmatter_file(
     }
     if let Some(run_id) = new_run_id {
         if !replaced_run_id {
-            lines.insert(insert_pos, format!("run_id: {}", format_yaml_scalar(run_id)));
+            lines.insert(
+                insert_pos,
+                format!("run_id: {}", format_yaml_scalar(run_id)),
+            );
         }
     }
 
@@ -522,7 +526,9 @@ pub fn update_ticket_frontmatter_file(
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp_path = parent.join(format!(
         ".{}.tmp.{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("ticket"),
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("ticket"),
         std::process::id()
     ));
     fs::write(&tmp_path, out.as_bytes())
@@ -600,7 +606,9 @@ pub fn render_loop_ticket_markdown(ticket: &TicketRecord) -> String {
         format_yaml_inline_list(&ticket.files)
     ));
     match &ticket.workflow {
-        Some(wf) if !wf.is_empty() => out.push_str(&format!("workflow: {}\n", format_yaml_scalar(wf))),
+        Some(wf) if !wf.is_empty() => {
+            out.push_str(&format!("workflow: {}\n", format_yaml_scalar(wf)))
+        }
         _ => out.push_str("workflow:\n"),
     }
     out.push_str(&format!(
@@ -746,12 +754,8 @@ Body here.
         assert_eq!(id, "ui/02");
         assert_eq!(deps, vec!["ui/01", "auth/01"]);
 
-        let (legacy_id, legacy_deps) = resolve_ticket_id_and_deps(
-            None,
-            Some("T-010"),
-            "T-010",
-            &["T-009".to_string()],
-        );
+        let (legacy_id, legacy_deps) =
+            resolve_ticket_id_and_deps(None, Some("T-010"), "T-010", &["T-009".to_string()]);
         assert_eq!(legacy_id, "T-010");
         assert_eq!(legacy_deps, vec!["T-009"]);
     }

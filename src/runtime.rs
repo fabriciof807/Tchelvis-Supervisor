@@ -18,7 +18,11 @@ pub trait TerminalRuntime: Send + Sync {
 
     fn get_terminal<'a>(&'a self, terminal: &'a str) -> BoxFuture<'a, Result<HcTerminal>>;
 
-    fn read_tail_lines<'a>(&'a self, terminal: &'a str, lines: usize) -> BoxFuture<'a, Result<String>>;
+    fn read_tail_lines<'a>(
+        &'a self,
+        terminal: &'a str,
+        lines: usize,
+    ) -> BoxFuture<'a, Result<String>>;
 
     fn send_guarded<'a>(
         &'a self,
@@ -86,7 +90,11 @@ impl TerminalRuntime for HerdrClient {
         })
     }
 
-    fn read_tail_lines<'a>(&'a self, terminal: &'a str, lines: usize) -> BoxFuture<'a, Result<String>> {
+    fn read_tail_lines<'a>(
+        &'a self,
+        terminal: &'a str,
+        lines: usize,
+    ) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move { self.read_tail_lines(terminal, lines).await })
     }
 
@@ -140,12 +148,10 @@ impl TerminalRuntime for HerdrClient {
             for (k, v) in labels {
                 cmd.arg(format!("{k}={v}"));
             }
-            let out = tokio::time::timeout(
-                Duration::from_secs(5),
-                cmd.stdin(Stdio::null()).output(),
-            )
-            .await
-            .context("hc label timed out")??;
+            let out =
+                tokio::time::timeout(Duration::from_secs(5), cmd.stdin(Stdio::null()).output())
+                    .await
+                    .context("hc label timed out")??;
             if !out.status.success() {
                 bail!(
                     "hc label {} failed: {}",
@@ -460,10 +466,7 @@ mod tests {
         });
 
         assert_eq!(rt.get_terminal("t7").await.unwrap().address, "t7");
-        assert_eq!(
-            rt.read_tail_lines("t7", 2).await.unwrap(),
-            "line 2\nline 3"
-        );
+        assert_eq!(rt.read_tail_lines("t7", 2).await.unwrap(), "line 2\nline 3");
         let send_res = rt
             .send_guarded(
                 "t7",

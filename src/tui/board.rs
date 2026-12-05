@@ -2597,12 +2597,7 @@ mod tests {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
-    fn header_texts(
-        id: &str,
-        title: &str,
-        workflow: Option<&str>,
-        width: usize,
-    ) -> Vec<String> {
+    fn header_texts(id: &str, title: &str, workflow: Option<&str>, width: usize) -> Vec<String> {
         let theme = Theme::default();
         ticket_header_lines(id, title, workflow, width, &theme)
             .iter()

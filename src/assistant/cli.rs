@@ -1,7 +1,7 @@
 use crate::assistant::client::{resolve_assistant_key, HttpLlmClient, LlmClient};
 use crate::assistant::context::{
-    apply_assistant_actions, build_board_context, build_chat_messages,
-    build_plan_tickets_messages, build_summarize_ticket_messages, parse_assistant_actions,
+    apply_assistant_actions, build_board_context, build_chat_messages, build_plan_tickets_messages,
+    build_summarize_ticket_messages, parse_assistant_actions,
 };
 use crate::assistant::key_store;
 use crate::config::{CockpitConfig, CockpitPaths};

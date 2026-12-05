@@ -34,8 +34,9 @@ impl LegacyDailyTaskStore {
         if !path.exists() {
             return Ok(None);
         }
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("failed reading legacy daily tasks from {}", path.display()))?;
+        let raw = fs::read_to_string(path).with_context(|| {
+            format!("failed reading legacy daily tasks from {}", path.display())
+        })?;
         if raw.trim().is_empty() {
             return Ok(Some(Self::default()));
         }

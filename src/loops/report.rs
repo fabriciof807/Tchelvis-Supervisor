@@ -1223,7 +1223,10 @@ mod tests {
 
         let md = render_report(&state, dir);
         assert!(md.contains("| 1 (g1) | `implement` |"), "{md}");
-        assert!(md.contains("| 1 (g2) | `gate` | command | command | cargo test |"), "{md}");
+        assert!(
+            md.contains("| 1 (g2) | `gate` | command | command | cargo test |"),
+            "{md}"
+        );
 
         let names = artifact_names(dir);
         assert_eq!(
@@ -1253,7 +1256,9 @@ mod tests {
         state.resumed_from = Some("20261123-180000-prev".to_string());
         let md_some = render_report(&state, tmp.path());
         assert!(
-            md_some.contains("- **Run ID:** `20261123-182500-a1b2`\n- **Retomado de:** `20261123-180000-prev`\n"),
+            md_some.contains(
+                "- **Run ID:** `20261123-182500-a1b2`\n- **Retomado de:** `20261123-180000-prev`\n"
+            ),
             "Retomado de: should appear right after Run ID:\n{md_some}"
         );
     }

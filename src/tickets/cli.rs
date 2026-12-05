@@ -182,8 +182,7 @@ pub fn execute_ticket_command(cmd: TicketCommands, paths: &CockpitPaths) -> Resu
                 store.list_tickets(repo_filter.as_deref(), feature.as_deref(), status_filter)?;
             if !all_repos {
                 // Also include migrated legacy tickets (repo_root == "") if no repo filter excluded them explicitly
-                let mut legacy =
-                    store.list_tickets(Some(""), feature.as_deref(), status_filter)?;
+                let mut legacy = store.list_tickets(Some(""), feature.as_deref(), status_filter)?;
                 for t in legacy.drain(..) {
                     if !tickets.iter().any(|x| x.id == t.id) {
                         tickets.push(t);
@@ -206,7 +205,14 @@ pub fn execute_ticket_command(cmd: TicketCommands, paths: &CockpitPaths) -> Resu
                         .as_deref()
                         .map(|w| format!(" ({w})"))
                         .unwrap_or_default();
-                    println!("[{:<14}] {}{}{} — {}", t.status.as_str(), t.id, wf, deps, t.title);
+                    println!(
+                        "[{:<14}] {}{}{} — {}",
+                        t.status.as_str(),
+                        t.id,
+                        wf,
+                        deps,
+                        t.title
+                    );
                 }
             }
             Ok(())
@@ -320,7 +326,11 @@ pub fn execute_ticket_command(cmd: TicketCommands, paths: &CockpitPaths) -> Resu
             if json {
                 println!("{}", serde_json::to_string_pretty(&created)?);
             } else {
-                println!("Created ticket {} [{}]", created.id, created.status.as_str());
+                println!(
+                    "Created ticket {} [{}]",
+                    created.id,
+                    created.status.as_str()
+                );
                 if let Some(src) = &created.source_path {
                     println!("Materialized: {src}");
                 }
@@ -359,18 +369,18 @@ pub fn execute_ticket_command(cmd: TicketCommands, paths: &CockpitPaths) -> Resu
                 if let Some(src) = &updated.source_path {
                     let src_path = Path::new(src);
                     if src_path.exists() {
-                        update_ticket_frontmatter_file(
-                            src_path,
-                            parsed_status,
-                            run_id.as_deref(),
-                        )?;
+                        update_ticket_frontmatter_file(src_path, parsed_status, run_id.as_deref())?;
                     }
                 }
             }
             if json {
                 println!("{}", serde_json::to_string_pretty(&updated)?);
             } else {
-                println!("Updated ticket {} [{}]", updated.id, updated.status.as_str());
+                println!(
+                    "Updated ticket {} [{}]",
+                    updated.id,
+                    updated.status.as_str()
+                );
             }
             Ok(())
         }

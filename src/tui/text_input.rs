@@ -273,7 +273,10 @@ impl TextInput {
         }
         let target = &lines[row - 1];
         let max_col = if target.soft_wrapped {
-            target.end_char.saturating_sub(target.start_char).saturating_sub(1)
+            target
+                .end_char
+                .saturating_sub(target.start_char)
+                .saturating_sub(1)
         } else {
             target.end_char.saturating_sub(target.start_char)
         };
@@ -288,7 +291,10 @@ impl TextInput {
         }
         let target = &lines[row + 1];
         let max_col = if target.soft_wrapped {
-            target.end_char.saturating_sub(target.start_char).saturating_sub(1)
+            target
+                .end_char
+                .saturating_sub(target.start_char)
+                .saturating_sub(1)
         } else {
             target.end_char.saturating_sub(target.start_char)
         };
@@ -298,8 +304,8 @@ impl TextInput {
     /// Maps a mouse click at `(rel_col, rel_row)` inside the text area to the exact cursor index.
     pub fn click_at(&mut self, rel_col: u16, rel_row: u16, inner_width: usize) {
         let lines = self.wrapped_lines(inner_width);
-        let visual_row = (self.scroll_row as usize + rel_row as usize)
-            .min(lines.len().saturating_sub(1));
+        let visual_row =
+            (self.scroll_row as usize + rel_row as usize).min(lines.len().saturating_sub(1));
         if let Some(line) = lines.get(visual_row) {
             let line_len = line.end_char.saturating_sub(line.start_char);
             let max_col = if line.soft_wrapped {
@@ -522,7 +528,10 @@ mod tests {
         input.set_text("um dois tres quatro cinco");
         // inner_width = 11 -> wrap_width = 10
         let lines = input.wrapped_lines(11);
-        assert!(lines.len() >= 3, "expected >=3 wrapped lines, got {lines:?}");
+        assert!(
+            lines.len() >= 3,
+            "expected >=3 wrapped lines, got {lines:?}"
+        );
         assert!(input.desired_box_height(11, 6) >= 5);
 
         // Cursor starts at end of last line
@@ -568,10 +577,7 @@ mod tests {
         input.set_text("ab");
         input.move_left();
 
-        let consumed = input.handle_key(
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
-            40,
-        );
+        let consumed = input.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT), 40);
         assert!(consumed);
         assert_eq!(input.text(), "a\nb");
 

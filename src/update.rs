@@ -361,7 +361,11 @@ pub fn compare_refs_for(
     match channel {
         Channel::Nightly => {
             let base = cur_commit.map(str::trim).filter(|s| !s.is_empty())?;
-            let head = rel.commit.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+            let head = rel
+                .commit
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
             if base == head {
                 return None;
             }
@@ -472,8 +476,7 @@ fn fetch_short_changelog(
     cur_channel: Option<&str>,
     cur_commit: Option<&str>,
 ) -> Vec<String> {
-    if let Some((base, head)) =
-        compare_refs_for(channel, rel, cur_version, cur_channel, cur_commit)
+    if let Some((base, head)) = compare_refs_for(channel, rel, cur_version, cur_channel, cur_commit)
     {
         let url = compare_url_for(&base, &head);
         if let Ok(json) = fetch_json(agent, &url, channel) {
@@ -627,9 +630,7 @@ pub fn run_update(
         let running = procs::find_our_processes(Path::new("/proc"), uid, std::process::id() as i32);
         let _stopped = procs::stop_processes(&running, Duration::from_secs(3));
 
-        let setup_result = Command::new(&exe_path)
-            .arg("setup")
-            .output();
+        let setup_result = Command::new(&exe_path).arg("setup").output();
 
         // Restart whatever we stopped even if setup failed, so an update never leaves the
         // daemons down.

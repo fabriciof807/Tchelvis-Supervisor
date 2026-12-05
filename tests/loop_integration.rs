@@ -954,13 +954,7 @@ fn usage_errors_missing_bwrap_and_path_like_run_id_refused() {
     fs::write(&inp, "task from file\n").unwrap();
     let conflict = h
         .cmd()
-        .args([
-            "loop",
-            "run",
-            "worker-reviewer",
-            "inline",
-            "--input-file",
-        ])
+        .args(["loop", "run", "worker-reviewer", "inline", "--input-file"])
         .arg(&inp)
         .output()
         .unwrap();
@@ -1307,7 +1301,11 @@ fn models_precedence_confirmation_set_comments_and_check_behavior() {
     .unwrap();
 
     fs::create_dir_all(h.repo.join(".loops/roles")).unwrap();
-    fs::write(h.repo.join(".loops/roles/critic.md"), "# Critic\nVERDICT: PASS\n").unwrap();
+    fs::write(
+        h.repo.join(".loops/roles/critic.md"),
+        "# Critic\nVERDICT: PASS\n",
+    )
+    .unwrap();
     // `models set --project` writes `.loops/models.toml` preserving comments
     fs::write(
         h.repo.join(".loops/models.toml"),
@@ -1757,13 +1755,7 @@ fn workspace_models_toml_is_ignored_and_engine_refuses_duplicate_lock() {
         .cmd()
         .env("HC_TERMINAL_ID", "t1")
         .env("LOOP_TEST_HC_SKIP_SPAWN", "1")
-        .args([
-            "loop",
-            "run",
-            "worker-reviewer",
-            "lock check",
-            "--detach",
-        ])
+        .args(["loop", "run", "worker-reviewer", "lock check", "--detach"])
         .output()
         .unwrap();
     assert_eq!(det.status.code(), Some(0));
@@ -2456,12 +2448,7 @@ fn preflight_auto_caches_evidence_discards_only_failed_stage_and_keeps_on_verdic
         h.clear_traces();
         let next_ok = h
             .cmd()
-            .args([
-                "loop",
-                "run",
-                "worker-reviewer",
-                "after non-stage error",
-            ])
+            .args(["loop", "run", "worker-reviewer", "after non-stage error"])
             .output()
             .unwrap();
         assert_eq!(
@@ -2547,7 +2534,12 @@ fn preflight_free_and_always_modes_work_end_to_end() {
     fs::remove_file(&claude_cred).unwrap();
     let logged_out = h
         .cmd()
-        .args(["loop", "run", "planner-worker-reviewer", "logged out claude"])
+        .args([
+            "loop",
+            "run",
+            "planner-worker-reviewer",
+            "logged out claude",
+        ])
         .output()
         .unwrap();
     assert_eq!(logged_out.status.code(), Some(1));
@@ -2751,12 +2743,7 @@ fn a_failed_probe_discards_the_evidence_of_its_own_pair() {
     h.clear_traces();
     let run = h
         .cmd()
-        .args([
-            "loop",
-            "run",
-            "worker-reviewer",
-            "after a failed probe",
-        ])
+        .args(["loop", "run", "worker-reviewer", "after a failed probe"])
         .output()
         .unwrap();
     assert_eq!(
@@ -3013,13 +3000,7 @@ fn detach_passes_loop_name_and_retries_without_name_only_on_name_rejection() {
         .env("HC_TERMINAL_ID", "t1")
         .env("LOOP_TEST_HC_SKIP_SPAWN", "1")
         .env("LOOP_TEST_HC_REJECT_NAME", "1")
-        .args([
-            "loop",
-            "run",
-            "worker-reviewer",
-            "name reject",
-            "--detach",
-        ])
+        .args(["loop", "run", "worker-reviewer", "name reject", "--detach"])
         .output()
         .unwrap();
     assert_eq!(
@@ -3043,13 +3024,7 @@ fn detach_passes_loop_name_and_retries_without_name_only_on_name_rejection() {
         .cmd()
         .env("HC_TERMINAL_ID", "t1")
         .env("LOOP_TEST_HC_FAIL", "1")
-        .args([
-            "loop",
-            "run",
-            "worker-reviewer",
-            "generic fail",
-            "--detach",
-        ])
+        .args(["loop", "run", "worker-reviewer", "generic fail", "--detach"])
         .output()
         .unwrap();
     assert_eq!(failed.status.code(), Some(1));
@@ -3385,12 +3360,7 @@ fn inherited_sandbox_ignores_agy_loop_login_and_empty_default() {
 
     let run_out = h
         .cmd()
-        .args([
-            "loop",
-            "run",
-            "worker-reviewer",
-            "inherited ignores loop",
-        ])
+        .args(["loop", "run", "worker-reviewer", "inherited ignores loop"])
         .output()
         .unwrap();
     assert_eq!(run_out.status.code(), Some(1));
@@ -3607,12 +3577,7 @@ print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "usage": {"
     let run2 = h
         .cmd()
         .env("PATH", &path_with_home_bin)
-        .args([
-            "loop",
-            "run",
-            "worker-reviewer",
-            "after default deleted",
-        ])
+        .args(["loop", "run", "worker-reviewer", "after default deleted"])
         .output()
         .unwrap();
     assert_eq!(
@@ -4634,10 +4599,7 @@ fn loop_run_from_ref_starts_from_branch_commit() {
     let state = load_state(&h.repo.join(".loops/runs").join(&run_id)).unwrap();
     let branch = state.branch.expect("branch must be recorded");
     let show = h.git(&["show", &format!("{branch}:from_ref_marker.txt")]);
-    assert_eq!(
-        String::from_utf8_lossy(&show.stdout),
-        "from-ref-content\n"
-    );
+    assert_eq!(String::from_utf8_lossy(&show.stdout), "from-ref-content\n");
 }
 
 #[test]

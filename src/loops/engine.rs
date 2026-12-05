@@ -9,13 +9,13 @@ use crate::loops::process::{
     run_process_diagnosed, Clock, Limits, Outcome, StopSnapshot, ToolWatch,
 };
 use crate::loops::report::{render_report_with_secrets, sanitize_multiline};
-use crate::loops::usage_report::write_usage_report;
 use crate::loops::sandbox::{wrap_for_command, wrap_for_provider, Sandbox};
 use crate::loops::state::{
     redact_loop_text, sanitize_single_line, save_state, ActiveStage, CallerInfo, Execution,
     RunState, RunStatus, StopDiagnostic, StopLimit, StopProcess, ToolSignal, ToolSilence, Usage,
     LOOP_STATE_SCHEMA_VERSION,
 };
+use crate::loops::usage_report::write_usage_report;
 use crate::loops::verdict::{parse_verdict, summary_line, MAX_SUMMARY_CHARS};
 use crate::loops::workflow::{
     GateMode, ModelChoice, Provider, Stage, Workflow, DEFAULT_COMMAND_ARTIFACT_BYTES,
@@ -1159,8 +1159,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     let mut check_records: Vec<CheckOutcomeRecord> =
                         Vec::with_capacity(checks_to_run.len());
                     let mut aborted_gate = false;
-                    let is_legacy_single =
-                        stage.command.is_some() && checks_to_run.len() == 1;
+                    let is_legacy_single = stage.command.is_some() && checks_to_run.len() == 1;
 
                     for (chk_idx, cmd_str) in checks_to_run.iter().enumerate() {
                         let loop_elapsed = self.clock.monotonic_ms().saturating_sub(start_mono_ms);
@@ -1173,7 +1172,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             if loop_remaining == 0 {
                                 end_run(
                                     RunStatus::Escalate,
-                                    Some("tempo máximo do loop atingido (MAX_DURATION)".to_string()),
+                                    Some(
+                                        "tempo máximo do loop atingido (MAX_DURATION)".to_string(),
+                                    ),
                                     None,
                                 );
                             } else {
@@ -1601,8 +1602,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                 .and_then(|r| last_non_empty_log_line(&r.log_path, extra_secrets))
                                 .unwrap_or_else(|| {
                                     if stage.expect_fail {
-                                        "comando com expect_fail=true retornou código 0"
-                                            .to_string()
+                                        "comando com expect_fail=true retornou código 0".to_string()
                                     } else {
                                         let code = failed_rec.map(|r| r.exit_code).unwrap_or(1);
                                         format!("comando retornou código {code}")
@@ -5307,7 +5307,8 @@ on_retry = "implement"
         .unwrap();
         assert!(truncated_default.contains("HEAD_LINE_01"));
         assert!(truncated_default.contains("TAIL_ERROR_LINE"));
-        assert!(truncated_default.contains("[... tchelvis: saída truncada; log completo em logs/c1-01-gate.log ...]"));
+        assert!(truncated_default
+            .contains("[... tchelvis: saída truncada; log completo em logs/c1-01-gate.log ...]"));
         assert!(truncated_default.len() <= DEFAULT_COMMAND_ARTIFACT_BYTES + 128);
 
         // 3. Custom max_output_bytes = 2048 -> 1/8 head (<= 256) + marker + 7/8 tail (<= 1792)
@@ -5717,7 +5718,8 @@ next = "review"
         // Cycle 2: review must NOT see passed_gates
         runner.push(|req| {
             assert!(
-                !req.prompt.contains("Verificações determinísticas já aprovadas"),
+                !req.prompt
+                    .contains("Verificações determinísticas já aprovadas"),
                 "passed_gates should be cleared after edits=true change: {}",
                 req.prompt
             );
@@ -5766,9 +5768,13 @@ on_fail = "implement"
             outcome: StageOutcome::NonZeroExit(1),
             ..StageResult::default()
         });
-        let state_fail =
-            Engine::new(make_config(&tmp_fail, wf_fail), ws_fail, runner_fail, FakeClock::new())
-                .run();
+        let state_fail = Engine::new(
+            make_config(&tmp_fail, wf_fail),
+            ws_fail,
+            runner_fail,
+            FakeClock::new(),
+        )
+        .run();
         assert_eq!(state_fail.status, RunStatus::Escalate);
         assert!(
             state_fail.branch.is_none(),
@@ -5790,9 +5796,13 @@ on_fail = "implement"
             outcome: StageOutcome::Ok,
             ..StageResult::default()
         });
-        let state_pass =
-            Engine::new(make_config(&tmp_pass, wf_pass), ws_pass, runner_pass, FakeClock::new())
-                .run();
+        let state_pass = Engine::new(
+            make_config(&tmp_pass, wf_pass),
+            ws_pass,
+            runner_pass,
+            FakeClock::new(),
+        )
+        .run();
         assert_eq!(state_pass.status, RunStatus::Pass);
         assert!(
             state_pass.branch.is_some(),

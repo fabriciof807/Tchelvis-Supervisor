@@ -1461,7 +1461,11 @@ fn clean_tui_line(line: &str) -> &str {
 pub fn extract_tail_lines(raw_output: &str, max_lines: usize) -> Result<String> {
     let text = serde_json::from_str::<Value>(raw_output.trim())
         .ok()
-        .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(ToString::to_string))
+        .and_then(|v| {
+            v.get("text")
+                .and_then(|t| t.as_str())
+                .map(ToString::to_string)
+        })
         .unwrap_or_else(|| raw_output.to_string());
 
     let meaningful_lines: Vec<&str> = text

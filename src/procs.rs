@@ -300,7 +300,12 @@ mod tests {
             },
             OurProc {
                 pid: 999999,
-                argv: vec!["tchelvis".into(), "daemon".into(), "--socket".into(), "/tmp/test.sock".into()],
+                argv: vec![
+                    "tchelvis".into(),
+                    "daemon".into(),
+                    "--socket".into(),
+                    "/tmp/test.sock".into(),
+                ],
             },
         ];
         let out = restart(&procs, &fake_exe, &log_dir).unwrap();

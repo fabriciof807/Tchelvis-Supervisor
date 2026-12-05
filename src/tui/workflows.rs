@@ -1,5 +1,4 @@
-use crate::loops::models::{write_default_in_toml_file, load_project_models_from_repo};
-use crate::tui::keys::{KeyContext, KeyEntry, KeySection};
+use crate::loops::models::{load_project_models_from_repo, write_default_in_toml_file};
 use crate::loops::pipeline::{
     load_pipeline_state, parse_pipeline_toml, save_pipeline_state, FailurePolicy,
     PipelineDefinition, StepInput, StepOutcomeStatus, WorkflowRunState, WorkflowRunStatus,
@@ -11,6 +10,7 @@ use crate::loops::workflow::{
     Provider, UnresolvedStage, UnresolvedWorkflow, ValidationIssue, DEFAULT_ROLES,
     PRESET_WORKFLOWS,
 };
+use crate::tui::keys::{KeyContext, KeyEntry, KeySection};
 use anyhow::{bail, Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crossterm::execute;
@@ -133,7 +133,10 @@ impl WorkflowFileDraft {
         let mut out = String::new();
         out.push_str(&format!("name = {}\n", toml_quote(&self.name)));
         if !self.description.trim().is_empty() {
-            out.push_str(&format!("description = {}\n", toml_quote(&self.description)));
+            out.push_str(&format!(
+                "description = {}\n",
+                toml_quote(&self.description)
+            ));
         }
         for step in &self.steps {
             out.push_str("\n[[steps]]\n");
@@ -339,10 +342,16 @@ impl LoopFileDraft {
         let mut out = String::new();
         out.push_str(&format!("name = {}\n", toml_quote(&self.name)));
         if !self.description.trim().is_empty() {
-            out.push_str(&format!("description = {}\n", toml_quote(&self.description)));
+            out.push_str(&format!(
+                "description = {}\n",
+                toml_quote(&self.description)
+            ));
         }
         out.push_str(&format!("max_cycles = {}\n", self.max_cycles));
-        out.push_str(&format!("stage_timeout_secs = {}\n", self.stage_timeout_secs));
+        out.push_str(&format!(
+            "stage_timeout_secs = {}\n",
+            self.stage_timeout_secs
+        ));
         out.push_str(&format!("stall_secs = {}\n", self.stall_secs));
         out.push_str(&format!("tool_stall_secs = {}\n", self.tool_stall_secs));
         out.push_str(&format!("max_duration_secs = {}\n", self.max_duration_secs));
@@ -351,7 +360,10 @@ impl LoopFileDraft {
             out.push_str("\n[[stages]]\n");
             out.push_str(&format!("id = {}\n", toml_quote(&st.id)));
             if st.is_gate {
-                if st.checks.len() == 1 && st.command.is_some() && st.checks[0] == st.command.as_deref().unwrap_or("") {
+                if st.checks.len() == 1
+                    && st.command.is_some()
+                    && st.checks[0] == st.command.as_deref().unwrap_or("")
+                {
                     out.push_str(&format!("command = {}\n", toml_quote(&st.checks[0])));
                 } else {
                     let checks_toml = st
@@ -362,7 +374,10 @@ impl LoopFileDraft {
                         .join(", ");
                     out.push_str(&format!("checks = [{checks_toml}]\n"));
                 }
-                out.push_str(&format!("gate_mode = {}\n", toml_quote(st.gate_mode.as_str())));
+                out.push_str(&format!(
+                    "gate_mode = {}\n",
+                    toml_quote(st.gate_mode.as_str())
+                ));
                 if st.expect_fail {
                     out.push_str("expect_fail = true\n");
                 }
@@ -483,10 +498,7 @@ pub enum EditTarget {
     StageEditCheck(usize, usize),
     StageAddRead(usize),
     NewRoleName,
-    NewRoleModel {
-        name: String,
-        provider: Provider,
-    },
+    NewRoleModel { name: String, provider: Provider },
     NewGateName,
     GateTemplateName(usize),
     GateTemplateDescription(usize),
@@ -515,10 +527,15 @@ pub enum OptionPickerKind {
     StageRole(usize),
     StageProvider(usize),
     StageGateMode(usize),
-    StageTransition { stage_idx: usize, field: TransitionField },
+    StageTransition {
+        stage_idx: usize,
+        field: TransitionField,
+    },
     StageAddRead(usize),
     StageRemoveRead(usize),
-    NewRoleProvider { name: String },
+    NewRoleProvider {
+        name: String,
+    },
     NewRoleVerdictGate {
         name: String,
         provider: Provider,
@@ -555,9 +572,18 @@ pub struct PendingEditorRequest {
 
 #[derive(Debug, Clone)]
 pub enum EditorReloadTarget {
-    Role { name: String },
-    WorkflowStepInputFile { wf_idx: usize, step_idx: usize },
-    WorkflowStepInlinePrompt { wf_idx: usize, step_idx: usize, temp_path: PathBuf },
+    Role {
+        name: String,
+    },
+    WorkflowStepInputFile {
+        wf_idx: usize,
+        step_idx: usize,
+    },
+    WorkflowStepInlinePrompt {
+        wf_idx: usize,
+        step_idx: usize,
+        temp_path: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -687,9 +713,7 @@ impl WorkflowTuiState {
                     content: (*content).to_string(),
                     origin: ItemOrigin::BuiltIn,
                     path: None,
-                    default_provider_model: model_defaults
-                        .get(*name)
-                        .map(format_role_default),
+                    default_provider_model: model_defaults.get(*name).map(format_role_default),
                     has_verdict_marker: content.contains("VERDICT:"),
                 },
             );
@@ -706,9 +730,7 @@ impl WorkflowTuiState {
                         content,
                         origin: ItemOrigin::Global,
                         path: Some(path),
-                        default_provider_model: model_defaults
-                            .get(&name)
-                            .map(format_role_default),
+                        default_provider_model: model_defaults.get(&name).map(format_role_default),
                     },
                 );
             }
@@ -724,9 +746,7 @@ impl WorkflowTuiState {
                     content,
                     origin: ItemOrigin::Repo,
                     path: Some(path),
-                    default_provider_model: model_defaults
-                        .get(&name)
-                        .map(format_role_default),
+                    default_provider_model: model_defaults.get(&name).map(format_role_default),
                 },
             );
         }
@@ -923,10 +943,7 @@ impl WorkflowTuiState {
                         code: "missing_loop".to_string(),
                         stage_id: Some(step.id.clone()),
                         field: Some("loop".to_string()),
-                        message: format!(
-                            "Step '{}': Loop '{}' not found",
-                            step.id, step.loop_name
-                        ),
+                        message: format!("Step '{}': Loop '{}' not found", step.id, step.loop_name),
                     });
                 }
                 Some(lp) => {
@@ -1287,7 +1304,11 @@ impl WorkflowTuiState {
             WorkflowSubTab::Blocks => self.selected_bloco_idx,
         };
         let next = if delta < 0 {
-            if cur == 0 { len - 1 } else { cur - 1 }
+            if cur == 0 {
+                len - 1
+            } else {
+                cur - 1
+            }
         } else {
             (cur + 1) % len
         };
@@ -1438,10 +1459,8 @@ impl WorkflowTuiState {
                                         m.origin = ItemOrigin::Repo;
                                         m.dirty = false;
                                     }
-                                    self.status_message = Some(format!(
-                                        "Gate Template saved to {}",
-                                        path.display()
-                                    ));
+                                    self.status_message =
+                                        Some(format!("Gate Template saved to {}", path.display()));
                                 }
                                 Err(err) => {
                                     self.status_message =
@@ -1598,12 +1617,13 @@ impl WorkflowTuiState {
                                 .join(format!("{}.md", role.name))
                         })
                     } else {
-                        match ensure_dir_no_symlink(&self.repo_root, &[".loops", "roles"])
-                            .and_then(|dir| {
+                        match ensure_dir_no_symlink(&self.repo_root, &[".loops", "roles"]).and_then(
+                            |dir| {
                                 let p = dir.join(format!("{}.md", role.name));
                                 atomic_write_no_symlink(&p, &role.content, 0o644)?;
                                 Ok(p)
-                            }) {
+                            },
+                        ) {
                             Ok(p) => {
                                 self.status_message = Some(format!(
                                     "Role '{}' copied to {} before editing.",
@@ -1614,8 +1634,7 @@ impl WorkflowTuiState {
                                 p
                             }
                             Err(err) => {
-                                self.status_message =
-                                    Some(format!("Falha ao copiar role: {err}"));
+                                self.status_message = Some(format!("Falha ao copiar role: {err}"));
                                 return;
                             }
                         }
@@ -1716,13 +1735,7 @@ impl WorkflowTuiState {
                 let stage_fields = self
                     .active_loop()
                     .and_then(|l| l.stages.get(self.selected_stage_idx))
-                    .map(|s| {
-                        if s.is_gate {
-                            10 + s.checks.len()
-                        } else {
-                            10
-                        }
-                    })
+                    .map(|s| if s.is_gate { 10 + s.checks.len() } else { 10 })
                     .unwrap_or(0);
                 7 + stage_fields
             }
@@ -1805,7 +1818,11 @@ impl WorkflowTuiState {
                             self.option_picker = Some(OptionPicker {
                                 title: "gate_mode".to_string(),
                                 options: vec!["fail_fast".to_string(), "collect_all".to_string()],
-                                selected: if st.gate_mode == GateMode::FailFast { 0 } else { 1 },
+                                selected: if st.gate_mode == GateMode::FailFast {
+                                    0
+                                } else {
+                                    1
+                                },
                                 kind: OptionPickerKind::StageGateMode(stage_idx),
                             });
                             self.input_mode = InputMode::SelectingOption;
@@ -1991,11 +2008,7 @@ impl WorkflowTuiState {
                                     true,
                                 );
                             } else {
-                                self.open_transition_picker(
-                                    stage_idx,
-                                    TransitionField::Next,
-                                    true,
-                                );
+                                self.open_transition_picker(stage_idx, TransitionField::Next, true);
                             }
                         }
                         _ => {
@@ -2130,7 +2143,8 @@ impl WorkflowTuiState {
                 self.workflows.push(draft);
                 self.active_workflow_idx = self.workflows.len() - 1;
                 self.selected_step_idx = 0;
-                self.status_message = Some(format!("Workflow '{slug}' created (press 's' to save)."));
+                self.status_message =
+                    Some(format!("Workflow '{slug}' created (press 's' to save)."));
             }
             EditTarget::NewLoopName => {
                 let slug = val.trim().to_string();
@@ -2354,7 +2368,10 @@ impl WorkflowTuiState {
                 let model_opt = if model.is_empty() { None } else { Some(model) };
                 self.option_picker = Some(OptionPicker {
                     title: "Supports verdict_gate?".to_string(),
-                    options: vec!["No (default)".to_string(), "Yes (VERDICT: PASS / RETRY)".to_string()],
+                    options: vec![
+                        "No (default)".to_string(),
+                        "Yes (VERDICT: PASS / RETRY)".to_string(),
+                    ],
                     selected: 0,
                     kind: OptionPickerKind::NewRoleVerdictGate {
                         name,
@@ -2390,7 +2407,8 @@ impl WorkflowTuiState {
                     dirty: true,
                 });
                 self.selected_bloco_idx = self.roles.len() + self.gate_templates.len() - 1;
-                self.status_message = Some(format!("Template '{name}' created (press 's' to save)."));
+                self.status_message =
+                    Some(format!("Template '{name}' created (press 's' to save)."));
             }
             EditTarget::GateTemplateName(idx) => {
                 if let Some(g) = self.gate_templates.get_mut(idx) {
@@ -2777,8 +2795,7 @@ impl WorkflowTuiState {
                         if let Some(wf) = self.active_workflow_mut() {
                             wf.run_state = Some(state);
                         }
-                        self.status_message =
-                            Some(format!("Step {} skipped (Skipped).", idx + 1));
+                        self.status_message = Some(format!("Step {} skipped (Skipped).", idx + 1));
                     }
                 }
             }
@@ -2810,7 +2827,8 @@ impl WorkflowTuiState {
             ConfirmAction::CopyPresetLoopToRepo(idx) => {
                 if let Some(lp) = self.loops.get(idx).cloned() {
                     let toml_str = lp.to_toml();
-                    if let Ok(dir) = ensure_dir_no_symlink(&self.repo_root, &[".loops", "workflows"])
+                    if let Ok(dir) =
+                        ensure_dir_no_symlink(&self.repo_root, &[".loops", "workflows"])
                     {
                         let path = dir.join(format!("{}.toml", lp.name));
                         if atomic_write_no_symlink(&path, &toml_str, 0o644).is_ok() {
@@ -2862,10 +2880,7 @@ impl WorkflowTuiState {
                 " — Confirm",
                 KeySection::new(
                     "Confirm",
-                    vec![
-                        KeyEntry::new("y", "Yes"),
-                        KeyEntry::new("N/Esc", "No"),
-                    ],
+                    vec![KeyEntry::new("y", "Yes"), KeyEntry::new("N/Esc", "No")],
                 ),
             ),
             InputMode::TomlModal => (
@@ -2956,7 +2971,10 @@ impl WorkflowTuiState {
         };
         let line = Line::from(vec![
             Span::raw(" Sub-tabs: "),
-            Span::styled(" [1] Loops ", tab_style(self.sub_tab == WorkflowSubTab::Loops)),
+            Span::styled(
+                " [1] Loops ",
+                tab_style(self.sub_tab == WorkflowSubTab::Loops),
+            ),
             Span::raw(" "),
             Span::styled(
                 " [2] Blocks (Roles & Gates) ",
@@ -2974,11 +2992,24 @@ impl WorkflowTuiState {
 
         let report = self.active_validation_report();
         let status_badge = if !report.errors.is_empty() {
-            Span::styled("✗", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
+            Span::styled(
+                "✗",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )
         } else if !report.warnings.is_empty() {
-            Span::styled("▲", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+            Span::styled(
+                "▲",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )
         } else {
-            Span::styled("●", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+            Span::styled(
+                "●",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            )
         };
 
         let file_header = match self.sub_tab {
@@ -3046,7 +3077,11 @@ impl WorkflowTuiState {
                                         .map(|p| p.as_str().to_string())
                                         .unwrap_or_else(|| "default".to_string());
                                     let ed = if st.edits { " [edits]" } else { "" };
-                                    let vg = if st.verdict_gate { " [verdict_gate]" } else { "" };
+                                    let vg = if st.verdict_gate {
+                                        " [verdict_gate]"
+                                    } else {
+                                        ""
+                                    };
                                     let trans = if st.verdict_gate {
                                         format!(
                                             "pass:{} retry:{}",
@@ -3083,17 +3118,18 @@ impl WorkflowTuiState {
                             .borders(Borders::ALL)
                             .border_style(border_style),
                     )
-                    .highlight_style(Style::default().bg(Color::DarkGray).add_modifier(Modifier::BOLD))
+                    .highlight_style(
+                        Style::default()
+                            .bg(Color::DarkGray)
+                            .add_modifier(Modifier::BOLD),
+                    )
                     .highlight_symbol("▶ ");
                 frame.render_stateful_widget(list, chunks[1], &mut state);
             }
             WorkflowSubTab::Blocks => {
                 let mut items = Vec::new();
                 for role in &self.roles {
-                    let prov = role
-                        .default_provider_model
-                        .as_deref()
-                        .unwrap_or("default");
+                    let prov = role.default_provider_model.as_deref().unwrap_or("default");
                     let vg = if role.has_verdict_marker {
                         " [verdict_gate]"
                     } else {
@@ -3132,7 +3168,11 @@ impl WorkflowTuiState {
                             .borders(Borders::ALL)
                             .border_style(border_style),
                     )
-                    .highlight_style(Style::default().bg(Color::DarkGray).add_modifier(Modifier::BOLD))
+                    .highlight_style(
+                        Style::default()
+                            .bg(Color::DarkGray)
+                            .add_modifier(Modifier::BOLD),
+                    )
                     .highlight_symbol("▶ ");
                 frame.render_stateful_widget(list, chunks[1], &mut state);
             }
@@ -3151,15 +3191,22 @@ impl WorkflowTuiState {
             .border_style(border_style);
 
         let mut lines: Vec<Line> = Vec::new();
-        let field_line = |idx: usize, label: &str, value: String, focused: bool, selected: usize| {
-            let marker = if focused && idx == selected { "▶ " } else { "  " };
-            let style = if focused && idx == selected {
-                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
+        let field_line =
+            |idx: usize, label: &str, value: String, focused: bool, selected: usize| {
+                let marker = if focused && idx == selected {
+                    "▶ "
+                } else {
+                    "  "
+                };
+                let style = if focused && idx == selected {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                Line::from(Span::styled(format!("{marker}{label}: {value}"), style))
             };
-            Line::from(Span::styled(format!("{marker}{label}: {value}"), style))
-        };
         let focused = self.focus == FocusPane::Inspector;
 
         match self.sub_tab {
@@ -3174,47 +3221,225 @@ impl WorkflowTuiState {
                         "── Loop Globals ──",
                         Style::default().add_modifier(Modifier::BOLD),
                     )));
-                    lines.push(field_line(0, "name", lp.name.clone(), focused, self.inspector_field_idx));
-                    lines.push(field_line(1, "description", lp.description.clone(), focused, self.inspector_field_idx));
-                    lines.push(field_line(2, "max_cycles", lp.max_cycles.to_string(), focused, self.inspector_field_idx));
-                    lines.push(field_line(3, "stage_timeout_secs", lp.stage_timeout_secs.to_string(), focused, self.inspector_field_idx));
-                    lines.push(field_line(4, "stall_secs", lp.stall_secs.to_string(), focused, self.inspector_field_idx));
-                    lines.push(field_line(5, "tool_stall_secs", lp.tool_stall_secs.to_string(), focused, self.inspector_field_idx));
-                    lines.push(field_line(6, "max_duration_secs", lp.max_duration_secs.to_string(), focused, self.inspector_field_idx));
+                    lines.push(field_line(
+                        0,
+                        "name",
+                        lp.name.clone(),
+                        focused,
+                        self.inspector_field_idx,
+                    ));
+                    lines.push(field_line(
+                        1,
+                        "description",
+                        lp.description.clone(),
+                        focused,
+                        self.inspector_field_idx,
+                    ));
+                    lines.push(field_line(
+                        2,
+                        "max_cycles",
+                        lp.max_cycles.to_string(),
+                        focused,
+                        self.inspector_field_idx,
+                    ));
+                    lines.push(field_line(
+                        3,
+                        "stage_timeout_secs",
+                        lp.stage_timeout_secs.to_string(),
+                        focused,
+                        self.inspector_field_idx,
+                    ));
+                    lines.push(field_line(
+                        4,
+                        "stall_secs",
+                        lp.stall_secs.to_string(),
+                        focused,
+                        self.inspector_field_idx,
+                    ));
+                    lines.push(field_line(
+                        5,
+                        "tool_stall_secs",
+                        lp.tool_stall_secs.to_string(),
+                        focused,
+                        self.inspector_field_idx,
+                    ));
+                    lines.push(field_line(
+                        6,
+                        "max_duration_secs",
+                        lp.max_duration_secs.to_string(),
+                        focused,
+                        self.inspector_field_idx,
+                    ));
 
                     if let Some(st) = lp.stages.get(self.selected_stage_idx) {
                         lines.push(Line::from(Span::styled(
                             format!("── Stage: {} ──", st.id),
                             Style::default().add_modifier(Modifier::BOLD),
                         )));
-                        lines.push(field_line(7, "id", st.id.clone(), focused, self.inspector_field_idx));
+                        lines.push(field_line(
+                            7,
+                            "id",
+                            st.id.clone(),
+                            focused,
+                            self.inspector_field_idx,
+                        ));
                         if st.is_gate {
-                            lines.push(field_line(8, "gate_mode", st.gate_mode.as_str().to_string(), focused, self.inspector_field_idx));
-                            lines.push(field_line(9, "expect_fail", format!("[{}]", if st.expect_fail { "x" } else { " " }), focused, self.inspector_field_idx));
-                            lines.push(field_line(10, "timeout_secs", st.timeout_secs.map(|v| v.to_string()).unwrap_or_else(|| "(default)".to_string()), focused, self.inspector_field_idx));
-                            lines.push(field_line(11, "writes", st.writes.clone().unwrap_or_else(|| "(none)".to_string()), focused, self.inspector_field_idx));
-                            lines.push(field_line(12, "edits", format!("[{}]", if st.edits { "x" } else { " " }), focused, self.inspector_field_idx));
-                            lines.push(field_line(13, "on_pass", st.on_pass.clone().unwrap_or_default(), focused, self.inspector_field_idx));
-                            lines.push(field_line(14, "on_fail (max_cycles)", st.on_fail.clone().unwrap_or_default(), focused, self.inspector_field_idx));
-                            lines.push(field_line(15, "+ Add check", "[Enter]".to_string(), focused, self.inspector_field_idx));
-                            lines.push(field_line(16, "- Remove last check", "[Enter]".to_string(), focused, self.inspector_field_idx));
+                            lines.push(field_line(
+                                8,
+                                "gate_mode",
+                                st.gate_mode.as_str().to_string(),
+                                focused,
+                                self.inspector_field_idx,
+                            ));
+                            lines.push(field_line(
+                                9,
+                                "expect_fail",
+                                format!("[{}]", if st.expect_fail { "x" } else { " " }),
+                                focused,
+                                self.inspector_field_idx,
+                            ));
+                            lines.push(field_line(
+                                10,
+                                "timeout_secs",
+                                st.timeout_secs
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_else(|| "(default)".to_string()),
+                                focused,
+                                self.inspector_field_idx,
+                            ));
+                            lines.push(field_line(
+                                11,
+                                "writes",
+                                st.writes.clone().unwrap_or_else(|| "(none)".to_string()),
+                                focused,
+                                self.inspector_field_idx,
+                            ));
+                            lines.push(field_line(
+                                12,
+                                "edits",
+                                format!("[{}]", if st.edits { "x" } else { " " }),
+                                focused,
+                                self.inspector_field_idx,
+                            ));
+                            lines.push(field_line(
+                                13,
+                                "on_pass",
+                                st.on_pass.clone().unwrap_or_default(),
+                                focused,
+                                self.inspector_field_idx,
+                            ));
+                            lines.push(field_line(
+                                14,
+                                "on_fail (max_cycles)",
+                                st.on_fail.clone().unwrap_or_default(),
+                                focused,
+                                self.inspector_field_idx,
+                            ));
+                            lines.push(field_line(
+                                15,
+                                "+ Add check",
+                                "[Enter]".to_string(),
+                                focused,
+                                self.inspector_field_idx,
+                            ));
+                            lines.push(field_line(
+                                16,
+                                "- Remove last check",
+                                "[Enter]".to_string(),
+                                focused,
+                                self.inspector_field_idx,
+                            ));
                             for (ci, chk) in st.checks.iter().enumerate() {
-                                lines.push(field_line(17 + ci, &format!("check[{}]", ci + 1), chk.clone(), focused, self.inspector_field_idx));
+                                lines.push(field_line(
+                                    17 + ci,
+                                    &format!("check[{}]", ci + 1),
+                                    chk.clone(),
+                                    focused,
+                                    self.inspector_field_idx,
+                                ));
                             }
                         } else {
-                            lines.push(field_line(8, "role", st.role.clone(), focused, self.inspector_field_idx));
-                            lines.push(field_line(9, "provider", st.provider.map(|p| p.as_str().to_string()).unwrap_or_else(|| "(default)".to_string()), focused, self.inspector_field_idx));
-                            lines.push(field_line(10, "model", st.model.clone().unwrap_or_else(|| "(default)".to_string()), focused, self.inspector_field_idx));
-                            lines.push(field_line(11, "+ reads", st.reads.join(", "), focused, self.inspector_field_idx));
-                            lines.push(field_line(12, "- remove read", format!("{} items", st.reads.len()), focused, self.inspector_field_idx));
-                            lines.push(field_line(13, "writes", st.writes.clone().unwrap_or_else(|| "(none)".to_string()), focused, self.inspector_field_idx));
-                            lines.push(field_line(14, "edits", format!("[{}]", if st.edits { "x" } else { " " }), focused, self.inspector_field_idx));
-                            lines.push(field_line(15, "verdict_gate", format!("[{}]", if st.verdict_gate { "x" } else { " " }), focused, self.inspector_field_idx));
+                            lines.push(field_line(
+                                8,
+                                "role",
+                                st.role.clone(),
+                                focused,
+                                self.inspector_field_idx,
+                            ));
+                            lines.push(field_line(
+                                9,
+                                "provider",
+                                st.provider
+                                    .map(|p| p.as_str().to_string())
+                                    .unwrap_or_else(|| "(default)".to_string()),
+                                focused,
+                                self.inspector_field_idx,
+                            ));
+                            lines.push(field_line(
+                                10,
+                                "model",
+                                st.model.clone().unwrap_or_else(|| "(default)".to_string()),
+                                focused,
+                                self.inspector_field_idx,
+                            ));
+                            lines.push(field_line(
+                                11,
+                                "+ reads",
+                                st.reads.join(", "),
+                                focused,
+                                self.inspector_field_idx,
+                            ));
+                            lines.push(field_line(
+                                12,
+                                "- remove read",
+                                format!("{} items", st.reads.len()),
+                                focused,
+                                self.inspector_field_idx,
+                            ));
+                            lines.push(field_line(
+                                13,
+                                "writes",
+                                st.writes.clone().unwrap_or_else(|| "(none)".to_string()),
+                                focused,
+                                self.inspector_field_idx,
+                            ));
+                            lines.push(field_line(
+                                14,
+                                "edits",
+                                format!("[{}]", if st.edits { "x" } else { " " }),
+                                focused,
+                                self.inspector_field_idx,
+                            ));
+                            lines.push(field_line(
+                                15,
+                                "verdict_gate",
+                                format!("[{}]", if st.verdict_gate { "x" } else { " " }),
+                                focused,
+                                self.inspector_field_idx,
+                            ));
                             if st.verdict_gate {
-                                lines.push(field_line(16, "on_pass", st.on_pass.clone().unwrap_or_default(), focused, self.inspector_field_idx));
-                                lines.push(field_line(17, "on_retry", st.on_retry.clone().unwrap_or_default(), focused, self.inspector_field_idx));
+                                lines.push(field_line(
+                                    16,
+                                    "on_pass",
+                                    st.on_pass.clone().unwrap_or_default(),
+                                    focused,
+                                    self.inspector_field_idx,
+                                ));
+                                lines.push(field_line(
+                                    17,
+                                    "on_retry",
+                                    st.on_retry.clone().unwrap_or_default(),
+                                    focused,
+                                    self.inspector_field_idx,
+                                ));
                             } else {
-                                lines.push(field_line(16, "next", st.next.clone().unwrap_or_default(), focused, self.inspector_field_idx));
+                                lines.push(field_line(
+                                    16,
+                                    "next",
+                                    st.next.clone().unwrap_or_default(),
+                                    focused,
+                                    self.inspector_field_idx,
+                                ));
                             }
                         }
                     }
@@ -3228,7 +3453,9 @@ impl WorkflowTuiState {
                             let used_in: Vec<&str> = self
                                 .loops
                                 .iter()
-                                .filter(|l| l.stages.iter().any(|s| !s.is_gate && s.role == role.name))
+                                .filter(|l| {
+                                    l.stages.iter().any(|s| !s.is_gate && s.role == role.name)
+                                })
                                 .map(|l| l.name.as_str())
                                 .collect();
                             lines.push(Line::from(format!(
@@ -3240,11 +3467,17 @@ impl WorkflowTuiState {
                             )));
                             lines.push(Line::from(format!(
                                 "Provider/Model: {}",
-                                role.default_provider_model.as_deref().unwrap_or("(default)")
+                                role.default_provider_model
+                                    .as_deref()
+                                    .unwrap_or("(default)")
                             )));
                             lines.push(Line::from(format!(
                                 "Tag VERDICT:: {}",
-                                if role.has_verdict_marker { "present" } else { "absent" }
+                                if role.has_verdict_marker {
+                                    "present"
+                                } else {
+                                    "absent"
+                                }
                             )));
                             lines.push(Line::from(format!(
                                 "Used in Loops: {}",
@@ -3255,22 +3488,78 @@ impl WorkflowTuiState {
                                 }
                             )));
                             lines.push(Line::from("── Markdown Preview (read-only) ──"));
-                            for md_line in role.content.lines().skip(self.role_preview_scroll as usize) {
+                            for md_line in
+                                role.content.lines().skip(self.role_preview_scroll as usize)
+                            {
                                 lines.push(Line::from(md_line.to_string()));
                             }
                         }
                     }
                     Some(BlocoEntry::GateTemplate(idx)) => {
                         if let Some(item) = self.gate_templates.get(*idx) {
-                            lines.push(field_line(0, "name", item.template.name.clone(), focused, self.inspector_field_idx));
-                            lines.push(field_line(1, "description", item.template.description.clone(), focused, self.inspector_field_idx));
-                            lines.push(field_line(2, "gate_mode", item.template.gate_mode.as_str().to_string(), focused, self.inspector_field_idx));
-                            lines.push(field_line(3, "expect_fail", format!("[{}]", if item.template.expect_fail { "x" } else { " " }), focused, self.inspector_field_idx));
-                            lines.push(field_line(4, "timeout_secs", item.template.timeout_secs.map(|v| v.to_string()).unwrap_or_else(|| "(default)".to_string()), focused, self.inspector_field_idx));
-                            lines.push(field_line(5, "writes", item.template.writes.clone().unwrap_or_else(|| "(none)".to_string()), focused, self.inspector_field_idx));
-                            lines.push(field_line(6, "+ Add check", "[Enter]".to_string(), focused, self.inspector_field_idx));
+                            lines.push(field_line(
+                                0,
+                                "name",
+                                item.template.name.clone(),
+                                focused,
+                                self.inspector_field_idx,
+                            ));
+                            lines.push(field_line(
+                                1,
+                                "description",
+                                item.template.description.clone(),
+                                focused,
+                                self.inspector_field_idx,
+                            ));
+                            lines.push(field_line(
+                                2,
+                                "gate_mode",
+                                item.template.gate_mode.as_str().to_string(),
+                                focused,
+                                self.inspector_field_idx,
+                            ));
+                            lines.push(field_line(
+                                3,
+                                "expect_fail",
+                                format!("[{}]", if item.template.expect_fail { "x" } else { " " }),
+                                focused,
+                                self.inspector_field_idx,
+                            ));
+                            lines.push(field_line(
+                                4,
+                                "timeout_secs",
+                                item.template
+                                    .timeout_secs
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_else(|| "(default)".to_string()),
+                                focused,
+                                self.inspector_field_idx,
+                            ));
+                            lines.push(field_line(
+                                5,
+                                "writes",
+                                item.template
+                                    .writes
+                                    .clone()
+                                    .unwrap_or_else(|| "(none)".to_string()),
+                                focused,
+                                self.inspector_field_idx,
+                            ));
+                            lines.push(field_line(
+                                6,
+                                "+ Add check",
+                                "[Enter]".to_string(),
+                                focused,
+                                self.inspector_field_idx,
+                            ));
                             for (ci, chk) in item.template.checks.iter().enumerate() {
-                                lines.push(field_line(7 + ci, &format!("check[{}]", ci + 1), chk.clone(), focused, self.inspector_field_idx));
+                                lines.push(field_line(
+                                    7 + ci,
+                                    &format!("check[{}]", ci + 1),
+                                    chk.clone(),
+                                    focused,
+                                    self.inspector_field_idx,
+                                ));
                             }
                         }
                     }
@@ -3279,13 +3568,21 @@ impl WorkflowTuiState {
             }
         }
 
-        frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), area);
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(block)
+                .wrap(Wrap { trim: false }),
+            area,
+        );
     }
 
     fn render_validation_panel(&self, frame: &mut Frame, area: Rect) {
         let report = self.active_validation_report();
         let (badge, color) = if !report.errors.is_empty() {
-            (format!("✗ INVALID ({} err)", report.errors.len()), Color::Red)
+            (
+                format!("✗ INVALID ({} err)", report.errors.len()),
+                Color::Red,
+            )
         } else if !report.warnings.is_empty() {
             (
                 format!("▲ VALID ({} warn)", report.warnings.len()),
@@ -3405,7 +3702,11 @@ impl WorkflowTuiState {
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(Color::Cyan)),
             )
-            .highlight_style(Style::default().bg(Color::DarkGray).add_modifier(Modifier::BOLD))
+            .highlight_style(
+                Style::default()
+                    .bg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            )
             .highlight_symbol("▶ ");
         frame.render_stateful_widget(list, popup, &mut state);
     }
@@ -3442,9 +3743,7 @@ pub fn parse_editor_command(
     }
 
     let parts = split_shell_words(raw)?;
-    let (bin, args) = parts
-        .split_first()
-        .context("empty editor command")?;
+    let (bin, args) = parts.split_first().context("empty editor command")?;
     Ok((bin.clone(), args.to_vec()))
 }
 
@@ -3560,7 +3859,10 @@ where
     runner(&bin, &args, file_path)
 }
 
-pub fn launch_external_editor<B: Backend>(terminal: &mut Terminal<B>, file_path: &Path) -> Result<()> {
+pub fn launch_external_editor<B: Backend>(
+    terminal: &mut Terminal<B>,
+    file_path: &Path,
+) -> Result<()> {
     let visual = std::env::var("VISUAL").ok();
     let editor = std::env::var("EDITOR").ok();
     let mut ops = CrosstermEditorOps { terminal };
@@ -4117,7 +4419,11 @@ on_fail = "repro"
             .unwrap();
 
         assert!(!state.active_loop().unwrap().stages[0].expect_fail);
-        assert!(!state.active_loop().unwrap().to_toml().contains("expect_fail = true"));
+        assert!(!state
+            .active_loop()
+            .unwrap()
+            .to_toml()
+            .contains("expect_fail = true"));
 
         // Focus Inspector and navigate to [x] expect_fail (field idx 9 = 7 globals + 2)
         state.focus = FocusPane::Inspector;
@@ -4125,7 +4431,11 @@ on_fail = "repro"
         state.handle_key(key(KeyCode::Char(' '))).unwrap();
 
         assert!(state.active_loop().unwrap().stages[0].expect_fail);
-        assert!(state.active_loop().unwrap().to_toml().contains("expect_fail = true"));
+        assert!(state
+            .active_loop()
+            .unwrap()
+            .to_toml()
+            .contains("expect_fail = true"));
 
         let rendered = render_state(&state);
         assert!(rendered.contains("[expect_fail]"), "got:\n{rendered}");
@@ -4160,7 +4470,11 @@ on_fail = "repro"
     fn paused_pipeline_state_still_loads_but_has_no_ui_actions() {
         let tmp = TempDir::new().unwrap();
         let pipelines_dir = tmp.path().join(".loops").join("pipelines");
-        let run_dir = tmp.path().join(".loops").join("pipeline-runs").join("run-1");
+        let run_dir = tmp
+            .path()
+            .join(".loops")
+            .join("pipeline-runs")
+            .join("run-1");
         fs::create_dir_all(&pipelines_dir).unwrap();
         fs::create_dir_all(&run_dir).unwrap();
 

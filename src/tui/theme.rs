@@ -102,35 +102,35 @@ impl Theme {
             },
             ThemeName::Kanagawa => Self {
                 name: ThemeName::Kanagawa,
-                bg: Color::Rgb(31, 31, 40),          // sumiInk1
-                surface: Color::Rgb(42, 42, 55),     // sumiInk2
-                text: Color::Rgb(220, 215, 186),     // fujiWhite
-                muted: Color::Rgb(114, 113, 105),    // fujiGray
-                border: Color::Rgb(84, 84, 109),     // sumiInk4
+                bg: Color::Rgb(31, 31, 40),              // sumiInk1
+                surface: Color::Rgb(42, 42, 55),         // sumiInk2
+                text: Color::Rgb(220, 215, 186),         // fujiWhite
+                muted: Color::Rgb(114, 113, 105),        // fujiGray
+                border: Color::Rgb(84, 84, 109),         // sumiInk4
                 border_focus: Color::Rgb(126, 156, 216), // crystalBlue
                 accent: Color::Rgb(126, 156, 216),
                 accent_fg: Color::Rgb(22, 22, 29),
-                success: Color::Rgb(152, 187, 108),  // springGreen
-                warning: Color::Rgb(230, 195, 132),  // carpYellow
-                danger: Color::Rgb(228, 104, 118),   // waveRed
-                info: Color::Rgb(127, 180, 202),     // springBlue
+                success: Color::Rgb(152, 187, 108), // springGreen
+                warning: Color::Rgb(230, 195, 132), // carpYellow
+                danger: Color::Rgb(228, 104, 118),  // waveRed
+                info: Color::Rgb(127, 180, 202),    // springBlue
                 selection_bg: Color::Rgb(45, 79, 103), // waveBlue2
                 selection_fg: Color::Rgb(220, 215, 186),
             },
             ThemeName::Gruvbox => Self {
                 name: ThemeName::Gruvbox,
-                bg: Color::Rgb(29, 32, 33),          // bg0_h
-                surface: Color::Rgb(40, 40, 40),     // bg0
-                text: Color::Rgb(235, 219, 178),     // fg
-                muted: Color::Rgb(146, 131, 116),    // gray
-                border: Color::Rgb(80, 73, 69),      // bg2
+                bg: Color::Rgb(29, 32, 33),             // bg0_h
+                surface: Color::Rgb(40, 40, 40),        // bg0
+                text: Color::Rgb(235, 219, 178),        // fg
+                muted: Color::Rgb(146, 131, 116),       // gray
+                border: Color::Rgb(80, 73, 69),         // bg2
                 border_focus: Color::Rgb(250, 189, 47), // yellow
-                accent: Color::Rgb(254, 128, 25),    // orange
+                accent: Color::Rgb(254, 128, 25),       // orange
                 accent_fg: Color::Rgb(29, 32, 33),
-                success: Color::Rgb(184, 187, 38),   // green
-                warning: Color::Rgb(250, 189, 47),   // yellow
-                danger: Color::Rgb(251, 73, 52),     // red
-                info: Color::Rgb(131, 165, 152),     // aqua
+                success: Color::Rgb(184, 187, 38),    // green
+                warning: Color::Rgb(250, 189, 47),    // yellow
+                danger: Color::Rgb(251, 73, 52),      // red
+                info: Color::Rgb(131, 165, 152),      // aqua
                 selection_bg: Color::Rgb(60, 56, 54), // bg1
                 selection_fg: Color::Rgb(251, 241, 199),
             },

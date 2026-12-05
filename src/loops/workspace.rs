@@ -1216,9 +1216,8 @@ impl Workspace for GitWorkspace {
             stat_cmd.arg(format!(":(literal){path}"));
         }
         let (stat_output, stat_truncated) = run_bounded_git_diff(stat_cmd, MAX_DIFF_BYTES)?;
-        let mut stat_block = format!(
-            "# [tchelvis: arquivos gerados/lockfiles resumidos com --stat]\n{stat_output}"
-        );
+        let mut stat_block =
+            format!("# [tchelvis: arquivos gerados/lockfiles resumidos com --stat]\n{stat_output}");
         if stat_truncated || stat_block.len() > MAX_DIFF_BYTES {
             if !stat_truncated {
                 let mut end = MAX_DIFF_BYTES.min(stat_block.len());
@@ -2655,7 +2654,11 @@ mod tests {
         let mut ws = GitWorkspace::create(&repo, &run, "loop/diff-mixed", false).unwrap();
 
         fs::create_dir_all(ws.path().join("src")).unwrap();
-        fs::write(ws.path().join("src/lib.rs"), "pub fn hello() -> i32 { 42 }\n").unwrap();
+        fs::write(
+            ws.path().join("src/lib.rs"),
+            "pub fn hello() -> i32 { 42 }\n",
+        )
+        .unwrap();
         fs::write(
             ws.path().join("Cargo.lock"),
             "version = 3\n[[package]]\nname = \"noisy-crate\"\n",
@@ -2701,7 +2704,11 @@ mod tests {
         let mut ws = GitWorkspace::create(&repo, &run, "loop/diff-normal", false).unwrap();
 
         fs::create_dir_all(ws.path().join("src")).unwrap();
-        fs::write(ws.path().join("src/lib.rs"), "pub fn pure() -> bool { true }\n").unwrap();
+        fs::write(
+            ws.path().join("src/lib.rs"),
+            "pub fn pure() -> bool { true }\n",
+        )
+        .unwrap();
 
         let tree = ws.snapshot().unwrap();
         let diff = ws.diff(&tree).unwrap();

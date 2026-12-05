@@ -43,9 +43,7 @@ pub fn render_markdown(input: &str, max_width: usize, theme: &Theme) -> Vec<Line
         }
 
         if let Some(h) = t.strip_prefix("### ") {
-            let style = Style::default()
-                .fg(theme.info)
-                .add_modifier(Modifier::BOLD);
+            let style = Style::default().fg(theme.info).add_modifier(Modifier::BOLD);
             for chunk in wrap_plain(h, width) {
                 lines.push(Line::from(Span::styled(chunk, style)));
             }
@@ -70,11 +68,16 @@ pub fn render_markdown(input: &str, max_width: usize, theme: &Theme) -> Vec<Line
             continue;
         }
 
-        if let Some(rest) = t.strip_prefix("- [x] ").or_else(|| t.strip_prefix("- [X] ")) {
+        if let Some(rest) = t
+            .strip_prefix("- [x] ")
+            .or_else(|| t.strip_prefix("- [X] "))
+        {
             render_prefixed_inline(
                 &mut lines,
                 "✓ ",
-                Style::default().fg(theme.success).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme.success)
+                    .add_modifier(Modifier::BOLD),
                 rest,
                 width,
                 theme,
@@ -178,10 +181,7 @@ fn parse_inline_spans(text: &str, base_style: Style, theme: &Theme) -> Vec<Span<
                     spans.push(Span::styled(std::mem::take(&mut buf), base_style));
                 }
                 let bold: String = chars[i + 2..i + 2 + end].iter().collect();
-                spans.push(Span::styled(
-                    bold,
-                    base_style.add_modifier(Modifier::BOLD),
-                ));
+                spans.push(Span::styled(bold, base_style.add_modifier(Modifier::BOLD)));
                 i = i + 2 + end + 2;
                 continue;
             }
@@ -261,7 +261,9 @@ mod tests {
         let plain: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
         assert!(plain.iter().any(|l| l == "Title"));
         assert!(plain.iter().any(|l| l == "Section"));
-        assert!(plain.iter().any(|l| l.contains("✓ Done with bold and code")));
+        assert!(plain
+            .iter()
+            .any(|l| l.contains("✓ Done with bold and code")));
         assert!(plain.iter().any(|l| l.contains("☐ Todo")));
         assert!(plain.iter().any(|l| l.contains("  let x = 1;")));
     }
@@ -269,7 +271,8 @@ mod tests {
     #[test]
     fn wraps_long_paragraphs_within_max_width() {
         let theme = Theme::default();
-        let md = "This is a deliberately long paragraph that should wrap cleanly across multiple lines.";
+        let md =
+            "This is a deliberately long paragraph that should wrap cleanly across multiple lines.";
         let lines = render_markdown(md, 24, &theme);
         assert!(lines.len() >= 3);
         for l in &lines {

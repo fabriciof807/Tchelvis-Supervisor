@@ -1,18 +1,18 @@
 use crate::assistant::client::{ChatMessage, ChatRole, HttpLlmClient, LlmClient};
-use crate::tui::keys::{KeyContext, KeyEntry, KeySection};
 use crate::assistant::context::{
     apply_assistant_actions, build_board_context, build_chat_messages_windowed,
     build_plan_tickets_messages, build_summarize_ticket_messages, parse_assistant_actions,
     AssistantAction,
 };
-use crate::assistant::history::{
-    append_message, clear_history, load_history, set_outcome, Outcome,
-};
 use crate::assistant::discover::{
     apply_discovered_model, discover_local_models, save_assistant_config, DiscoveredModel,
 };
+use crate::assistant::history::{
+    append_message, clear_history, load_history, set_outcome, Outcome,
+};
 use crate::config::{AssistantConfig, CockpitPaths};
 use crate::orch::store::OrchStore;
+use crate::tui::keys::{KeyContext, KeyEntry, KeySection};
 use crate::tui::markdown::render_markdown;
 use crate::tui::mouse::{HitMap, HitTarget};
 use crate::tui::text_input::TextInput;
@@ -192,9 +192,8 @@ impl AssistantTuiState {
                 self.status_message =
                     Some("pending actions restored; review before applying".to_string());
             } else {
-                self.status_message = Some(
-                    "pending actions belong to another repository; not restored".to_string(),
-                );
+                self.status_message =
+                    Some("pending actions belong to another repository; not restored".to_string());
             }
         }
         self.follow_bottom = true;
@@ -211,10 +210,8 @@ impl AssistantTuiState {
     }
 
     pub fn request_external_editor(&mut self) -> Result<()> {
-        let tmp_path = std::env::temp_dir().join(format!(
-            "tchelvis-assistant-prompt-{}.md",
-            unix_now_ms()
-        ));
+        let tmp_path =
+            std::env::temp_dir().join(format!("tchelvis-assistant-prompt-{}.md", unix_now_ms()));
         std::fs::write(&tmp_path, self.input.text())?;
         self.pending_editor = Some(tmp_path);
         Ok(())
@@ -356,7 +353,9 @@ impl AssistantTuiState {
                     self.discovery_rx = None;
                     let filtered: Vec<DiscoveredModel> = models
                         .into_iter()
-                        .filter(|m| m.base_url != self.config.base_url || m.model != self.config.model)
+                        .filter(|m| {
+                            m.base_url != self.config.base_url || m.model != self.config.model
+                        })
                         .collect();
                     if !filtered.is_empty() {
                         self.discovered_models = filtered;
@@ -532,9 +531,8 @@ impl AssistantTuiState {
                 if let Some(tid) = selected_ticket_id {
                     self.start_summarize_ticket(tid);
                 } else {
-                    self.status_message = Some(
-                        "Select a ticket in [1] Board & Runs to summarize".to_string(),
-                    );
+                    self.status_message =
+                        Some("Select a ticket in [1] Board & Runs to summarize".to_string());
                 }
             }
             KeyCode::Char('A') => {
@@ -551,7 +549,8 @@ impl AssistantTuiState {
             KeyCode::Char('L') => {
                 self.discovered_models.clear();
                 self.discovered_idx = 0;
-                self.status_message = Some("Scanning local models (Ollama / LM Studio / llama.cpp)...".to_string());
+                self.status_message =
+                    Some("Scanning local models (Ollama / LM Studio / llama.cpp)...".to_string());
                 self.start_local_discovery();
             }
             KeyCode::Char('Y') if !self.discovered_models.is_empty() => {
@@ -604,7 +603,11 @@ impl AssistantTuiState {
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme, hit_map: &mut HitMap) {
-        let discovery_height = if self.discovered_models.is_empty() { 0 } else { 1 };
+        let discovery_height = if self.discovered_models.is_empty() {
+            0
+        } else {
+            1
+        };
         let preview_height = if self.pending_actions.is_empty() {
             0
         } else {
@@ -658,7 +661,10 @@ impl AssistantTuiState {
         ));
         if let Some(err) = self.history_error.as_deref() {
             top_spans.push(Span::styled(" │ ", Style::default().fg(theme.border)));
-            top_spans.push(Span::styled(err.to_string(), Style::default().fg(theme.danger)));
+            top_spans.push(Span::styled(
+                err.to_string(),
+                Style::default().fg(theme.danger),
+            ));
         }
         if let Some(status) = self.status_message.as_deref() {
             top_spans.push(Span::styled(" │ ", Style::default().fg(theme.border)));
@@ -728,7 +734,10 @@ impl AssistantTuiState {
             )));
             lines.push(Line::from(""));
             for (key_hint, desc) in [
-                ("[i] or click below", "Type a message (Shift+Enter / Ctrl+J newline)"),
+                (
+                    "[i] or click below",
+                    "Type a message (Shift+Enter / Ctrl+J newline)",
+                ),
                 ("[Ctrl+G]", "Open prompt in $EDITOR for structured editing"),
                 ("[L]", "Scan local models (Ollama, LM Studio, llama.cpp)"),
                 ("[p]", "Start /plan to break a goal into tickets"),
@@ -822,7 +831,11 @@ impl AssistantTuiState {
                         Span::styled(
                             format!(
                                 "create_ticket {}/{}: {}",
-                                if feature.is_empty() { "general" } else { feature },
+                                if feature.is_empty() {
+                                    "general"
+                                } else {
+                                    feature
+                                },
                                 id.as_deref().unwrap_or("auto"),
                                 title
                             ),
@@ -925,7 +938,7 @@ mod tests {
   }
 ]
 ```"###
-        .to_string()))
+            .to_string()))
             .unwrap();
 
         assistant.poll_response();
@@ -946,7 +959,10 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(text.contains("create_ticket api/01: Add status endpoint"));
-        assert!(!text.contains('⏳'), "emojis should be replaced by icons/spinner");
+        assert!(
+            !text.contains('⏳'),
+            "emojis should be replaced by icons/spinner"
+        );
 
         let changed = assistant
             .handle_key(KeyEvent::from(KeyCode::Char('A')), None)
@@ -968,12 +984,7 @@ mod tests {
         let db_path = tmp.path().join("orch.db");
         let _ = OrchStore::open(&db_path).unwrap();
 
-        let mut assistant = AssistantTuiState::new(
-            repo,
-            db_path,
-            AssistantConfig::default(),
-            None,
-        );
+        let mut assistant = AssistantTuiState::new(repo, db_path, AssistantConfig::default(), None);
 
         let (_tx, rx) = mpsc::channel::<Result<String>>();
         assistant.in_flight = Some(rx);
@@ -1036,19 +1047,17 @@ mod tests {
         let _ = OrchStore::open(&db_path).unwrap();
         let cfg_path = tmp.path().join("config.toml");
 
-        let mut assistant = AssistantTuiState::new(
-            repo,
-            db_path,
-            AssistantConfig::default(),
-            None,
-        );
+        let mut assistant = AssistantTuiState::new(repo, db_path, AssistantConfig::default(), None);
         assistant.config_file_override = Some(cfg_path.clone());
 
         // Ctrl+J inserts newline while editing
         assistant.editing_input = true;
         assistant.input.set_text("line1");
         assistant
-            .handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL), None)
+            .handle_key(
+                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+                None,
+            )
             .unwrap();
         assistant
             .handle_key(KeyEvent::from(KeyCode::Char('2')), None)
@@ -1057,7 +1066,10 @@ mod tests {
 
         // Ctrl+G stages temp file for $EDITOR and complete_editor reloads it
         assistant
-            .handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL), None)
+            .handle_key(
+                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+                None,
+            )
             .unwrap();
         let editor_path = assistant
             .pending_editor
@@ -1066,7 +1078,10 @@ mod tests {
         assert_eq!(fs::read_to_string(&editor_path).unwrap(), "line1\n2");
         fs::write(&editor_path, "# Structured Prompt\n\nDetails here.\n").unwrap();
         assistant.complete_editor(editor_path.clone(), Ok(()));
-        assert_eq!(assistant.input.text(), "# Structured Prompt\n\nDetails here.");
+        assert_eq!(
+            assistant.input.text(),
+            "# Structured Prompt\n\nDetails here."
+        );
         assert!(!editor_path.exists());
 
         // Local discovery banner -> cycle with 'n' and accept with 'Y'
@@ -1169,7 +1184,11 @@ mod tests {
         assert!(second
             .handle_key(KeyEvent::from(KeyCode::Char('A')), None)
             .unwrap());
-        assert!(OrchStore::open(&db).unwrap().get_ticket("api/01").unwrap().is_some());
+        assert!(OrchStore::open(&db)
+            .unwrap()
+            .get_ticket("api/01")
+            .unwrap()
+            .is_some());
 
         let mut third = new_state(&repo, &db);
         third.load_persisted_history();
