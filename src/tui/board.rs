@@ -57,6 +57,8 @@ pub enum BoardAction {
     Stop,
     Log,
     Done,
+    Summarize,
+    Delete,
 }
 
 impl BoardAction {
@@ -70,8 +72,68 @@ impl BoardAction {
             Self::Stop => 'x',
             Self::Log => 'o',
             Self::Done => 'd',
+            Self::Summarize => 'a',
+            Self::Delete => 'D',
         }
     }
+
+    fn label(self, item: &BoardItem) -> &'static str {
+        match (self, item) {
+            (Self::SetStatus, _) => "Status",
+            (Self::Editor, _) => "Edit",
+            (Self::Loop, _) => "Launch Loop",
+            (Self::Stop, BoardItem::Ticket(_)) => "Stop Loop",
+            (Self::Stop, _) => "Stop",
+            (Self::Log, BoardItem::Ticket(_)) => "Logs",
+            (Self::Log, _) => "Raw Logs",
+            (Self::Summarize, _) => "Assistant Summary",
+            (Self::Delete, _) => "Delete",
+            (Self::Sync, _) => "Sync",
+            (Self::New, _) => "New",
+            (Self::Done, _) => "Done",
+        }
+    }
+}
+
+/// What `board_actions` needs to know besides the item itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActionCtx {
+    /// The item belongs to the repository the TUI runs in.
+    pub in_current_repo: bool,
+    /// A `RUNNING` loop run is linked to the item (see `docs/DECISIONS.md`).
+    pub loop_active: bool,
+}
+
+/// Actions valid for `item`, in display order (`Delete` last, rendered apart).
+pub fn board_actions(item: &BoardItem, ctx: &ActionCtx) -> Vec<ActionId> {
+    let mut out = Vec::new();
+    match item {
+        BoardItem::Ticket(t) => {
+            if !ctx.loop_active {
+                out.push(BoardAction::SetStatus);
+            }
+            out.push(BoardAction::Editor);
+            if ctx.in_current_repo {
+                out.push(if ctx.loop_active {
+                    BoardAction::Stop
+                } else {
+                    BoardAction::Loop
+                });
+            }
+            if t.active_loop_run_id.is_some() {
+                out.push(BoardAction::Log);
+            }
+            out.push(BoardAction::Summarize);
+            out.push(BoardAction::Delete);
+        }
+        BoardItem::StandaloneRun(r) => {
+            out.push(BoardAction::Log);
+            if ctx.in_current_repo && r.status == "RUNNING" {
+                out.push(BoardAction::Stop);
+            }
+        }
+    }
+    out.into_iter().map(ActionId::Board).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -90,6 +152,10 @@ pub enum BoardInputMode {
         ticket_id: String,
         current: TicketStatus,
         selected: usize,
+    },
+    ConfirmDelete {
+        ticket_id: String,
+        dependents: usize,
     },
 }
 
@@ -175,6 +241,10 @@ impl BoardTuiState {
             BoardInputMode::Normal => {
                 let read_only = self.active_key() != self.current_key();
                 const RO: &str = "read-only outside the current repository";
+                let loop_active = matches!(
+                    self.selected_item(),
+                    Some(BoardItem::Ticket(t)) if self.ticket_loop_active(t)
+                );
                 (
                     "Board & Runs".to_string(),
                     vec![KeySection::new(
@@ -186,7 +256,12 @@ impl BoardTuiState {
                             KeyEntry::new("Enter", "Fold/unfold the Done group (on its header)"),
                             KeyEntry::new("r", "Sync tickets").hint("Sync"),
                             KeyEntry::new("n", "New ticket").hint("New"),
-                            KeyEntry::new("s", "Set ticket status").hint("Set status"),
+                            KeyEntry::new("s", "Set ticket status")
+                                .hint("Set status")
+                                .unavailable_if(
+                                    loop_active,
+                                    "loop running: stop it with [x] first",
+                                ),
                             KeyEntry::new("e", "Edit briefing in $EDITOR").hint("$EDITOR"),
                             KeyEntry::new("l", "Launch loop for the ticket")
                                 .hint("Loop")
@@ -197,6 +272,11 @@ impl BoardTuiState {
                             KeyEntry::new("o", "Open the run log").hint("Log"),
                             KeyEntry::new("d", "Fold/unfold the Done group").hint("Done"),
                             KeyEntry::new("a", "Ask the Assistant to summarize the ticket"),
+                            KeyEntry::new("D", "Delete the ticket (asks to confirm)")
+                                .unavailable_if(
+                                    loop_active,
+                                    "loop running: stop it with [x] first",
+                                ),
                         ],
                     )],
                 )
@@ -222,6 +302,16 @@ impl BoardTuiState {
                     ],
                 )],
             ),
+            BoardInputMode::ConfirmDelete { .. } => (
+                "Board & Runs — Delete ticket".to_string(),
+                vec![KeySection::new(
+                    "Delete ticket",
+                    vec![
+                        KeyEntry::new("y", "Delete the ticket").hint("Delete"),
+                        KeyEntry::new("N/Esc", "Cancel").hint("Cancel"),
+                    ],
+                )],
+            ),
             BoardInputMode::StatusPicker { .. } => (
                 "Board & Runs — Set status".to_string(),
                 vec![KeySection::new(
@@ -238,6 +328,35 @@ impl BoardTuiState {
             screen,
             tab_sections: sections,
         }
+    }
+
+    fn ticket_loop_active(&self, t: &TicketRecord) -> bool {
+        t.active_loop_run_id.as_ref().is_some_and(|rid| {
+            self.loop_runs
+                .iter()
+                .any(|r| &r.run_id == rid && r.status == "RUNNING")
+        })
+    }
+
+    fn action_ctx(&self, item: &BoardItem) -> ActionCtx {
+        let current = self.current_key();
+        match item {
+            BoardItem::Ticket(t) => ActionCtx {
+                in_current_repo: project_of_ticket(&t.repo_root) == current,
+                loop_active: self.ticket_loop_active(t),
+            },
+            BoardItem::StandaloneRun(r) => ActionCtx {
+                in_current_repo: project_of_run(&r.dir) == current,
+                loop_active: r.status == "RUNNING",
+            },
+        }
+    }
+
+    /// Actions available for the selected item (empty on headers).
+    pub fn selected_actions(&self) -> Vec<ActionId> {
+        self.selected_item()
+            .map(|item| board_actions(item, &self.action_ctx(item)))
+            .unwrap_or_default()
     }
 
     /// Single entry point for an action, whether it came from a click or a key.
@@ -646,6 +765,20 @@ impl BoardTuiState {
                 }
                 return Ok(());
             }
+            BoardInputMode::ConfirmDelete { ticket_id, .. } => {
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        let id = ticket_id.clone();
+                        self.input_mode = BoardInputMode::Normal;
+                        self.delete_ticket(&id)?;
+                    }
+                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                        self.input_mode = BoardInputMode::Normal;
+                    }
+                    _ => {}
+                }
+                return Ok(());
+            }
             BoardInputMode::Normal => {}
         }
 
@@ -717,8 +850,64 @@ impl BoardTuiState {
             KeyCode::Char('x') => {
                 self.stop_selected_loop()?;
             }
+            KeyCode::Char('D') => {
+                self.open_delete_confirm();
+            }
             _ => {}
         }
+        Ok(())
+    }
+
+    fn open_delete_confirm(&mut self) {
+        let Some(BoardItem::Ticket(ticket)) = self.selected_item().cloned() else {
+            self.status_message = Some("Select a ticket to delete".to_string());
+            return;
+        };
+        if self.ticket_loop_active(&ticket) {
+            self.status_message =
+                Some("Loop running: stop it with [x] before deleting".to_string());
+            return;
+        }
+        let dependents = self
+            .tickets
+            .iter()
+            .filter(|t| t.id != ticket.id && t.blocked_by.contains(&ticket.id))
+            .count();
+        self.input_mode = BoardInputMode::ConfirmDelete {
+            ticket_id: ticket.id,
+            dependents,
+        };
+    }
+
+    fn delete_ticket(&mut self, ticket_id: &str) -> Result<()> {
+        let store = OrchStore::open(&self.db_path)?;
+        let Some(ticket) = store.get_ticket(ticket_id)? else {
+            self.status_message = Some(format!("Ticket not found: {ticket_id}"));
+            return Ok(());
+        };
+        if self.ticket_loop_active(&ticket) {
+            self.status_message =
+                Some("Loop running: stop it with [x] before deleting".to_string());
+            return Ok(());
+        }
+        store.delete_ticket(ticket_id)?;
+        let mut message = format!("Ticket deleted: {ticket_id}");
+        if let Some(src) = ticket.source_path.as_deref() {
+            let tickets_dir = Path::new(&ticket.repo_root).join(".loops/tickets");
+            let inside = match (fs::canonicalize(src), fs::canonicalize(&tickets_dir)) {
+                (Ok(f), Ok(d)) => f.starts_with(d),
+                _ => false,
+            };
+            if inside {
+                if let Err(e) = fs::remove_file(src) {
+                    message = format!("{message} (file not removed: {e})");
+                }
+            }
+        }
+        self.refresh(false)?;
+        self.selected_row = self.selected_row.min(self.rows.len().saturating_sub(1));
+        self.detail_scroll = 0;
+        self.status_message = Some(message);
         Ok(())
     }
 
@@ -1013,7 +1202,7 @@ impl BoardTuiState {
             .split(area);
 
         self.render_left_pane(frame, panes[0], theme, hit_map);
-        self.render_right_pane(frame, panes[1], theme);
+        self.render_right_pane(frame, panes[1], theme, hit_map);
 
         match &self.input_mode {
             BoardInputMode::LogModal {
@@ -1030,6 +1219,12 @@ impl BoardTuiState {
                 current, selected, ..
             } => {
                 render_status_picker_modal(frame, area, *current, *selected, theme);
+            }
+            BoardInputMode::ConfirmDelete {
+                ticket_id,
+                dependents,
+            } => {
+                render_delete_modal(frame, area, ticket_id, *dependents, theme);
             }
             BoardInputMode::Normal => {}
         }
@@ -1529,7 +1724,13 @@ impl BoardTuiState {
         lines
     }
 
-    fn render_right_pane(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+    fn render_right_pane(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        theme: &Theme,
+        hit_map: &mut HitMap,
+    ) {
         let block = Block::default()
             .title(" Details & Progress ")
             .title_top(
@@ -1657,11 +1858,57 @@ impl BoardTuiState {
             chunks[0],
         );
 
-        let hint = crate::tui::keys::hint_line(&self.keybindings().tab_sections);
-        frame.render_widget(
-            Paragraph::new(Span::styled(hint, Style::default().fg(theme.muted))),
-            chunks[1],
-        );
+        let actions = if self.is_normal_mode() {
+            self.selected_actions()
+        } else {
+            Vec::new()
+        };
+        match self.selected_item() {
+            Some(item) if !actions.is_empty() => {
+                self.render_action_bar(frame, chunks[1], item, &actions, theme, hit_map)
+            }
+            _ => {
+                let hint = crate::tui::keys::hint_line(&self.keybindings().tab_sections);
+                frame.render_widget(
+                    Paragraph::new(Span::styled(hint, Style::default().fg(theme.muted))),
+                    chunks[1],
+                );
+            }
+        }
+    }
+
+    /// Clickable footer: `[k] Label` per action; `Delete` sits at the right in danger.
+    fn render_action_bar(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        item: &BoardItem,
+        actions: &[ActionId],
+        theme: &Theme,
+        hit_map: &mut HitMap,
+    ) {
+        let mut x = area.x;
+        let end = area.x + area.width;
+        for id in actions {
+            let ActionId::Board(action) = *id;
+            let text = format!("[{}] {}", action.key(), action.label(item));
+            let w = text.chars().count() as u16;
+            let (rect_x, style) = if action == BoardAction::Delete {
+                let dx = end.saturating_sub(w).max(x);
+                (dx, Style::default().fg(theme.danger))
+            } else {
+                (x, Style::default().fg(theme.muted))
+            };
+            if rect_x + w > end {
+                break;
+            }
+            let rect = Rect::new(rect_x, area.y, w, 1);
+            frame.render_widget(Paragraph::new(Span::styled(text, style)), rect);
+            hit_map.push(rect, HitTarget::Action(*id));
+            if action != BoardAction::Delete {
+                x = rect_x + w + 2;
+            }
+        }
     }
 }
 
@@ -1968,6 +2215,32 @@ fn render_new_ticket_modal(frame: &mut Frame, area: Rect, buf: &str, theme: &The
         )),
     ];
     frame.render_widget(Paragraph::new(text).block(block), popup);
+}
+
+fn render_delete_modal(
+    frame: &mut Frame,
+    area: Rect,
+    ticket_id: &str,
+    dependents: usize,
+    theme: &Theme,
+) {
+    let popup = centered_rect(50, 25, area);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(" Delete ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.danger));
+    let mut lines = vec![Line::from(Span::styled(
+        format!("Delete ticket {ticket_id}? [y/N]"),
+        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+    ))];
+    if dependents > 0 {
+        lines.push(Line::from(Span::styled(
+            format!("{dependents} tickets depend on it"),
+            Style::default().fg(theme.warning),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), popup);
 }
 
 fn render_status_picker_modal(
@@ -2576,7 +2849,7 @@ mod tests {
         let (_t, mut board, _db) =
             board_with(mk_ticket("general/a", TicketStatus::Ready, None, None));
         select_ticket(&mut board, "general/a");
-        assert!(render_text(&mut board).contains("[s] Set status"));
+        assert!(render_text(&mut board).contains("[s] Status"));
         board.handle_key(key(KeyCode::Char('s'))).unwrap();
         let text = render_text(&mut board);
         for want in [
@@ -3425,5 +3698,180 @@ mod tests {
         for (w, h) in [(80, 24), (20, 6), (10, 3), (1, 1)] {
             let _ = render_rows(&mut board, w, h);
         }
+    }
+
+    fn ids(actions: Vec<ActionId>) -> Vec<char> {
+        actions
+            .into_iter()
+            .map(|ActionId::Board(a)| a.key())
+            .collect()
+    }
+
+    #[test]
+    fn board_actions_matrix() {
+        let t = |run: Option<&str>| {
+            BoardItem::Ticket(Box::new(mk_ticket("a/1", TicketStatus::Ready, None, run)))
+        };
+        let ctx = |cur, act| ActionCtx {
+            in_current_repo: cur,
+            loop_active: act,
+        };
+        assert_eq!(
+            ids(board_actions(&t(None), &ctx(true, false))),
+            ['s', 'e', 'l', 'a', 'D']
+        );
+        assert_eq!(
+            ids(board_actions(&t(Some("r-1")), &ctx(true, true))),
+            ['e', 'x', 'o', 'a', 'D']
+        );
+        assert_eq!(
+            ids(board_actions(&t(Some("r-1")), &ctx(true, false))),
+            ['s', 'e', 'l', 'o', 'a', 'D']
+        );
+        assert_eq!(
+            ids(board_actions(&t(None), &ctx(false, false))),
+            ['s', 'e', 'a', 'D']
+        );
+        let run = |st: &str| BoardItem::StandaloneRun(Box::new(mk_loop("r-9", st)));
+        assert_eq!(
+            ids(board_actions(&run("RUNNING"), &ctx(true, true))),
+            ['o', 'x']
+        );
+        assert_eq!(ids(board_actions(&run("PASS"), &ctx(true, false))), ['o']);
+        assert_eq!(
+            ids(board_actions(&run("RUNNING"), &ctx(false, true))),
+            ['o']
+        );
+    }
+
+    fn delete_setup() -> (tempfile::TempDir, BoardTuiState, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let tdir = repo.join(".loops/tickets");
+        fs::create_dir_all(&tdir).unwrap();
+        let file = mk_file(&tdir, "d1.md", "ready");
+        let outside = mk_file(tmp.path(), "keep.md", "ready");
+        let db = tmp.path().join("orch.db");
+        let store = OrchStore::open(&db).unwrap();
+        let root = fs::canonicalize(&repo)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let mut a = mk_ticket("f/d1", TicketStatus::Ready, Some(&file), None);
+        a.repo_root = root.clone();
+        let mut b = mk_ticket("f/d2", TicketStatus::Ready, Some(&outside), None);
+        b.repo_root = root;
+        b.blocked_by = vec!["f/d1".to_string()];
+        store.create_ticket(&a).unwrap();
+        store.create_ticket(&b).unwrap();
+        let board = BoardTuiState::new(repo, db);
+        (tmp, board, file, outside)
+    }
+
+    #[test]
+    fn delete_confirm_removes_row_and_file_and_cancel_changes_nothing() {
+        let (_t, mut board, file, _o) = delete_setup();
+        let db = board.db_path.clone();
+        select_ticket(&mut board, "f/d1");
+        board.handle_key(key(KeyCode::Char('D'))).unwrap();
+        assert_eq!(
+            board.input_mode,
+            BoardInputMode::ConfirmDelete {
+                ticket_id: "f/d1".to_string(),
+                dependents: 1
+            }
+        );
+        assert!(render_text(&mut board).contains("1 tickets depend on it"));
+        for k in [KeyCode::Esc, KeyCode::Char('N')] {
+            board.handle_key(key(KeyCode::Char('D'))).unwrap();
+            board.handle_key(key(k)).unwrap();
+            assert!(board.is_normal_mode());
+            assert!(file.exists());
+            assert!(OrchStore::open(&db)
+                .unwrap()
+                .get_ticket("f/d1")
+                .unwrap()
+                .is_some());
+        }
+        board.handle_key(key(KeyCode::Char('D'))).unwrap();
+        board.handle_key(key(KeyCode::Char('y'))).unwrap();
+        assert!(!file.exists());
+        assert!(OrchStore::open(&db)
+            .unwrap()
+            .get_ticket("f/d1")
+            .unwrap()
+            .is_none());
+        assert!(OrchStore::open(&db)
+            .unwrap()
+            .get_ticket("f/d2")
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn delete_keeps_file_outside_tickets_dir_and_is_refused_with_active_loop() {
+        let (_t, mut board, _f, outside) = delete_setup();
+        let db = board.db_path.clone();
+        select_ticket(&mut board, "f/d2");
+        board.handle_key(key(KeyCode::Char('D'))).unwrap();
+        board.handle_key(key(KeyCode::Char('y'))).unwrap();
+        assert!(outside.exists());
+        assert!(OrchStore::open(&db)
+            .unwrap()
+            .get_ticket("f/d2")
+            .unwrap()
+            .is_none());
+
+        let (_t2, mut b2, file, _o) = delete_setup();
+        b2.loop_runs.push(mk_loop("r-1", "RUNNING"));
+        let store = OrchStore::open(&b2.db_path).unwrap();
+        store.link_ticket_loop("f/d1", "r-1", None, 5).unwrap();
+        b2.tickets[0].active_loop_run_id = None;
+        b2.refresh(false).unwrap();
+        select_ticket(&mut b2, "f/d1");
+        b2.loop_runs.push(mk_loop("r-1", "RUNNING"));
+        b2.tickets.iter_mut().for_each(|t| {
+            if t.id == "f/d1" {
+                t.active_loop_run_id = Some("r-1".to_string());
+            }
+        });
+        b2.rebuild_rows();
+        b2.handle_key(key(KeyCode::Char('D'))).unwrap();
+        assert!(b2.is_normal_mode());
+        assert!(b2
+            .status_message
+            .as_deref()
+            .unwrap()
+            .contains("Loop running"));
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn clicking_an_action_equals_its_key_and_bar_registers_hits() {
+        let (_t, mut board, _f, _o) = delete_setup();
+        select_ticket(&mut board, "f/d1");
+        let theme = Theme::default();
+        let mut hit_map = HitMap::default();
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal
+            .draw(|f| board.render(f, f.area(), &theme, &mut hit_map))
+            .unwrap();
+        let row = 40 - 2;
+        let mut seen = Vec::new();
+        for col in 0..140 {
+            if let Some(HitTarget::Action(ActionId::Board(a))) = hit_map.hit_test(col, row) {
+                if !seen.contains(a) {
+                    seen.push(*a);
+                }
+            }
+        }
+        let keys: Vec<char> = seen.iter().map(|a| a.key()).collect();
+        assert_eq!(keys, ['s', 'e', 'l', 'a', 'D']);
+        // Same handler as the key.
+        board.handle_action(BoardAction::Delete).unwrap();
+        assert!(matches!(
+            board.input_mode,
+            BoardInputMode::ConfirmDelete { .. }
+        ));
     }
 }
