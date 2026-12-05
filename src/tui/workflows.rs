@@ -34,6 +34,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+/// Number of loop-level fields that precede the stage fields in the field cursor.
+const LOOP_GLOBAL_FIELDS: usize = 7;
+
 pub const TASK_TEMPLATE_4_SECTIONS: &str = "\
 ## Goal / Symptom
 
@@ -1064,14 +1067,6 @@ impl WorkflowTuiState {
                 self.inspector_field_idx = 0;
                 return Ok(false);
             }
-            KeyCode::Char('[') => {
-                self.cycle_active_file(false);
-                return Ok(false);
-            }
-            KeyCode::Char(']') => {
-                self.cycle_active_file(true);
-                return Ok(false);
-            }
             KeyCode::Char('v') => {
                 self.open_toml_modal();
                 return Ok(false);
@@ -1114,6 +1109,15 @@ impl WorkflowTuiState {
     }
 
     fn handle_left_list_key(&mut self, key: KeyEvent) {
+        if self.sub_tab == WorkflowSubTab::Loops {
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => self.move_left_selection(-1),
+                KeyCode::Down | KeyCode::Char('j') => self.move_left_selection(1),
+                KeyCode::Tab | KeyCode::Char('l') | KeyCode::Enter => self.focus_stage_cards(),
+                _ => {}
+            }
+            return;
+        }
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
             KeyCode::Up if shift => self.reorder_selected(-1),
@@ -1130,7 +1134,40 @@ impl WorkflowTuiState {
         }
     }
 
+    /// Moves focus from the loops list to the stage cards; the field cursor lands on the
+    /// selected stage's first field (stage editing by drill-in arrives with ticket 12).
+    fn focus_stage_cards(&mut self) {
+        self.focus = FocusPane::Inspector;
+        self.inspector_field_idx = LOOP_GLOBAL_FIELDS;
+    }
+
+    fn handle_stage_cards_key(&mut self, key: KeyEvent) {
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let len = self.active_loop().map(|l| l.stages.len()).unwrap_or(0);
+        match key.code {
+            KeyCode::Esc | KeyCode::Tab | KeyCode::Char('h') => self.focus = FocusPane::LeftList,
+            KeyCode::Up if shift => self.reorder_selected(-1),
+            KeyCode::Down if shift => self.reorder_selected(1),
+            KeyCode::Char('K') => self.reorder_selected(-1),
+            KeyCode::Char('J') => self.reorder_selected(1),
+            KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                self.selected_stage_idx = self.selected_stage_idx.checked_sub(1).unwrap_or(len - 1);
+                self.inspector_field_idx = LOOP_GLOBAL_FIELDS;
+            }
+            KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                self.selected_stage_idx = (self.selected_stage_idx + 1) % len;
+                self.inspector_field_idx = LOOP_GLOBAL_FIELDS;
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => self.activate_inspector_field(),
+            _ => {}
+        }
+    }
+
     fn handle_inspector_key(&mut self, key: KeyEvent) {
+        if self.sub_tab == WorkflowSubTab::Loops {
+            self.handle_stage_cards_key(key);
+            return;
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Char('h') => {
                 self.focus = FocusPane::LeftList;
@@ -1279,31 +1316,10 @@ impl WorkflowTuiState {
         }
     }
 
-    fn cycle_active_file(&mut self, forward: bool) {
-        match self.sub_tab {
-            WorkflowSubTab::Workflows => {}
-            WorkflowSubTab::Loops => {
-                if self.loops.is_empty() {
-                    return;
-                }
-                self.active_loop_idx = if forward {
-                    (self.active_loop_idx + 1) % self.loops.len()
-                } else if self.active_loop_idx == 0 {
-                    self.loops.len() - 1
-                } else {
-                    self.active_loop_idx - 1
-                };
-                self.selected_stage_idx = 0;
-                self.inspector_field_idx = 0;
-            }
-            WorkflowSubTab::Blocks => {}
-        }
-    }
-
     fn move_left_selection(&mut self, delta: isize) {
         let len = match self.sub_tab {
             WorkflowSubTab::Workflows => 0,
-            WorkflowSubTab::Loops => self.active_loop().map(|l| l.stages.len()).unwrap_or(0),
+            WorkflowSubTab::Loops => self.loops.len(),
             WorkflowSubTab::Blocks => self.roles.len() + self.gate_templates.len(),
         };
         if len == 0 {
@@ -1311,7 +1327,7 @@ impl WorkflowTuiState {
         }
         let cur = match self.sub_tab {
             WorkflowSubTab::Workflows => 0,
-            WorkflowSubTab::Loops => self.selected_stage_idx,
+            WorkflowSubTab::Loops => self.active_loop_idx,
             WorkflowSubTab::Blocks => self.selected_bloco_idx,
         };
         let next = if delta < 0 {
@@ -1325,7 +1341,10 @@ impl WorkflowTuiState {
         };
         match self.sub_tab {
             WorkflowSubTab::Workflows => return,
-            WorkflowSubTab::Loops => self.selected_stage_idx = next,
+            WorkflowSubTab::Loops => {
+                self.active_loop_idx = next;
+                self.selected_stage_idx = 0;
+            }
             WorkflowSubTab::Blocks => {
                 self.selected_bloco_idx = next;
                 self.role_preview_scroll = 0;
@@ -2925,9 +2944,12 @@ impl WorkflowTuiState {
                 )];
                 if self.sub_tab != WorkflowSubTab::Workflows {
                     entries.extend([
-                        KeyEntry::new("[ / ]", "Previous / next file").hint("File"),
                         KeyEntry::new("j/k ↑/↓", "Move selection").hint("Nav"),
-                        KeyEntry::new("Tab/Enter/l", "Open the inspector").hint("Inspector"),
+                        KeyEntry::new(
+                            "Tab/Enter/l",
+                            "Open the inspector (Loops: toggle list / stage cards)",
+                        )
+                        .hint("Inspector"),
                         KeyEntry::new("n", "New").hint("New"),
                         KeyEntry::new("a", "Add").hint("Add"),
                         KeyEntry::new("d", "Delete").hint("Del"),
@@ -2984,6 +3006,9 @@ impl WorkflowTuiState {
                 body_chunks[0],
             );
             frame.render_widget(block(" Inspector "), body_chunks[1]);
+        } else if self.sub_tab == WorkflowSubTab::Loops {
+            self.render_loops_list(frame, body_chunks[0], theme);
+            self.render_loop_inspector(frame, body_chunks[1], theme);
         } else {
             self.render_left_panel(frame, body_chunks[0], theme);
 
@@ -3064,22 +3089,7 @@ impl WorkflowTuiState {
         };
 
         let file_header = match self.sub_tab {
-            WorkflowSubTab::Workflows => return,
-            WorkflowSubTab::Loops => {
-                if let Some(lp) = self.active_loop() {
-                    let dirty = if lp.dirty { "*" } else { "" };
-                    Line::from(vec![
-                        Span::raw(" Loop [/]: "),
-                        Span::styled(
-                            format!("{}.toml{dirty} [{}] ", lp.name, lp.origin.label()),
-                            Style::default().add_modifier(Modifier::BOLD),
-                        ),
-                        status_badge,
-                    ])
-                } else {
-                    Line::from(" No Loop — press [n]")
-                }
-            }
+            WorkflowSubTab::Workflows | WorkflowSubTab::Loops => return,
             WorkflowSubTab::Blocks => Line::from(vec![
                 Span::raw(format!(
                     " Roles: {} | Gate Templates: {} ",
@@ -3102,83 +3112,7 @@ impl WorkflowTuiState {
         };
 
         match self.sub_tab {
-            WorkflowSubTab::Workflows => {}
-            WorkflowSubTab::Loops => {
-                let items: Vec<ListItem> = self
-                    .active_loop()
-                    .map(|lp| {
-                        lp.stages
-                            .iter()
-                            .enumerate()
-                            .map(|(i, st)| {
-                                if st.is_gate {
-                                    let exp = if st.expect_fail { " [expect_fail]" } else { "" };
-                                    let ed = if st.edits { " [edits]" } else { "" };
-                                    ListItem::new(format!(
-                                        "{}. {} | gate ({}){} {} -> pass:{} fail:{}",
-                                        i + 1,
-                                        st.id,
-                                        st.gate_mode.as_str(),
-                                        exp,
-                                        ed,
-                                        st.on_pass.as_deref().unwrap_or("-"),
-                                        st.on_fail.as_deref().unwrap_or("-")
-                                    ))
-                                } else {
-                                    let prov = st
-                                        .provider
-                                        .map(|p| p.as_str().to_string())
-                                        .unwrap_or_else(|| "default".to_string());
-                                    let ed = if st.edits { " [edits]" } else { "" };
-                                    let vg = if st.verdict_gate {
-                                        " [verdict_gate]"
-                                    } else {
-                                        ""
-                                    };
-                                    let trans = if st.verdict_gate {
-                                        format!(
-                                            "pass:{} retry:{}",
-                                            st.on_pass.as_deref().unwrap_or("-"),
-                                            st.on_retry.as_deref().unwrap_or("-")
-                                        )
-                                    } else {
-                                        format!("next:{}", st.next.as_deref().unwrap_or("-"))
-                                    };
-                                    ListItem::new(format!(
-                                        "{}. {} | {} ({}){}{} | {}",
-                                        i + 1,
-                                        st.id,
-                                        st.role,
-                                        prov,
-                                        ed,
-                                        vg,
-                                        trans
-                                    ))
-                                }
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
-                let mut state = ListState::default();
-                if !items.is_empty() {
-                    state.select(Some(self.selected_stage_idx.min(items.len() - 1)));
-                }
-                let list = List::new(items)
-                    .block(
-                        Block::default()
-                            .title(" Stages ([[stages]]) ")
-                            .borders(Borders::ALL)
-                            .border_style(border_style),
-                    )
-                    .highlight_style(
-                        Style::default()
-                            .bg(theme.selection_bg)
-                            .add_modifier(Modifier::BOLD),
-                    )
-                    .highlight_symbol("▶ ");
-                frame.render_stateful_widget(list, chunks[1], &mut state);
-            }
+            WorkflowSubTab::Workflows | WorkflowSubTab::Loops => {}
             WorkflowSubTab::Blocks => {
                 let mut items = Vec::new();
                 for role in &self.roles {
@@ -3263,242 +3197,7 @@ impl WorkflowTuiState {
         let focused = self.focus == FocusPane::Inspector;
 
         match self.sub_tab {
-            WorkflowSubTab::Workflows => {}
-            WorkflowSubTab::Loops => {
-                if let Some(lp) = self.active_loop() {
-                    lines.push(Line::from(Span::styled(
-                        "── Transition Flow ──",
-                        Style::default().add_modifier(Modifier::BOLD),
-                    )));
-                    lines.extend(render_loop_flow_diagram(&lp.stages, theme));
-                    lines.push(Line::from(Span::styled(
-                        "── Loop Globals ──",
-                        Style::default().add_modifier(Modifier::BOLD),
-                    )));
-                    lines.push(field_line(
-                        0,
-                        "name",
-                        lp.name.clone(),
-                        focused,
-                        self.inspector_field_idx,
-                    ));
-                    lines.push(field_line(
-                        1,
-                        "description",
-                        lp.description.clone(),
-                        focused,
-                        self.inspector_field_idx,
-                    ));
-                    lines.push(field_line(
-                        2,
-                        "max_cycles",
-                        lp.max_cycles.to_string(),
-                        focused,
-                        self.inspector_field_idx,
-                    ));
-                    lines.push(field_line(
-                        3,
-                        "stage_timeout_secs",
-                        lp.stage_timeout_secs.to_string(),
-                        focused,
-                        self.inspector_field_idx,
-                    ));
-                    lines.push(field_line(
-                        4,
-                        "stall_secs",
-                        lp.stall_secs.to_string(),
-                        focused,
-                        self.inspector_field_idx,
-                    ));
-                    lines.push(field_line(
-                        5,
-                        "tool_stall_secs",
-                        lp.tool_stall_secs.to_string(),
-                        focused,
-                        self.inspector_field_idx,
-                    ));
-                    lines.push(field_line(
-                        6,
-                        "max_duration_secs",
-                        lp.max_duration_secs.to_string(),
-                        focused,
-                        self.inspector_field_idx,
-                    ));
-
-                    if let Some(st) = lp.stages.get(self.selected_stage_idx) {
-                        lines.push(Line::from(Span::styled(
-                            format!("── Stage: {} ──", st.id),
-                            Style::default().add_modifier(Modifier::BOLD),
-                        )));
-                        lines.push(field_line(
-                            7,
-                            "id",
-                            st.id.clone(),
-                            focused,
-                            self.inspector_field_idx,
-                        ));
-                        if st.is_gate {
-                            lines.push(field_line(
-                                8,
-                                "gate_mode",
-                                st.gate_mode.as_str().to_string(),
-                                focused,
-                                self.inspector_field_idx,
-                            ));
-                            lines.push(field_line(
-                                9,
-                                "expect_fail",
-                                format!("[{}]", if st.expect_fail { "x" } else { " " }),
-                                focused,
-                                self.inspector_field_idx,
-                            ));
-                            lines.push(field_line(
-                                10,
-                                "timeout_secs",
-                                st.timeout_secs
-                                    .map(|v| v.to_string())
-                                    .unwrap_or_else(|| "(default)".to_string()),
-                                focused,
-                                self.inspector_field_idx,
-                            ));
-                            lines.push(field_line(
-                                11,
-                                "writes",
-                                st.writes.clone().unwrap_or_else(|| "(none)".to_string()),
-                                focused,
-                                self.inspector_field_idx,
-                            ));
-                            lines.push(field_line(
-                                12,
-                                "edits",
-                                format!("[{}]", if st.edits { "x" } else { " " }),
-                                focused,
-                                self.inspector_field_idx,
-                            ));
-                            lines.push(field_line(
-                                13,
-                                "on_pass",
-                                st.on_pass.clone().unwrap_or_default(),
-                                focused,
-                                self.inspector_field_idx,
-                            ));
-                            lines.push(field_line(
-                                14,
-                                "on_fail (max_cycles)",
-                                st.on_fail.clone().unwrap_or_default(),
-                                focused,
-                                self.inspector_field_idx,
-                            ));
-                            lines.push(field_line(
-                                15,
-                                "+ Add check",
-                                "[Enter]".to_string(),
-                                focused,
-                                self.inspector_field_idx,
-                            ));
-                            lines.push(field_line(
-                                16,
-                                "- Remove last check",
-                                "[Enter]".to_string(),
-                                focused,
-                                self.inspector_field_idx,
-                            ));
-                            for (ci, chk) in st.checks.iter().enumerate() {
-                                lines.push(field_line(
-                                    17 + ci,
-                                    &format!("check[{}]", ci + 1),
-                                    chk.clone(),
-                                    focused,
-                                    self.inspector_field_idx,
-                                ));
-                            }
-                        } else {
-                            lines.push(field_line(
-                                8,
-                                "role",
-                                st.role.clone(),
-                                focused,
-                                self.inspector_field_idx,
-                            ));
-                            lines.push(field_line(
-                                9,
-                                "provider",
-                                st.provider
-                                    .map(|p| p.as_str().to_string())
-                                    .unwrap_or_else(|| "(default)".to_string()),
-                                focused,
-                                self.inspector_field_idx,
-                            ));
-                            lines.push(field_line(
-                                10,
-                                "model",
-                                st.model.clone().unwrap_or_else(|| "(default)".to_string()),
-                                focused,
-                                self.inspector_field_idx,
-                            ));
-                            lines.push(field_line(
-                                11,
-                                "+ reads",
-                                st.reads.join(", "),
-                                focused,
-                                self.inspector_field_idx,
-                            ));
-                            lines.push(field_line(
-                                12,
-                                "- remove read",
-                                format!("{} items", st.reads.len()),
-                                focused,
-                                self.inspector_field_idx,
-                            ));
-                            lines.push(field_line(
-                                13,
-                                "writes",
-                                st.writes.clone().unwrap_or_else(|| "(none)".to_string()),
-                                focused,
-                                self.inspector_field_idx,
-                            ));
-                            lines.push(field_line(
-                                14,
-                                "edits",
-                                format!("[{}]", if st.edits { "x" } else { " " }),
-                                focused,
-                                self.inspector_field_idx,
-                            ));
-                            lines.push(field_line(
-                                15,
-                                "verdict_gate",
-                                format!("[{}]", if st.verdict_gate { "x" } else { " " }),
-                                focused,
-                                self.inspector_field_idx,
-                            ));
-                            if st.verdict_gate {
-                                lines.push(field_line(
-                                    16,
-                                    "on_pass",
-                                    st.on_pass.clone().unwrap_or_default(),
-                                    focused,
-                                    self.inspector_field_idx,
-                                ));
-                                lines.push(field_line(
-                                    17,
-                                    "on_retry",
-                                    st.on_retry.clone().unwrap_or_default(),
-                                    focused,
-                                    self.inspector_field_idx,
-                                ));
-                            } else {
-                                lines.push(field_line(
-                                    16,
-                                    "next",
-                                    st.next.clone().unwrap_or_default(),
-                                    focused,
-                                    self.inspector_field_idx,
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
+            WorkflowSubTab::Workflows | WorkflowSubTab::Loops => {}
             WorkflowSubTab::Blocks => {
                 let entries = self.bloco_entries();
                 match entries.get(self.selected_bloco_idx) {
@@ -3681,6 +3380,211 @@ impl WorkflowTuiState {
             .scroll((self.validation_scroll, 0))
             .wrap(Wrap { trim: false });
         frame.render_widget(para, area);
+    }
+
+    fn render_loops_list(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let border = if self.focus == FocusPane::LeftList {
+            theme.border_focus
+        } else {
+            theme.border
+        };
+        let items: Vec<ListItem> = self
+            .loops
+            .iter()
+            .map(|lp| {
+                let mut spans = vec![Span::styled(
+                    lp.name.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                )];
+                if lp.dirty {
+                    spans.push(Span::raw("*"));
+                }
+                spans.push(Span::styled(
+                    format!("  [{}]", lp.origin.label()),
+                    Style::default().fg(theme.muted),
+                ));
+                ListItem::new(Line::from(spans))
+            })
+            .collect();
+        let mut state = ListState::default();
+        if !items.is_empty() {
+            state.select(Some(self.active_loop_idx.min(items.len() - 1)));
+        }
+        let list = List::new(items)
+            .block(
+                Block::default()
+                    .title(format!(" Loops ({}) ", self.loops.len()))
+                    .title_top(
+                        Line::from(Span::styled(
+                            " + New Loop ",
+                            Style::default().fg(theme.accent),
+                        ))
+                        .right_aligned(),
+                    )
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(border)),
+            )
+            .highlight_style(
+                Style::default()
+                    .bg(theme.selection_bg)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("▶ ");
+        frame.render_stateful_widget(list, area, &mut state);
+    }
+
+    fn render_loop_inspector(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let outer = Block::default()
+            .title(" Loop Inspector & Validator ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(theme.border));
+        let inner = outer.inner(area);
+        frame.render_widget(outer, area);
+        let Some(lp) = self.active_loop() else {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    " No Loop — press [n]",
+                    Style::default().fg(theme.muted),
+                )),
+                inner,
+            );
+            return;
+        };
+
+        let diagram = render_loop_flow_diagram(&lp.stages, theme);
+        let issue_lines = lp.validation.errors.len() + lp.validation.warnings.len();
+        let wanted = (diagram.len() + issue_lines + 2) as u16;
+        let val_h = wanted.min(inner.height / 2).max(3.min(inner.height));
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(2.min(inner.height)),
+                Constraint::Length(val_h),
+                Constraint::Length(1),
+                Constraint::Min(0),
+            ])
+            .split(inner);
+
+        // Header: name + description, max_cycles (display only) on the right.
+        let max_cycles = format!("max_cycles: [-] {} [+]", lp.max_cycles);
+        let header = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Min(0),
+                Constraint::Length(max_cycles.chars().count() as u16),
+            ])
+            .split(chunks[0]);
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled(
+                    lp.name.clone(),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    lp.description.clone(),
+                    Style::default().fg(theme.muted),
+                )),
+            ]),
+            header[0],
+        );
+        frame.render_widget(
+            Paragraph::new(Span::styled(max_cycles, Style::default().fg(theme.text))),
+            header[1],
+        );
+
+        // Validation box.
+        let reachable = reachable_stage_count(&lp.stages);
+        let (title, color) = loop_validation_summary(&lp.validation, reachable, theme);
+        let mut lines = diagram;
+        for err in &lp.validation.errors {
+            let id = err.stage_id.as_deref().unwrap_or("loop");
+            lines.push(Line::from(Span::styled(
+                format!("✗ [{id}] {}", err.message),
+                Style::default().fg(theme.danger),
+            )));
+        }
+        for warn in &lp.validation.warnings {
+            let id = warn.stage_id.as_deref().unwrap_or("loop");
+            lines.push(Line::from(Span::styled(
+                format!("▲ [{id}] {}", warn.message),
+                Style::default().fg(theme.warning),
+            )));
+        }
+        let limits = format!(
+            " timeout={}s · stall={}s ",
+            lp.stage_timeout_secs, lp.stall_secs
+        );
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(
+                    Block::default()
+                        .title(Span::styled(
+                            format!(" {title} "),
+                            Style::default().fg(color).add_modifier(Modifier::BOLD),
+                        ))
+                        .title_top(
+                            Line::from(Span::styled(limits, Style::default().fg(theme.muted)))
+                                .right_aligned(),
+                        )
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(color)),
+                )
+                .scroll((self.validation_scroll, 0)),
+            chunks[1],
+        );
+
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                format!("STAGES ({})", lp.stages.len()),
+                Style::default()
+                    .fg(theme.muted)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            chunks[2],
+        );
+
+        // Stage cards (3 rows each), scrolled to keep the selection visible.
+        const CARD_H: u16 = 4;
+        let cards_area = chunks[3];
+        let per_page = (cards_area.height / CARD_H) as usize;
+        if per_page == 0 {
+            return;
+        }
+        let selected = self
+            .selected_stage_idx
+            .min(lp.stages.len().saturating_sub(1));
+        let first = (selected + 1).saturating_sub(per_page);
+        for (row, (i, st)) in lp
+            .stages
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(per_page)
+            .enumerate()
+        {
+            let rect = Rect::new(
+                cards_area.x,
+                cards_area.y + row as u16 * CARD_H,
+                cards_area.width,
+                CARD_H,
+            );
+            let border = if i == selected {
+                theme.border_focus
+            } else {
+                theme.border
+            };
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(border));
+            let card_inner = block.inner(rect);
+            frame.render_widget(block, rect);
+            frame.render_widget(
+                Paragraph::new(stage_card_lines(st, card_inner.width as usize, theme)),
+                card_inner,
+            );
+        }
     }
 
     fn render_footer(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
@@ -4146,62 +4050,184 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         .split(popup_layout[1])[1]
 }
 
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars {
+        s.to_string()
+    } else if max_chars > 1 {
+        let mut out: String = chars[..max_chars - 1].iter().collect();
+        out.push('…');
+        out
+    } else {
+        "…".to_string()
+    }
+}
+
+fn non_empty(t: &Option<String>) -> Option<&str> {
+    t.as_deref().filter(|s| !s.is_empty())
+}
+
+/// Number of stages reachable from the first stage through any transition.
+pub fn reachable_stage_count(stages: &[StageDraft]) -> usize {
+    let mut seen = vec![false; stages.len()];
+    let mut stack = Vec::new();
+    if !stages.is_empty() {
+        seen[0] = true;
+        stack.push(0usize);
+    }
+    while let Some(i) = stack.pop() {
+        let st = &stages[i];
+        for t in [&st.next, &st.on_pass, &st.on_retry, &st.on_fail]
+            .into_iter()
+            .filter_map(non_empty)
+        {
+            if let Some(j) = stages.iter().position(|s| s.id == t) {
+                if !seen[j] {
+                    seen[j] = true;
+                    stack.push(j);
+                }
+            }
+        }
+    }
+    seen.into_iter().filter(|b| *b).count()
+}
+
+/// Title and border color of the validation box for a loop.
+pub fn loop_validation_summary(
+    report: &LoopValidationReport,
+    reachable: usize,
+    theme: &Theme,
+) -> (String, ratatui::style::Color) {
+    if !report.errors.is_empty() {
+        (
+            format!("✗ Invalid loop ({} errors)", report.errors.len()),
+            theme.danger,
+        )
+    } else if !report.warnings.is_empty() {
+        (
+            format!("▲ Valid loop ({} warnings)", report.warnings.len()),
+            theme.warning,
+        )
+    } else {
+        (
+            format!("✓ Valid loop ({reachable} reachable stages)"),
+            theme.success,
+        )
+    }
+}
+
+fn stage_card_lines(st: &StageDraft, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let id_color = if st.is_gate {
+        theme.warning
+    } else {
+        theme.accent
+    };
+    let mut l1 = vec![Span::styled(
+        format!("[{}]", st.id),
+        Style::default().fg(id_color).add_modifier(Modifier::BOLD),
+    )];
+    if st.is_gate {
+        l1.push(Span::styled(
+            "  COMMAND GATE",
+            Style::default().fg(theme.warning),
+        ));
+        if st.expect_fail {
+            l1.push(Span::styled(
+                "  [expect_fail]",
+                Style::default().fg(theme.muted),
+            ));
+        }
+    } else {
+        l1.push(Span::styled(
+            format!("  ROLE: {}", st.role),
+            Style::default().fg(theme.accent),
+        ));
+        let provider = st.provider.map(|p| p.as_str()).unwrap_or("default");
+        let model = st.model.as_deref().unwrap_or("default");
+        l1.push(Span::styled(
+            format!("  {provider}:{model}"),
+            Style::default().fg(theme.info),
+        ));
+    }
+    if st.edits {
+        l1.push(Span::styled(
+            "  edits=true",
+            Style::default().fg(theme.success),
+        ));
+    }
+    if st.verdict_gate {
+        l1.push(Span::styled(
+            "  verdict_gate",
+            Style::default().fg(theme.warning),
+        ));
+    }
+    let detail = if st.is_gate {
+        let cmds = if st.checks.is_empty() {
+            st.command.clone().unwrap_or_default()
+        } else {
+            st.checks.join(" ; ")
+        };
+        format!("cmd: {cmds}")
+    } else {
+        let writes = st.writes.as_deref().unwrap_or("-");
+        format!("reads: [{}] · writes: {writes}", st.reads.join(", "))
+    };
+    vec![
+        Line::from(l1),
+        Line::from(Span::styled(
+            truncate_chars(&detail, width),
+            Style::default().fg(theme.muted),
+        )),
+    ]
+}
+
 pub fn render_loop_flow_diagram(stages: &[StageDraft], theme: &Theme) -> Vec<Line<'static>> {
-    if stages.is_empty() {
+    let Some(first) = stages.first() else {
         return vec![Line::from(Span::styled(
             "  (no stage defined)",
             Style::default().fg(theme.muted),
         ))];
-    }
-
-    let mut forward_parts: Vec<String> = Vec::new();
-    let mut return_lines: Vec<Line<'static>> = Vec::new();
-
-    for (idx, st) in stages.iter().enumerate() {
-        if idx == 0 {
-            forward_parts.push(st.id.clone());
-        }
-        let next_target = st
-            .next
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| st.on_pass.as_deref().filter(|s| !s.is_empty()));
-        if let Some(target) = next_target {
-            let label = if st.verdict_gate || st.is_gate {
-                " ─(pass)─> "
-            } else {
-                " ─> "
+    };
+    let bold = |c| Style::default().fg(c).add_modifier(Modifier::BOLD);
+    let mut out = vec![Line::from(vec![
+        Span::styled("START", bold(theme.success)),
+        Span::styled(" ──▶ ", Style::default().fg(theme.success)),
+        Span::styled(format!("[{}]", first.id), bold(theme.accent)),
+    ])];
+    for st in stages {
+        let (id_color, kind) = if st.is_gate {
+            (theme.warning, "GATE".to_string())
+        } else {
+            (theme.accent, st.role.clone())
+        };
+        let mut spans = vec![
+            Span::raw("  "),
+            Span::styled(format!("[{}]", st.id), bold(id_color)),
+            Span::styled(format!(" ({kind})  "), Style::default().fg(theme.muted)),
+        ];
+        let transitions: [(&str, &str, &Option<String>, ratatui::style::Color); 4] = [
+            ("next", "──▶", &st.next, theme.success),
+            ("PASS", "──▶", &st.on_pass, theme.success),
+            ("RETRY", "↺", &st.on_retry, theme.warning),
+            ("FAIL", "↺", &st.on_fail, theme.danger),
+        ];
+        let mut first_t = true;
+        for (label, arrow, target, color) in transitions {
+            let Some(target) = non_empty(target) else {
+                continue;
             };
-            let next_stage_id = stages.get(idx + 1).map(|s| s.id.as_str());
-            if Some(target) == next_stage_id || target == "done" {
-                forward_parts.push(format!("{label}{target}"));
-            } else {
-                return_lines.push(Line::from(Span::styled(
-                    format!("  ↩ {} ─(pass)─> {}", st.id, target),
-                    Style::default().fg(theme.info),
-                )));
+            if !first_t {
+                spans.push(Span::styled("  │  ", Style::default().fg(theme.muted)));
             }
+            first_t = false;
+            spans.push(Span::styled(format!("{label} {arrow} "), bold(color)));
+            spans.push(Span::styled(
+                target.to_string(),
+                Style::default().fg(theme.text),
+            ));
         }
-        if let Some(retry) = st.on_retry.as_deref().filter(|s| !s.is_empty()) {
-            return_lines.push(Line::from(Span::styled(
-                format!("  ↩ {} ─(retry)─> {}", st.id, retry),
-                Style::default().fg(theme.warning),
-            )));
-        }
-        if let Some(fail) = st.on_fail.as_deref().filter(|s| !s.is_empty()) {
-            return_lines.push(Line::from(Span::styled(
-                format!("  ↩ {} ─(fail)─> {}", st.id, fail),
-                Style::default().fg(theme.danger),
-            )));
-        }
+        out.push(Line::from(spans));
     }
-
-    let mut out = Vec::new();
-    out.push(Line::from(Span::styled(
-        format!("  {}", forward_parts.concat()),
-        Style::default().fg(theme.success),
-    )));
-    out.extend(return_lines.into_iter().take(3));
     out
 }
 
@@ -4249,8 +4275,11 @@ mod tests {
         assert!(text1.contains("[2] Loops"));
         assert!(text1.contains("[3] Blocks"));
         assert!(!text1.contains("Pipelines"));
-        assert!(text1.contains("Stages ([[stages]])"));
-        assert!(text1.contains("Loop Globals"));
+        assert!(text1.contains("Loops ("));
+        assert!(text1.contains("+ New Loop"));
+        assert!(text1.contains("Loop Inspector & Validator"));
+        assert!(text1.contains("STAGES ("));
+        assert!(!text1.contains("Live Validation"));
 
         state.handle_key(key(KeyCode::Char('3'))).unwrap();
         assert_eq!(state.sub_tab, WorkflowSubTab::Blocks);
@@ -4326,6 +4355,9 @@ prompt = "Second"
         state.handle_key(key(KeyCode::Char('2'))).unwrap();
         let first_id = state.active_loop().unwrap().stages[0].id.clone();
         let second_id = state.active_loop().unwrap().stages[1].id.clone();
+        // J/K only reorder stages once the cards have focus (Tab).
+        state.handle_key(key(KeyCode::Tab)).unwrap();
+        assert_eq!(state.focus, FocusPane::Inspector);
         state.handle_key(key(KeyCode::Char('J'))).unwrap();
         assert_eq!(state.selected_stage_idx, 1);
         assert_eq!(state.active_loop().unwrap().stages[0].id, second_id);
@@ -4404,7 +4436,10 @@ on_retry = "impl"
             .unwrap();
         state.active_loop_idx = broken_idx;
         let rendered_err = render_state(&state);
-        assert!(rendered_err.contains("✗ INVALID"), "got:\n{rendered_err}");
+        assert!(
+            rendered_err.contains("✗ Invalid loop ("),
+            "got:\n{rendered_err}"
+        );
 
         state.handle_key(key(KeyCode::Char('R'))).unwrap();
         assert!(
@@ -4425,7 +4460,10 @@ on_retry = "impl"
             .unwrap();
         state.active_loop_idx = warn_idx;
         let rendered_warn = render_state(&state);
-        assert!(rendered_warn.contains("▲ VALID"), "got:\n{rendered_warn}");
+        assert!(
+            rendered_warn.contains("▲ Valid loop ("),
+            "got:\n{rendered_warn}"
+        );
         assert!(rendered_warn.contains("notes.md"), "got:\n{rendered_warn}");
 
         state.handle_key(key(KeyCode::Char('R'))).unwrap();
@@ -4744,15 +4782,8 @@ on_retry = "implement"
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(
-            text_loops.contains("edits: [x]") || text_loops.contains("edits: [ ]"),
-            "expected non-duplicated edits checkbox"
-        );
-        assert!(
-            !text_loops.contains("[x] edits: ["),
-            "found duplicated [x] edits checkbox"
-        );
-        assert!(text_loops.contains("Transition Flow"));
+        assert!(text_loops.contains("START ──▶ [implement]"), "{text_loops}");
+        assert!(text_loops.contains("STAGES (3)"), "{text_loops}");
 
         let lp = state.active_loop().unwrap();
         let diagram: String = render_loop_flow_diagram(&lp.stages, &Theme::default())
@@ -4760,14 +4791,180 @@ on_retry = "implement"
             .map(|l| l.to_string())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(diagram.contains("implement ─> gate"), "diagram:\n{diagram}");
         assert!(
-            diagram.contains("↩ gate ─(fail)─> implement"),
+            diagram.contains("[implement] (worker)  next ──▶ gate"),
             "diagram:\n{diagram}"
         );
         assert!(
-            diagram.contains("↩ review ─(retry)─> implement"),
+            diagram.contains("[gate] (GATE)  PASS ──▶ review  │  FAIL ↺ implement"),
             "diagram:\n{diagram}"
         );
+        assert!(
+            diagram.contains("[review] (reviewer)  PASS ──▶ done  │  RETRY ↺ implement"),
+            "diagram:\n{diagram}"
+        );
+    }
+
+    fn loop_state_with(tmp: &TempDir, name: &str, body: &str) -> WorkflowTuiState {
+        let dir = tmp.path().join(".loops").join("workflows");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("{name}.toml")), body).unwrap();
+        let mut state = WorkflowTuiState::new(tmp.path().to_path_buf(), None);
+        state.active_loop_idx = state.loops.iter().position(|l| l.name == name).unwrap();
+        state
+    }
+
+    const SAMPLE_LOOP: &str = r#"name = "sample"
+max_cycles = 3
+
+[[stages]]
+id = "plan"
+role = "planner"
+writes = "design.md"
+next = "implement"
+
+[[stages]]
+id = "implement"
+role = "worker"
+reads = ["input.md"]
+edits = true
+next = "gate"
+
+[[stages]]
+id = "gate"
+checks = ["cargo test"]
+writes = "gate.log"
+on_pass = "review"
+on_fail = "implement"
+
+[[stages]]
+id = "review"
+role = "reviewer"
+reads = ["current.diff"]
+writes = "review.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
+"#;
+
+    #[test]
+    fn validation_box_border_color_follows_the_three_states() {
+        let theme = Theme::default();
+        let tmp = TempDir::new().unwrap();
+
+        let ok = loop_state_with(&tmp, "sample", SAMPLE_LOOP);
+        let broken = loop_state_with(
+            &tmp,
+            "broken",
+            "name = \"broken\"\n[[stages]]\nid = \"a\"\nrole = \"nonexistent-role\"\nnext = \"done\"\n",
+        );
+        let mut warn = ok.clone();
+        warn.loops[warn.active_loop_idx]
+            .validation
+            .warnings
+            .push(ValidationIssue {
+                code: "test".into(),
+                stage_id: Some("plan".into()),
+                field: None,
+                message: "heads up".into(),
+            });
+
+        for (state, color, title) in [
+            (&ok, theme.success, "✓ Valid loop (4 reachable stages)"),
+            (&warn, theme.warning, "▲ Valid loop (1 warnings)"),
+            (&broken, theme.danger, "✗ Invalid loop ("),
+        ] {
+            let backend = TestBackend::new(140, 40);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|f| state.render(f, f.area(), &theme, &mut HitMap::default()))
+                .unwrap();
+            let text = buffer_to_text(terminal.backend());
+            assert!(text.contains(title), "missing {title}:\n{text}");
+            assert!(text.contains("timeout="), "{text}");
+            // The box's top-left corner sits right below the 2-line header.
+            let buf = terminal.backend().buffer();
+            let mut found = false;
+            for y in 0..buf.area.height {
+                for x in 0..buf.area.width {
+                    let c = &buf[(x, y)];
+                    if c.symbol() == "┌" && c.fg == color {
+                        found = true;
+                    }
+                }
+            }
+            assert!(found, "no corner with validation color for {title}");
+        }
+    }
+
+    #[test]
+    fn flow_diagram_snapshot_for_planner_worker_reviewer_shape() {
+        let tmp = TempDir::new().unwrap();
+        let state = loop_state_with(&tmp, "sample", SAMPLE_LOOP);
+        let lines: Vec<String> =
+            render_loop_flow_diagram(&state.active_loop().unwrap().stages, &Theme::default())
+                .into_iter()
+                .map(|l| l.to_string())
+                .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "START ──▶ [plan]",
+                "  [plan] (planner)  next ──▶ implement",
+                "  [implement] (worker)  next ──▶ gate",
+                "  [gate] (GATE)  PASS ──▶ review  │  FAIL ↺ implement",
+                "  [review] (reviewer)  PASS ──▶ done  │  RETRY ↺ implement",
+            ]
+        );
+    }
+
+    #[test]
+    fn each_stage_gets_a_card_with_the_right_chips() {
+        let tmp = TempDir::new().unwrap();
+        let state = loop_state_with(&tmp, "sample", SAMPLE_LOOP);
+        let backend = TestBackend::new(140, 60);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| state.render(f, f.area(), &Theme::default(), &mut HitMap::default()))
+            .unwrap();
+        let text = buffer_to_text(terminal.backend());
+        assert!(text.contains("STAGES (4)"), "{text}");
+        for needle in [
+            "ROLE: planner",
+            "ROLE: worker",
+            "COMMAND GATE",
+            "ROLE: reviewer",
+            "edits=true",
+            "verdict_gate",
+            "cmd: cargo test",
+            "reads: [input.md] · writes: -",
+        ] {
+            assert!(text.contains(needle), "missing {needle}:\n{text}");
+        }
+        assert_eq!(text.matches("ROLE: ").count(), 3);
+        assert_eq!(text.matches("COMMAND GATE").count(), 1);
+    }
+
+    #[test]
+    fn j_k_walk_the_loops_list_and_tab_toggles_to_the_cards() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = loop_state_with(&tmp, "sample", SAMPLE_LOOP);
+        assert!(state.loops.len() > 1);
+        state.active_loop_idx = 0;
+        state.handle_key(key(KeyCode::Char('j'))).unwrap();
+        assert_eq!(state.active_loop_idx, 1);
+        state.handle_key(key(KeyCode::Char('k'))).unwrap();
+        assert_eq!(state.active_loop_idx, 0);
+        // `[` / `]` no longer cycle files.
+        state.handle_key(key(KeyCode::Char(']'))).unwrap();
+        assert_eq!(state.active_loop_idx, 0);
+
+        state.handle_key(key(KeyCode::Tab)).unwrap();
+        assert_eq!(state.focus, FocusPane::Inspector);
+        state.handle_key(key(KeyCode::Char('j'))).unwrap();
+        assert_eq!(state.selected_stage_idx, 1);
+        assert_eq!(state.active_loop_idx, 0);
+        state.handle_key(key(KeyCode::Tab)).unwrap();
+        assert_eq!(state.focus, FocusPane::LeftList);
     }
 }
