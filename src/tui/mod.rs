@@ -1196,7 +1196,7 @@ mod tests {
         let hints = keys::hint_line(&app.board_tui.keybindings().tab_sections);
         assert_eq!(
             hints,
-            "[r] Sync [n] New [s] Set status [e] $EDITOR [l] Loop [x] Stop [o] Log [d] Done"
+            "[r] Sync [n] New [s] Set status [e] Edit [l] Loop [x] Stop [o] Log [d] Done"
         );
         assert!(rows.iter().any(|r| r.contains(&hints)));
     }
