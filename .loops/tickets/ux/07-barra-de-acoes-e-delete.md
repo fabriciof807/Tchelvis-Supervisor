@@ -1,12 +1,12 @@
 ---
 id: "07"
 title: Board - barra de ações contextual e Delete
-status: ready
+status: failed
 blocked_by: ["06"]
 files: ["src/tui/board.rs"]
 workflow: planner-worker-reviewer
 gate_cmds: ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"]
-run_id:
+run_id: 20261205-200647-2512
 ---
 ## Goal
 O rodapé do painel direito mostra só as ações válidas para o item, todas clicáveis; `D` apaga o ticket com confirmação.
@@ -28,6 +28,7 @@ O rodapé do painel direito mostra só as ações válidas para o item, todas cl
 - `d` continua recolhendo o Done; regras read-only fora do repo atual.
 
 ## Out of Scope
+- NÃO altere `src/tui/mod.rs` nem qualquer arquivo fora de `files` (a tentativa anterior foi rejeitada por isso). Se algo exigir mudança fora de `files`, pare e marque `needs_decision`.
 - Modais `[n]`/`[e]` (08, 09).
 
 ## Acceptance Criteria
