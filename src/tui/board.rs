@@ -4,11 +4,12 @@ use crate::tickets::markdown::{
     materialize_ticket_file, sha256_hex, sync_repo_tickets, update_ticket_frontmatter_file,
 };
 use crate::tickets::{
-    unmet_dependencies, TicketBoardColumn, TicketPatch, TicketRecord, TicketStatus,
+    detect_ticket_cycles, unmet_dependencies, TicketBoardColumn, TicketPatch, TicketRecord,
+    TicketStatus,
 };
 use crate::tui::keys::{KeyContext, KeyEntry, KeySection};
 use crate::tui::markdown::render_markdown;
-use crate::tui::mouse::{HitMap, HitTarget};
+use crate::tui::mouse::{ActionId, HitMap, HitTarget};
 use crate::tui::projects::{
     canonical_or_normalized, discover_projects, group_by_project, project_of_run,
     project_of_ticket, Project, ProjectKey,
@@ -1025,17 +1026,34 @@ impl BoardTuiState {
             .border_style(Style::default().fg(theme.border_focus));
         let full_inner = block.inner(area);
         frame.render_widget(block, area);
+        self.render_left_title_actions(frame, area, theme, hit_map);
         if full_inner.height == 0 {
             return;
         }
         let tabs_rect = Rect::new(full_inner.x, full_inner.y, full_inner.width, 1);
         self.render_project_tabs(frame, tabs_rect, theme, hit_map);
-        let inner = Rect::new(
+        let mut inner = Rect::new(
             full_inner.x,
             full_inner.y + 1,
             full_inner.width,
             full_inner.height - 1,
         );
+
+        if let Some(text) = self.cycle_banner() {
+            if inner.height > 0 {
+                let banner = Rect::new(inner.x, inner.y, inner.width, 1);
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        truncate_chars(&text, inner.width as usize),
+                        Style::default()
+                            .fg(theme.warning)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    banner,
+                );
+                inner = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
+            }
+        }
 
         if self.rows.is_empty() {
             let empty = Paragraph::new(vec![
@@ -1109,16 +1127,53 @@ impl BoardTuiState {
                             .fg(theme.accent)
                             .add_modifier(Modifier::BOLD)
                     };
-                    lines.push(Line::from(Span::styled(
-                        format!("{chevron}{label} ({count})"),
-                        style,
-                    )));
+                    let text = format!("{chevron}{label} ({count})");
+                    let mut spans = vec![Span::styled(text.clone(), style)];
+                    if *collapsible_done {
+                        let used = text.chars().count();
+                        let hint = "[d]";
+                        let w = inner.width as usize;
+                        if w > used + hint.len() {
+                            let hint_style = if selected {
+                                style
+                            } else {
+                                Style::default().fg(theme.muted)
+                            };
+                            spans.push(Span::styled(
+                                format!("{}{hint}", " ".repeat(w - used - hint.len())),
+                                hint_style,
+                            ));
+                        }
+                    }
+                    let line = Line::from(spans);
+                    lines.push(if selected {
+                        line.style(Style::default().bg(theme.selection_bg))
+                    } else {
+                        line
+                    });
                 }
                 BoardRow::Item(item_idx) => {
                     let line = match &self.items[*item_idx] {
                         BoardItem::Ticket(t) => {
                             let (icon, icon_color) = status_icon_and_color(t.status, theme);
                             let unmet = unmet_dependencies(t, &by_id);
+                            let fg = if selected {
+                                theme.selection_fg
+                            } else {
+                                theme.text
+                            };
+                            let badge = self.ticket_badge(t, &unmet, theme);
+                            let id_w = t.id.chars().count();
+                            let width = inner.width as usize;
+                            // "▶ " + icon + " " + id + " " = prefix before the title.
+                            let prefix_w = 2 + 2 + id_w + 1;
+                            let badge_w = badge.as_ref().map_or(0, |(b, _)| b.chars().count());
+                            // Badge needs a gap and at least one title char; otherwise it drops.
+                            let badge = badge.filter(|_| width > prefix_w + 2 + badge_w);
+                            let badge_w = badge.as_ref().map_or(0, |(b, _)| b.chars().count() + 1);
+                            let title_budget = width.saturating_sub(prefix_w + badge_w);
+                            let title = truncate_chars(&t.title, title_budget);
+                            let used = prefix_w + title.chars().count();
                             let mut spans = vec![
                                 Span::styled(
                                     if selected { "▶ " } else { "  " },
@@ -1127,53 +1182,14 @@ impl BoardTuiState {
                                 Span::styled(format!("{icon} "), Style::default().fg(icon_color)),
                                 Span::styled(
                                     format!("{} ", t.id),
-                                    Style::default()
-                                        .fg(if selected {
-                                            theme.selection_fg
-                                        } else {
-                                            theme.text
-                                        })
-                                        .add_modifier(Modifier::BOLD),
+                                    Style::default().fg(fg).add_modifier(Modifier::BOLD),
                                 ),
-                                Span::styled(
-                                    truncate_chars(&t.title, 24),
-                                    Style::default().fg(if selected {
-                                        theme.selection_fg
-                                    } else {
-                                        theme.text
-                                    }),
-                                ),
+                                Span::styled(title, Style::default().fg(fg)),
                             ];
-                            if !unmet.is_empty() {
-                                spans.push(Span::styled(
-                                    format!(" [waiting: {}]", unmet.join(",")),
-                                    Style::default().fg(theme.warning),
-                                ));
-                            } else if let Some(ref rid) = t.active_loop_run_id {
-                                if let Some(st) = self.run_states.get(rid) {
-                                    let stage_lbl = st
-                                        .active_stage
-                                        .as_ref()
-                                        .map(|a| a.stage_id.as_str())
-                                        .or_else(|| {
-                                            st.executions.last().map(|e| e.stage_id.as_str())
-                                        })
-                                        .unwrap_or(st.status.as_str());
-                                    spans.push(Span::styled(
-                                        format!(
-                                            " (c{}/{} • {})",
-                                            st.current_cycle, st.max_cycles, stage_lbl
-                                        ),
-                                        Style::default().fg(theme.info),
-                                    ));
-                                } else if let (Some(c), Some(st)) =
-                                    (t.last_cycle, t.last_stage.as_deref())
-                                {
-                                    spans.push(Span::styled(
-                                        format!(" (c{c} • {st})"),
-                                        Style::default().fg(theme.muted),
-                                    ));
-                                }
+                            if let Some((text, color)) = badge {
+                                let pad = width.saturating_sub(used + text.chars().count());
+                                spans.push(Span::raw(" ".repeat(pad)));
+                                spans.push(Span::styled(text, Style::default().fg(color)));
                             }
                             if selected {
                                 Line::from(spans).style(Style::default().bg(theme.selection_bg))
@@ -1216,6 +1232,128 @@ impl BoardTuiState {
             }
         }
         frame.render_widget(Paragraph::new(lines), inner);
+    }
+
+    /// `[n] New [r] Sync` on the right of the left pane title, clickable.
+    fn render_left_title_actions(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        theme: &Theme,
+        hit_map: &mut HitMap,
+    ) {
+        const NEW: &str = "[n] New";
+        const SYNC: &str = "[r] Sync";
+        let total = NEW.len() + 1 + SYNC.len();
+        // Border corners (2) + left title (" Tickets & DAG " = 15) + padding.
+        if (area.width as usize) < total + 2 + 15 + 2 {
+            return;
+        }
+        let x0 = area.x + area.width - 1 - 1 - total as u16;
+        let y = area.y;
+        let style = Style::default().fg(theme.info);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(NEW, style),
+                Span::raw(" "),
+                Span::styled(SYNC, style),
+            ])),
+            Rect::new(x0, y, total as u16, 1),
+        );
+        hit_map.push(
+            Rect::new(x0, y, NEW.len() as u16, 1),
+            HitTarget::Action(ActionId::Board(BoardAction::New)),
+        );
+        hit_map.push(
+            Rect::new(x0 + NEW.len() as u16 + 1, y, SYNC.len() as u16, 1),
+            HitTarget::Action(ActionId::Board(BoardAction::Sync)),
+        );
+    }
+
+    /// Cycle warning for the active tab's tickets, e.g. `▲ DAG cycle detected: A → B → A`.
+    fn cycle_banner(&self) -> Option<String> {
+        let key = self.active_key();
+        let active: Vec<TicketRecord> = group_by_project(&self.tickets, &self.loop_runs)
+            .remove(&key)
+            .map(|g| g.tickets)
+            .unwrap_or_default();
+        let cycles = detect_ticket_cycles(&active);
+        let first = cycles.first()?;
+        let mut text = format!("▲ DAG cycle detected: {}", first.join(" → "));
+        if cycles.len() > 1 {
+            text.push_str(&format!(" (+{} more)", cycles.len() - 1));
+        }
+        Some(text)
+    }
+
+    /// Right-aligned badge: waiting > active loop cycle > last verdict.
+    fn ticket_badge(
+        &self,
+        t: &TicketRecord,
+        unmet: &[String],
+        theme: &Theme,
+    ) -> Option<(String, ratatui::style::Color)> {
+        if !unmet.is_empty() {
+            return Some((format!("[waiting: {}]", unmet.join(",")), theme.warning));
+        }
+        if let Some(rid) = &t.active_loop_run_id {
+            if let Some(st) = self.run_states.get(rid) {
+                let stage = st
+                    .active_stage
+                    .as_ref()
+                    .map(|a| a.stage_id.as_str())
+                    .or_else(|| st.executions.last().map(|e| e.stage_id.as_str()))
+                    .unwrap_or(st.status.as_str());
+                return Some((
+                    format!("(c{}/{} • {})", st.current_cycle, st.max_cycles, stage),
+                    theme.info,
+                ));
+            }
+            if let (Some(c), Some(stage)) = (t.last_cycle, t.last_stage.as_deref()) {
+                return Some((format!("(c{c} • {stage})"), theme.muted));
+            }
+        }
+        let v = t.last_verdict.as_deref().filter(|v| !v.is_empty())?;
+        let color = match v.to_ascii_uppercase().as_str() {
+            "PASS" => theme.success,
+            "ESCALATE" | "NEEDS_DECISION" => theme.warning,
+            "FAIL" | "FAILED" | "REJECT" => theme.danger,
+            _ => theme.muted,
+        };
+        Some((format!("[{v}]"), color))
+    }
+
+    /// Selected ticket's `source_path` relative to its repo, truncated on the left with `…`.
+    fn source_path_title(&self, pane_width: u16) -> String {
+        let Some(BoardItem::Ticket(t)) = self.selected_item() else {
+            return String::new();
+        };
+        let Some(sp) = t.source_path.as_deref() else {
+            return String::new();
+        };
+        let root = if t.repo_root.is_empty() {
+            self.repo_root.as_path()
+        } else {
+            Path::new(&t.repo_root)
+        };
+        let rel = Path::new(sp)
+            .strip_prefix(root)
+            .or_else(|_| Path::new(sp).strip_prefix(&self.repo_root))
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| sp.to_string());
+        // Leave room for corners, the left title (" Details & Progress " = 20) and padding.
+        let budget = (pane_width as usize).saturating_sub(2 + 20 + 3);
+        if budget < 2 {
+            return String::new();
+        }
+        let chars: Vec<char> = rel.chars().collect();
+        let body = if chars.len() <= budget {
+            rel
+        } else {
+            let tail: String = chars[chars.len() - (budget - 1)..].iter().collect();
+            format!("…{tail}")
+        };
+        format!(" {body} ")
     }
 
     /// One tab per project; when they do not fit, the leading tabs scroll out
@@ -1274,6 +1412,13 @@ impl BoardTuiState {
     fn render_right_pane(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let block = Block::default()
             .title(" Details & Progress ")
+            .title_top(
+                Line::from(Span::styled(
+                    self.source_path_title(area.width),
+                    Style::default().fg(theme.muted),
+                ))
+                .right_aligned(),
+            )
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.border));
         let inner = block.inner(area);
@@ -1409,18 +1554,18 @@ impl BoardTuiState {
     }
 }
 
-fn status_icon_and_color(
+pub(crate) fn status_icon_and_color(
     status: TicketStatus,
     theme: &Theme,
 ) -> (&'static str, ratatui::style::Color) {
     match status {
         TicketStatus::Running => ("●", theme.info),
-        TicketStatus::Ready => ("◆", theme.success),
-        TicketStatus::NeedsDecision => ("▲", theme.warning),
+        TicketStatus::Ready => ("○", theme.accent),
+        TicketStatus::NeedsDecision => ("!", theme.warning),
         TicketStatus::Failed => ("✗", theme.danger),
-        TicketStatus::Backlog => ("○", theme.muted),
+        TicketStatus::Backlog => ("◌", theme.muted),
         TicketStatus::Merged | TicketStatus::Done => ("✓", theme.success),
-        TicketStatus::Cancelled => ("×", theme.muted),
+        TicketStatus::Cancelled => ("–", theme.muted),
     }
 }
 
@@ -2711,6 +2856,153 @@ mod tests {
                 "workflow must follow title at width {width}: {:?}",
                 rows[title_row + 1]
             );
+        }
+    }
+
+    #[test]
+    fn status_icons_follow_the_proposal_table() {
+        let th = Theme::default();
+        let icons: Vec<(&str, _)> = [
+            (TicketStatus::Running, "●", th.info),
+            (TicketStatus::Ready, "○", th.accent),
+            (TicketStatus::NeedsDecision, "!", th.warning),
+            (TicketStatus::Failed, "✗", th.danger),
+            (TicketStatus::Backlog, "◌", th.muted),
+            (TicketStatus::Done, "✓", th.success),
+            (TicketStatus::Merged, "✓", th.success),
+            (TicketStatus::Cancelled, "–", th.muted),
+        ]
+        .iter()
+        .map(|(s, i, c)| {
+            assert_eq!(status_icon_and_color(*s, &th), (*i, *c), "{s:?}");
+            (*i, *c)
+        })
+        .collect();
+        assert_eq!(icons.len(), 8);
+    }
+
+    fn with_extra(board: &mut BoardTuiState, extra: Vec<TicketRecord>) {
+        let root = board.tickets[0].repo_root.clone();
+        for mut t in extra {
+            t.repo_root = root.clone();
+            board.tickets.push(t);
+        }
+        board.rebuild_rows();
+    }
+
+    #[test]
+    fn badge_priority_and_right_alignment_at_120_cols() {
+        let (_tmp, mut board, _db) = board_with(mk_ticket("01", TicketStatus::Done, None, None));
+        let mut waiting = mk_ticket("02", TicketStatus::Ready, None, None);
+        waiting.blocked_by = vec!["09".into()];
+        waiting.last_verdict = Some("PASS".into());
+        let mut verdict = mk_ticket("03", TicketStatus::Ready, None, None);
+        verdict.last_verdict = Some("PASS".into());
+        let dep_done = mk_ticket("04", TicketStatus::Ready, None, None);
+        with_extra(&mut board, vec![waiting, verdict, dep_done]);
+        let rows = render_rows(&mut board, 120, 24);
+        let left_w = (0..120)
+            .find(|x| rows[0].chars().nth(*x) == Some('┐'))
+            .unwrap()
+            + 1;
+        let find = |id: &str| {
+            rows.iter()
+                .map(|r| r.chars().take(left_w).collect::<String>())
+                .find(|r| r.contains(&format!(" {id} ")))
+                .unwrap_or_else(|| panic!("{id} missing: {rows:#?}"))
+        };
+        let w = find("02");
+        assert!(w.contains("[waiting: 09]"), "{w}");
+        assert!(!w.contains("[PASS]"));
+        let v = find("03");
+        assert!(v.contains("[PASS]"));
+        // Badge is flush against the right border of the pane.
+        assert!(v.trim_end().ends_with("[PASS]│"), "{v}");
+        assert!(find("04").contains("○"));
+    }
+
+    #[test]
+    fn badge_drops_before_title_when_no_room() {
+        let (_tmp, mut board, _db) = board_with(mk_ticket("01", TicketStatus::Ready, None, None));
+        board.tickets[0].last_verdict = Some("ESCALATE".into());
+        board.tickets[0].title = "A very long title that needs the whole row".into();
+        board.rebuild_rows();
+        let rows = render_rows(&mut board, 40, 12);
+        let row = rows.iter().find(|r| r.contains(" 01 ")).unwrap();
+        assert!(row.contains("[ESCALATE]") || row.contains('…') || row.contains("title"));
+        let narrow = render_rows(&mut board, 20, 12);
+        let row = narrow.iter().find(|r| r.contains("01")).unwrap();
+        assert!(!row.contains("[ESCALATE]"), "{row}");
+    }
+
+    #[test]
+    fn cycle_banner_shows_with_cycle_and_is_not_selectable() {
+        let (_tmp, mut board, _db) = board_with(mk_ticket("A", TicketStatus::Ready, None, None));
+        board.tickets[0].blocked_by = vec!["B".into()];
+        let mut b = mk_ticket("B", TicketStatus::Ready, None, None);
+        b.blocked_by = vec!["A".into()];
+        with_extra(&mut board, vec![b]);
+        let rows = render_rows(&mut board, 140, 24);
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("▲ DAG cycle detected: A → B → A")),
+            "{rows:#?}"
+        );
+        assert!(board
+            .rows
+            .iter()
+            .all(|r| !matches!(r, BoardRow::GroupHeader { label, .. } if label.contains("cycle"))));
+        assert!(matches!(board.selected_item(), Some(BoardItem::Ticket(_))));
+
+        board.tickets[0].blocked_by.clear();
+        board.rebuild_rows();
+        let rows = render_rows(&mut board, 140, 24);
+        assert!(!rows.iter().any(|r| r.contains("DAG cycle")));
+    }
+
+    #[test]
+    fn titles_have_clickable_actions_and_left_truncated_path() {
+        let tmp0 = tempfile::tempdir().unwrap();
+        let src = tmp0.path().join("x.md");
+        let (_tmp, mut board, _db) =
+            board_with(mk_ticket("01", TicketStatus::Ready, Some(&src), None));
+        let root = board.tickets[0].repo_root.clone();
+        board.tickets[0].source_path = Some(format!(
+            "{root}/.loops/tickets/some/deeply/nested/dir/01-ticket.md"
+        ));
+        board.rebuild_rows();
+        let theme = Theme::default();
+        let mut hit_map = HitMap::default();
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal
+            .draw(|f| board.render(f, f.area(), &theme, &mut hit_map))
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let row0: String = (0..100).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(row0.contains("[n] New [r] Sync"), "{row0}");
+        let x = row0
+            .chars()
+            .collect::<Vec<_>>()
+            .windows(8)
+            .position(|w| w.iter().collect::<String>() == "[r] Sync")
+            .unwrap() as u16;
+        assert_eq!(
+            hit_map.hit_test(x, 0),
+            Some(&HitTarget::Action(ActionId::Board(BoardAction::Sync)))
+        );
+        assert!(row0.contains("01-ticket.md"), "{row0}");
+        let narrow = board.source_path_title(50);
+        assert!(narrow.trim().starts_with('…'), "{narrow}");
+        assert!(narrow.trim().ends_with("01-ticket.md"));
+    }
+
+    #[test]
+    fn renders_80x24_without_panic() {
+        let (_tmp, mut board, _db) = board_with(mk_ticket("01", TicketStatus::Ready, None, None));
+        board.tickets[0].blocked_by = vec!["01".into()];
+        board.rebuild_rows();
+        for (w, h) in [(80, 24), (20, 6), (10, 3), (1, 1)] {
+            let _ = render_rows(&mut board, w, h);
         }
     }
 }
