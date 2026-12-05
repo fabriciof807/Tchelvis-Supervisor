@@ -234,10 +234,10 @@ fn loop_run_with_ticket_injects_gate_cmds_and_updates_orch_db() {
     )
     .unwrap();
 
-    fs::create_dir_all(repo.join(".loops/workflows")).unwrap();
+    fs::create_dir_all(repo.join(".loops/loops")).unwrap();
     fs::create_dir_all(repo.join(".loops/tickets/api")).unwrap();
     fs::write(
-        repo.join(".loops/workflows/gate-ticket.toml"),
+        repo.join(".loops/loops/gate-ticket.toml"),
         "name = \"gate-ticket\"\nmax_cycles = 1\n\n[[stages]]\nid = \"implement\"\nrole = \"worker\"\nedits = true\nnext = \"gate\"\n\n[[stages]]\nid = \"gate\"\ncommand = \"true\"\nwrites = \"gate.log\"\non_pass = \"done\"\non_fail = \"implement\"\n",
     )
     .unwrap();

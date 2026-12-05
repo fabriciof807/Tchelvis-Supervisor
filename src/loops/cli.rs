@@ -89,7 +89,7 @@ const OPENCODE_SHELL_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum LoopCommands {
     /// Initialize .loops/ and ~/.config/tchelvis/loops.toml (preserves existing files)
     Init,
-    /// Create a new loop in .loops/workflows/<name>.toml
+    /// Create a new loop in .loops/loops/<name>.toml
     New {
         /// Loop name ([a-z0-9-]+)
         name: String,
@@ -801,7 +801,7 @@ fn load_workflow_unresolved(
 
     let mut found: Option<(String, WorkflowOrigin)> = None;
     if let Some(repo) = repo_root {
-        if let Some(wf_dir) = open_dir_nofollow_from_root(repo, &[".loops", "workflows"])? {
+        if let Some(wf_dir) = open_dir_nofollow_from_root(repo, &[".loops", "loops"])? {
             if let Some(raw) =
                 read_regular_file_at(wf_dir.as_fd(), &filename, MAX_WORKFLOW_TOML_BYTES)?
             {
@@ -1938,7 +1938,7 @@ fn cmd_init(paths: &CockpitPaths) -> Result<(), LoopError> {
     if let Some(repo) = try_find_git_repo_root() {
         let _ = ensure_dir_no_symlink(&repo, &[".loops"])
             .map_err(|e| LoopError::err(format!("{e:#}")))?;
-        let wf_dir = ensure_dir_no_symlink(&repo, &[".loops", "workflows"])
+        let wf_dir = ensure_dir_no_symlink(&repo, &[".loops", "loops"])
             .map_err(|e| LoopError::err(format!("{e:#}")))?;
         let roles_dir = ensure_dir_no_symlink(&repo, &[".loops", "roles"])
             .map_err(|e| LoopError::err(format!("{e:#}")))?;
@@ -1980,7 +1980,7 @@ fn cmd_new(paths: &CockpitPaths, name: &str, stages: &[String]) -> Result<(), Lo
         )));
     }
 
-    if let Some(dir) = open_dir_nofollow_from_root(&repo, &[".loops", "workflows"])
+    if let Some(dir) = open_dir_nofollow_from_root(&repo, &[".loops", "loops"])
         .map_err(|e| LoopError::usage(format!("{e:#}")))?
     {
         if read_regular_file_at(
@@ -1993,13 +1993,13 @@ fn cmd_new(paths: &CockpitPaths, name: &str, stages: &[String]) -> Result<(), Lo
         {
             return Err(LoopError::usage(format!(
                 "workflow '{name}' já existe em {}",
-                repo.join(".loops/workflows")
+                repo.join(".loops/loops")
                     .join(format!("{name}.toml"))
                     .display()
             )));
         }
     }
-    let target_wf_path = repo.join(".loops/workflows").join(format!("{name}.toml"));
+    let target_wf_path = repo.join(".loops/loops").join(format!("{name}.toml"));
     if fs::symlink_metadata(&target_wf_path).is_ok() {
         return Err(LoopError::usage(format!(
             "arquivo '{}' já existe",
@@ -2012,7 +2012,7 @@ fn cmd_new(paths: &CockpitPaths, name: &str, stages: &[String]) -> Result<(), Lo
 
     let _ =
         ensure_dir_no_symlink(&repo, &[".loops"]).map_err(|e| LoopError::err(format!("{e:#}")))?;
-    let wf_dir = ensure_dir_no_symlink(&repo, &[".loops", "workflows"])
+    let wf_dir = ensure_dir_no_symlink(&repo, &[".loops", "loops"])
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
     let roles_dir = ensure_dir_no_symlink(&repo, &[".loops", "roles"])
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
@@ -2077,8 +2077,8 @@ fn collect_workflow_catalog(
         }
     }
     if let Some(repo) = repo_root {
-        if let Some(dir) = open_dir_nofollow_from_root(repo, &[".loops", "workflows"])? {
-            let repo_wf_path = repo.join(".loops/workflows");
+        if let Some(dir) = open_dir_nofollow_from_root(repo, &[".loops", "loops"])? {
+            let repo_wf_path = repo.join(".loops/loops");
             if let Ok(entries) = fs::read_dir(&repo_wf_path) {
                 for entry in entries.flatten() {
                     let fname = entry.file_name().to_string_lossy().into_owned();

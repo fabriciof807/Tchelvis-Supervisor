@@ -2089,7 +2089,7 @@ fn section_header(title: &str, width: usize, theme: &Theme) -> Vec<Line<'static>
     ]
 }
 
-/// Stage ids of the loop definition (`.loops/workflows/<name>.toml` under `repo`).
+/// Stage ids of the loop definition (`.loops/loops/<name>.toml` under `repo`).
 fn load_stage_ids(repo: &Path, workflow: &str) -> Option<Vec<String>> {
     if workflow.is_empty()
         || !workflow
@@ -2098,11 +2098,8 @@ fn load_stage_ids(repo: &Path, workflow: &str) -> Option<Vec<String>> {
     {
         return None;
     }
-    let raw = fs::read_to_string(
-        repo.join(".loops/workflows")
-            .join(format!("{workflow}.toml")),
-    )
-    .ok()?;
+    let raw =
+        fs::read_to_string(repo.join(".loops/loops").join(format!("{workflow}.toml"))).ok()?;
     let wf = parse_workflow_unresolved(&raw).ok()?;
     Some(wf.stages.into_iter().map(|s| s.id).collect())
 }
@@ -2360,9 +2357,9 @@ fn render_new_ticket_modal(frame: &mut Frame, area: Rect, form: &TicketForm, the
     frame.render_widget(Paragraph::new(text).block(block), popup);
 }
 
-/// Names of the loops defined in `<repo>/.loops/workflows/*.toml`, sorted.
+/// Names of the loops defined in `<repo>/.loops/loops/*.toml`, sorted.
 fn list_loop_names(repo: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(repo.join(".loops/workflows"))
+    let mut names: Vec<String> = fs::read_dir(repo.join(".loops/loops"))
         .into_iter()
         .flatten()
         .flatten()
@@ -3147,8 +3144,8 @@ mod tests {
     fn new_ticket_persists_feature_loop_and_briefing_to_db_and_file() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
-        fs::create_dir_all(repo.join(".loops/workflows")).unwrap();
-        fs::write(repo.join(".loops/workflows/fast.toml"), "").unwrap();
+        fs::create_dir_all(repo.join(".loops/loops")).unwrap();
+        fs::write(repo.join(".loops/loops/fast.toml"), "").unwrap();
         let mut board = BoardTuiState::new(repo.clone(), tmp.path().join("orch.db"));
         board.handle_key(key(KeyCode::Char('n'))).unwrap();
         type_text(&mut board, "Build it");

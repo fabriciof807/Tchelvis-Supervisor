@@ -32,7 +32,7 @@ pub enum StepInput {
     InputFile(PathBuf),
 }
 
-/// Validated definition of a single step inside `.loops/pipelines/<name>.toml`.
+/// Validated definition of a single step inside `.loops/workflows/<name>.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineStep {
     pub id: String,
@@ -42,7 +42,7 @@ pub struct PipelineStep {
     pub on_error: FailurePolicy,
 }
 
-/// Validated pipeline definition loaded from `.loops/pipelines/<name>.toml`.
+/// Validated pipeline definition loaded from `.loops/workflows/<name>.toml`.
 ///
 /// Pipelines are in development and hidden from the TUI for now; parsing and
 /// validation are kept so the work can resume (see `GLOSSARY.md`).
@@ -78,21 +78,21 @@ struct RawPipelineStep {
     on_error: FailurePolicy,
 }
 
-/// Parses and validates a `.loops/pipelines/<name>.toml` document.
+/// Parses and validates a `.loops/workflows/<name>.toml` document.
 pub fn parse_pipeline_toml(raw: &str) -> Result<PipelineDefinition> {
     let parsed: RawPipelineDefinition =
         toml::from_str(raw).context("falha ao interpretar TOML de pipeline")?;
     validate_raw_pipeline(parsed)
 }
 
-/// Loads and validates `<repo_root>/.loops/pipelines/<name>.toml`.
+/// Loads and validates `<repo_root>/.loops/workflows/<name>.toml`.
 pub fn load_pipeline_definition(repo_root: &Path, name: &str) -> Result<PipelineDefinition> {
     if !is_valid_slug(name, MAX_PIPELINE_NAME_LEN) {
         bail!("nome de pipeline inválido: '{name}'");
     }
     let path = repo_root
         .join(".loops")
-        .join("pipelines")
+        .join("workflows")
         .join(format!("{name}.toml"));
     let raw = fs::read_to_string(&path)
         .with_context(|| format!("falha ao ler pipeline '{}'", path.display()))?;
@@ -248,7 +248,7 @@ pub struct StepRunRecord {
     pub reason: Option<String>,
 }
 
-/// Persistent state for a workflow run at `.loops/pipeline-runs/<pipeline-run-id>/state.json`.
+/// Persistent state for a workflow run at `.loops/workflow-runs/<pipeline-run-id>/state.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowRunState {
     pub schema_version: u32,
@@ -368,9 +368,9 @@ fn ensure_pipeline_run_dir(repo_root: &Path, pipeline_run_id: &str) -> Result<Pa
         bail!("pipeline_run_id inválido: '{pipeline_run_id}'");
     }
     ensure_dir_no_symlink(repo_root, &[".loops"])?;
-    let runs_dir = ensure_dir_no_symlink(repo_root, &[".loops", "pipeline-runs"])?;
+    let runs_dir = ensure_dir_no_symlink(repo_root, &[".loops", "workflow-runs"])?;
     write_if_absent_nofollow(&runs_dir.join(".gitignore"), "*\n", 0o644)?;
-    ensure_dir_no_symlink(repo_root, &[".loops", "pipeline-runs", pipeline_run_id])
+    ensure_dir_no_symlink(repo_root, &[".loops", "workflow-runs", pipeline_run_id])
 }
 
 /// Request passed to `PipelineLoopExecutor` for executing a single pipeline step.
@@ -711,7 +711,7 @@ impl<'a, G: PipelineGitOps, E: PipelineLoopExecutor> PipelineRunner<'a, G, E> {
         Ok(self
             .repo_root
             .join(".loops")
-            .join("pipeline-runs")
+            .join("workflow-runs")
             .join(pipeline_run_id))
     }
 
@@ -1079,9 +1079,9 @@ input_file = "/etc/passwd"
         assert_eq!(exec.requests[1].base_tree, "tree-1");
 
         let gitignore =
-            fs::read_to_string(dir.path().join(".loops/pipeline-runs/.gitignore")).unwrap();
+            fs::read_to_string(dir.path().join(".loops/workflow-runs/.gitignore")).unwrap();
         assert_eq!(gitignore, "*\n");
-        let loaded = load_pipeline_state(&dir.path().join(".loops/pipeline-runs/run-001")).unwrap();
+        let loaded = load_pipeline_state(&dir.path().join(".loops/workflow-runs/run-001")).unwrap();
         assert_eq!(loaded, state);
     }
 

@@ -170,6 +170,8 @@ pub struct WorkflowFileDraft {
     pub steps: Vec<WorkflowStepDraft>,
     pub dirty: bool,
     pub run_state: Option<WorkflowRunState>,
+    /// File in `.loops/workflows/` that only parses as a loop (old layout).
+    pub legacy: bool,
 }
 
 impl WorkflowFileDraft {
@@ -862,7 +864,7 @@ impl WorkflowTuiState {
         let mut items: Vec<LoopFileDraft> = Vec::new();
         let mut seen = BTreeMap::<String, usize>::new();
 
-        let repo_wf_dir = self.repo_root.join(".loops").join("workflows");
+        let repo_wf_dir = self.repo_root.join(".loops").join("loops");
         for (_, path, raw) in read_dir_ext(&repo_wf_dir, "toml") {
             if let Some(draft) = build_loop_draft(&raw, ItemOrigin::Repo, Some(path), &roles_map) {
                 seen.insert(draft.name.clone(), items.len());
@@ -901,8 +903,8 @@ impl WorkflowTuiState {
     }
 
     pub fn load_workflows(&mut self) {
-        let pipelines_dir = self.repo_root.join(".loops").join("pipelines");
-        let runs_dir = self.repo_root.join(".loops").join("pipeline-runs");
+        let pipelines_dir = self.repo_root.join(".loops").join("workflows");
+        let runs_dir = self.repo_root.join(".loops").join("workflow-runs");
         let latest_runs = load_latest_runs_by_workflow(&runs_dir);
 
         let mut items = Vec::new();
@@ -939,8 +941,26 @@ impl WorkflowTuiState {
                     steps,
                     dirty: false,
                     run_state,
+                    legacy: false,
+                });
+            } else if is_legacy_loop_toml(&raw) {
+                let name = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                items.push(WorkflowFileDraft {
+                    name,
+                    description: String::new(),
+                    path,
+                    steps: Vec::new(),
+                    dirty: false,
+                    run_state: None,
+                    legacy: true,
                 });
             }
+        }
+        if old_layout_detected(&self.repo_root) {
+            self.status_message = Some(OLD_LAYOUT_MESSAGE.to_string());
         }
         self.workflows = items;
         if self.active_workflow_idx >= self.workflows.len() {
@@ -1663,7 +1683,7 @@ impl WorkflowTuiState {
                 if lp.origin == ItemOrigin::Preset {
                     self.confirm_prompt = Some((
                         format!(
-                            "Preset '{}' will be copied to .loops/workflows/{}.toml. Confirm? [y/N]",
+                            "Preset '{}' will be copied to .loops/loops/{}.toml. Confirm? [y/N]",
                             lp.name, lp.name
                         ),
                         ConfirmAction::CopyPresetLoopToRepo(self.active_loop_idx),
@@ -1673,13 +1693,11 @@ impl WorkflowTuiState {
                 }
                 let toml_str = lp.to_toml();
                 let name = lp.name.clone();
-                match ensure_dir_no_symlink(&self.repo_root, &[".loops", "workflows"]).and_then(
-                    |dir| {
-                        let path = dir.join(format!("{name}.toml"));
-                        atomic_write_no_symlink(&path, &toml_str, 0o644)?;
-                        Ok(path)
-                    },
-                ) {
+                match ensure_dir_no_symlink(&self.repo_root, &[".loops", "loops"]).and_then(|dir| {
+                    let path = dir.join(format!("{name}.toml"));
+                    atomic_write_no_symlink(&path, &toml_str, 0o644)?;
+                    Ok(path)
+                }) {
                     Ok(path) => {
                         if let Some(lp_mut) = self.loops.get_mut(self.active_loop_idx) {
                             lp_mut.path = Some(path.clone());
@@ -2514,7 +2532,7 @@ impl WorkflowTuiState {
                 let path = self
                     .repo_root
                     .join(".loops")
-                    .join("pipelines")
+                    .join("workflows")
                     .join(format!("{slug}.toml"));
                 let draft = WorkflowFileDraft {
                     name: slug.clone(),
@@ -2523,6 +2541,7 @@ impl WorkflowTuiState {
                     steps: vec![WorkflowStepDraft::default()],
                     dirty: true,
                     run_state: None,
+                    legacy: false,
                 };
                 self.workflows.push(draft);
                 self.active_workflow_idx = self.workflows.len() - 1;
@@ -2549,7 +2568,7 @@ impl WorkflowTuiState {
                     path: Some(
                         self.repo_root
                             .join(".loops")
-                            .join("workflows")
+                            .join("loops")
                             .join(format!("{slug}.toml")),
                     ),
                     dirty: true,
@@ -2844,7 +2863,7 @@ impl WorkflowTuiState {
                 let run_dir = self
                     .repo_root
                     .join(".loops")
-                    .join("pipeline-runs")
+                    .join("workflow-runs")
                     .join(&run_id);
                 if let Ok(mut state) = load_pipeline_state(&run_dir) {
                     if state.status == WorkflowRunStatus::Paused {
@@ -3161,7 +3180,7 @@ impl WorkflowTuiState {
                 let run_dir = self
                     .repo_root
                     .join(".loops")
-                    .join("pipeline-runs")
+                    .join("workflow-runs")
                     .join(&run_id);
                 if let Ok(mut state) = load_pipeline_state(&run_dir) {
                     if state.status == WorkflowRunStatus::Paused {
@@ -3187,7 +3206,7 @@ impl WorkflowTuiState {
                 let run_dir = self
                     .repo_root
                     .join(".loops")
-                    .join("pipeline-runs")
+                    .join("workflow-runs")
                     .join(&run_id);
                 if let Ok(mut state) = load_pipeline_state(&run_dir) {
                     if state.status == WorkflowRunStatus::Paused {
@@ -3211,9 +3230,7 @@ impl WorkflowTuiState {
             ConfirmAction::CopyPresetLoopToRepo(idx) => {
                 if let Some(lp) = self.loops.get(idx).cloned() {
                     let toml_str = lp.to_toml();
-                    if let Ok(dir) =
-                        ensure_dir_no_symlink(&self.repo_root, &[".loops", "workflows"])
-                    {
+                    if let Ok(dir) = ensure_dir_no_symlink(&self.repo_root, &[".loops", "loops"]) {
                         let path = dir.join(format!("{}.toml", lp.name));
                         if atomic_write_no_symlink(&path, &toml_str, 0o644).is_ok() {
                             if let Some(lp_mut) = self.loops.get_mut(idx) {
@@ -3372,12 +3389,31 @@ impl WorkflowTuiState {
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(theme.border))
             };
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
+            let lines: Vec<Line> = if self.workflows.is_empty() {
+                vec![Line::from(Span::styled(
                     " No workflows yet",
                     Style::default().fg(theme.muted),
-                )))
-                .block(block(" Workflows ")),
+                ))]
+            } else {
+                self.workflows
+                    .iter()
+                    .map(|w| {
+                        if w.legacy {
+                            Line::from(vec![
+                                Span::raw(format!(" {} ", w.name)),
+                                Span::styled(
+                                    "legacy loop file",
+                                    Style::default().fg(theme.warning),
+                                ),
+                            ])
+                        } else {
+                            Line::from(format!(" {}", w.name))
+                        }
+                    })
+                    .collect()
+            };
+            frame.render_widget(
+                Paragraph::new(lines).block(block(" Workflows ")),
                 body_chunks[0],
             );
             frame.render_widget(block(" Inspector "), body_chunks[1]);
@@ -4444,6 +4480,27 @@ fn build_loop_draft(
     }
 }
 
+/// Message shown when the old `.loops` layout is detected.
+pub const OLD_LAYOUT_MESSAGE: &str =
+    "old .loops layout detected; see docs/migrations/2026-12-loops-layout.md";
+
+/// True when `raw` only parses as a loop: has `[[stages]]` and no `[[steps]]`.
+pub fn is_legacy_loop_toml(raw: &str) -> bool {
+    let has = |tag: &str| raw.lines().any(|l| l.trim() == tag);
+    has("[[stages]]") && !has("[[steps]]")
+}
+
+/// Detects the pre-migration layout under `<repo>/.loops/`.
+pub fn old_layout_detected(repo_root: &Path) -> bool {
+    let loops = repo_root.join(".loops");
+    if loops.join("pipelines").exists() || loops.join("pipeline-runs").exists() {
+        return true;
+    }
+    read_dir_ext(&loops.join("workflows"), "toml")
+        .iter()
+        .any(|(_, _, raw)| is_legacy_loop_toml(raw))
+}
+
 fn read_dir_ext(dir: &Path, ext: &str) -> Vec<(String, PathBuf, String)> {
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(dir) else {
@@ -4949,7 +5006,7 @@ mod tests {
     #[test]
     fn pipeline_files_still_load_but_never_reach_the_ui() {
         let tmp = TempDir::new().unwrap();
-        let pipelines_dir = tmp.path().join(".loops").join("pipelines");
+        let pipelines_dir = tmp.path().join(".loops").join("workflows");
         fs::create_dir_all(&pipelines_dir).unwrap();
         fs::write(
             pipelines_dir.join("legacy.toml"),
@@ -4978,7 +5035,7 @@ mod tests {
     #[test]
     fn reorder_steps_and_stages_with_j_and_k_preserves_focus() {
         let tmp = TempDir::new().unwrap();
-        let pipelines_dir = tmp.path().join(".loops").join("pipelines");
+        let pipelines_dir = tmp.path().join(".loops").join("workflows");
         fs::create_dir_all(&pipelines_dir).unwrap();
         fs::write(
             pipelines_dir.join("demo.toml"),
@@ -5015,7 +5072,7 @@ prompt = "Second"
     #[test]
     fn live_validation_blocks_run_on_error_and_warns_without_blocking_on_reviewer_isolation() {
         let tmp = TempDir::new().unwrap();
-        let wf_dir = tmp.path().join(".loops").join("workflows");
+        let wf_dir = tmp.path().join(".loops").join("loops");
         fs::create_dir_all(&wf_dir).unwrap();
 
         // Loop with blocking error (unknown role)
@@ -5129,7 +5186,7 @@ on_retry = "impl"
     #[test]
     fn expect_fail_toggle_updates_stage_badge_and_toml_serialization() {
         let tmp = TempDir::new().unwrap();
-        let wf_dir = tmp.path().join(".loops").join("workflows");
+        let wf_dir = tmp.path().join(".loops").join("loops");
         fs::create_dir_all(&wf_dir).unwrap();
         fs::write(
             wf_dir.join("gate-loop.toml"),
@@ -5219,11 +5276,11 @@ on_fail = "repro"
     #[test]
     fn paused_pipeline_state_still_loads_but_has_no_ui_actions() {
         let tmp = TempDir::new().unwrap();
-        let pipelines_dir = tmp.path().join(".loops").join("pipelines");
+        let pipelines_dir = tmp.path().join(".loops").join("workflows");
         let run_dir = tmp
             .path()
             .join(".loops")
-            .join("pipeline-runs")
+            .join("workflow-runs")
             .join("run-1");
         fs::create_dir_all(&pipelines_dir).unwrap();
         fs::create_dir_all(&run_dir).unwrap();
@@ -5306,7 +5363,7 @@ prompt = "Step 2"
         assert!(scaffold.contains("VERDICT: RETRY"));
 
         let tmp = TempDir::new().unwrap();
-        let pipelines_dir = tmp.path().join(".loops").join("pipelines");
+        let pipelines_dir = tmp.path().join(".loops").join("workflows");
         fs::create_dir_all(&pipelines_dir).unwrap();
         fs::write(
             pipelines_dir.join("tmpl.toml"),
@@ -5370,9 +5427,9 @@ input_file = ".work/task.md"
     #[test]
     fn pipelines_subtab_checkboxes_and_ascii_flow_diagram() {
         let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(tmp.path().join(".loops/workflows")).unwrap();
+        std::fs::create_dir_all(tmp.path().join(".loops/loops")).unwrap();
         std::fs::write(
-            tmp.path().join(".loops/workflows/sample.toml"),
+            tmp.path().join(".loops/loops/sample.toml"),
             r#"name = "sample"
 max_cycles = 3
 
@@ -5462,8 +5519,34 @@ on_retry = "implement"
         );
     }
 
+    #[test]
+    fn legacy_loop_in_workflows_dir_warns_and_is_marked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".loops/workflows");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("old.toml"),
+            "name = \"old\"\n\n[[stages]]\nid = \"a\"\n",
+        )
+        .unwrap();
+        let mut state = WorkflowTuiState::new(tmp.path().to_path_buf(), None);
+        assert_eq!(state.status_message.as_deref(), Some(OLD_LAYOUT_MESSAGE));
+        state.sub_tab = WorkflowSubTab::Workflows;
+        assert!(state.workflows.iter().any(|w| w.name == "old" && w.legacy));
+        assert!(render_state(&state).contains("legacy loop file"));
+    }
+
+    #[test]
+    fn old_pipelines_dir_triggers_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join(".loops/pipelines")).unwrap();
+        assert!(old_layout_detected(tmp.path()));
+        let clean = tempfile::tempdir().unwrap();
+        assert!(!old_layout_detected(clean.path()));
+    }
+
     fn loop_state_with(tmp: &TempDir, name: &str, body: &str) -> WorkflowTuiState {
-        let dir = tmp.path().join(".loops").join("workflows");
+        let dir = tmp.path().join(".loops").join("loops");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(format!("{name}.toml")), body).unwrap();
         let mut state = WorkflowTuiState::new(tmp.path().to_path_buf(), None);
