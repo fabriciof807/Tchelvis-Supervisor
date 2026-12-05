@@ -17,6 +17,7 @@ use crate::tui::projects::{
     project_of_ticket, Project, ProjectKey,
 };
 use crate::tui::theme::Theme;
+use crate::tui::ticket_form::{FormOutcome, TicketDraft, TicketForm};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -140,9 +141,7 @@ pub fn board_actions(item: &BoardItem, ctx: &ActionCtx) -> Vec<ActionId> {
 pub enum BoardInputMode {
     #[default]
     Normal,
-    NewTicketTitle {
-        buf: String,
-    },
+    NewTicket(Box<TicketForm>),
     LogModal {
         title: String,
         lines: Vec<String>,
@@ -281,12 +280,15 @@ impl BoardTuiState {
                     )],
                 )
             }
-            BoardInputMode::NewTicketTitle { .. } => (
+            BoardInputMode::NewTicket(_) => (
                 "Board & Runs — New ticket".to_string(),
                 vec![KeySection::new(
                     "New ticket",
                     vec![
-                        KeyEntry::new("Enter", "Create the ticket").hint("Create"),
+                        KeyEntry::new("Tab / Shift+Tab", "Next / previous field"),
+                        KeyEntry::new("Ctrl+S", "Create the ticket").hint("Create"),
+                        KeyEntry::new("Ctrl+G", "Edit the Briefing in $EDITOR"),
+                        KeyEntry::new("←/→", "Pick the loop (Loop field)"),
                         KeyEntry::new("Esc", "Cancel").hint("Cancel"),
                     ],
                 )],
@@ -683,6 +685,14 @@ impl BoardTuiState {
     }
 
     pub fn complete_editor(&mut self, res: Result<()>) {
+        if let BoardInputMode::NewTicket(form) = &mut self.input_mode {
+            if form.editor_path.is_some() {
+                if let Err(msg) = form.finish_editor(res.is_ok()) {
+                    form.error = Some(msg);
+                }
+                return;
+            }
+        }
         match res {
             Ok(()) => {
                 let _ = self.refresh(true);
@@ -718,25 +728,25 @@ impl BoardTuiState {
                 }
                 return Ok(());
             }
-            BoardInputMode::NewTicketTitle { buf } => {
-                match key.code {
-                    KeyCode::Esc => {
+            BoardInputMode::NewTicket(form) => {
+                let outcome = form.handle_key(key);
+                if let Some(path) = form.editor_request.take() {
+                    self.pending_editor = Some(path);
+                }
+                match outcome {
+                    FormOutcome::Continue => {}
+                    FormOutcome::Cancel => {
+                        if let Some(p) = form.editor_path.take() {
+                            let _ = fs::remove_file(p);
+                        }
                         self.input_mode = BoardInputMode::Normal;
                     }
-                    KeyCode::Backspace => {
-                        buf.pop();
-                    }
-                    KeyCode::Char(c) => {
-                        buf.push(c);
-                    }
-                    KeyCode::Enter => {
-                        let title = buf.trim().to_string();
-                        self.input_mode = BoardInputMode::Normal;
-                        if !title.is_empty() {
-                            self.create_quick_ticket(&title)?;
+                    FormOutcome::Submit => {
+                        if let Some(draft) = form.validate() {
+                            self.input_mode = BoardInputMode::Normal;
+                            self.create_ticket(draft)?;
                         }
                     }
-                    _ => {}
                 }
                 return Ok(());
             }
@@ -833,7 +843,7 @@ impl BoardTuiState {
                 self.refresh(true)?;
             }
             KeyCode::Char('n') => {
-                self.input_mode = BoardInputMode::NewTicketTitle { buf: String::new() };
+                self.open_new_ticket_form();
             }
             KeyCode::Char('s') => {
                 self.open_status_picker();
@@ -911,7 +921,18 @@ impl BoardTuiState {
         Ok(())
     }
 
-    fn create_quick_ticket(&mut self, title: &str) -> Result<()> {
+    fn open_new_ticket_form(&mut self) {
+        let repo = match self.active_key() {
+            ProjectKey::Repo(p) => p,
+            ProjectKey::General => self.repo_root.clone(),
+        };
+        let ids = self.tickets.iter().map(|t| t.id.clone()).collect();
+        self.input_mode =
+            BoardInputMode::NewTicket(Box::new(TicketForm::new(list_loop_names(&repo), ids)));
+    }
+
+    fn create_ticket(&mut self, draft: TicketDraft) -> Result<()> {
+        let title = draft.title.as_str();
         let store = OrchStore::open(&self.db_path)?;
         let now_ms = unix_now_ms();
         // The ticket belongs to the repository of the active tab; General has
@@ -925,24 +946,33 @@ impl BoardTuiState {
             ProjectKey::General => None,
         };
         let local_id = format!("t-{}", now_ms % 1_000_000);
-        let id = format!("general/{local_id}");
+        let id = format!("{}/{local_id}", draft.feature);
         let mut record = TicketRecord {
             id,
             repo_root: target_root
                 .as_ref()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default(),
-            feature: "general".to_string(),
+            feature: draft.feature.clone(),
             title: title.to_string(),
             status: TicketStatus::Ready,
-            blocked_by: Vec::new(),
+            blocked_by: draft.blocked_by.clone(),
             files: Vec::new(),
-            workflow: Some("implement-gate-review".to_string()),
+            workflow: Some(
+                draft
+                    .workflow
+                    .clone()
+                    .unwrap_or_else(|| "implement-gate-review".to_string()),
+            ),
             gate_cmds: Vec::new(),
             priority: "normal".to_string(),
             source_path: None,
             content_hash: None,
-            briefing_md: format!("## Goal\n{title}\n"),
+            briefing_md: if draft.briefing.trim().is_empty() {
+                format!("## Goal\n{title}\n")
+            } else {
+                format!("{}\n", draft.briefing)
+            },
             active_loop_run_id: None,
             last_cycle: None,
             last_stage: None,
@@ -1212,8 +1242,8 @@ impl BoardTuiState {
             } => {
                 render_log_modal(frame, area, title, lines, *scroll, theme);
             }
-            BoardInputMode::NewTicketTitle { buf } => {
-                render_new_ticket_modal(frame, area, buf, theme);
+            BoardInputMode::NewTicket(form) => {
+                render_new_ticket_modal(frame, area, form, theme);
             }
             BoardInputMode::StatusPicker {
                 current, selected, ..
@@ -2197,24 +2227,34 @@ fn render_log_modal(
     );
 }
 
-fn render_new_ticket_modal(frame: &mut Frame, area: Rect, buf: &str, theme: &Theme) {
-    let popup = centered_rect(64, 22, area);
+fn render_new_ticket_modal(frame: &mut Frame, area: Rect, form: &TicketForm, theme: &Theme) {
+    let popup = centered_rect(70, 80, area);
     frame.render_widget(Clear, popup);
     let block = Block::default()
-        .title(" New Ticket [Enter create | Esc cancel] ")
+        .title(" New Ticket [Tab next | Ctrl+S create | Esc cancel] ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border_focus));
-    let text = vec![
-        Line::from(Span::styled(
-            "Ticket title:",
-            Style::default().fg(theme.muted),
-        )),
-        Line::from(Span::styled(
-            format!("> {buf}_"),
-            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-        )),
-    ];
+    let inner_width = popup.width.saturating_sub(2) as usize;
+    let mut form = form.clone();
+    let text = form.render_lines(inner_width, theme);
     frame.render_widget(Paragraph::new(text).block(block), popup);
+}
+
+/// Names of the loops defined in `<repo>/.loops/workflows/*.toml`, sorted.
+fn list_loop_names(repo: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(repo.join(".loops/workflows"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            (p.extension().is_some_and(|x| x == "toml"))
+                .then(|| p.file_stem().map(|s| s.to_string_lossy().to_string()))
+                .flatten()
+        })
+        .collect();
+    names.sort();
+    names
 }
 
 fn render_delete_modal(
@@ -2953,6 +2993,94 @@ mod tests {
             .contains("frontmatter not updated"));
     }
 
+    fn ctrl_s() -> KeyEvent {
+        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)
+    }
+
+    fn type_text(board: &mut BoardTuiState, text: &str) {
+        for ch in text.chars() {
+            board.handle_key(key(KeyCode::Char(ch))).unwrap();
+        }
+    }
+
+    #[test]
+    fn new_ticket_unknown_blocked_by_shows_error_and_does_not_create() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let mut board = BoardTuiState::new(repo, tmp.path().join("orch.db"));
+        board.handle_key(key(KeyCode::Char('n'))).unwrap();
+        type_text(&mut board, "Title");
+        board.handle_key(key(KeyCode::Tab)).unwrap(); // Feature
+        board.handle_key(key(KeyCode::Tab)).unwrap(); // Loop
+        board.handle_key(key(KeyCode::Tab)).unwrap(); // Blocked by
+        type_text(&mut board, "nope");
+        board.handle_key(ctrl_s()).unwrap();
+        assert!(board.tickets.is_empty());
+        let BoardInputMode::NewTicket(form) = &board.input_mode else {
+            panic!("form should stay open");
+        };
+        assert!(form.error.as_deref().unwrap().contains("nope"));
+    }
+
+    #[test]
+    fn new_ticket_persists_feature_loop_and_briefing_to_db_and_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".loops/workflows")).unwrap();
+        fs::write(repo.join(".loops/workflows/fast.toml"), "").unwrap();
+        let mut board = BoardTuiState::new(repo.clone(), tmp.path().join("orch.db"));
+        board.handle_key(key(KeyCode::Char('n'))).unwrap();
+        type_text(&mut board, "Build it");
+        board.handle_key(key(KeyCode::Tab)).unwrap();
+        for _ in 0.."general".len() {
+            board.handle_key(key(KeyCode::Backspace)).unwrap();
+        }
+        type_text(&mut board, "auth");
+        board.handle_key(key(KeyCode::Tab)).unwrap();
+        board.handle_key(key(KeyCode::Right)).unwrap(); // fast
+        board.handle_key(key(KeyCode::Tab)).unwrap();
+        board.handle_key(key(KeyCode::Tab)).unwrap(); // Briefing
+        type_text(&mut board, "## Goal\nDo the thing");
+        board.handle_key(ctrl_s()).unwrap();
+
+        assert!(board.is_normal_mode());
+        let t = board
+            .tickets
+            .iter()
+            .find(|t| t.title == "Build it")
+            .unwrap();
+        assert_eq!(t.feature, "auth");
+        assert!(t.id.starts_with("auth/"));
+        assert_eq!(t.workflow.as_deref(), Some("fast"));
+        assert!(t.briefing_md.contains("Do the thing"));
+        let raw = fs::read_to_string(t.source_path.as_ref().unwrap()).unwrap();
+        assert!(raw.contains("workflow: fast"));
+        assert!(raw.contains("Do the thing"));
+        assert!(repo.join(".loops/tickets/auth").is_dir());
+    }
+
+    #[test]
+    fn ctrl_g_in_briefing_requests_editor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let mut board = BoardTuiState::new(repo, tmp.path().join("orch.db"));
+        board.handle_key(key(KeyCode::Char('n'))).unwrap();
+        board.handle_key(key(KeyCode::BackTab)).unwrap(); // Briefing
+        type_text(&mut board, "draft");
+        board
+            .handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL))
+            .unwrap();
+        let path = board.pending_editor.take().expect("editor requested");
+        fs::write(&path, "from editor\n").unwrap();
+        board.complete_editor(Ok(()));
+        let BoardInputMode::NewTicket(form) = &board.input_mode else {
+            panic!("form should stay open");
+        };
+        assert_eq!(form.briefing(), "from editor");
+    }
+
     #[test]
     fn board_new_ticket_persists_to_orch_db() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2967,7 +3095,7 @@ mod tests {
         for ch in "Fix auth".chars() {
             board.handle_key(KeyEvent::from(KeyCode::Char(ch))).unwrap();
         }
-        board.handle_key(KeyEvent::from(KeyCode::Enter)).unwrap();
+        board.handle_key(ctrl_s()).unwrap();
 
         assert_eq!(board.tickets.len(), 1);
         assert_eq!(board.tickets[0].title, "Fix auth");
@@ -3164,7 +3292,7 @@ mod tests {
             for ch in title.chars() {
                 board.handle_key(key(KeyCode::Char(ch))).unwrap();
             }
-            board.handle_key(key(KeyCode::Enter)).unwrap();
+            board.handle_key(ctrl_s()).unwrap();
         };
         board.select_project(tab_of(&board, "General"));
         create(&mut board, "Orphan");

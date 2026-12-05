@@ -6,6 +6,7 @@ pub mod mouse;
 pub mod projects;
 pub mod text_input;
 pub mod theme;
+pub mod ticket_form;
 pub mod ui;
 pub mod workflows;
 
@@ -208,7 +209,7 @@ impl TuiApp {
         match self.active_tab {
             TopTab::Board => matches!(
                 self.board_tui.input_mode,
-                board::BoardInputMode::NewTicketTitle { .. }
+                board::BoardInputMode::NewTicket(_)
             ),
             TopTab::Workflows => self.workflow_tui.input_mode == InputMode::EditingText,
             TopTab::Assistant => !self.assistant_tui.is_normal_mode(),
@@ -1129,7 +1130,7 @@ mod tests {
         assert!(app.keys_modal.is_none());
         assert!(matches!(
             &app.board_tui.input_mode,
-            board::BoardInputMode::NewTicketTitle { buf } if buf == "?"
+            board::BoardInputMode::NewTicket(form) if form.title() == "?"
         ));
     }
 
