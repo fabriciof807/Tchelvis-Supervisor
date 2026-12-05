@@ -1,6 +1,7 @@
 pub mod assistant;
 pub mod board;
 pub mod keys;
+pub mod launch;
 pub mod markdown;
 pub mod mouse;
 pub mod projects;

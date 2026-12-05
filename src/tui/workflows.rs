@@ -11,7 +11,9 @@ use crate::loops::workflow::{
     PRESET_WORKFLOWS,
 };
 use crate::tui::keys::{self, KeyContext, KeyEntry, KeySection};
+use crate::tui::launch::{self, ProcessSpawner, Spawner};
 use crate::tui::mouse::{ActionId, HitMap, HitTarget};
+use crate::tui::text_input::TextInput;
 use crate::tui::theme::Theme;
 use anyhow::{bail, Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -73,6 +75,8 @@ pub enum InputMode {
     TomlModal,
     /// Stage editor / loop settings modal (see `EditorModal`).
     EditorModal,
+    /// `[Run Loop]` modal (prompt or input file).
+    RunModal,
 }
 
 /// Which drill-in modal is open on the Loops sub-tab.
@@ -626,6 +630,15 @@ pub enum EditorReloadTarget {
     },
 }
 
+/// State of the `[Run Loop]` modal.
+#[derive(Debug, Clone, Default)]
+pub struct RunModal {
+    pub loop_name: String,
+    /// `true`: the input is an input-file path; `false`: an inline prompt.
+    pub use_file: bool,
+    pub input: TextInput,
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkflowTuiState {
     pub repo_root: PathBuf,
@@ -672,6 +685,10 @@ pub struct WorkflowTuiState {
     // Running workflow cancellation
     pub running_workflow_cancel: Option<Arc<AtomicBool>>,
     pub running_workflow_name: Option<String>,
+
+    // [Run Loop]
+    pub run_modal: Option<RunModal>,
+    pub spawner: Arc<dyn Spawner>,
 }
 
 impl Default for WorkflowTuiState {
@@ -720,6 +737,8 @@ impl WorkflowTuiState {
             pending_editor: None,
             running_workflow_cancel: None,
             running_workflow_name: None,
+            run_modal: None,
+            spawner: Arc::new(ProcessSpawner),
         };
         state.reload_all();
         state
@@ -1087,6 +1106,10 @@ impl WorkflowTuiState {
             }
             InputMode::EditorModal => {
                 self.handle_editor_modal_key(key);
+                return Ok(false);
+            }
+            InputMode::RunModal => {
+                self.handle_run_modal_key(key);
                 return Ok(false);
             }
             InputMode::Normal => {}
@@ -1950,13 +1973,135 @@ impl WorkflowTuiState {
                     self.status_message = Some(format!("Execution blocked: {first}"));
                     return;
                 }
-                self.status_message = Some(format!(
-                    "Loop '{}' validated and ready for standalone run.",
-                    lp.name
-                ));
+                if lp.dirty {
+                    self.status_message =
+                        Some("Loop has unsaved changes: save first (s)".to_string());
+                    return;
+                }
+                let loop_name = lp.name.clone();
+                self.status_message = None;
+                self.run_modal = Some(RunModal {
+                    loop_name,
+                    use_file: false,
+                    input: TextInput::new(),
+                });
+                self.input_mode = InputMode::RunModal;
             }
             WorkflowSubTab::Blocks => {}
         }
+    }
+
+    fn handle_run_modal_key(&mut self, key: KeyEvent) {
+        const INNER_WIDTH: usize = 60;
+        match key.code {
+            KeyCode::Esc => {
+                self.run_modal = None;
+                self.input_mode = InputMode::Normal;
+                self.status_message = Some("Run cancelled.".to_string());
+            }
+            KeyCode::Tab => {
+                if let Some(m) = self.run_modal.as_mut() {
+                    m.use_file = !m.use_file;
+                }
+            }
+            KeyCode::Enter
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+            {
+                self.submit_run_modal();
+            }
+            _ => {
+                if let Some(m) = self.run_modal.as_mut() {
+                    m.input.handle_key(key, INNER_WIDTH);
+                }
+            }
+        }
+    }
+
+    fn submit_run_modal(&mut self) {
+        let Some(modal) = self.run_modal.as_ref() else {
+            self.input_mode = InputMode::Normal;
+            return;
+        };
+        let text = modal.input.text().trim().to_string();
+        if text.is_empty() {
+            self.status_message = Some(if modal.use_file {
+                "Input file path is empty.".to_string()
+            } else {
+                "Prompt is empty.".to_string()
+            });
+            return;
+        }
+        // Re-validate against the current loop state before launching.
+        let Some(lp) = self.loops.iter().find(|l| l.name == modal.loop_name) else {
+            self.status_message = Some("No Loop selected.".to_string());
+            return;
+        };
+        if let Some(err) = lp.validation.errors.first() {
+            self.status_message = Some(format!("Execution blocked: {}", err.message));
+            self.run_modal = None;
+            self.input_mode = InputMode::Normal;
+            return;
+        }
+        if lp.dirty {
+            self.status_message = Some("Loop has unsaved changes: save first (s)".to_string());
+            self.run_modal = None;
+            self.input_mode = InputMode::Normal;
+            return;
+        }
+        let args = if modal.use_file {
+            launch::run_input_file_args(&modal.loop_name, &text)
+        } else {
+            launch::run_prompt_args(&modal.loop_name, &text)
+        };
+        let name = modal.loop_name.clone();
+        self.status_message = Some(match self.spawner.spawn(&self.repo_root, &args) {
+            Ok(()) => format!("Loop '{name}' launched"),
+            Err(e) => format!("Failed to launch loop: {e}"),
+        });
+        self.run_modal = None;
+        self.input_mode = InputMode::Normal;
+    }
+
+    fn render_run_modal(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let Some(modal) = self.run_modal.as_ref() else {
+            return;
+        };
+        let popup = centered_rect(65, 50, area);
+        frame.render_widget(Clear, popup);
+        let inner_width = popup.width.saturating_sub(2) as usize;
+        let visible = popup.height.saturating_sub(4) as usize;
+        let mut input = modal.input.clone();
+        let mut lines = vec![
+            Line::from(format!(
+                "Mode: {}  (Tab to switch)",
+                if modal.use_file {
+                    "input file"
+                } else {
+                    "prompt"
+                }
+            )),
+            Line::from(""),
+        ];
+        lines.extend(input.render_lines(
+            inner_width,
+            visible,
+            true,
+            if modal.use_file {
+                "path/to/input.md"
+            } else {
+                "Prompt…"
+            },
+            theme,
+        ));
+        let para = Paragraph::new(lines).block(
+            Block::default()
+                .title(format!(" Run Loop: {} ", modal.loop_name))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.border_focus)),
+        );
+        frame.render_widget(para, popup);
     }
 
     fn begin_text_edit(&mut self, label: String, initial: String, target: EditTarget) {
@@ -3148,6 +3293,18 @@ impl WorkflowTuiState {
                     ],
                 ),
             ),
+            InputMode::RunModal => (
+                " — Run Loop",
+                KeySection::new(
+                    "Run Loop",
+                    vec![
+                        KeyEntry::new("Enter", "Run").hint("Run"),
+                        KeyEntry::new("Shift+Enter", "New line"),
+                        KeyEntry::new("Tab", "Switch prompt / input file").hint("Mode"),
+                        KeyEntry::new("Esc", "Cancel").hint("Cancel"),
+                    ],
+                ),
+            ),
             InputMode::Normal => {
                 let mut entries = vec![KeyEntry::new(
                     "1 / 2 / 3",
@@ -3249,6 +3406,7 @@ impl WorkflowTuiState {
             InputMode::ConfirmModal => self.render_confirm_modal(frame, area, theme),
             InputMode::SelectingOption => self.render_option_picker_modal(frame, area, theme),
             InputMode::EditingText => self.render_text_input_modal(frame, area, theme),
+            InputMode::RunModal => self.render_run_modal(frame, area, theme),
             InputMode::EditorModal | InputMode::Normal => {}
         }
     }
@@ -5479,5 +5637,91 @@ on_retry = "implement"
 
         click_at(&mut state, "[TOML]");
         assert_eq!(state.input_mode, InputMode::TomlModal);
+    }
+
+    #[derive(Debug, Default)]
+    struct FakeSpawner {
+        calls: std::sync::Mutex<Vec<Vec<String>>>,
+    }
+
+    impl Spawner for FakeSpawner {
+        fn spawn(&self, _cwd: &Path, args: &[String]) -> Result<()> {
+            self.calls.lock().unwrap().push(args.to_vec());
+            Ok(())
+        }
+    }
+
+    fn type_text(state: &mut WorkflowTuiState, text: &str) {
+        for c in text.chars() {
+            state.handle_key(key(KeyCode::Char(c))).unwrap();
+        }
+    }
+
+    #[test]
+    fn run_modal_spawns_prompt_and_input_file_args() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = loop_state_with(&tmp, "sample", SAMPLE_LOOP);
+        let fake = Arc::new(FakeSpawner::default());
+        state.spawner = fake.clone();
+        assert!(state.active_loop().unwrap().validation.is_ok());
+
+        state.handle_key(key(KeyCode::Char('R'))).unwrap();
+        assert_eq!(state.input_mode, InputMode::RunModal);
+        type_text(&mut state, "do it");
+        state.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(state.input_mode, InputMode::Normal);
+
+        state.handle_key(key(KeyCode::Char('R'))).unwrap();
+        state.handle_key(key(KeyCode::Tab)).unwrap();
+        type_text(&mut state, "in.md");
+        state.handle_key(key(KeyCode::Enter)).unwrap();
+
+        let calls = fake.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                vec!["loop", "run", "sample", "do it"],
+                vec!["loop", "run", "sample", "--input-file", "in.md"],
+            ]
+        );
+    }
+
+    #[test]
+    fn run_is_blocked_by_validation_error_and_by_dirty() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = loop_state_with(&tmp, "sample", SAMPLE_LOOP);
+        let fake = Arc::new(FakeSpawner::default());
+        state.spawner = fake.clone();
+
+        // Dirty
+        state.loops[state.active_loop_idx].validation = Default::default();
+        state.loops[state.active_loop_idx].dirty = true;
+        state.handle_key(key(KeyCode::Char('R'))).unwrap();
+        assert_eq!(state.input_mode, InputMode::Normal);
+        assert!(state
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("save first"));
+
+        // Validation error
+        state.loops[state.active_loop_idx].dirty = false;
+        state.loops[state.active_loop_idx]
+            .validation
+            .errors
+            .push(ValidationIssue {
+                code: "x".into(),
+                stage_id: None,
+                field: None,
+                message: "boom".into(),
+            });
+        state.handle_key(key(KeyCode::Char('R'))).unwrap();
+        assert_eq!(state.input_mode, InputMode::Normal);
+        assert!(state
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Execution blocked: boom"));
+        assert!(fake.calls.lock().unwrap().is_empty());
     }
 }
