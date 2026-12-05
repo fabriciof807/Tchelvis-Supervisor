@@ -84,7 +84,7 @@ Switch tabs with `F1`–`F3`, `Alt+1`–`Alt+3`, `[` / `]`, or `1`–`3` (outsid
 
 - **`[1] Board & Runs`**:
   - Grouped DAG ticket board: `In Progress`, `Ready / Blocked`, `Backlog`, collapsible `Done` (toggle with `d` or `Enter`), plus `Runs Avulsos` for standalone loop runs.
-  - Visual stage/cycle progress, Markdown briefing/summary pane, quick ticket creation (`n`), status cycling (`s`), ticket sync (`r`), open in `$EDITOR` (`e`), launch/stop loop (`l` / `x`), and on-demand raw log modal (`o`).
+  - Visual stage/cycle progress, Markdown briefing/summary pane, quick ticket creation (`n`), status selector modal (`s`: pick backlog, ready, needs_decision, done or cancelled; Esc cancels), ticket sync (`r`), open in `$EDITOR` (`e`), launch/stop loop (`l` / `x`), and on-demand raw log modal (`o`).
 - **`[2] Workflows & Loops`**:
   - Sub-tabs `[1] Pipelines`, `[2] Loops` (with cycle-aware validator and ASCII transition diagram), and `[3] Blocos` (Roles & Gates).
 - **`[3] Assistente`**:

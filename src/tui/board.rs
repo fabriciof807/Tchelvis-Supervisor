@@ -50,7 +50,22 @@ pub enum BoardInputMode {
         lines: Vec<String>,
         scroll: u16,
     },
+    StatusPicker {
+        ticket_id: String,
+        current: TicketStatus,
+        selected: usize,
+    },
 }
+
+/// Statuses a user may pick by hand. `running`/`merged` belong to the loop and
+/// `failed` is an execution result, so they are not manual targets.
+pub const MANUAL_STATUS_TARGETS: [TicketStatus; 5] = [
+    TicketStatus::Backlog,
+    TicketStatus::Ready,
+    TicketStatus::NeedsDecision,
+    TicketStatus::Done,
+    TicketStatus::Cancelled,
+];
 
 pub struct BoardTuiState {
     pub repo_root: PathBuf,
@@ -229,7 +244,10 @@ impl BoardTuiState {
         } else if self.selected_row >= self.rows.len() {
             self.selected_row = self.rows.len().saturating_sub(1);
         }
-        if matches!(self.rows.get(self.selected_row), Some(BoardRow::GroupHeader { .. })) {
+        if matches!(
+            self.rows.get(self.selected_row),
+            Some(BoardRow::GroupHeader { .. })
+        ) {
             if let Some(first_item) = self
                 .rows
                 .iter()
@@ -325,7 +343,9 @@ impl BoardTuiState {
                 }
                 Some(text)
             }
-            BoardItem::StandaloneRun(r) => Some(format!("{} ({} [{}])", r.run_id, r.workflow, r.status)),
+            BoardItem::StandaloneRun(r) => {
+                Some(format!("{} ({} [{}])", r.run_id, r.workflow, r.status))
+            }
         }
     }
 
@@ -387,6 +407,31 @@ impl BoardTuiState {
                 }
                 return Ok(());
             }
+            BoardInputMode::StatusPicker {
+                ticket_id,
+                selected,
+                ..
+            } => {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        self.input_mode = BoardInputMode::Normal;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        *selected = (*selected + 1).min(MANUAL_STATUS_TARGETS.len() - 1);
+                    }
+                    KeyCode::Enter => {
+                        let id = ticket_id.clone();
+                        let target = MANUAL_STATUS_TARGETS[*selected];
+                        self.input_mode = BoardInputMode::Normal;
+                        self.apply_status_choice(&id, target)?;
+                    }
+                    _ => {}
+                }
+                return Ok(());
+            }
             BoardInputMode::Normal => {}
         }
 
@@ -432,7 +477,7 @@ impl BoardTuiState {
                 self.input_mode = BoardInputMode::NewTicketTitle { buf: String::new() };
             }
             KeyCode::Char('s') => {
-                self.cycle_selected_ticket_status()?;
+                self.open_status_picker();
             }
             KeyCode::Char('e') => {
                 self.open_selected_in_editor()?;
@@ -491,39 +536,92 @@ impl BoardTuiState {
         Ok(())
     }
 
-    fn cycle_selected_ticket_status(&mut self) -> Result<()> {
+    fn open_status_picker(&mut self) {
         let Some(BoardItem::Ticket(ticket)) = self.selected_item().cloned() else {
+            self.status_message = Some("Select a ticket to change status".to_string());
+            return;
+        };
+        let loop_active = ticket.active_loop_run_id.as_ref().is_some_and(|rid| {
+            self.loop_runs
+                .iter()
+                .any(|r| &r.run_id == rid && r.status == "RUNNING")
+        });
+        if loop_active {
+            self.status_message =
+                Some("Loop running: stop it with [x] before changing status".to_string());
+            return;
+        }
+        let selected = MANUAL_STATUS_TARGETS
+            .iter()
+            .position(|s| *s == ticket.status)
+            .unwrap_or(0);
+        self.input_mode = BoardInputMode::StatusPicker {
+            ticket_id: ticket.id,
+            current: ticket.status,
+            selected,
+        };
+    }
+
+    fn apply_status_choice(&mut self, ticket_id: &str, target: TicketStatus) -> Result<()> {
+        if !MANUAL_STATUS_TARGETS.contains(&target) {
+            return Ok(());
+        }
+        let store = OrchStore::open(&self.db_path)?;
+        let Some(current) = store.get_ticket(ticket_id)? else {
+            self.status_message = Some(format!("Ticket not found: {ticket_id}"));
             return Ok(());
         };
-        let next = match ticket.status {
-            TicketStatus::Backlog => TicketStatus::Ready,
-            TicketStatus::Ready => TicketStatus::Running,
-            TicketStatus::Running => TicketStatus::NeedsDecision,
-            TicketStatus::NeedsDecision | TicketStatus::Failed => TicketStatus::Done,
-            TicketStatus::Done | TicketStatus::Merged | TicketStatus::Cancelled => {
-                TicketStatus::Backlog
-            }
-        };
-        let store = OrchStore::open(&self.db_path)?;
+        if current.status == target {
+            self.status_message = Some("Status unchanged".to_string());
+            return Ok(());
+        }
         let updated = store.update_ticket(
-            &ticket.id,
+            ticket_id,
             &TicketPatch {
-                status: Some(next),
+                status: Some(target),
                 ..Default::default()
             },
             unix_now_ms(),
         )?;
-        if next.is_macro_transition() {
-            if let Some(ref src) = updated.source_path {
-                let p = Path::new(src);
-                if p.is_file() {
-                    let _ = update_ticket_frontmatter_file(p, Some(next), None);
+        let mut message = format!("{} -> {}", updated.id, target.as_str());
+        if let Some(ref src) = updated.source_path {
+            let p = Path::new(src);
+            if p.is_file() {
+                if let Err(e) = update_ticket_frontmatter_file(p, Some(target), None) {
+                    message = format!("{message} (frontmatter not updated: {e})");
                 }
             }
         }
         self.refresh(false)?;
-        self.status_message = Some(format!("{} -> {}", updated.id, next.as_str()));
+        self.reselect_ticket(ticket_id);
+        self.status_message = Some(message);
         Ok(())
+    }
+
+    /// Point `selected_row` at `ticket_id`, or at the Done group header when a
+    /// collapsed Done group hides it.
+    fn reselect_ticket(&mut self, ticket_id: &str) {
+        let pos = self.rows.iter().position(|r| match r {
+            BoardRow::Item(idx) => matches!(
+                self.items.get(*idx),
+                Some(BoardItem::Ticket(t)) if t.id == ticket_id
+            ),
+            _ => false,
+        });
+        if let Some(i) = pos {
+            self.selected_row = i;
+        } else if let Some(i) = self.rows.iter().position(|r| {
+            matches!(
+                r,
+                BoardRow::GroupHeader {
+                    collapsible_done: true,
+                    ..
+                }
+            )
+        }) {
+            self.selected_row = i;
+        }
+        self.detail_scroll = 0;
     }
 
     fn open_selected_in_editor(&mut self) -> Result<()> {
@@ -645,13 +743,7 @@ impl BoardTuiState {
         Ok(())
     }
 
-    pub fn render(
-        &mut self,
-        frame: &mut Frame,
-        area: Rect,
-        theme: &Theme,
-        hit_map: &mut HitMap,
-    ) {
+    pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme, hit_map: &mut HitMap) {
         let panes = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
@@ -671,17 +763,16 @@ impl BoardTuiState {
             BoardInputMode::NewTicketTitle { buf } => {
                 render_new_ticket_modal(frame, area, buf, theme);
             }
+            BoardInputMode::StatusPicker {
+                current, selected, ..
+            } => {
+                render_status_picker_modal(frame, area, *current, *selected, theme);
+            }
             BoardInputMode::Normal => {}
         }
     }
 
-    fn render_left_pane(
-        &self,
-        frame: &mut Frame,
-        area: Rect,
-        theme: &Theme,
-        hit_map: &mut HitMap,
-    ) {
+    fn render_left_pane(&self, frame: &mut Frame, area: Rect, theme: &Theme, hit_map: &mut HitMap) {
         let block = Block::default()
             .title(" Tickets & DAG ")
             .borders(Borders::ALL)
@@ -728,7 +819,12 @@ impl BoardTuiState {
             .enumerate()
         {
             let selected = row_idx == self.selected_row;
-            let row_rect = Rect::new(inner.x, inner.y.saturating_add(vis_idx as u16), inner.width, 1);
+            let row_rect = Rect::new(
+                inner.x,
+                inner.y.saturating_add(vis_idx as u16),
+                inner.width,
+                1,
+            );
             hit_map.push(row_rect, HitTarget::ListRow(row_idx));
 
             match row {
@@ -902,9 +998,7 @@ impl BoardTuiState {
                     ),
                     Span::styled(
                         t.title.clone(),
-                        Style::default()
-                            .fg(theme.text)
-                            .add_modifier(Modifier::BOLD),
+                        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
                     ),
                 ]));
                 lines.push(Line::from(vec![
@@ -917,10 +1011,7 @@ impl BoardTuiState {
                     ),
                     Span::styled("  Workflow: ", Style::default().fg(theme.muted)),
                     Span::styled(
-                        t.workflow
-                            .as_deref()
-                            .unwrap_or("(default)")
-                            .to_string(),
+                        t.workflow.as_deref().unwrap_or("(default)").to_string(),
                         Style::default().fg(theme.text),
                     ),
                 ]));
@@ -1022,10 +1113,11 @@ impl BoardTuiState {
 
         let hint = if let Some(ref msg) = self.status_message {
             format!(
-                "[r] Sync [n] New [s] Status [e] $EDITOR [l] Loop [x] Stop [o] Log [d] Done │ {msg}"
+                "[r] Sync [n] New [s] Set status [e] $EDITOR [l] Loop [x] Stop [o] Log [d] Done │ {msg}"
             )
         } else {
-            "[r] Sync [n] New [s] Status [e] $EDITOR [l] Loop [x] Stop [o] Log [d] Done".to_string()
+            "[r] Sync [n] New [s] Set status [e] $EDITOR [l] Loop [x] Stop [o] Log [d] Done"
+                .to_string()
         };
         frame.render_widget(
             Paragraph::new(Span::styled(hint, Style::default().fg(theme.muted))),
@@ -1034,7 +1126,10 @@ impl BoardTuiState {
     }
 }
 
-fn status_icon_and_color(status: TicketStatus, theme: &Theme) -> (&'static str, ratatui::style::Color) {
+fn status_icon_and_color(
+    status: TicketStatus,
+    theme: &Theme,
+) -> (&'static str, ratatui::style::Color) {
     match status {
         TicketStatus::Running => ("●", theme.info),
         TicketStatus::Ready => ("◆", theme.success),
@@ -1194,6 +1289,47 @@ fn render_new_ticket_modal(frame: &mut Frame, area: Rect, buf: &str, theme: &The
     frame.render_widget(Paragraph::new(text).block(block), popup);
 }
 
+fn render_status_picker_modal(
+    frame: &mut Frame,
+    area: Rect,
+    current: TicketStatus,
+    selected: usize,
+    theme: &Theme,
+) {
+    let popup = centered_rect(40, 40, area);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(" Status [↑↓ move | Enter confirm | Esc cancel] ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border_focus));
+    let lines: Vec<Line<'static>> = MANUAL_STATUS_TARGETS
+        .iter()
+        .enumerate()
+        .map(|(i, status)| {
+            let mut label = status.as_str().to_string();
+            if *status == TicketStatus::NeedsDecision {
+                label.push_str(" (blocked)");
+            }
+            let is_current = *status == current;
+            if is_current {
+                label.push_str(" (current)");
+            }
+            let marker = if is_current { "●" } else { " " };
+            let mut style = Style::default().fg(theme.text);
+            if is_current {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            if i == selected {
+                style = style
+                    .fg(theme.border_focus)
+                    .add_modifier(Modifier::REVERSED);
+            }
+            Line::from(Span::styled(format!("{marker} {label}"), style))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
     let popup_layout = Layout::default()
         .direction(Direction::Vertical)
@@ -1338,11 +1474,19 @@ mod tests {
         assert!(text.contains("Ready / Blocked (1)"));
         assert!(text.contains("waiting: ui/01"));
         assert!(text.contains("Done (1)"));
-        assert!(!text.contains("Init setup"), "Done should be collapsed by default");
-        assert!(!text.contains("RAW_GATE_SECRET_LINE"), "Raw logs must not render inline by default");
+        assert!(
+            !text.contains("Init setup"),
+            "Done should be collapsed by default"
+        );
+        assert!(
+            !text.contains("RAW_GATE_SECRET_LINE"),
+            "Raw logs must not render inline by default"
+        );
 
         // [d] expands Done
-        board.handle_key(KeyEvent::from(KeyCode::Char('d'))).unwrap();
+        board
+            .handle_key(KeyEvent::from(KeyCode::Char('d')))
+            .unwrap();
         terminal
             .draw(|f| board.render(f, f.area(), &theme, &mut hit_map))
             .unwrap();
@@ -1356,7 +1500,9 @@ mod tests {
         assert!(text_done.contains("Init setup"));
 
         // [o] opens on-demand log modal
-        board.handle_key(KeyEvent::from(KeyCode::Char('o'))).unwrap();
+        board
+            .handle_key(KeyEvent::from(KeyCode::Char('o')))
+            .unwrap();
         terminal
             .draw(|f| board.render(f, f.area(), &theme, &mut hit_map))
             .unwrap();
@@ -1374,15 +1520,439 @@ mod tests {
         assert!(board.is_normal_mode());
     }
 
+    fn key(c: KeyCode) -> KeyEvent {
+        KeyEvent::from(c)
+    }
+
+    fn mk_ticket(
+        id: &str,
+        status: TicketStatus,
+        src: Option<&Path>,
+        run: Option<&str>,
+    ) -> TicketRecord {
+        TicketRecord {
+            id: id.to_string(),
+            repo_root: String::new(),
+            feature: "general".to_string(),
+            title: format!("Title {id}"),
+            status,
+            blocked_by: vec![],
+            files: vec![],
+            workflow: None,
+            gate_cmds: vec![],
+            priority: "normal".to_string(),
+            source_path: src.map(|p| p.to_string_lossy().to_string()),
+            content_hash: None,
+            briefing_md: String::new(),
+            active_loop_run_id: run.map(|r| r.to_string()),
+            last_cycle: None,
+            last_stage: None,
+            last_verdict: None,
+            summary_md: None,
+            worktree_path: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        }
+    }
+
+    fn mk_file(dir: &Path, name: &str, status: &str) -> PathBuf {
+        let p = dir.join(name);
+        fs::write(
+            &p,
+            format!("---\nid: {name}\ntitle: T\nstatus: {status}\nblocked_by: []\nfiles: []\n---\n## Goal\nx\n"),
+        )
+        .unwrap();
+        p
+    }
+
+    fn mk_loop(run_id: &str, status: &str) -> LoopRunRecord {
+        LoopRunRecord {
+            run_id: run_id.to_string(),
+            workflow: "w".to_string(),
+            dir: String::new(),
+            status: status.to_string(),
+            caller_terminal: None,
+            caller_created_ms: None,
+            engine_pid: None,
+            engine_start_ticks: None,
+            orch_run_id: None,
+            notify_state: "none".to_string(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        }
+    }
+
+    /// Board with a single ticket selected; returns (tmp, board, db_path).
+    fn board_with(ticket: TicketRecord) -> (tempfile::TempDir, BoardTuiState, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let db_path = tmp.path().join("orch.db");
+        let store = OrchStore::open(&db_path).unwrap();
+        let mut t = ticket;
+        t.repo_root = fs::canonicalize(&repo)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        store.create_ticket(&t).unwrap();
+        let board = BoardTuiState::new(repo, db_path.clone());
+        (tmp, board, db_path)
+    }
+
+    fn db_status(db: &Path, id: &str) -> TicketStatus {
+        OrchStore::open(db)
+            .unwrap()
+            .get_ticket(id)
+            .unwrap()
+            .unwrap()
+            .status
+    }
+
+    fn select_ticket(board: &mut BoardTuiState, id: &str) {
+        board.done_collapsed = false;
+        board.rebuild_rows();
+        board.reselect_ticket(id);
+    }
+
+    fn render_text(board: &mut BoardTuiState) -> String {
+        let theme = Theme::default();
+        let mut hit_map = HitMap::default();
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal
+            .draw(|f| board.render(f, f.area(), &theme, &mut hit_map))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
     #[test]
-    fn board_new_ticket_and_cycle_status_persist_to_orch_db() {
+    fn s_opens_picker_at_current_status_without_writing() {
+        let (_t, mut board, db) =
+            board_with(mk_ticket("general/a", TicketStatus::Ready, None, None));
+        select_ticket(&mut board, "general/a");
+        board.handle_key(key(KeyCode::Char('s'))).unwrap();
+        assert_eq!(
+            board.input_mode,
+            BoardInputMode::StatusPicker {
+                ticket_id: "general/a".to_string(),
+                current: TicketStatus::Ready,
+                selected: 1,
+            }
+        );
+        assert_eq!(db_status(&db, "general/a"), TicketStatus::Ready);
+    }
+
+    #[test]
+    fn s_without_ticket_selected_sets_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let mut board = BoardTuiState::new(repo, tmp.path().join("orch.db"));
+        board.handle_key(key(KeyCode::Char('s'))).unwrap();
+        assert!(board.is_normal_mode());
+        assert_eq!(
+            board.status_message.as_deref(),
+            Some("Select a ticket to change status")
+        );
+    }
+
+    #[test]
+    fn picker_cursor_saturates_and_picker_starts_at_zero_for_non_manual_status() {
+        let (_t, mut board, _db) =
+            board_with(mk_ticket("general/a", TicketStatus::Failed, None, None));
+        select_ticket(&mut board, "general/a");
+        board.handle_key(key(KeyCode::Char('s'))).unwrap();
+        let sel = |b: &BoardTuiState| match &b.input_mode {
+            BoardInputMode::StatusPicker { selected, .. } => *selected,
+            _ => panic!("not in picker"),
+        };
+        assert_eq!(sel(&board), 0);
+        board.handle_key(key(KeyCode::Up)).unwrap();
+        board.handle_key(key(KeyCode::Char('k'))).unwrap();
+        assert_eq!(sel(&board), 0);
+        board.handle_key(key(KeyCode::Down)).unwrap();
+        board.handle_key(key(KeyCode::Char('j'))).unwrap();
+        assert_eq!(sel(&board), 2);
+        for _ in 0..10 {
+            board.handle_key(key(KeyCode::Down)).unwrap();
+        }
+        assert_eq!(sel(&board), MANUAL_STATUS_TARGETS.len() - 1);
+    }
+
+    #[test]
+    fn enter_applies_every_manual_target_to_db_and_frontmatter() {
+        for target in MANUAL_STATUS_TARGETS {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("repo");
+            fs::create_dir_all(&repo).unwrap();
+            let db_path = tmp.path().join("orch.db");
+            // Start from Failed (never a manual target, so never a no-op).
+            let file = mk_file(&repo, "t.md", "failed");
+            let mut t = mk_ticket("general/a", TicketStatus::Failed, Some(&file), None);
+            t.repo_root = fs::canonicalize(&repo)
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            OrchStore::open(&db_path)
+                .unwrap()
+                .create_ticket(&t)
+                .unwrap();
+            let mut board = BoardTuiState::new(repo, db_path.clone());
+            select_ticket(&mut board, "general/a");
+            board.handle_key(key(KeyCode::Char('s'))).unwrap();
+            let idx = MANUAL_STATUS_TARGETS
+                .iter()
+                .position(|s| *s == target)
+                .unwrap();
+            for _ in 0..idx {
+                board.handle_key(key(KeyCode::Down)).unwrap();
+            }
+            board.handle_key(key(KeyCode::Enter)).unwrap();
+            assert!(board.is_normal_mode());
+            assert_eq!(db_status(&db_path, "general/a"), target);
+            let raw = fs::read_to_string(&file).unwrap();
+            assert!(
+                raw.contains(&format!("status: {}", target.as_str())),
+                "frontmatter for {target:?}: {raw}"
+            );
+            assert_eq!(
+                board.status_message.as_deref(),
+                Some(format!("general/a -> {}", target.as_str()).as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn esc_and_q_cancel_without_changes() {
+        for cancel in [KeyCode::Esc, KeyCode::Char('q')] {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("repo");
+            fs::create_dir_all(&repo).unwrap();
+            let db_path = tmp.path().join("orch.db");
+            let file = mk_file(&repo, "t.md", "ready");
+            let mut t = mk_ticket("general/a", TicketStatus::Ready, Some(&file), None);
+            t.repo_root = fs::canonicalize(&repo)
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            OrchStore::open(&db_path)
+                .unwrap()
+                .create_ticket(&t)
+                .unwrap();
+            let mut board = BoardTuiState::new(repo, db_path.clone());
+            select_ticket(&mut board, "general/a");
+            let before = fs::read_to_string(&file).unwrap();
+            board.handle_key(key(KeyCode::Char('s'))).unwrap();
+            board.handle_key(key(KeyCode::Down)).unwrap();
+            board.handle_key(key(KeyCode::Down)).unwrap();
+            board.handle_key(key(cancel)).unwrap();
+            assert!(board.is_normal_mode());
+            assert_eq!(db_status(&db_path, "general/a"), TicketStatus::Ready);
+            assert_eq!(fs::read_to_string(&file).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn choosing_current_status_is_a_noop() {
+        let (_t, mut board, db) =
+            board_with(mk_ticket("general/a", TicketStatus::Ready, None, None));
+        select_ticket(&mut board, "general/a");
+        board.handle_key(key(KeyCode::Char('s'))).unwrap();
+        board.handle_key(key(KeyCode::Enter)).unwrap();
+        let t = OrchStore::open(&db)
+            .unwrap()
+            .get_ticket("general/a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.updated_at_ms, 100);
+        assert_eq!(board.status_message.as_deref(), Some("Status unchanged"));
+    }
+
+    #[test]
+    fn forbidden_targets_are_not_manual_and_not_applied() {
+        for s in [
+            TicketStatus::Running,
+            TicketStatus::Merged,
+            TicketStatus::Failed,
+        ] {
+            assert!(!MANUAL_STATUS_TARGETS.contains(&s));
+        }
+        let (_t, mut board, db) =
+            board_with(mk_ticket("general/a", TicketStatus::Ready, None, None));
+        for s in [
+            TicketStatus::Running,
+            TicketStatus::Merged,
+            TicketStatus::Failed,
+        ] {
+            board.apply_status_choice("general/a", s).unwrap();
+            assert_eq!(db_status(&db, "general/a"), TicketStatus::Ready);
+        }
+    }
+
+    #[test]
+    fn picker_blocked_only_while_linked_loop_is_running() {
+        for (run_status, opens) in [
+            ("RUNNING", false),
+            ("PASS", true),
+            ("ERROR", true),
+            ("CANCELLED", true),
+        ] {
+            let (_t, mut board, db) = board_with(mk_ticket(
+                "general/a",
+                TicketStatus::Running,
+                None,
+                Some("r-1"),
+            ));
+            let store = OrchStore::open(&db).unwrap();
+            store.register_loop(&mk_loop("r-1", run_status)).unwrap();
+            board.refresh(false).unwrap();
+            select_ticket(&mut board, "general/a");
+            board.handle_key(key(KeyCode::Char('s'))).unwrap();
+            assert_eq!(!board.is_normal_mode(), opens, "run status {run_status}");
+            if !opens {
+                assert_eq!(
+                    board.status_message.as_deref(),
+                    Some("Loop running: stop it with [x] before changing status")
+                );
+            }
+        }
+        // Run id absent from loop_runs: opens.
+        let (_t, mut board, _db) = board_with(mk_ticket(
+            "general/a",
+            TicketStatus::Running,
+            None,
+            Some("gone"),
+        ));
+        select_ticket(&mut board, "general/a");
+        board.handle_key(key(KeyCode::Char('s'))).unwrap();
+        assert!(!board.is_normal_mode());
+    }
+
+    #[test]
+    fn picker_renders_targets_current_marker_and_footer_hint() {
+        let (_t, mut board, _db) =
+            board_with(mk_ticket("general/a", TicketStatus::Ready, None, None));
+        select_ticket(&mut board, "general/a");
+        assert!(render_text(&mut board).contains("[s] Set status"));
+        board.handle_key(key(KeyCode::Char('s'))).unwrap();
+        let text = render_text(&mut board);
+        for want in [
+            "backlog",
+            "ready (current)",
+            "needs_decision (blocked)",
+            "done",
+            "cancelled",
+            "Esc cancel",
+        ] {
+            assert!(text.contains(want), "missing {want}");
+        }
+        assert!(!text.contains("failed (current)"));
+    }
+
+    #[test]
+    fn pressing_s_twice_without_enter_changes_nothing() {
+        let (_t, mut board, db) =
+            board_with(mk_ticket("general/a", TicketStatus::Ready, None, None));
+        select_ticket(&mut board, "general/a");
+        board.handle_key(key(KeyCode::Char('s'))).unwrap();
+        board.handle_key(key(KeyCode::Char('s'))).unwrap();
+        assert_eq!(db_status(&db, "general/a"), TicketStatus::Ready);
+    }
+
+    #[test]
+    fn selection_follows_ticket_after_group_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let db_path = tmp.path().join("orch.db");
+        let store = OrchStore::open(&db_path).unwrap();
+        let root = fs::canonicalize(&repo)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        for (id, st) in [
+            ("general/a", TicketStatus::Backlog),
+            ("general/b", TicketStatus::Ready),
+            ("general/c", TicketStatus::Ready),
+        ] {
+            let mut t = mk_ticket(id, st, None, None);
+            t.repo_root = root.clone();
+            store.create_ticket(&t).unwrap();
+        }
+        let mut board = BoardTuiState::new(repo, db_path.clone());
+        let selected_id = |b: &BoardTuiState| match b.selected_item() {
+            Some(BoardItem::Ticket(t)) => t.id.clone(),
+            _ => String::new(),
+        };
+        // Ready -> Backlog moves the ticket to another group.
+        board.reselect_ticket("general/b");
+        board.handle_key(key(KeyCode::Char('s'))).unwrap();
+        board.handle_key(key(KeyCode::Up)).unwrap(); // ready -> backlog
+        board.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(selected_id(&board), "general/b");
+        // Done is collapsed: selection falls on the Done header.
+        board.handle_key(key(KeyCode::Char('s'))).unwrap();
+        board.handle_key(key(KeyCode::Down)).unwrap();
+        board.handle_key(key(KeyCode::Down)).unwrap();
+        board.handle_key(key(KeyCode::Down)).unwrap(); // backlog -> done
+        board.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(db_status(&db_path, "general/b"), TicketStatus::Done);
+        assert!(matches!(
+            board.rows.get(board.selected_row),
+            Some(BoardRow::GroupHeader {
+                collapsible_done: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn frontmatter_error_is_reported_after_db_update() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let db_path = tmp.path().join("orch.db");
+        // Frontmatter-less file: rewrite fails, but the DB must still update.
+        let file = repo.join("bad.md");
+        fs::write(&file, "no frontmatter here\n").unwrap();
+        let mut t = mk_ticket("general/a", TicketStatus::Ready, Some(&file), None);
+        t.repo_root = fs::canonicalize(&repo)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        OrchStore::open(&db_path)
+            .unwrap()
+            .create_ticket(&t)
+            .unwrap();
+        let mut board = BoardTuiState::new(repo, db_path.clone());
+        select_ticket(&mut board, "general/a");
+        board
+            .apply_status_choice("general/a", TicketStatus::Done)
+            .unwrap();
+        assert_eq!(db_status(&db_path, "general/a"), TicketStatus::Done);
+        assert!(board
+            .status_message
+            .as_deref()
+            .unwrap()
+            .contains("frontmatter not updated"));
+    }
+
+    #[test]
+    fn board_new_ticket_persists_to_orch_db() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
         let db_path = tmp.path().join("orch.db");
 
         let mut board = BoardTuiState::new(repo.clone(), db_path.clone());
-        board.handle_key(KeyEvent::from(KeyCode::Char('n'))).unwrap();
+        board
+            .handle_key(KeyEvent::from(KeyCode::Char('n')))
+            .unwrap();
         for ch in "Fix auth".chars() {
             board.handle_key(KeyEvent::from(KeyCode::Char(ch))).unwrap();
         }
@@ -1391,11 +1961,8 @@ mod tests {
         assert_eq!(board.tickets.len(), 1);
         assert_eq!(board.tickets[0].title, "Fix auth");
         assert!(board.tickets[0].source_path.is_some());
-
-        // Cycle status Ready -> Running
-        board.handle_key(KeyEvent::from(KeyCode::Char('s'))).unwrap();
         let store = OrchStore::open(&db_path).unwrap();
-        let updated = store.get_ticket(&board.tickets[0].id).unwrap().unwrap();
-        assert_eq!(updated.status, TicketStatus::Running);
+        let t = store.get_ticket(&board.tickets[0].id).unwrap().unwrap();
+        assert_eq!(t.status, TicketStatus::Ready);
     }
 }
