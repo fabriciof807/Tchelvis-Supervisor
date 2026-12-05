@@ -3494,39 +3494,56 @@ impl WorkflowTuiState {
         match self.sub_tab {
             WorkflowSubTab::Workflows | WorkflowSubTab::Loops => {}
             WorkflowSubTab::Blocks => {
+                let inner = (chunks[1].width as usize).saturating_sub(4);
+                let row = |left: String, right: String, right_color| {
+                    let used = left.chars().count() + right.chars().count();
+                    let pad = inner.saturating_sub(used).max(1);
+                    ListItem::new(Line::from(vec![
+                        Span::raw(left),
+                        Span::raw(" ".repeat(pad)),
+                        Span::styled(right, Style::default().fg(right_color)),
+                    ]))
+                };
+                let header = |label: String, color| {
+                    ListItem::new(Line::from(Span::styled(
+                        label,
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    )))
+                };
                 let mut items = Vec::new();
+                items.push(header(
+                    format!("Roles ({})", self.roles.len()),
+                    theme.accent,
+                ));
                 for role in &self.roles {
-                    let prov = role.default_provider_model.as_deref().unwrap_or("default");
-                    let vg = if role.has_verdict_marker {
-                        " [verdict_gate]"
-                    } else {
-                        ""
-                    };
-                    items.push(ListItem::new(format!(
-                        "[Role] {} ({}){} [{}]",
-                        role.name,
-                        prov,
-                        vg,
-                        role.origin.label()
-                    )));
+                    items.push(row(
+                        format!("{}.md", role.name),
+                        role.origin.label().to_string(),
+                        theme.muted,
+                    ));
                 }
+                items.push(header(
+                    format!("Gate Templates ({})", self.gate_templates.len()),
+                    theme.warning,
+                ));
                 for tpl in &self.gate_templates {
-                    let exp = if tpl.template.expect_fail {
-                        " [expect_fail]"
-                    } else {
-                        ""
-                    };
-                    items.push(ListItem::new(format!(
-                        "[Gate] {} ({}){} [{}]",
-                        tpl.template.name,
-                        tpl.template.gate_mode.as_str(),
-                        exp,
-                        tpl.origin.label()
-                    )));
+                    items.push(row(
+                        tpl.template.name.clone(),
+                        format!("{} chk", tpl.template.checks.len()),
+                        theme.muted,
+                    ));
                 }
                 let mut state = ListState::default();
-                if !items.is_empty() {
-                    state.select(Some(self.selected_bloco_idx.min(items.len() - 1)));
+                let total = self.roles.len() + self.gate_templates.len();
+                if total > 0 {
+                    let sel = self.selected_bloco_idx.min(total - 1);
+                    // Rows include the two non-selectable headers.
+                    let row_idx = if sel < self.roles.len() {
+                        sel + 1
+                    } else {
+                        sel + 2
+                    };
+                    state.select(Some(row_idx));
                 }
                 let list = List::new(items)
                     .block(
@@ -3591,108 +3608,120 @@ impl WorkflowTuiState {
                                 })
                                 .map(|l| l.name.as_str())
                                 .collect();
-                            lines.push(Line::from(format!(
-                                "Path: {}",
-                                role.path
-                                    .as_ref()
-                                    .map(|p| p.display().to_string())
-                                    .unwrap_or_else(|| "<built-in>".to_string())
+                            lines.push(Line::from(Span::styled(
+                                format!("Role Prompt: {}.md", role.name),
+                                Style::default()
+                                    .fg(theme.accent)
+                                    .add_modifier(Modifier::BOLD),
                             )));
-                            lines.push(Line::from(format!(
-                                "Provider/Model: {}",
-                                role.default_provider_model
-                                    .as_deref()
-                                    .unwrap_or("(default)")
+                            lines.push(Line::from(Span::styled(
+                                "[Edit Role Prompt]",
+                                Style::default().fg(theme.info),
                             )));
-                            lines.push(Line::from(format!(
-                                "Tag VERDICT:: {}",
-                                if role.has_verdict_marker {
-                                    "present"
-                                } else {
-                                    "absent"
-                                }
+                            lines.push(Line::from(Span::styled(
+                                format!(
+                                    "used in: {} · verdict tag: {}",
+                                    if used_in.is_empty() {
+                                        "(none)".to_string()
+                                    } else {
+                                        used_in.join(", ")
+                                    },
+                                    if role.has_verdict_marker {
+                                        "present"
+                                    } else {
+                                        "absent"
+                                    }
+                                ),
+                                Style::default().fg(theme.muted),
                             )));
-                            lines.push(Line::from(format!(
-                                "Used in Loops: {}",
-                                if used_in.is_empty() {
-                                    "(none)".to_string()
-                                } else {
-                                    used_in.join(", ")
-                                }
-                            )));
-                            lines.push(Line::from("── Markdown Preview (read-only) ──"));
-                            for md_line in
-                                role.content.lines().skip(self.role_preview_scroll as usize)
-                            {
-                                lines.push(Line::from(md_line.to_string()));
-                            }
+                            lines.push(Line::from(""));
+                            let md = crate::tui::markdown::render_markdown(
+                                &role.content,
+                                (area.width as usize).saturating_sub(2),
+                                theme,
+                            );
+                            lines.extend(md.into_iter().skip(self.role_preview_scroll as usize));
                         }
                     }
                     Some(BlocoEntry::GateTemplate(idx)) => {
                         if let Some(item) = self.gate_templates.get(*idx) {
-                            lines.push(field_line(
-                                0,
-                                "name",
-                                item.template.name.clone(),
-                                focused,
-                                self.inspector_field_idx,
-                            ));
-                            lines.push(field_line(
-                                1,
-                                "description",
-                                item.template.description.clone(),
-                                focused,
-                                self.inspector_field_idx,
-                            ));
-                            lines.push(field_line(
-                                2,
-                                "gate_mode",
-                                item.template.gate_mode.as_str().to_string(),
-                                focused,
-                                self.inspector_field_idx,
-                            ));
-                            lines.push(field_line(
-                                3,
-                                "expect_fail",
-                                format!("[{}]", if item.template.expect_fail { "x" } else { " " }),
-                                focused,
-                                self.inspector_field_idx,
-                            ));
-                            lines.push(field_line(
-                                4,
-                                "timeout_secs",
-                                item.template
-                                    .timeout_secs
-                                    .map(|v| v.to_string())
-                                    .unwrap_or_else(|| "(default)".to_string()),
-                                focused,
-                                self.inspector_field_idx,
-                            ));
-                            lines.push(field_line(
-                                5,
-                                "writes",
-                                item.template
-                                    .writes
-                                    .clone()
-                                    .unwrap_or_else(|| "(none)".to_string()),
-                                focused,
-                                self.inspector_field_idx,
-                            ));
-                            lines.push(field_line(
-                                6,
-                                "+ Add check",
-                                "[Enter]".to_string(),
-                                focused,
-                                self.inspector_field_idx,
-                            ));
-                            for (ci, chk) in item.template.checks.iter().enumerate() {
-                                lines.push(field_line(
-                                    7 + ci,
-                                    &format!("check[{}]", ci + 1),
-                                    chk.clone(),
-                                    focused,
-                                    self.inspector_field_idx,
-                                ));
+                            let t = &item.template;
+                            lines.push(Line::from(Span::styled(
+                                format!("Gate Template: {}", t.name),
+                                Style::default()
+                                    .fg(theme.warning)
+                                    .add_modifier(Modifier::BOLD),
+                            )));
+                            lines.push(Line::from(Span::styled(
+                                t.description.clone(),
+                                Style::default().fg(theme.muted),
+                            )));
+                            lines.push(Line::from(format!(
+                                "gate_mode: {} writes: {}",
+                                t.gate_mode.as_str(),
+                                t.writes.as_deref().unwrap_or("(none)")
+                            )));
+                            lines.push(Line::from(""));
+                            lines.push(Line::from(Span::styled(
+                                "Checks:",
+                                Style::default().add_modifier(Modifier::BOLD),
+                            )));
+                            let inner = (area.width as usize).saturating_sub(6).max(4);
+                            for (ci, chk) in t.checks.iter().enumerate() {
+                                let sel = focused && self.inspector_field_idx == 7 + ci;
+                                let color = if sel {
+                                    theme.border_focus
+                                } else {
+                                    theme.border
+                                };
+                                let st = Style::default().fg(color);
+                                let text = truncate_chars(&format!("$ {chk}"), inner);
+                                let pad = inner.saturating_sub(text.chars().count());
+                                lines.push(Line::from(Span::styled(
+                                    format!("┌{}┐", "─".repeat(inner + 2)),
+                                    st,
+                                )));
+                                lines.push(Line::from(vec![
+                                    Span::styled("│ ", st),
+                                    Span::raw(text),
+                                    Span::styled(format!("{} │", " ".repeat(pad)), st),
+                                ]));
+                                lines.push(Line::from(Span::styled(
+                                    format!("└{}┘", "─".repeat(inner + 2)),
+                                    st,
+                                )));
+                            }
+                            if focused {
+                                lines.push(Line::from(""));
+                                let fields: [(&str, String); 7] = [
+                                    ("name", t.name.clone()),
+                                    ("description", t.description.clone()),
+                                    ("gate_mode", t.gate_mode.as_str().to_string()),
+                                    (
+                                        "expect_fail",
+                                        format!("[{}]", if t.expect_fail { "x" } else { " " }),
+                                    ),
+                                    (
+                                        "timeout_secs",
+                                        t.timeout_secs
+                                            .map(|v| v.to_string())
+                                            .unwrap_or_else(|| "(default)".to_string()),
+                                    ),
+                                    (
+                                        "writes",
+                                        t.writes.clone().unwrap_or_else(|| "(none)".to_string()),
+                                    ),
+                                    ("+ Add check", "[Enter]".to_string()),
+                                ];
+                                for (i, (label, value)) in fields.into_iter().enumerate() {
+                                    lines.push(field_line(
+                                        i,
+                                        label,
+                                        value,
+                                        focused,
+                                        self.inspector_field_idx,
+                                    ));
+                                }
                             }
                         }
                     }
@@ -4846,8 +4875,8 @@ mod tests {
         state.handle_key(key(KeyCode::Char('3'))).unwrap();
         assert_eq!(state.sub_tab, WorkflowSubTab::Blocks);
         let text2 = render_state(&state);
-        assert!(text2.contains("ROLES & GATES"));
-        assert!(text2.contains("Markdown Preview"));
+        assert!(text2.contains("Roles ("));
+        assert!(text2.contains("Role Prompt: "));
         assert!(!text2.contains("Pipelines"));
 
         state.handle_key(key(KeyCode::Char('1'))).unwrap();
@@ -4858,6 +4887,63 @@ mod tests {
         let quit = state.handle_key(key(KeyCode::Char('2'))).unwrap();
         assert!(!quit);
         assert_eq!(state.sub_tab, WorkflowSubTab::Loops);
+    }
+
+    fn with_gate_template(state: &mut WorkflowTuiState, checks: &[&str]) {
+        state.gate_templates.push(GateTemplateItem {
+            template: GateTemplate {
+                name: "rust-cargo".to_string(),
+                description: "cargo checks".to_string(),
+                gate_mode: GateMode::FailFast,
+                expect_fail: false,
+                checks: checks.iter().map(|c| c.to_string()).collect(),
+                timeout_secs: None,
+                writes: None,
+            },
+            origin: ItemOrigin::Repo,
+            path: PathBuf::from("rust-cargo.toml"),
+            dirty: false,
+        });
+    }
+
+    #[test]
+    fn blocks_list_groups_with_headers_and_counts() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = WorkflowTuiState::new(tmp.path().to_path_buf(), None);
+        state.sub_tab = WorkflowSubTab::Blocks;
+        with_gate_template(&mut state, &["cargo a"]);
+        let text = render_state(&state);
+        assert!(text.contains(&format!("Roles ({})", state.roles.len())));
+        assert!(text.contains(&format!("Gate Templates ({})", state.gate_templates.len())));
+        assert!(text.contains("planner.md"));
+        assert_eq!(
+            state.bloco_entries().len(),
+            state.roles.len() + state.gate_templates.len()
+        );
+        assert!(text.contains(" chk"));
+    }
+
+    #[test]
+    fn blocks_role_markdown_rendered_and_gate_checks_in_boxes() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = WorkflowTuiState::new(tmp.path().to_path_buf(), None);
+        state.sub_tab = WorkflowSubTab::Blocks;
+        state.roles[0].content = "# Titulo Unico\n\ntexto".to_string();
+        state.selected_bloco_idx = 0;
+        let text = render_state(&state);
+        assert!(text.contains("Role Prompt: "));
+        assert!(text.contains("[Edit Role Prompt]"));
+        assert!(text.contains("Titulo Unico"));
+        assert!(!text.contains("# Titulo Unico"));
+
+        let g = state.roles.len();
+        with_gate_template(&mut state, &["cargo a", "cargo b"]);
+        state.selected_bloco_idx = g;
+        let text = render_state(&state);
+        assert!(text.contains("Gate Template: "));
+        assert!(text.contains("Checks:"));
+        assert!(text.contains("$ cargo a") && text.contains("$ cargo b"));
+        assert!(text.matches('┌').count() >= 2);
     }
 
     #[test]
