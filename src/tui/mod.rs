@@ -272,8 +272,8 @@ impl TuiApp {
                     .render(frame, root_chunks[1], &self.theme, &mut self.hit_map);
             }
             TopTab::Workflows => {
-                self.workflow_tui.render(frame, root_chunks[1]);
-                self.register_subtab_hits(root_chunks[1]);
+                self.workflow_tui
+                    .render(frame, root_chunks[1], &self.theme, &mut self.hit_map);
             }
             TopTab::Assistant => {
                 self.assistant_tui
@@ -339,7 +339,7 @@ impl TuiApp {
             }
         };
         let t0_lbl = " [1] Board & Runs ";
-        let t1_lbl = " [2] Loops ";
+        let t1_lbl = " [2] Workflows & Loops ";
         let t2_lbl = " [3] Assistant ";
 
         let line2 = Line::from(vec![
@@ -399,24 +399,6 @@ impl TuiApp {
             Rect::new(mouse_x, row_y, mouse_w, 1),
             HitTarget::ToggleMouse,
         );
-    }
-
-    fn register_subtab_hits(&mut self, body_area: Rect) {
-        if body_area.height == 0 {
-            return;
-        }
-        let y = body_area.y;
-        let prefix = " Sub-tabs: ".chars().count() as u16;
-        let t0 = " [1] Loops ".chars().count() as u16;
-        let t1 = " [2] Blocks (Roles & Gates) ".chars().count() as u16;
-
-        let x0 = body_area.x.saturating_add(prefix);
-        let x1 = x0.saturating_add(t0).saturating_add(1);
-
-        self.hit_map
-            .push(Rect::new(x0, y, t0, 1), HitTarget::SubTab(0));
-        self.hit_map
-            .push(Rect::new(x1, y, t1, 1), HitTarget::SubTab(1));
     }
 
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
@@ -482,6 +464,7 @@ impl TuiApp {
                         .unwrap_or_default();
                     format!("{}{}", l.name, p)
                 }),
+                WorkflowSubTab::Workflows => None,
                 WorkflowSubTab::Blocks => Some("Blocks (Roles & Gates)".to_string()),
             },
             TopTab::Assistant => self.assistant_tui.active_copy_text(),
@@ -644,7 +627,7 @@ fn handle_key_event(key: KeyEvent, app: &mut TuiApp) -> Result<KeyAction> {
                 app.active_tab = app.active_tab.next();
                 return Ok(KeyAction::Continue);
             }
-            // Plain 1/2/3 switch top tabs when not inside Workflows (where 1/2 switch sub-tabs; 3 is ignored)
+            // Plain 1/2/3 switch top tabs when not inside Workflows (where 1/2/3 switch sub-tabs)
             (KeyModifiers::NONE, KeyCode::Char('1')) if app.active_tab != TopTab::Workflows => {
                 app.active_tab = TopTab::Board;
                 return Ok(KeyAction::Continue);
@@ -727,8 +710,13 @@ fn handle_mouse_event(mouse: MouseEvent, app: &mut TuiApp) -> Result<KeyAction> 
                     HitTarget::TopTab(0) => app.active_tab = TopTab::Board,
                     HitTarget::TopTab(1) => app.active_tab = TopTab::Workflows,
                     HitTarget::TopTab(2) => app.active_tab = TopTab::Assistant,
-                    HitTarget::SubTab(0) => app.workflow_tui.sub_tab = WorkflowSubTab::Loops,
-                    HitTarget::SubTab(1) => app.workflow_tui.sub_tab = WorkflowSubTab::Blocks,
+                    HitTarget::SubTab(idx) if app.active_tab == TopTab::Workflows => {
+                        app.workflow_tui.sub_tab = match idx {
+                            0 => WorkflowSubTab::Workflows,
+                            1 => WorkflowSubTab::Loops,
+                            _ => WorkflowSubTab::Blocks,
+                        };
+                    }
                     HitTarget::ListRow(idx) if app.active_tab == TopTab::Board => {
                         app.board_tui.click_row(idx);
                     }
@@ -797,8 +785,7 @@ mod tests {
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
         assert!(text.contains("Tchelvis"));
         assert!(text.contains("[1] Board & Runs"));
-        assert!(text.contains("[2] Loops"));
-        assert!(!text.contains("Workflows & Loops"));
+        assert!(text.contains("[2] Workflows & Loops"));
         assert!(text.contains("[3] Assistant"));
         assert!(text.contains("[M] Mouse: ON"));
         assert!(text.contains("[T] Theme: Default"));
@@ -818,15 +805,14 @@ mod tests {
         handle_key_event(KeyEvent::from(KeyCode::Char('2')), &mut app).unwrap();
         assert_eq!(app.active_tab, TopTab::Workflows);
 
-        // Re-render in Workflows tab and click SubTab(1) to switch to Blocks
+        // Re-render in Workflows tab and click the rendered Blocks sub-tab
         terminal.draw(|f| app.render(f)).unwrap();
-        let blocks_rect = Rect::new(28, 4, 10, 1);
-        app.hit_map.push(blocks_rect, HitTarget::SubTab(1));
+        let (col, row) = find_subtab_cell(&app, 2);
         handle_mouse_event(
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
-                column: 30,
-                row: 4,
+                column: col,
+                row,
                 modifiers: KeyModifiers::NONE,
             },
             &mut app,
@@ -871,27 +857,30 @@ mod tests {
         assert_eq!(app.board_tui.active_project, 0);
     }
 
+    fn find_subtab_cell(app: &TuiApp, n: usize) -> (u16, u16) {
+        for row in 0..30u16 {
+            for col in 0..120u16 {
+                if app.hit_map.hit_test(col, row) == Some(&HitTarget::SubTab(n)) {
+                    return (col, row);
+                }
+            }
+        }
+        panic!("no hit rect for SubTab({n})");
+    }
+
     #[test]
-    fn loops_tab_registers_only_loops_and_blocks_subtab_hits() {
+    fn workflows_tab_registers_three_subtab_hits_from_rendered_text() {
         let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("orch.db");
         let mut app = TuiApp::with_paths(tmp.path().to_path_buf(), db_path, Theme::default());
         app.active_tab = TopTab::Workflows;
 
-        let backend = TestBackend::new(120, 30);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| app.render(f)).unwrap();
-        let text: String = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|c| c.symbol())
-            .collect();
-        assert!(text.contains("[1] Loops"));
-        assert!(text.contains("[2] Blocks"));
+        let rows = render_text(&mut app, 120, 30);
+        let text = rows.join("\n");
+        assert!(text.contains("[1] Workflows"));
+        assert!(text.contains("[2] Loops"));
+        assert!(text.contains("[3] Blocks"));
         assert!(!text.contains("Pipelines"));
-        assert!(!text.contains("[3] Blocks"));
 
         let mut subtab_targets = Vec::new();
         for row in 0..30u16 {
@@ -904,44 +893,57 @@ mod tests {
             }
         }
         subtab_targets.sort_unstable();
-        assert_eq!(subtab_targets, vec![0, 1]);
+        assert_eq!(subtab_targets, vec![0, 1, 2]);
+
+        // Each hit rect starts on its rendered label.
+        for (n, label) in [(0, "[1] Workflows"), (1, "[2] Loops"), (2, "[3] Blocks")] {
+            let (col, row) = find_subtab_cell(&app, n);
+            let line: Vec<char> = rows[row as usize].chars().collect();
+            let at: String = line[col as usize..].iter().collect();
+            assert!(at.trim_start().starts_with(label), "{n}: {at}");
+        }
     }
 
     #[test]
-    fn loops_tab_clicks_map_subtab_zero_to_loops_and_one_to_blocks() {
+    fn clicking_each_subtab_selects_its_target() {
         let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("orch.db");
         let mut app = TuiApp::with_paths(tmp.path().to_path_buf(), db_path, Theme::default());
         app.active_tab = TopTab::Workflows;
-        app.workflow_tui.sub_tab = WorkflowSubTab::Blocks;
-        app.hit_map
-            .push(Rect::new(0, 0, 5, 1), HitTarget::SubTab(0));
-        app.hit_map
-            .push(Rect::new(10, 0, 5, 1), HitTarget::SubTab(1));
-        let click = |col| MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: col,
-            row: 0,
-            modifiers: KeyModifiers::NONE,
-        };
-        handle_mouse_event(click(1), &mut app).unwrap();
+        render_text(&mut app, 120, 30);
+        for (n, want) in [
+            (0, WorkflowSubTab::Workflows),
+            (2, WorkflowSubTab::Blocks),
+            (1, WorkflowSubTab::Loops),
+        ] {
+            let (col, row) = find_subtab_cell(&app, n);
+            handle_mouse_event(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: col,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &mut app,
+            )
+            .unwrap();
+            assert_eq!(app.workflow_tui.sub_tab, want);
+        }
+    }
+
+    #[test]
+    fn digit_keys_switch_subtabs_inside_workflows_tab() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("orch.db");
+        let mut app = TuiApp::with_paths(tmp.path().to_path_buf(), db_path, Theme::default());
+        app.active_tab = TopTab::Workflows;
         assert_eq!(app.workflow_tui.sub_tab, WorkflowSubTab::Loops);
-        handle_mouse_event(click(11), &mut app).unwrap();
-        assert_eq!(app.workflow_tui.sub_tab, WorkflowSubTab::Blocks);
-    }
-
-    #[test]
-    fn key_three_is_ignored_inside_loops_tab() {
-        let tmp = tempfile::tempdir().unwrap();
-        let db_path = tmp.path().join("orch.db");
-        let mut app = TuiApp::with_paths(tmp.path().to_path_buf(), db_path, Theme::default());
-        app.active_tab = TopTab::Workflows;
-        handle_key_event(KeyEvent::from(KeyCode::Char('2')), &mut app).unwrap();
-        assert_eq!(app.workflow_tui.sub_tab, WorkflowSubTab::Blocks);
         handle_key_event(KeyEvent::from(KeyCode::Char('3')), &mut app).unwrap();
         assert_eq!(app.active_tab, TopTab::Workflows);
         assert_eq!(app.workflow_tui.sub_tab, WorkflowSubTab::Blocks);
         handle_key_event(KeyEvent::from(KeyCode::Char('1')), &mut app).unwrap();
+        assert_eq!(app.workflow_tui.sub_tab, WorkflowSubTab::Workflows);
+        handle_key_event(KeyEvent::from(KeyCode::Char('2')), &mut app).unwrap();
         assert_eq!(app.workflow_tui.sub_tab, WorkflowSubTab::Loops);
     }
 

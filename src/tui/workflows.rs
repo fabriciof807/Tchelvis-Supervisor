@@ -10,7 +10,9 @@ use crate::loops::workflow::{
     Provider, UnresolvedStage, UnresolvedWorkflow, ValidationIssue, DEFAULT_ROLES,
     PRESET_WORKFLOWS,
 };
-use crate::tui::keys::{KeyContext, KeyEntry, KeySection};
+use crate::tui::keys::{self, KeyContext, KeyEntry, KeySection};
+use crate::tui::mouse::{HitMap, HitTarget};
+use crate::tui::theme::Theme;
 use anyhow::{bail, Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crossterm::execute;
@@ -19,7 +21,7 @@ use crossterm::terminal::{
 };
 use ratatui::backend::Backend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
@@ -44,6 +46,7 @@ pub const TASK_TEMPLATE_4_SECTIONS: &str = "\
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WorkflowSubTab {
+    Workflows,
     #[default]
     Loops,
     Blocks,
@@ -971,6 +974,7 @@ impl WorkflowTuiState {
 
     pub fn active_validation_report(&self) -> LoopValidationReport {
         match self.sub_tab {
+            WorkflowSubTab::Workflows => LoopValidationReport::default(),
             WorkflowSubTab::Loops => self
                 .active_loop()
                 .map(|l| l.validation.clone())
@@ -1043,19 +1047,23 @@ impl WorkflowTuiState {
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') => return Ok(true),
             KeyCode::Char('1') => {
-                self.sub_tab = WorkflowSubTab::Loops;
+                self.sub_tab = WorkflowSubTab::Workflows;
                 self.focus = FocusPane::LeftList;
                 self.inspector_field_idx = 0;
                 return Ok(false);
             }
             KeyCode::Char('2') => {
+                self.sub_tab = WorkflowSubTab::Loops;
+                self.focus = FocusPane::LeftList;
+                self.inspector_field_idx = 0;
+                return Ok(false);
+            }
+            KeyCode::Char('3') => {
                 self.sub_tab = WorkflowSubTab::Blocks;
                 self.focus = FocusPane::LeftList;
                 self.inspector_field_idx = 0;
                 return Ok(false);
             }
-            // The Loops tab has only two sub-tabs; `3` is intentionally ignored.
-            KeyCode::Char('3') => return Ok(false),
             KeyCode::Char('[') => {
                 self.cycle_active_file(false);
                 return Ok(false);
@@ -1273,6 +1281,7 @@ impl WorkflowTuiState {
 
     fn cycle_active_file(&mut self, forward: bool) {
         match self.sub_tab {
+            WorkflowSubTab::Workflows => {}
             WorkflowSubTab::Loops => {
                 if self.loops.is_empty() {
                     return;
@@ -1293,6 +1302,7 @@ impl WorkflowTuiState {
 
     fn move_left_selection(&mut self, delta: isize) {
         let len = match self.sub_tab {
+            WorkflowSubTab::Workflows => 0,
             WorkflowSubTab::Loops => self.active_loop().map(|l| l.stages.len()).unwrap_or(0),
             WorkflowSubTab::Blocks => self.roles.len() + self.gate_templates.len(),
         };
@@ -1300,6 +1310,7 @@ impl WorkflowTuiState {
             return;
         }
         let cur = match self.sub_tab {
+            WorkflowSubTab::Workflows => 0,
             WorkflowSubTab::Loops => self.selected_stage_idx,
             WorkflowSubTab::Blocks => self.selected_bloco_idx,
         };
@@ -1313,6 +1324,7 @@ impl WorkflowTuiState {
             (cur + 1) % len
         };
         match self.sub_tab {
+            WorkflowSubTab::Workflows => return,
             WorkflowSubTab::Loops => self.selected_stage_idx = next,
             WorkflowSubTab::Blocks => {
                 self.selected_bloco_idx = next;
@@ -1324,6 +1336,7 @@ impl WorkflowTuiState {
 
     fn reorder_selected(&mut self, delta: isize) {
         match self.sub_tab {
+            WorkflowSubTab::Workflows => {}
             WorkflowSubTab::Loops => {
                 let idx = self.selected_stage_idx;
                 let roles = self.roles_map();
@@ -1373,6 +1386,7 @@ impl WorkflowTuiState {
 
     fn open_toml_modal(&mut self) {
         let content = match self.sub_tab {
+            WorkflowSubTab::Workflows => String::new(),
             WorkflowSubTab::Loops => self
                 .active_loop()
                 .map(|l| l.to_toml())
@@ -1401,6 +1415,7 @@ impl WorkflowTuiState {
 
     fn save_active_item(&mut self) {
         match self.sub_tab {
+            WorkflowSubTab::Workflows => {}
             WorkflowSubTab::Loops => {
                 let Some(lp) = self.loops.get(self.active_loop_idx) else {
                     return;
@@ -1479,6 +1494,7 @@ impl WorkflowTuiState {
 
     fn start_create_new(&mut self) {
         match self.sub_tab {
+            WorkflowSubTab::Workflows => {}
             WorkflowSubTab::Loops => {
                 self.begin_text_edit(
                     "New Loop (slug [a-z0-9-]+):".to_string(),
@@ -1510,6 +1526,7 @@ impl WorkflowTuiState {
 
     fn start_add_item(&mut self) {
         match self.sub_tab {
+            WorkflowSubTab::Workflows => {}
             WorkflowSubTab::Loops => {
                 if self.active_loop().is_none() {
                     return;
@@ -1538,6 +1555,7 @@ impl WorkflowTuiState {
 
     fn request_delete_item(&mut self) {
         match self.sub_tab {
+            WorkflowSubTab::Workflows => {}
             WorkflowSubTab::Loops => {
                 let Some(lp) = self.active_loop() else {
                     return;
@@ -1603,6 +1621,7 @@ impl WorkflowTuiState {
 
     fn request_open_in_editor(&mut self) {
         match self.sub_tab {
+            WorkflowSubTab::Workflows => {}
             WorkflowSubTab::Blocks => {
                 let entries = self.bloco_entries();
                 if let Some(BlocoEntry::Role(idx)) = entries.get(self.selected_bloco_idx) {
@@ -1698,6 +1717,7 @@ impl WorkflowTuiState {
 
     fn trigger_run(&mut self) {
         match self.sub_tab {
+            WorkflowSubTab::Workflows => {}
             WorkflowSubTab::Loops => {
                 let Some(lp) = self.active_loop() else {
                     self.status_message = Some("No Loop selected.".to_string());
@@ -1731,6 +1751,7 @@ impl WorkflowTuiState {
 
     fn inspector_field_count(&self) -> usize {
         match self.sub_tab {
+            WorkflowSubTab::Workflows => 0,
             WorkflowSubTab::Loops => {
                 let stage_fields = self
                     .active_loop()
@@ -1755,6 +1776,7 @@ impl WorkflowTuiState {
 
     fn activate_inspector_field(&mut self) {
         match self.sub_tab {
+            WorkflowSubTab::Workflows => {}
             WorkflowSubTab::Loops => self.activate_loop_field(),
             WorkflowSubTab::Blocks => self.activate_bloco_field(),
         }
@@ -2846,10 +2868,10 @@ impl WorkflowTuiState {
         }
     }
 
-    /// Renders the `Loops` tab body into `area`.
     /// Keybindings for the current sub-tab and mode.
     pub fn keybindings(&self) -> KeyContext {
         let sub = match self.sub_tab {
+            WorkflowSubTab::Workflows => "Workflows",
             WorkflowSubTab::Loops => "Loops",
             WorkflowSubTab::Blocks => "Blocks",
         };
@@ -2859,9 +2881,9 @@ impl WorkflowTuiState {
                 KeySection::new(
                     "Editing",
                     vec![
-                        KeyEntry::new("Enter", "Confirm"),
+                        KeyEntry::new("Enter", "Confirm").hint("Confirm"),
                         KeyEntry::new("Backspace", "Delete a character"),
-                        KeyEntry::new("Esc", "Cancel"),
+                        KeyEntry::new("Esc", "Cancel").hint("Cancel"),
                     ],
                 ),
             ),
@@ -2870,9 +2892,9 @@ impl WorkflowTuiState {
                 KeySection::new(
                     "Picker",
                     vec![
-                        KeyEntry::new("↑/↓ j/k", "Choose"),
-                        KeyEntry::new("Enter", "Confirm"),
-                        KeyEntry::new("Esc", "Cancel"),
+                        KeyEntry::new("↑/↓ j/k", "Choose").hint("Choose"),
+                        KeyEntry::new("Enter", "Confirm").hint("Confirm"),
+                        KeyEntry::new("Esc", "Cancel").hint("Cancel"),
                     ],
                 ),
             ),
@@ -2880,7 +2902,10 @@ impl WorkflowTuiState {
                 " — Confirm",
                 KeySection::new(
                     "Confirm",
-                    vec![KeyEntry::new("y", "Yes"), KeyEntry::new("N/Esc", "No")],
+                    vec![
+                        KeyEntry::new("y", "Yes").hint("Yes"),
+                        KeyEntry::new("N/Esc", "No").hint("No"),
+                    ],
                 ),
             ),
             InputMode::TomlModal => (
@@ -2888,29 +2913,34 @@ impl WorkflowTuiState {
                 KeySection::new(
                     "TOML preview",
                     vec![
-                        KeyEntry::new("↑/↓ j/k", "Scroll"),
-                        KeyEntry::new("Esc/v/q", "Close"),
+                        KeyEntry::new("↑/↓ j/k", "Scroll").hint("Scroll"),
+                        KeyEntry::new("Esc/v/q", "Close").hint("Close"),
                     ],
                 ),
             ),
             InputMode::Normal => {
-                let mut entries = vec![
-                    KeyEntry::new("1 / 2", "Switch sub-tab (Loops / Blocks)"),
-                    KeyEntry::new("[ / ]", "Previous / next file"),
-                    KeyEntry::new("j/k ↑/↓", "Move selection"),
-                    KeyEntry::new("Tab/Enter/l", "Open the inspector"),
-                    KeyEntry::new("n", "New"),
-                    KeyEntry::new("a", "Add"),
-                    KeyEntry::new("d", "Delete"),
-                    KeyEntry::new("s", "Save"),
-                    KeyEntry::new("v", "Preview TOML"),
-                    KeyEntry::new("e", "Edit in $EDITOR"),
-                ];
-                if self.sub_tab == WorkflowSubTab::Loops {
-                    entries.push(KeyEntry::new("J/K", "Reorder stages"));
-                    entries.push(KeyEntry::new("R", "Run the selected loop"));
-                } else {
-                    entries.push(KeyEntry::new("J/K", "Reorder checks"));
+                let mut entries = vec![KeyEntry::new(
+                    "1 / 2 / 3",
+                    "Switch sub-tab (Workflows / Loops / Blocks)",
+                )];
+                if self.sub_tab != WorkflowSubTab::Workflows {
+                    entries.extend([
+                        KeyEntry::new("[ / ]", "Previous / next file").hint("File"),
+                        KeyEntry::new("j/k ↑/↓", "Move selection").hint("Nav"),
+                        KeyEntry::new("Tab/Enter/l", "Open the inspector").hint("Inspector"),
+                        KeyEntry::new("n", "New").hint("New"),
+                        KeyEntry::new("a", "Add").hint("Add"),
+                        KeyEntry::new("d", "Delete").hint("Del"),
+                        KeyEntry::new("s", "Save").hint("Save"),
+                        KeyEntry::new("v", "Preview TOML").hint("TOML"),
+                        KeyEntry::new("e", "Edit in $EDITOR").hint("Editor"),
+                    ]);
+                    if self.sub_tab == WorkflowSubTab::Loops {
+                        entries.push(KeyEntry::new("J/K", "Reorder stages").hint("Reorder"));
+                        entries.push(KeyEntry::new("R", "Run the selected loop").hint("Run"));
+                    } else {
+                        entries.push(KeyEntry::new("J/K", "Reorder checks").hint("Reorder"));
+                    }
                 }
                 ("", KeySection::new(sub, entries))
             }
@@ -2921,70 +2951,89 @@ impl WorkflowTuiState {
         }
     }
 
-    pub fn render(&self, frame: &mut Frame, area: Rect) {
+    pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme, hit_map: &mut HitMap) {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1), // Sub-tabs bar
-                Constraint::Min(8),    // Main 55/45 split
+                Constraint::Min(8),    // List / inspector split
                 Constraint::Length(3), // Contextual footer
             ])
             .split(area);
 
-        self.render_sub_tabs(frame, chunks[0]);
+        self.render_sub_tabs(frame, chunks[0], theme, hit_map);
 
         let body_chunks = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .constraints([Constraint::Percentage(35), Constraint::Percentage(65)])
             .split(chunks[1]);
 
-        self.render_left_panel(frame, body_chunks[0]);
+        if self.sub_tab == WorkflowSubTab::Workflows {
+            let block = |title: &str| {
+                Block::default()
+                    .title(title.to_string())
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(theme.border))
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    " No workflows yet",
+                    Style::default().fg(theme.muted),
+                )))
+                .block(block(" Workflows ")),
+                body_chunks[0],
+            );
+            frame.render_widget(block(" Inspector "), body_chunks[1]);
+        } else {
+            self.render_left_panel(frame, body_chunks[0], theme);
 
-        let right_chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(75), Constraint::Percentage(25)])
-            .split(body_chunks[1]);
+            let right_chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Percentage(75), Constraint::Percentage(25)])
+                .split(body_chunks[1]);
 
-        self.render_inspector(frame, right_chunks[0]);
-        self.render_validation_panel(frame, right_chunks[1]);
-        self.render_footer(frame, chunks[2]);
+            self.render_inspector(frame, right_chunks[0], theme);
+            self.render_validation_panel(frame, right_chunks[1], theme);
+        }
+        self.render_footer(frame, chunks[2], theme);
 
         match self.input_mode {
-            InputMode::TomlModal => self.render_toml_modal(frame, area),
-            InputMode::ConfirmModal => self.render_confirm_modal(frame, area),
-            InputMode::SelectingOption => self.render_option_picker_modal(frame, area),
-            InputMode::EditingText => self.render_text_input_modal(frame, area),
+            InputMode::TomlModal => self.render_toml_modal(frame, area, theme),
+            InputMode::ConfirmModal => self.render_confirm_modal(frame, area, theme),
+            InputMode::SelectingOption => self.render_option_picker_modal(frame, area, theme),
+            InputMode::EditingText => self.render_text_input_modal(frame, area, theme),
             InputMode::Normal => {}
         }
     }
 
-    fn render_sub_tabs(&self, frame: &mut Frame, area: Rect) {
-        let tab_style = |active: bool| {
-            if active {
+    /// Renders the sub-tab bar and registers one hit rect per label, derived from the rendered text.
+    fn render_sub_tabs(&self, frame: &mut Frame, area: Rect, theme: &Theme, hit_map: &mut HitMap) {
+        let tabs = [
+            (WorkflowSubTab::Workflows, " [1] Workflows "),
+            (WorkflowSubTab::Loops, " [2] Loops "),
+            (WorkflowSubTab::Blocks, " [3] Blocks "),
+        ];
+        let mut spans = vec![Span::raw(" ")];
+        let mut x = area.x.saturating_add(1);
+        for (idx, (tab, label)) in tabs.iter().enumerate() {
+            let style = if self.sub_tab == *tab {
                 Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
+                    .fg(theme.accent_fg)
+                    .bg(theme.accent)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::Gray)
-            }
-        };
-        let line = Line::from(vec![
-            Span::raw(" Sub-tabs: "),
-            Span::styled(
-                " [1] Loops ",
-                tab_style(self.sub_tab == WorkflowSubTab::Loops),
-            ),
-            Span::raw(" "),
-            Span::styled(
-                " [2] Blocks (Roles & Gates) ",
-                tab_style(self.sub_tab == WorkflowSubTab::Blocks),
-            ),
-        ]);
-        frame.render_widget(Paragraph::new(line), area);
+                Style::default().fg(theme.muted)
+            };
+            let width = label.chars().count() as u16;
+            hit_map.push(Rect::new(x, area.y, width, 1), HitTarget::SubTab(idx));
+            x = x.saturating_add(width).saturating_add(1);
+            spans.push(Span::styled(*label, style));
+            spans.push(Span::raw(" "));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
-    fn render_left_panel(&self, frame: &mut Frame, area: Rect) {
+    fn render_left_panel(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(3), Constraint::Min(5)])
@@ -2994,25 +3043,28 @@ impl WorkflowTuiState {
         let status_badge = if !report.errors.is_empty() {
             Span::styled(
                 "✗",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme.danger)
+                    .add_modifier(Modifier::BOLD),
             )
         } else if !report.warnings.is_empty() {
             Span::styled(
                 "▲",
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(theme.warning)
                     .add_modifier(Modifier::BOLD),
             )
         } else {
             Span::styled(
                 "●",
                 Style::default()
-                    .fg(Color::Green)
+                    .fg(theme.success)
                     .add_modifier(Modifier::BOLD),
             )
         };
 
         let file_header = match self.sub_tab {
+            WorkflowSubTab::Workflows => return,
             WorkflowSubTab::Loops => {
                 if let Some(lp) = self.active_loop() {
                     let dirty = if lp.dirty { "*" } else { "" };
@@ -3044,12 +3096,13 @@ impl WorkflowTuiState {
         );
 
         let border_style = if self.focus == FocusPane::LeftList {
-            Style::default().fg(Color::Cyan)
+            Style::default().fg(theme.border_focus)
         } else {
-            Style::default()
+            Style::default().fg(theme.border)
         };
 
         match self.sub_tab {
+            WorkflowSubTab::Workflows => {}
             WorkflowSubTab::Loops => {
                 let items: Vec<ListItem> = self
                     .active_loop()
@@ -3120,7 +3173,7 @@ impl WorkflowTuiState {
                     )
                     .highlight_style(
                         Style::default()
-                            .bg(Color::DarkGray)
+                            .bg(theme.selection_bg)
                             .add_modifier(Modifier::BOLD),
                     )
                     .highlight_symbol("▶ ");
@@ -3164,13 +3217,13 @@ impl WorkflowTuiState {
                 let list = List::new(items)
                     .block(
                         Block::default()
-                            .title(" Blocks: ROLES (.md) & GATE TEMPLATES (.toml) ")
+                            .title(" Blocks: ROLES & GATES ")
                             .borders(Borders::ALL)
                             .border_style(border_style),
                     )
                     .highlight_style(
                         Style::default()
-                            .bg(Color::DarkGray)
+                            .bg(theme.selection_bg)
                             .add_modifier(Modifier::BOLD),
                     )
                     .highlight_symbol("▶ ");
@@ -3179,11 +3232,11 @@ impl WorkflowTuiState {
         }
     }
 
-    fn render_inspector(&self, frame: &mut Frame, area: Rect) {
+    fn render_inspector(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let border_style = if self.focus == FocusPane::Inspector {
-            Style::default().fg(Color::Cyan)
+            Style::default().fg(theme.border_focus)
         } else {
-            Style::default()
+            Style::default().fg(theme.border)
         };
         let block = Block::default()
             .title(" Inspector ")
@@ -3200,7 +3253,7 @@ impl WorkflowTuiState {
                 };
                 let style = if focused && idx == selected {
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(theme.border_focus)
                         .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default()
@@ -3210,13 +3263,14 @@ impl WorkflowTuiState {
         let focused = self.focus == FocusPane::Inspector;
 
         match self.sub_tab {
+            WorkflowSubTab::Workflows => {}
             WorkflowSubTab::Loops => {
                 if let Some(lp) = self.active_loop() {
                     lines.push(Line::from(Span::styled(
                         "── Transition Flow ──",
                         Style::default().add_modifier(Modifier::BOLD),
                     )));
-                    lines.extend(render_loop_flow_diagram(&lp.stages));
+                    lines.extend(render_loop_flow_diagram(&lp.stages, theme));
                     lines.push(Line::from(Span::styled(
                         "── Loop Globals ──",
                         Style::default().add_modifier(Modifier::BOLD),
@@ -3576,26 +3630,26 @@ impl WorkflowTuiState {
         );
     }
 
-    fn render_validation_panel(&self, frame: &mut Frame, area: Rect) {
+    fn render_validation_panel(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let report = self.active_validation_report();
         let (badge, color) = if !report.errors.is_empty() {
             (
                 format!("✗ INVALID ({} err)", report.errors.len()),
-                Color::Red,
+                theme.danger,
             )
         } else if !report.warnings.is_empty() {
             (
                 format!("▲ VALID ({} warn)", report.warnings.len()),
-                Color::Yellow,
+                theme.warning,
             )
         } else {
-            ("✓ VALID".to_string(), Color::Green)
+            ("✓ VALID".to_string(), theme.success)
         };
 
         let border_style = if self.focus == FocusPane::ValidationLog {
-            Style::default().fg(Color::Cyan)
+            Style::default().fg(theme.border_focus)
         } else {
-            Style::default()
+            Style::default().fg(theme.border)
         };
 
         let mut lines = vec![Line::from(Span::styled(
@@ -3606,14 +3660,14 @@ impl WorkflowTuiState {
             let prefix = err.stage_id.as_deref().unwrap_or("loop");
             lines.push(Line::from(Span::styled(
                 format!("✗ [{prefix}] {}", err.message),
-                Style::default().fg(Color::Red),
+                Style::default().fg(theme.danger),
             )));
         }
         for warn in &report.warnings {
             let prefix = warn.stage_id.as_deref().unwrap_or("loop");
             lines.push(Line::from(Span::styled(
                 format!("▲ [{prefix}] {}", warn.message),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(theme.warning),
             )));
         }
 
@@ -3629,27 +3683,25 @@ impl WorkflowTuiState {
         frame.render_widget(para, area);
     }
 
-    fn render_footer(&self, frame: &mut Frame, area: Rect) {
-        let keys = match self.input_mode {
-            InputMode::EditingText => "Editing: type | Backspace | Enter=Confirm | Esc=Cancel",
-            InputMode::SelectingOption => "Picker: [↑/↓ j/k] Choose | [Enter] Confirm | [Esc] Cancel",
-            InputMode::ConfirmModal => "Confirm: [y] Yes | [N/Esc] No",
-            InputMode::TomlModal => "TOML Preview: [↑/↓ j/k] Scroll | [Esc/v/q] Close",
-            InputMode::Normal => "[1/2] Sub-tabs | [[]/[]] File | [j/k] Nav | [J/K] Reorder | [Tab/Enter] Inspector | [n/a/d] New/Add/Del | [s/v] Save/TOML | [e] $EDITOR | [R] Run | [F1] Dashboard",
-        };
+    fn render_footer(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let keys = keys::hint_line(&self.keybindings().tab_sections);
         let text = match &self.status_message {
             Some(msg) => format!("{msg}  |  {keys}"),
-            None => keys.to_string(),
+            None => keys,
         };
         frame.render_widget(
             Paragraph::new(text)
-                .style(Style::default().fg(Color::Gray))
-                .block(Block::default().borders(Borders::ALL)),
+                .style(Style::default().fg(theme.muted))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(theme.border)),
+                ),
             area,
         );
     }
 
-    fn render_toml_modal(&self, frame: &mut Frame, area: Rect) {
+    fn render_toml_modal(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let popup = centered_rect(80, 80, area);
         frame.render_widget(Clear, popup);
         let para = Paragraph::new(self.toml_modal_content.as_str())
@@ -3657,13 +3709,13 @@ impl WorkflowTuiState {
                 Block::default()
                     .title(" TOML Preview (read-only) [Esc/v] ")
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Cyan)),
+                    .border_style(Style::default().fg(theme.border_focus)),
             )
             .scroll((self.toml_modal_scroll, 0));
         frame.render_widget(para, popup);
     }
 
-    fn render_confirm_modal(&self, frame: &mut Frame, area: Rect) {
+    fn render_confirm_modal(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let Some((msg, _)) = &self.confirm_prompt else {
             return;
         };
@@ -3674,13 +3726,13 @@ impl WorkflowTuiState {
                 Block::default()
                     .title(" Confirm ")
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Yellow)),
+                    .border_style(Style::default().fg(theme.warning)),
             )
             .wrap(Wrap { trim: false });
         frame.render_widget(para, popup);
     }
 
-    fn render_option_picker_modal(&self, frame: &mut Frame, area: Rect) {
+    fn render_option_picker_modal(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let Some(picker) = &self.option_picker else {
             return;
         };
@@ -3700,18 +3752,18 @@ impl WorkflowTuiState {
                 Block::default()
                     .title(format!(" {} ", picker.title))
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Cyan)),
+                    .border_style(Style::default().fg(theme.border_focus)),
             )
             .highlight_style(
                 Style::default()
-                    .bg(Color::DarkGray)
+                    .bg(theme.selection_bg)
                     .add_modifier(Modifier::BOLD),
             )
             .highlight_symbol("▶ ");
         frame.render_stateful_widget(list, popup, &mut state);
     }
 
-    fn render_text_input_modal(&self, frame: &mut Frame, area: Rect) {
+    fn render_text_input_modal(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let popup = centered_rect(65, 25, area);
         frame.render_widget(Clear, popup);
         let text = format!("{}\n\n> {}_", self.text_input_label, self.text_input_buf);
@@ -3720,7 +3772,7 @@ impl WorkflowTuiState {
                 Block::default()
                     .title(" Text Input ")
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Cyan)),
+                    .border_style(Style::default().fg(theme.border_focus)),
             )
             .wrap(Wrap { trim: false });
         frame.render_widget(para, popup);
@@ -4094,11 +4146,11 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         .split(popup_layout[1])[1]
 }
 
-pub fn render_loop_flow_diagram(stages: &[StageDraft]) -> Vec<Line<'static>> {
+pub fn render_loop_flow_diagram(stages: &[StageDraft], theme: &Theme) -> Vec<Line<'static>> {
     if stages.is_empty() {
         return vec![Line::from(Span::styled(
             "  (no stage defined)",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme.muted),
         ))];
     }
 
@@ -4126,20 +4178,20 @@ pub fn render_loop_flow_diagram(stages: &[StageDraft]) -> Vec<Line<'static>> {
             } else {
                 return_lines.push(Line::from(Span::styled(
                     format!("  ↩ {} ─(pass)─> {}", st.id, target),
-                    Style::default().fg(Color::Cyan),
+                    Style::default().fg(theme.info),
                 )));
             }
         }
         if let Some(retry) = st.on_retry.as_deref().filter(|s| !s.is_empty()) {
             return_lines.push(Line::from(Span::styled(
                 format!("  ↩ {} ─(retry)─> {}", st.id, retry),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(theme.warning),
             )));
         }
         if let Some(fail) = st.on_fail.as_deref().filter(|s| !s.is_empty()) {
             return_lines.push(Line::from(Span::styled(
                 format!("  ↩ {} ─(fail)─> {}", st.id, fail),
-                Style::default().fg(Color::Red),
+                Style::default().fg(theme.danger),
             )));
         }
     }
@@ -4147,7 +4199,7 @@ pub fn render_loop_flow_diagram(stages: &[StageDraft]) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     out.push(Line::from(Span::styled(
         format!("  {}", forward_parts.concat()),
-        Style::default().fg(Color::Green),
+        Style::default().fg(theme.success),
     )));
     out.extend(return_lines.into_iter().take(3));
     out
@@ -4178,9 +4230,11 @@ mod tests {
     }
 
     fn render_state(state: &WorkflowTuiState) -> String {
-        let backend = TestBackend::new(120, 36);
+        let backend = TestBackend::new(160, 36);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| state.render(f, f.area())).unwrap();
+        terminal
+            .draw(|f| state.render(f, f.area(), &Theme::default(), &mut HitMap::default()))
+            .unwrap();
         buffer_to_text(terminal.backend())
     }
 
@@ -4191,26 +4245,27 @@ mod tests {
         assert_eq!(state.sub_tab, WorkflowSubTab::Loops);
 
         let text1 = render_state(&state);
-        assert!(text1.contains("[1] Loops"));
-        assert!(text1.contains("[2] Blocks"));
+        assert!(text1.contains("[1] Workflows"));
+        assert!(text1.contains("[2] Loops"));
+        assert!(text1.contains("[3] Blocks"));
         assert!(!text1.contains("Pipelines"));
-        assert!(!text1.contains("[3]"));
         assert!(text1.contains("Stages ([[stages]])"));
         assert!(text1.contains("Loop Globals"));
 
-        state.handle_key(key(KeyCode::Char('2'))).unwrap();
+        state.handle_key(key(KeyCode::Char('3'))).unwrap();
         assert_eq!(state.sub_tab, WorkflowSubTab::Blocks);
         let text2 = render_state(&state);
-        assert!(text2.contains("ROLES (.md) & GATE TEMPLATES (.toml)"));
+        assert!(text2.contains("ROLES & GATES"));
         assert!(text2.contains("Markdown Preview"));
         assert!(!text2.contains("Pipelines"));
 
-        // `3` is ignored: it neither changes the sub-tab nor quits.
-        let quit = state.handle_key(key(KeyCode::Char('3'))).unwrap();
-        assert!(!quit);
-        assert_eq!(state.sub_tab, WorkflowSubTab::Blocks);
-
         state.handle_key(key(KeyCode::Char('1'))).unwrap();
+        assert_eq!(state.sub_tab, WorkflowSubTab::Workflows);
+        let text0 = render_state(&state);
+        assert!(text0.contains("No workflows yet"));
+
+        let quit = state.handle_key(key(KeyCode::Char('2'))).unwrap();
+        assert!(!quit);
         assert_eq!(state.sub_tab, WorkflowSubTab::Loops);
     }
 
@@ -4268,7 +4323,7 @@ prompt = "Second"
         let mut state = WorkflowTuiState::new(tmp.path().to_path_buf(), None);
 
         // Stage reordering in the Loops sub-tab
-        state.handle_key(key(KeyCode::Char('1'))).unwrap();
+        state.handle_key(key(KeyCode::Char('2'))).unwrap();
         let first_id = state.active_loop().unwrap().stages[0].id.clone();
         let second_id = state.active_loop().unwrap().stages[1].id.clone();
         state.handle_key(key(KeyCode::Char('J'))).unwrap();
@@ -4339,7 +4394,7 @@ on_retry = "impl"
         .unwrap();
 
         let mut state = WorkflowTuiState::new(tmp.path().to_path_buf(), None);
-        state.handle_key(key(KeyCode::Char('1'))).unwrap();
+        state.handle_key(key(KeyCode::Char('2'))).unwrap();
 
         // Select broken-loop
         let broken_idx = state
@@ -4411,7 +4466,7 @@ on_fail = "repro"
         .unwrap();
 
         let mut state = WorkflowTuiState::new(tmp.path().to_path_buf(), None);
-        state.handle_key(key(KeyCode::Char('1'))).unwrap();
+        state.handle_key(key(KeyCode::Char('2'))).unwrap();
         state.active_loop_idx = state
             .loops
             .iter()
@@ -4445,7 +4500,7 @@ on_fail = "repro"
     fn editing_text_suppresses_global_shortcuts_q_and_numbers() {
         let tmp = TempDir::new().unwrap();
         let mut state = WorkflowTuiState::new(tmp.path().to_path_buf(), None);
-        state.handle_key(key(KeyCode::Char('1'))).unwrap();
+        state.handle_key(key(KeyCode::Char('2'))).unwrap();
         assert_eq!(state.sub_tab, WorkflowSubTab::Loops);
 
         // Start editing global description (field 1)
@@ -4655,8 +4710,10 @@ on_retry = "implement"
         let backend = ratatui::backend::TestBackend::new(120, 35);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
 
-        // Sub-tab [1] is labeled Loops; Pipelines is not shown
-        terminal.draw(|f| state.render(f, f.area())).unwrap();
+        // Sub-tab [2] is labeled Loops; Pipelines is not shown
+        terminal
+            .draw(|f| state.render(f, f.area(), &Theme::default(), &mut HitMap::default()))
+            .unwrap();
         let text_pipelines: String = terminal
             .backend()
             .buffer()
@@ -4665,7 +4722,7 @@ on_retry = "implement"
             .map(|c| c.symbol())
             .collect();
         assert!(
-            text_pipelines.contains("[1] Loops") && text_pipelines.contains("[2] Blocks"),
+            text_pipelines.contains("[2] Loops") && text_pipelines.contains("[3] Blocks"),
             "missing sub-tab labels"
         );
         assert!(!text_pipelines.contains("Pipelines"));
@@ -4677,7 +4734,9 @@ on_retry = "implement"
         }
         state.selected_stage_idx = 0;
 
-        terminal.draw(|f| state.render(f, f.area())).unwrap();
+        terminal
+            .draw(|f| state.render(f, f.area(), &Theme::default(), &mut HitMap::default()))
+            .unwrap();
         let text_loops: String = terminal
             .backend()
             .buffer()
@@ -4696,7 +4755,7 @@ on_retry = "implement"
         assert!(text_loops.contains("Transition Flow"));
 
         let lp = state.active_loop().unwrap();
-        let diagram: String = render_loop_flow_diagram(&lp.stages)
+        let diagram: String = render_loop_flow_diagram(&lp.stages, &Theme::default())
             .into_iter()
             .map(|l| l.to_string())
             .collect::<Vec<_>>()
