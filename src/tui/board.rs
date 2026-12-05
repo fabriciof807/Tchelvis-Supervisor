@@ -1,4 +1,5 @@
-use crate::loops::state::{load_state, RunState, RunStatus};
+use crate::loops::state::{load_state, Execution, RunState, RunStatus};
+use crate::loops::verdict::Verdict;
 use crate::loops::workflow::parse_workflow_unresolved;
 use crate::orch::store::{LoopRunRecord, OrchStore};
 use crate::tickets::markdown::{
@@ -1451,6 +1452,83 @@ impl BoardTuiState {
         )
     }
 
+    /// Detail of a run: header, progress box, one card per stage execution and report.
+    fn run_detail_lines(
+        &self,
+        r: &LoopRunRecord,
+        width: usize,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
+        let muted = Style::default().fg(theme.muted);
+        let dir = PathBuf::from(&r.dir);
+        let mut lines = vec![Line::from(vec![
+            Span::styled(
+                format!("⟳ {} ", r.run_id),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("({})", r.workflow), Style::default().fg(theme.text)),
+        ])];
+        let first = fs::read_to_string(dir.join("input.md"))
+            .ok()
+            .and_then(|t| t.lines().find(|l| !l.trim().is_empty()).map(str::to_string));
+        if let Some(first) = first {
+            lines.push(Line::from(Span::styled(
+                truncate_chars(first.trim(), width),
+                muted,
+            )));
+        }
+        let Some(st) = self.run_states.get(&r.run_id) else {
+            lines.push(Line::from(Span::styled(
+                format!("Status: {} | Dir: {}", r.status, r.dir),
+                muted,
+            )));
+            return lines;
+        };
+        lines.push(Line::from(""));
+        lines.extend(self.progress_box(&r.run_id, st, width, theme));
+        if !st.executions.is_empty() {
+            lines.push(Line::from(""));
+            lines.extend(section_header("STAGE EXECUTIONS", width, theme));
+            for e in &st.executions {
+                lines.extend(execution_card_lines(e, width, theme));
+            }
+        }
+        lines.push(Line::from(""));
+        match fs::read_to_string(dir.join("report.md")) {
+            Ok(report) if !report.trim().is_empty() => {
+                lines.extend(section_header(
+                    &format!("Loop Report: {}", r.run_id),
+                    width,
+                    theme,
+                ));
+                lines.extend(render_markdown(&report, width, theme));
+            }
+            _ => {
+                let chip = |label: &str, value: String, color| {
+                    vec![
+                        Span::styled(format!("{label}: "), muted),
+                        Span::styled(value, Style::default().fg(color)),
+                    ]
+                };
+                lines.extend(section_header("REPORT", width, theme));
+                lines.push(Line::from(chip("Loop", st.workflow.clone(), theme.text)));
+                lines.push(Line::from(chip(
+                    &format!("Status (cycle {}/{})", st.current_cycle, st.max_cycles),
+                    st.status.as_str().to_string(),
+                    verdict_color(st.status, theme),
+                )));
+                lines.push(Line::from(chip(
+                    "Branch",
+                    st.branch.clone().unwrap_or_else(|| "-".to_string()),
+                    theme.info,
+                )));
+            }
+        }
+        lines
+    }
+
     fn render_right_pane(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let block = Block::default()
             .title(" Details & Progress ")
@@ -1568,27 +1646,7 @@ impl BoardTuiState {
                 }
             }
             Some(BoardItem::StandaloneRun(r)) => {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("Run {} ", r.run_id),
-                        Style::default()
-                            .fg(theme.accent)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(format!("({})", r.workflow), Style::default().fg(theme.text)),
-                ]));
-                if let Some(st) = self.run_states.get(&r.run_id) {
-                    lines.extend(self.progress_box(&r.run_id, st, content_width, theme));
-                    if !st.summary.trim().is_empty() {
-                        lines.push(Line::from(""));
-                        lines.extend(render_markdown(&st.summary, content_width, theme));
-                    }
-                } else {
-                    lines.push(Line::from(Span::styled(
-                        format!("Status: {} | Dir: {}", r.status, r.dir),
-                        Style::default().fg(theme.muted),
-                    )));
-                }
+                lines.extend(self.run_detail_lines(r, content_width, theme));
             }
         }
 
@@ -1671,6 +1729,52 @@ fn progress_stage_ids(st: &RunState, defined: Option<Vec<String>>) -> Vec<String
         }
     }
     ids
+}
+
+/// `1.2s` / `3m05s` style duration.
+fn format_duration_ms(ms: u64) -> String {
+    if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        format!("{}m{:02}s", ms / 60_000, (ms % 60_000) / 1000)
+    }
+}
+
+/// Two-line card: `[stage] cycle n` + right-aligned `VERDICT (dur)`, then error/summary.
+fn execution_card_lines(e: &Execution, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let (label, color) = match (&e.verdict, e.error.is_some()) {
+        (Some(v), _) => (
+            v.as_str().to_string(),
+            if matches!(v, Verdict::Pass) {
+                theme.success
+            } else {
+                theme.warning
+            },
+        ),
+        (None, true) => (e.outcome.to_uppercase(), theme.danger),
+        (None, false) => (e.outcome.to_uppercase(), theme.muted),
+    };
+    let left = format!("[{}] cycle {}", e.stage_id, e.cycle);
+    let right = format!("{label} ({})", format_duration_ms(e.duration_ms));
+    let right_w = right.chars().count();
+    let left = truncate_chars(&left, width.saturating_sub(right_w + 1));
+    let pad = width.saturating_sub(left.chars().count() + right_w).max(1);
+    let mut lines = vec![Line::from(vec![
+        Span::styled(left, Style::default().fg(theme.text)),
+        Span::raw(" ".repeat(pad)),
+        Span::styled(right, Style::default().fg(color)),
+    ])];
+    let detail = e
+        .error
+        .as_deref()
+        .and_then(|t| t.lines().find(|l| !l.trim().is_empty()));
+    if let Some(d) = detail {
+        lines.push(Line::from(Span::styled(
+            truncate_chars(d.trim(), width),
+            Style::default().fg(theme.danger),
+        )));
+    }
+    lines
 }
 
 fn verdict_color(status: RunStatus, theme: &Theme) -> ratatui::style::Color {
@@ -3078,6 +3182,64 @@ mod tests {
         assert!(all.contains("◌ ux/02"), "{all}");
         assert!(all.contains("[o] Raw logs (2)"), "{all}");
         assert!(all.contains("cycle 1/3"));
+    }
+
+    fn run_text(board: &BoardTuiState, r: &LoopRunRecord) -> Vec<String> {
+        board
+            .run_detail_lines(r, 60, &Theme::default())
+            .iter()
+            .map(line_text)
+            .collect()
+    }
+
+    #[test]
+    fn run_detail_has_one_card_per_execution_with_formatted_duration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_t, mut board, _db) = board_with(mk_ticket("A", TicketStatus::Ready, None, None));
+        let mut r = mk_loop("r1", "RUNNING");
+        r.dir = tmp.path().to_string_lossy().to_string();
+        fs::write(tmp.path().join("input.md"), "\n# Goal here\nmore").unwrap();
+        let mut st = mk_state("RUNNING", &["plan", "implement"], None);
+        st.executions[0].duration_ms = 3100;
+        st.executions[0].verdict = Some(Verdict::Pass);
+        st.executions[1].duration_ms = 125_000;
+        st.executions[1].error = Some("boom".into());
+        board.run_states.insert("r1".into(), st);
+        let text = run_text(&board, &r);
+        assert!(text[0].starts_with("⟳ r1"), "{text:#?}");
+        assert_eq!(text[1], "# Goal here");
+        assert!(text.iter().any(|l| l == "STAGE EXECUTIONS"));
+        let c1 = text
+            .iter()
+            .find(|l| l.starts_with("[plan] cycle 1"))
+            .unwrap();
+        assert!(c1.ends_with("PASS (3.1s)"), "{c1}");
+        let c2 = text
+            .iter()
+            .position(|l| l.starts_with("[implement] cycle 1"))
+            .unwrap();
+        assert!(text[c2].ends_with("OK (2m05s)"), "{}", text[c2]);
+        assert_eq!(text[c2 + 1], "boom");
+    }
+
+    #[test]
+    fn run_detail_shows_report_md_or_chips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_t, mut board, _db) = board_with(mk_ticket("A", TicketStatus::Ready, None, None));
+        let mut r = mk_loop("r1", "PASS");
+        r.dir = tmp.path().to_string_lossy().to_string();
+        board
+            .run_states
+            .insert("r1".into(), mk_state("PASS", &["plan"], None));
+        let text = run_text(&board, &r);
+        assert!(text.iter().any(|l| l.starts_with("Loop: ")), "{text:#?}");
+        assert!(text.iter().any(|l| l.starts_with("Status (cycle 1/3): ")));
+        assert!(text.iter().any(|l| l.starts_with("Branch: ")));
+        fs::write(tmp.path().join("report.md"), "hello report body").unwrap();
+        let text = run_text(&board, &r);
+        assert!(text.iter().any(|l| l == "Loop Report: r1"), "{text:#?}");
+        assert!(text.iter().any(|l| l.contains("hello report body")));
+        assert!(!text.iter().any(|l| l.starts_with("Branch: ")));
     }
 
     fn render_rows(board: &mut BoardTuiState, w: u16, h: u16) -> Vec<String> {
