@@ -56,6 +56,10 @@ pub fn render_markdown(input: &str, max_width: usize, theme: &Theme) -> Vec<Line
             for chunk in wrap_plain(h, width) {
                 lines.push(Line::from(Span::styled(chunk, style)));
             }
+            lines.push(Line::from(Span::styled(
+                "─".repeat(width),
+                Style::default().fg(theme.border),
+            )));
             continue;
         }
         if let Some(h) = t.strip_prefix("# ") {
