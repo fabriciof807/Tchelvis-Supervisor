@@ -230,6 +230,14 @@ impl TuiApp {
     pub fn handle_action(&mut self, id: ActionId) -> Result<()> {
         match id {
             ActionId::Board(action) if self.active_tab == TopTab::Board => {
+                if action == board::BoardAction::Summarize {
+                    if let Some(BoardItem::Ticket(t)) = self.board_tui.selected_item() {
+                        let tid = t.id.clone();
+                        self.active_tab = TopTab::Assistant;
+                        self.assistant_tui.start_summarize_ticket(&tid);
+                    }
+                    return Ok(());
+                }
                 self.board_tui.handle_action(action)
             }
             ActionId::Board(_) => Ok(()),
