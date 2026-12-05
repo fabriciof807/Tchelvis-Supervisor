@@ -1,0 +1,30 @@
+name = "fast-worker-reviewer"
+description = "Implementa, valida em gate rápido (check + testes da lib) e revisa com contexto limpo"
+max_cycles = 3
+stage_timeout_secs = 1800
+stall_secs = 600
+tool_stall_secs = 1200
+max_duration_secs = 7200
+
+[[stages]]
+id = "implement"
+role = "worker"
+reads = ["input.md", "gate.log", "review.md"]
+edits = true
+next = "gate"
+
+[[stages]]
+id = "gate"
+command = 'cargo check --all-targets && cargo test --lib'
+writes = "gate.log"
+on_pass = "review"
+on_fail = "implement"
+
+[[stages]]
+id = "review"
+role = "reviewer"
+reads = ["input.md", "current.diff"]
+writes = "review.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
