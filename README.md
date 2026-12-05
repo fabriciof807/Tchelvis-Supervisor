@@ -89,7 +89,7 @@ Switch tabs with `F1`–`F3`, `Alt+1`–`Alt+3`, `[` / `]`, or `1`–`3` (outsid
 - **`[2] Loops`**:
   - Sub-tabs `[1] Loops` (with cycle-aware validator and ASCII transition diagram) and `[2] Blocks` (Roles & Gates). See the [glossary](GLOSSARY.md) for the terms block, loop, workflow and pipeline.
 - **`[3] Assistente`**:
-  - Interactive chat (`i` or `Enter` to type), `p` to prefill `/plan` for ticket generation, `s` to summarize the ticket selected in `[1] Board & Runs`, `A` to apply / `D` to discard proposed `orch.db` actions, and `c` to clear conversation history.
+  - Interactive chat (`i` or `Enter` to type), `p` to prefill `/plan` for ticket generation, `s` to summarize the ticket selected in `[1] Board & Runs`, `A` to apply / `D` to discard proposed `orch.db` actions, and `c` to clear the conversation. The conversation is saved in `orch.db` (one general history of up to 1000 messages, oldest dropped first) and resumes when the TUI reopens; the most recent pending action is restored only in the same repository, and `c` also deletes the saved history. Only the most recent messages (up to 40 / 24,000 characters) are sent to the model, with a separator marking where older ones stop. Saved text is plain in `orch.db`: do not paste secrets into the chat.
 
 ### Themes, Mouse & Clipboard
 

@@ -140,6 +140,9 @@ impl TuiApp {
             .unwrap_or("workspace")
             .to_string();
         let git_branch = ws.git_branch.unwrap_or_else(|| "detached".to_string());
+        let mut assistant_tui =
+            AssistantTuiState::new(root_path.clone(), db_path.clone(), assistant_cfg, assistant_key);
+        assistant_tui.load_persisted_history();
         Self {
             repo_name,
             git_branch,
@@ -150,7 +153,7 @@ impl TuiApp {
                 project_paths,
             ),
             workflow_tui: WorkflowTuiState::new(root_path.clone(), None),
-            assistant_tui: AssistantTuiState::new(root_path, db_path, assistant_cfg, assistant_key),
+            assistant_tui,
             theme,
             mouse_captured: true,
             hit_map: HitMap::default(),

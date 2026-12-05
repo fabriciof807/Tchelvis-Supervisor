@@ -33,7 +33,7 @@ and an on-demand relay daemon (`tchelvis daemon`): **Orchestrator & Loops** (`M6
 | M12 | v2 Pruning & Slim Daemon (TUI-first architecture) | M6 | **Done** |
 | M13 | Unified Tickets + DAG (`tchelvis ticket` in `orch.db`) | M12 | **Done** |
 | M14 | Interactive Ratatui TUI (`tchelvis tui`) | M13, M11 | **Done** |
-| M15 | On-Demand LLM Assistant (`tchelvis assistant` + `[3] Assistente` tab) | M13, M14 | **Phase A Done**; durable history / multi-client planned |
+| M15 | On-Demand LLM Assistant (`tchelvis assistant` + `[3] Assistente` tab) | M13, M14 | **Phase A Done**; Phase B durable history done (single 1000-message SQLite history); sessions/compaction planned |
 
 ---
 
@@ -144,16 +144,17 @@ Removed v1 subsystems that added runtime weight and tight coupling to Herdr Desk
 - Built-in theme system (`Default`, `Kanagawa`, `Gruvbox`, `custom` via `theme.toml`), mouse
   `HitMap` toggle, and clipboard copy (`OSC 52` + `wl-copy`/`xclip`).
 
-### M15 — On-Demand LLM Assistant (Phase A Done; Phase B Planned)
+### M15 — On-Demand LLM Assistant (Phase A and B Done; sessions/compaction Planned)
 Evolves the old supervisor chat into a lightweight, on-demand assistant (`tchelvis assistant`)
 configured under `[assistant]` in `~/.config/tchelvis/config.toml` (`open_ai_compat`, `anthropic`,
 `headless_cli`):
 - **Phase A (Done):** stateless CLI (`ask`, `summarize`, `plan`, `set-key`, `status`) with optional
   `--apply` and interactive `[3] Assistente` TUI tab with `[A]`/`[D]` approval for proposed
   `orch.db` actions.
-- **Phase B (Planned):** persistent conversation history across restarts, background context
-  compaction, and optional multi-client/durable execution (e.g., Pi Durable or native SQLite
-  threads).
+- **Phase B (Done):** native SQLite durable history in `orch.db`: one general history capped at
+  1000 messages (FIFO), resumed when the TUI opens; the model prompt stays windowed (40 messages /
+  24,000 characters). Sessions, a session picker, age-based retention and a 0600 permission check
+  are deferred (t-250541); background context compaction and multi-client use stay planned.
 
 ---
 
