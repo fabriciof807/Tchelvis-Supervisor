@@ -44,9 +44,8 @@ pub const TASK_TEMPLATE_4_SECTIONS: &str = "\
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WorkflowSubTab {
     #[default]
-    Pipelines,
     Loops,
-    Blocos,
+    Blocks,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -579,7 +578,7 @@ pub struct WorkflowTuiState {
     pub active_loop_idx: usize,
     pub selected_stage_idx: usize,
 
-    // Blocos
+    // Blocks
     pub roles: Vec<RoleItem>,
     pub gate_templates: Vec<GateTemplateItem>,
     pub selected_bloco_idx: usize,
@@ -624,7 +623,7 @@ impl WorkflowTuiState {
         let mut state = Self {
             repo_root,
             global_loops_dir,
-            sub_tab: WorkflowSubTab::Pipelines,
+            sub_tab: WorkflowSubTab::Loops,
             focus: FocusPane::LeftList,
             input_mode: InputMode::Normal,
             status_message: None,
@@ -954,12 +953,11 @@ impl WorkflowTuiState {
 
     pub fn active_validation_report(&self) -> LoopValidationReport {
         match self.sub_tab {
-            WorkflowSubTab::Pipelines => self.workflow_validation_report(),
             WorkflowSubTab::Loops => self
                 .active_loop()
                 .map(|l| l.validation.clone())
                 .unwrap_or_default(),
-            WorkflowSubTab::Blocos => {
+            WorkflowSubTab::Blocks => {
                 let mut report = LoopValidationReport::default();
                 let entries = self.bloco_entries();
                 if let Some(entry) = entries.get(self.selected_bloco_idx) {
@@ -999,7 +997,7 @@ impl WorkflowTuiState {
         }
     }
 
-    /// Handles a key event inside the `Workflows & Loops` tab.
+    /// Handles a key event inside the `Loops` tab.
     /// Returns `Ok(true)` only when the user requests quitting the entire TUI.
     pub fn handle_key(&mut self, key: KeyEvent) -> Result<bool> {
         // Modal / non-normal input modes suppress all global shortcuts (`q`, `1..3`, etc.)
@@ -1027,23 +1025,19 @@ impl WorkflowTuiState {
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') => return Ok(true),
             KeyCode::Char('1') => {
-                self.sub_tab = WorkflowSubTab::Pipelines;
-                self.focus = FocusPane::LeftList;
-                self.inspector_field_idx = 0;
-                return Ok(false);
-            }
-            KeyCode::Char('2') => {
                 self.sub_tab = WorkflowSubTab::Loops;
                 self.focus = FocusPane::LeftList;
                 self.inspector_field_idx = 0;
                 return Ok(false);
             }
-            KeyCode::Char('3') => {
-                self.sub_tab = WorkflowSubTab::Blocos;
+            KeyCode::Char('2') => {
+                self.sub_tab = WorkflowSubTab::Blocks;
                 self.focus = FocusPane::LeftList;
                 self.inspector_field_idx = 0;
                 return Ok(false);
             }
+            // The Loops tab has only two sub-tabs; `3` is intentionally ignored.
+            KeyCode::Char('3') => return Ok(false),
             KeyCode::Char('[') => {
                 self.cycle_active_file(false);
                 return Ok(false);
@@ -1078,22 +1072,6 @@ impl WorkflowTuiState {
             }
             KeyCode::Char('R') => {
                 self.trigger_run();
-                return Ok(false);
-            }
-            KeyCode::Char('C') => {
-                self.request_cancel();
-                return Ok(false);
-            }
-            KeyCode::Char('r') => {
-                self.trigger_resume_paused();
-                return Ok(false);
-            }
-            KeyCode::Char('S') => {
-                self.request_skip_paused();
-                return Ok(false);
-            }
-            KeyCode::Char('X') => {
-                self.request_abort_paused();
                 return Ok(false);
             }
             _ => {}
@@ -1277,20 +1255,6 @@ impl WorkflowTuiState {
 
     fn cycle_active_file(&mut self, forward: bool) {
         match self.sub_tab {
-            WorkflowSubTab::Pipelines => {
-                if self.workflows.is_empty() {
-                    return;
-                }
-                self.active_workflow_idx = if forward {
-                    (self.active_workflow_idx + 1) % self.workflows.len()
-                } else if self.active_workflow_idx == 0 {
-                    self.workflows.len() - 1
-                } else {
-                    self.active_workflow_idx - 1
-                };
-                self.selected_step_idx = 0;
-                self.inspector_field_idx = 0;
-            }
             WorkflowSubTab::Loops => {
                 if self.loops.is_empty() {
                     return;
@@ -1305,26 +1269,21 @@ impl WorkflowTuiState {
                 self.selected_stage_idx = 0;
                 self.inspector_field_idx = 0;
             }
-            WorkflowSubTab::Blocos => {}
+            WorkflowSubTab::Blocks => {}
         }
     }
 
     fn move_left_selection(&mut self, delta: isize) {
         let len = match self.sub_tab {
-            WorkflowSubTab::Pipelines => self
-                .active_workflow()
-                .map(|w| w.steps.len())
-                .unwrap_or(0),
             WorkflowSubTab::Loops => self.active_loop().map(|l| l.stages.len()).unwrap_or(0),
-            WorkflowSubTab::Blocos => self.roles.len() + self.gate_templates.len(),
+            WorkflowSubTab::Blocks => self.roles.len() + self.gate_templates.len(),
         };
         if len == 0 {
             return;
         }
         let cur = match self.sub_tab {
-            WorkflowSubTab::Pipelines => self.selected_step_idx,
             WorkflowSubTab::Loops => self.selected_stage_idx,
-            WorkflowSubTab::Blocos => self.selected_bloco_idx,
+            WorkflowSubTab::Blocks => self.selected_bloco_idx,
         };
         let next = if delta < 0 {
             if cur == 0 { len - 1 } else { cur - 1 }
@@ -1332,9 +1291,8 @@ impl WorkflowTuiState {
             (cur + 1) % len
         };
         match self.sub_tab {
-            WorkflowSubTab::Pipelines => self.selected_step_idx = next,
             WorkflowSubTab::Loops => self.selected_stage_idx = next,
-            WorkflowSubTab::Blocos => {
+            WorkflowSubTab::Blocks => {
                 self.selected_bloco_idx = next;
                 self.role_preview_scroll = 0;
             }
@@ -1344,22 +1302,6 @@ impl WorkflowTuiState {
 
     fn reorder_selected(&mut self, delta: isize) {
         match self.sub_tab {
-            WorkflowSubTab::Pipelines => {
-                let idx = self.selected_step_idx;
-                let Some(wf) = self.active_workflow_mut() else {
-                    return;
-                };
-                if wf.steps.len() < 2 {
-                    return;
-                }
-                let target = (idx as isize + delta).clamp(0, wf.steps.len() as isize - 1) as usize;
-                if target != idx {
-                    wf.steps.swap(idx, target);
-                    wf.dirty = true;
-                    self.selected_step_idx = target;
-                    self.status_message = Some(format!("Step moved to position {}.", target + 1));
-                }
-            }
             WorkflowSubTab::Loops => {
                 let idx = self.selected_stage_idx;
                 let roles = self.roles_map();
@@ -1378,7 +1320,7 @@ impl WorkflowTuiState {
                     self.status_message = Some(format!("Stage moved to position {}.", target + 1));
                 }
             }
-            WorkflowSubTab::Blocos => {}
+            WorkflowSubTab::Blocks => {}
         }
     }
 
@@ -1409,15 +1351,11 @@ impl WorkflowTuiState {
 
     fn open_toml_modal(&mut self) {
         let content = match self.sub_tab {
-            WorkflowSubTab::Pipelines => self
-                .active_workflow()
-                .map(|w| w.to_toml())
-                .unwrap_or_else(|| "# Nenhum Workflow carregado".to_string()),
             WorkflowSubTab::Loops => self
                 .active_loop()
                 .map(|l| l.to_toml())
                 .unwrap_or_else(|| "# Nenhum Loop carregado".to_string()),
-            WorkflowSubTab::Blocos => {
+            WorkflowSubTab::Blocks => {
                 let entries = self.bloco_entries();
                 match entries.get(self.selected_bloco_idx) {
                     Some(BlocoEntry::GateTemplate(idx)) => self
@@ -1441,32 +1379,6 @@ impl WorkflowTuiState {
 
     fn save_active_item(&mut self) {
         match self.sub_tab {
-            WorkflowSubTab::Pipelines => {
-                let Some(wf) = self.workflows.get_mut(self.active_workflow_idx) else {
-                    return;
-                };
-                if let Err(err) = wf.to_pipeline_definition() {
-                    self.status_message = Some(format!("Error validating Workflow: {err}"));
-                    return;
-                }
-                let toml_str = wf.to_toml();
-                match ensure_dir_no_symlink(&self.repo_root, &[".loops", "pipelines"]).and_then(
-                    |dir| {
-                        let path = dir.join(format!("{}.toml", wf.name));
-                        atomic_write_no_symlink(&path, &toml_str, 0o644)?;
-                        Ok(path)
-                    },
-                ) {
-                    Ok(path) => {
-                        wf.path = path.clone();
-                        wf.dirty = false;
-                        self.status_message = Some(format!("Workflow saved to {}", path.display()));
-                    }
-                    Err(err) => {
-                        self.status_message = Some(format!("Failed to save Workflow: {err}"));
-                    }
-                }
-            }
             WorkflowSubTab::Loops => {
                 let Some(lp) = self.loops.get(self.active_loop_idx) else {
                     return;
@@ -1504,7 +1416,7 @@ impl WorkflowTuiState {
                     }
                 }
             }
-            WorkflowSubTab::Blocos => {
+            WorkflowSubTab::Blocks => {
                 let entries = self.bloco_entries();
                 if let Some(BlocoEntry::GateTemplate(idx)) = entries.get(self.selected_bloco_idx) {
                     let Some(item) = self.gate_templates.get(*idx) else {
@@ -1547,13 +1459,6 @@ impl WorkflowTuiState {
 
     fn start_create_new(&mut self) {
         match self.sub_tab {
-            WorkflowSubTab::Pipelines => {
-                self.begin_text_edit(
-                    "New Workflow (slug [a-z0-9-]+):".to_string(),
-                    String::new(),
-                    EditTarget::NewWorkflowName,
-                );
-            }
             WorkflowSubTab::Loops => {
                 self.begin_text_edit(
                     "New Loop (slug [a-z0-9-]+):".to_string(),
@@ -1561,7 +1466,7 @@ impl WorkflowTuiState {
                     EditTarget::NewLoopName,
                 );
             }
-            WorkflowSubTab::Blocos => {
+            WorkflowSubTab::Blocks => {
                 let entries = self.bloco_entries();
                 match entries.get(self.selected_bloco_idx) {
                     Some(BlocoEntry::GateTemplate(_)) => {
@@ -1585,24 +1490,6 @@ impl WorkflowTuiState {
 
     fn start_add_item(&mut self) {
         match self.sub_tab {
-            WorkflowSubTab::Pipelines => {
-                let Some(wf) = self.active_workflow_mut() else {
-                    self.status_message = Some("Create or select a Workflow first (n).".to_string());
-                    return;
-                };
-                let next_num = wf.steps.len() + 1;
-                let mut step_id = format!("step-{next_num}");
-                while wf.steps.iter().any(|s| s.id == step_id) {
-                    step_id.push('a');
-                }
-                wf.steps.push(WorkflowStepDraft {
-                    id: step_id,
-                    ..Default::default()
-                });
-                wf.dirty = true;
-                self.selected_step_idx = wf.steps.len() - 1;
-                self.status_message = Some("New Step added.".to_string());
-            }
             WorkflowSubTab::Loops => {
                 if self.active_loop().is_none() {
                     return;
@@ -1619,7 +1506,7 @@ impl WorkflowTuiState {
                 });
                 self.input_mode = InputMode::SelectingOption;
             }
-            WorkflowSubTab::Blocos => {
+            WorkflowSubTab::Blocks => {
                 self.begin_text_edit(
                     "New Gate Template (slug [a-z0-9-]+):".to_string(),
                     String::new(),
@@ -1631,24 +1518,6 @@ impl WorkflowTuiState {
 
     fn request_delete_item(&mut self) {
         match self.sub_tab {
-            WorkflowSubTab::Pipelines => {
-                let Some(wf) = self.active_workflow() else {
-                    return;
-                };
-                if wf.steps.len() <= 1 {
-                    self.status_message =
-                        Some("Workflow must have at least 1 Step.".to_string());
-                    return;
-                }
-                let idx = self.selected_step_idx;
-                if let Some(step) = wf.steps.get(idx) {
-                    self.confirm_prompt = Some((
-                        format!("Remove Step '{}'? [y/N]", step.id),
-                        ConfirmAction::DeleteWorkflowStep(idx),
-                    ));
-                    self.input_mode = InputMode::ConfirmModal;
-                }
-            }
             WorkflowSubTab::Loops => {
                 let Some(lp) = self.active_loop() else {
                     return;
@@ -1662,7 +1531,7 @@ impl WorkflowTuiState {
                     self.input_mode = InputMode::ConfirmModal;
                 }
             }
-            WorkflowSubTab::Blocos => {
+            WorkflowSubTab::Blocks => {
                 let entries = self.bloco_entries();
                 match entries.get(self.selected_bloco_idx) {
                     Some(BlocoEntry::Role(idx)) => {
@@ -1714,76 +1583,7 @@ impl WorkflowTuiState {
 
     fn request_open_in_editor(&mut self) {
         match self.sub_tab {
-            WorkflowSubTab::Pipelines => {
-                let wf_idx = self.active_workflow_idx;
-                let step_idx = self.selected_step_idx;
-                let Some(wf) = self.workflows.get(wf_idx) else {
-                    return;
-                };
-                let Some(step) = wf.steps.get(step_idx) else {
-                    return;
-                };
-                match step.input_kind {
-                    StepInputKind::InputFile => {
-                        let rel = step.input_file.trim();
-                        if rel.is_empty() {
-                            self.status_message =
-                                Some("Set a path in input_file before opening in $EDITOR.".to_string());
-                            return;
-                        }
-                        let target_path = self.repo_root.join(rel);
-                        let needs_seed = match fs::read_to_string(&target_path) {
-                            Ok(existing) => existing.trim().is_empty(),
-                            Err(_) => true,
-                        };
-                        if needs_seed {
-                            if let Some(parent) = target_path.parent() {
-                                let _ = fs::create_dir_all(parent);
-                            }
-                            if let Err(err) = atomic_write_no_symlink(
-                                &target_path,
-                                TASK_TEMPLATE_4_SECTIONS,
-                                0o644,
-                            ) {
-                                self.status_message =
-                                    Some(format!("Error preparing input_file: {err}"));
-                                return;
-                            }
-                        }
-                        self.pending_editor = Some(PendingEditorRequest {
-                            path: target_path,
-                            reload_target: EditorReloadTarget::WorkflowStepInputFile {
-                                wf_idx,
-                                step_idx,
-                            },
-                        });
-                    }
-                    StepInputKind::Prompt => {
-                        let initial = if step.prompt.trim().is_empty() {
-                            TASK_TEMPLATE_4_SECTIONS.to_string()
-                        } else {
-                            step.prompt.clone()
-                        };
-                        match create_secure_temp_md(&self.repo_root, &step.id, &initial) {
-                            Ok(temp_path) => {
-                                self.pending_editor = Some(PendingEditorRequest {
-                                    path: temp_path.clone(),
-                                    reload_target: EditorReloadTarget::WorkflowStepInlinePrompt {
-                                        wf_idx,
-                                        step_idx,
-                                        temp_path,
-                                    },
-                                });
-                            }
-                            Err(err) => {
-                                self.status_message =
-                                    Some(format!("Failed to create temporary file: {err}"));
-                            }
-                        }
-                    }
-                }
-            }
-            WorkflowSubTab::Blocos => {
+            WorkflowSubTab::Blocks => {
                 let entries = self.bloco_entries();
                 if let Some(BlocoEntry::Role(idx)) = entries.get(self.selected_bloco_idx) {
                     let Some(role) = self.roles.get(*idx).cloned() else {
@@ -1878,35 +1678,6 @@ impl WorkflowTuiState {
 
     fn trigger_run(&mut self) {
         match self.sub_tab {
-            WorkflowSubTab::Pipelines => {
-                let report = self.workflow_validation_report();
-                if !report.is_ok() {
-                    let first = report
-                        .errors
-                        .first()
-                        .map(|e| e.message.clone())
-                        .unwrap_or_else(|| "validation error".to_string());
-                    self.status_message = Some(format!("Execution blocked: {first}"));
-                    return;
-                }
-                let Some(wf_name) = self.active_workflow().map(|w| w.name.clone()) else {
-                    self.status_message = Some("No Workflow selected.".to_string());
-                    return;
-                };
-                if let Some(wf) = self.active_workflow() {
-                    if let Err(err) = wf.to_pipeline_definition() {
-                        self.status_message = Some(format!("Invalid Workflow: {err}"));
-                        return;
-                    }
-                }
-                let cancel = Arc::new(AtomicBool::new(false));
-                self.running_workflow_cancel = Some(cancel);
-                self.running_workflow_name = Some(wf_name.clone());
-                self.status_message = Some(format!(
-                    "Workflow '{}' started (use [C] to cancel).",
-                    wf_name
-                ));
-            }
             WorkflowSubTab::Loops => {
                 let Some(lp) = self.active_loop() else {
                     self.status_message = Some("No Loop selected.".to_string());
@@ -1927,89 +1698,8 @@ impl WorkflowTuiState {
                     lp.name
                 ));
             }
-            WorkflowSubTab::Blocos => {}
+            WorkflowSubTab::Blocks => {}
         }
-    }
-
-    fn request_cancel(&mut self) {
-        if self.running_workflow_cancel.is_some() {
-            self.confirm_prompt = Some((
-                "Cancel running Workflow? [y/N]".to_string(),
-                ConfirmAction::CancelRunningWorkflow,
-            ));
-            self.input_mode = InputMode::ConfirmModal;
-        }
-    }
-
-    fn trigger_resume_paused(&mut self) {
-        if self.sub_tab != WorkflowSubTab::Pipelines {
-            return;
-        }
-        let Some(wf) = self.active_workflow() else {
-            return;
-        };
-        let Some(run) = &wf.run_state else {
-            return;
-        };
-        if run.status != WorkflowRunStatus::Paused {
-            return;
-        }
-        let step_idx = run.current_step_index;
-        let current_prompt = wf
-            .steps
-            .get(step_idx)
-            .map(|s| s.prompt.clone())
-            .unwrap_or_default();
-        let run_id = run.pipeline_run_id.clone();
-        self.begin_text_edit(
-            format!("Resume Step {} (edit prompt or Enter to keep):", step_idx + 1),
-            current_prompt,
-            EditTarget::ResumeStepPrompt(run_id),
-        );
-    }
-
-    fn request_skip_paused(&mut self) {
-        if self.sub_tab != WorkflowSubTab::Pipelines {
-            return;
-        }
-        let Some(wf) = self.active_workflow() else {
-            return;
-        };
-        let Some(run) = &wf.run_state else {
-            return;
-        };
-        if run.status != WorkflowRunStatus::Paused {
-            return;
-        }
-        self.confirm_prompt = Some((
-            format!(
-                "Skip Step {} to Step {} (without auto-commit)? [y/N]",
-                run.current_step_index + 1,
-                run.current_step_index + 2
-            ),
-            ConfirmAction::SkipPausedStep(run.pipeline_run_id.clone()),
-        ));
-        self.input_mode = InputMode::ConfirmModal;
-    }
-
-    fn request_abort_paused(&mut self) {
-        if self.sub_tab != WorkflowSubTab::Pipelines {
-            return;
-        }
-        let Some(wf) = self.active_workflow() else {
-            return;
-        };
-        let Some(run) = &wf.run_state else {
-            return;
-        };
-        if run.status != WorkflowRunStatus::Paused {
-            return;
-        }
-        self.confirm_prompt = Some((
-            "Abort paused Workflow? [y/N]".to_string(),
-            ConfirmAction::AbortPausedRun(run.pipeline_run_id.clone()),
-        ));
-        self.input_mode = InputMode::ConfirmModal;
     }
 
     fn begin_text_edit(&mut self, label: String, initial: String, target: EditTarget) {
@@ -2021,7 +1711,6 @@ impl WorkflowTuiState {
 
     fn inspector_field_count(&self) -> usize {
         match self.sub_tab {
-            WorkflowSubTab::Pipelines => 7,
             WorkflowSubTab::Loops => {
                 let stage_fields = self
                     .active_loop()
@@ -2036,7 +1725,7 @@ impl WorkflowTuiState {
                     .unwrap_or(0);
                 7 + stage_fields
             }
-            WorkflowSubTab::Blocos => {
+            WorkflowSubTab::Blocks => {
                 let entries = self.bloco_entries();
                 match entries.get(self.selected_bloco_idx) {
                     Some(BlocoEntry::GateTemplate(idx)) => self
@@ -2052,111 +1741,8 @@ impl WorkflowTuiState {
 
     fn activate_inspector_field(&mut self) {
         match self.sub_tab {
-            WorkflowSubTab::Pipelines => self.activate_workflow_field(),
             WorkflowSubTab::Loops => self.activate_loop_field(),
-            WorkflowSubTab::Blocos => self.activate_bloco_field(),
-        }
-    }
-
-    fn activate_workflow_field(&mut self) {
-        let step_idx = self.selected_step_idx;
-        let Some(step) = self
-            .active_workflow()
-            .and_then(|w| w.steps.get(step_idx))
-            .cloned()
-        else {
-            return;
-        };
-        match self.inspector_field_idx {
-            0 => {
-                let options: Vec<String> = self
-                    .loops
-                    .iter()
-                    .map(|l| {
-                        let badge = if l.validation.is_ok() { "✓" } else { "✗" };
-                        format!("{} [{badge}]", l.name)
-                    })
-                    .collect();
-                if !options.is_empty() {
-                    let selected = self
-                        .loops
-                        .iter()
-                        .position(|l| l.name == step.loop_name)
-                        .unwrap_or(0);
-                    self.option_picker = Some(OptionPicker {
-                        title: "Selecionar Loop".to_string(),
-                        options,
-                        selected,
-                        kind: OptionPickerKind::WorkflowStepLoop(step_idx),
-                    });
-                    self.input_mode = InputMode::SelectingOption;
-                }
-            }
-            1 => {
-                if let Some(wf) = self.active_workflow_mut() {
-                    if let Some(st) = wf.steps.get_mut(step_idx) {
-                        st.input_kind = match st.input_kind {
-                            StepInputKind::Prompt => StepInputKind::InputFile,
-                            StepInputKind::InputFile => StepInputKind::Prompt,
-                        };
-                        wf.dirty = true;
-                    }
-                }
-            }
-            2 => match step.input_kind {
-                StepInputKind::Prompt => self.begin_text_edit(
-                    "Step inline prompt:".to_string(),
-                    step.prompt,
-                    EditTarget::WorkflowStepPrompt(step_idx),
-                ),
-                StepInputKind::InputFile => self.begin_text_edit(
-                    "Relative path (input_file):".to_string(),
-                    step.input_file,
-                    EditTarget::WorkflowStepInputFile(step_idx),
-                ),
-            },
-            3 => {
-                let options = vec![
-                    "pause (default)".to_string(),
-                    "continue".to_string(),
-                    "abort".to_string(),
-                ];
-                let selected = match step.on_escalate {
-                    FailurePolicy::Pause => 0,
-                    FailurePolicy::Continue => 1,
-                    FailurePolicy::Abort => 2,
-                };
-                self.option_picker = Some(OptionPicker {
-                    title: "on_escalate policy".to_string(),
-                    options,
-                    selected,
-                    kind: OptionPickerKind::WorkflowStepOnEscalate(step_idx),
-                });
-                self.input_mode = InputMode::SelectingOption;
-            }
-            4 => {
-                let options = vec![
-                    "pause (default)".to_string(),
-                    "continue".to_string(),
-                    "abort".to_string(),
-                ];
-                let selected = match step.on_error {
-                    FailurePolicy::Pause => 0,
-                    FailurePolicy::Continue => 1,
-                    FailurePolicy::Abort => 2,
-                };
-                self.option_picker = Some(OptionPicker {
-                    title: "on_error policy".to_string(),
-                    options,
-                    selected,
-                    kind: OptionPickerKind::WorkflowStepOnError(step_idx),
-                });
-                self.input_mode = InputMode::SelectingOption;
-            }
-            _ => {
-                self.status_message =
-                    Some("on_pass and on_cancelled are fixed (read-only).".to_string());
-            }
+            WorkflowSubTab::Blocks => self.activate_bloco_field(),
         }
     }
 
@@ -3241,7 +2827,7 @@ impl WorkflowTuiState {
         }
     }
 
-    /// Renders the `Workflows & Loops` tab body into `area`.
+    /// Renders the `Loops` tab body into `area`.
     pub fn render(&self, frame: &mut Frame, area: Rect) {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -3292,13 +2878,11 @@ impl WorkflowTuiState {
         };
         let line = Line::from(vec![
             Span::raw(" Sub-tabs: "),
-            Span::styled(" [1] Pipelines ", tab_style(self.sub_tab == WorkflowSubTab::Pipelines)),
-            Span::raw(" "),
-            Span::styled(" [2] Loops ", tab_style(self.sub_tab == WorkflowSubTab::Loops)),
+            Span::styled(" [1] Loops ", tab_style(self.sub_tab == WorkflowSubTab::Loops)),
             Span::raw(" "),
             Span::styled(
-                " [3] Blocks (Roles & Gates) ",
-                tab_style(self.sub_tab == WorkflowSubTab::Blocos),
+                " [2] Blocks (Roles & Gates) ",
+                tab_style(self.sub_tab == WorkflowSubTab::Blocks),
             ),
         ]);
         frame.render_widget(Paragraph::new(line), area);
@@ -3320,21 +2904,6 @@ impl WorkflowTuiState {
         };
 
         let file_header = match self.sub_tab {
-            WorkflowSubTab::Pipelines => {
-                if let Some(wf) = self.active_workflow() {
-                    let dirty = if wf.dirty { "*" } else { "" };
-                    Line::from(vec![
-                        Span::raw(" File [/]: "),
-                        Span::styled(
-                            format!("{}.toml{dirty} ", wf.name),
-                            Style::default().add_modifier(Modifier::BOLD),
-                        ),
-                        status_badge,
-                    ])
-                } else {
-                    Line::from(" No Pipeline (.loops/pipelines/*.toml) — press [n]")
-                }
-            }
             WorkflowSubTab::Loops => {
                 if let Some(lp) = self.active_loop() {
                     let dirty = if lp.dirty { "*" } else { "" };
@@ -3350,7 +2919,7 @@ impl WorkflowTuiState {
                     Line::from(" No Loop — press [n]")
                 }
             }
-            WorkflowSubTab::Blocos => Line::from(vec![
+            WorkflowSubTab::Blocks => Line::from(vec![
                 Span::raw(format!(
                     " Roles: {} | Gate Templates: {} ",
                     self.roles.len(),
@@ -3372,65 +2941,6 @@ impl WorkflowTuiState {
         };
 
         match self.sub_tab {
-            WorkflowSubTab::Pipelines => {
-                let items: Vec<ListItem> = self
-                    .active_workflow()
-                    .map(|wf| {
-                        wf.steps
-                            .iter()
-                            .enumerate()
-                            .map(|(i, s)| {
-                                let summary = match s.input_kind {
-                                    StepInputKind::Prompt => {
-                                        let first_line = s.prompt.lines().next().unwrap_or("(empty)");
-                                        truncate_str(first_line, 28)
-                                    }
-                                    StepInputKind::InputFile => format!("file:{}", s.input_file),
-                                };
-                                let run_badge = wf
-                                    .run_state
-                                    .as_ref()
-                                    .and_then(|rs| rs.steps.get(i))
-                                    .map(|rec| {
-                                        let st = format!("{:?}", rec.status).to_uppercase();
-                                        let commit = if rec.committed_sha.is_some() {
-                                            " [auto-commit ✓]"
-                                        } else {
-                                            ""
-                                        };
-                                        format!(" [{st}]{commit}")
-                                    })
-                                    .unwrap_or_default();
-                                ListItem::new(format!(
-                                    "{}. {} | {} | {} | esc:{} err:{}{}",
-                                    i + 1,
-                                    s.id,
-                                    s.loop_name,
-                                    summary,
-                                    policy_str(s.on_escalate),
-                                    policy_str(s.on_error),
-                                    run_badge
-                                ))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
-                let mut state = ListState::default();
-                if !items.is_empty() {
-                    state.select(Some(self.selected_step_idx.min(items.len() - 1)));
-                }
-                let list = List::new(items)
-                    .block(
-                        Block::default()
-                            .title(" Steps (Workflow) ")
-                            .borders(Borders::ALL)
-                            .border_style(border_style),
-                    )
-                    .highlight_style(Style::default().bg(Color::DarkGray).add_modifier(Modifier::BOLD))
-                    .highlight_symbol("▶ ");
-                frame.render_stateful_widget(list, chunks[1], &mut state);
-            }
             WorkflowSubTab::Loops => {
                 let items: Vec<ListItem> = self
                     .active_loop()
@@ -3499,7 +3009,7 @@ impl WorkflowTuiState {
                     .highlight_symbol("▶ ");
                 frame.render_stateful_widget(list, chunks[1], &mut state);
             }
-            WorkflowSubTab::Blocos => {
+            WorkflowSubTab::Blocks => {
                 let mut items = Vec::new();
                 for role in &self.roles {
                     let prov = role
@@ -3575,54 +3085,6 @@ impl WorkflowTuiState {
         let focused = self.focus == FocusPane::Inspector;
 
         match self.sub_tab {
-            WorkflowSubTab::Pipelines => {
-                if let Some(wf) = self.active_workflow() {
-                    if let Some(run) = &wf.run_state {
-                        if run.status == WorkflowRunStatus::Paused {
-                            lines.push(Line::from(Span::styled(
-                                format!(
-                                    "PAUSED at Step {} — [r] Resume Step {} | [S] Skip N+1 | [X] Abort",
-                                    run.current_step_index + 1,
-                                    run.current_step_index + 1
-                                ),
-                                Style::default()
-                                    .fg(Color::Yellow)
-                                    .add_modifier(Modifier::BOLD),
-                            )));
-                            lines.push(Line::from(""));
-                        }
-                    }
-                    if let Some(step) = wf.steps.get(self.selected_step_idx) {
-                        lines.push(field_line(0, "Loop (.toml)", step.loop_name.clone(), focused, self.inspector_field_idx));
-                        let mode_lbl = match step.input_kind {
-                            StepInputKind::Prompt => "Inline prompt",
-                            StepInputKind::InputFile => "File (input_file)",
-                        };
-                        lines.push(field_line(1, "Task Mode", mode_lbl.to_string(), focused, self.inspector_field_idx));
-                        let task_val = match step.input_kind {
-                            StepInputKind::Prompt => truncate_str(&step.prompt.replace('\n', " "), 40),
-                            StepInputKind::InputFile => step.input_file.clone(),
-                        };
-                        lines.push(field_line(2, "Task / Input [e=$EDITOR]", task_val, focused, self.inspector_field_idx));
-                        lines.push(field_line(3, "on_escalate", policy_str(step.on_escalate).to_string(), focused, self.inspector_field_idx));
-                        lines.push(field_line(4, "on_error", policy_str(step.on_error).to_string(), focused, self.inspector_field_idx));
-                        lines.push(field_line(
-                            5,
-                            "on_pass [fixed]",
-                            "auto-commit -> next step (no-op if clean)".to_string(),
-                            focused,
-                            self.inspector_field_idx,
-                        ));
-                        lines.push(field_line(
-                            6,
-                            "on_cancelled [fixed]",
-                            "immediate stop [locked]".to_string(),
-                            focused,
-                            self.inspector_field_idx,
-                        ));
-                    }
-                }
-            }
             WorkflowSubTab::Loops => {
                 if let Some(lp) = self.active_loop() {
                     lines.push(Line::from(Span::styled(
@@ -3680,7 +3142,7 @@ impl WorkflowTuiState {
                     }
                 }
             }
-            WorkflowSubTab::Blocos => {
+            WorkflowSubTab::Blocks => {
                 let entries = self.bloco_entries();
                 match entries.get(self.selected_bloco_idx) {
                     Some(BlocoEntry::Role(idx)) => {
@@ -3798,7 +3260,7 @@ impl WorkflowTuiState {
             InputMode::SelectingOption => "Picker: [↑/↓ j/k] Choose | [Enter] Confirm | [Esc] Cancel",
             InputMode::ConfirmModal => "Confirm: [y] Yes | [N/Esc] No",
             InputMode::TomlModal => "TOML Preview: [↑/↓ j/k] Scroll | [Esc/v/q] Close",
-            InputMode::Normal => "[1/2/3] Sub-tabs | [[]/[]] File | [j/k] Nav | [J/K] Reorder | [Tab/Enter] Inspector | [n/a/d] New/Add/Del | [s/v] Save/TOML | [e] $EDITOR | [R] Run | [F1] Dashboard",
+            InputMode::Normal => "[1/2] Sub-tabs | [[]/[]] File | [j/k] Nav | [J/K] Reorder | [Tab/Enter] Inspector | [n/a/d] New/Add/Del | [s/v] Save/TOML | [e] $EDITOR | [R] Run | [F1] Dashboard",
         };
         let text = match &self.status_message {
             Some(msg) => format!("{msg}  |  {keys}"),
@@ -4210,13 +3672,6 @@ fn atomic_write_no_symlink(path: &Path, content: &str, mode: u32) -> Result<()> 
     Ok(())
 }
 
-fn create_secure_temp_md(repo_root: &Path, step_id: &str, content: &str) -> Result<PathBuf> {
-    let dir = ensure_dir_no_symlink(repo_root, &[".loops", "tmp"])?;
-    let path = dir.join(format!("step-{step_id}-{}.md", std::process::id()));
-    atomic_write_no_symlink(&path, content, 0o600)?;
-    Ok(path)
-}
-
 fn format_role_default(rd: &crate::loops::workflow::RoleDefault) -> String {
     match &rd.model {
         Some(m) => format!("{}:{m}", rd.provider.as_str()),
@@ -4238,18 +3693,6 @@ fn toml_quote(s: &str) -> String {
         .replace('"', "\\\"")
         .replace('\n', "\\n");
     format!("\"{escaped}\"")
-}
-
-fn truncate_str(s: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    for (i, ch) in s.chars().enumerate() {
-        if i >= max_chars {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
-    }
-    out
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
@@ -4362,29 +3805,62 @@ mod tests {
     }
 
     #[test]
-    fn subtab_navigation_and_rendering_across_all_three_subtabs() {
+    fn subtab_navigation_and_rendering_across_both_subtabs() {
         let tmp = TempDir::new().unwrap();
         let mut state = WorkflowTuiState::new(tmp.path().to_path_buf(), None);
-        assert_eq!(state.sub_tab, WorkflowSubTab::Pipelines);
+        assert_eq!(state.sub_tab, WorkflowSubTab::Loops);
 
         let text1 = render_state(&state);
-        assert!(text1.contains("[1] Pipelines"));
-        assert!(text1.contains("Steps (Workflow)"));
+        assert!(text1.contains("[1] Loops"));
+        assert!(text1.contains("[2] Blocks"));
+        assert!(!text1.contains("Pipelines"));
+        assert!(!text1.contains("[3]"));
+        assert!(text1.contains("Stages ([[stages]])"));
+        assert!(text1.contains("Loop Globals"));
 
         state.handle_key(key(KeyCode::Char('2'))).unwrap();
-        assert_eq!(state.sub_tab, WorkflowSubTab::Loops);
+        assert_eq!(state.sub_tab, WorkflowSubTab::Blocks);
         let text2 = render_state(&state);
-        assert!(text2.contains("Stages ([[stages]])"));
-        assert!(text2.contains("Loop Globals"));
+        assert!(text2.contains("ROLES (.md) & GATE TEMPLATES (.toml)"));
+        assert!(text2.contains("Markdown Preview"));
+        assert!(!text2.contains("Pipelines"));
 
-        state.handle_key(key(KeyCode::Char('3'))).unwrap();
-        assert_eq!(state.sub_tab, WorkflowSubTab::Blocos);
-        let text3 = render_state(&state);
-        assert!(text3.contains("ROLES (.md) & GATE TEMPLATES (.toml)"));
-        assert!(text3.contains("Markdown Preview"));
+        // `3` is ignored: it neither changes the sub-tab nor quits.
+        let quit = state.handle_key(key(KeyCode::Char('3'))).unwrap();
+        assert!(!quit);
+        assert_eq!(state.sub_tab, WorkflowSubTab::Blocks);
 
         state.handle_key(key(KeyCode::Char('1'))).unwrap();
-        assert_eq!(state.sub_tab, WorkflowSubTab::Pipelines);
+        assert_eq!(state.sub_tab, WorkflowSubTab::Loops);
+    }
+
+    #[test]
+    fn pipeline_files_still_load_but_never_reach_the_ui() {
+        let tmp = TempDir::new().unwrap();
+        let pipelines_dir = tmp.path().join(".loops").join("pipelines");
+        fs::create_dir_all(&pipelines_dir).unwrap();
+        fs::write(
+            pipelines_dir.join("legacy.toml"),
+            "name = \"legacy\"\n\n[[steps]]\nid = \"a\"\nloop = \"fast-worker-reviewer\"\nprompt = \"x\"\n",
+        )
+        .unwrap();
+        let mut state = WorkflowTuiState::new(tmp.path().to_path_buf(), None);
+        // Parse/load is kept for future use...
+        assert!(state.workflows.iter().any(|w| w.name == "legacy"));
+        // ...but no key reaches pipeline state from either sub-tab.
+        let before = state.workflows.len();
+        for tab in ['1', '2'] {
+            state.handle_key(key(KeyCode::Char(tab))).unwrap();
+            for ch in ['J', 'K', 'a', 'd', 'R', 'C', 'r', 'S', 'X'] {
+                state.handle_key(key(KeyCode::Char(ch))).unwrap();
+                if state.input_mode != InputMode::Normal {
+                    state.handle_key(key(KeyCode::Esc)).unwrap();
+                }
+            }
+        }
+        assert_eq!(state.workflows.len(), before);
+        assert!(state.workflows.iter().all(|w| !w.dirty));
+        assert!(state.running_workflow_cancel.is_none());
     }
 
     #[test]
@@ -4410,22 +3886,9 @@ prompt = "Second"
         .unwrap();
 
         let mut state = WorkflowTuiState::new(tmp.path().to_path_buf(), None);
-        assert_eq!(state.selected_step_idx, 0);
-        assert_eq!(state.active_workflow().unwrap().steps[0].id, "step-a");
 
-        // Move step-a down with 'J'
-        state.handle_key(key(KeyCode::Char('J'))).unwrap();
-        assert_eq!(state.selected_step_idx, 1);
-        assert_eq!(state.active_workflow().unwrap().steps[0].id, "step-b");
-        assert_eq!(state.active_workflow().unwrap().steps[1].id, "step-a");
-
-        // Move step-a back up with 'K'
-        state.handle_key(key(KeyCode::Char('K'))).unwrap();
-        assert_eq!(state.selected_step_idx, 0);
-        assert_eq!(state.active_workflow().unwrap().steps[0].id, "step-a");
-
-        // Now test stage reordering in Loops subtab
-        state.handle_key(key(KeyCode::Char('2'))).unwrap();
+        // Stage reordering in the Loops sub-tab
+        state.handle_key(key(KeyCode::Char('1'))).unwrap();
         let first_id = state.active_loop().unwrap().stages[0].id.clone();
         let second_id = state.active_loop().unwrap().stages[1].id.clone();
         state.handle_key(key(KeyCode::Char('J'))).unwrap();
@@ -4496,7 +3959,7 @@ on_retry = "impl"
         .unwrap();
 
         let mut state = WorkflowTuiState::new(tmp.path().to_path_buf(), None);
-        state.handle_key(key(KeyCode::Char('2'))).unwrap();
+        state.handle_key(key(KeyCode::Char('1'))).unwrap();
 
         // Select broken-loop
         let broken_idx = state
@@ -4568,7 +4031,7 @@ on_fail = "repro"
         .unwrap();
 
         let mut state = WorkflowTuiState::new(tmp.path().to_path_buf(), None);
-        state.handle_key(key(KeyCode::Char('2'))).unwrap();
+        state.handle_key(key(KeyCode::Char('1'))).unwrap();
         state.active_loop_idx = state
             .loops
             .iter()
@@ -4594,7 +4057,7 @@ on_fail = "repro"
     fn editing_text_suppresses_global_shortcuts_q_and_numbers() {
         let tmp = TempDir::new().unwrap();
         let mut state = WorkflowTuiState::new(tmp.path().to_path_buf(), None);
-        state.handle_key(key(KeyCode::Char('2'))).unwrap();
+        state.handle_key(key(KeyCode::Char('1'))).unwrap();
         assert_eq!(state.sub_tab, WorkflowSubTab::Loops);
 
         // Start editing global description (field 1)
@@ -4616,7 +4079,7 @@ on_fail = "repro"
     }
 
     #[test]
-    fn paused_workflow_resume_skip_and_abort_flows() {
+    fn paused_pipeline_state_still_loads_but_has_no_ui_actions() {
         let tmp = TempDir::new().unwrap();
         let pipelines_dir = tmp.path().join(".loops").join("pipelines");
         let run_dir = tmp.path().join(".loops").join("pipeline-runs").join("run-1");
@@ -4677,38 +4140,23 @@ prompt = "Step 2"
         save_pipeline_state(&run_dir, &paused_state).unwrap();
 
         let mut state = WorkflowTuiState::new(tmp.path().to_path_buf(), None);
+        // The run state is still parsed for future use...
+        let loaded = state.active_workflow().unwrap().run_state.clone().unwrap();
+        assert_eq!(loaded.status, WorkflowRunStatus::Paused);
+        // ...but nothing in the UI renders it or acts on it.
         let rendered = render_state(&state);
-        assert!(rendered.contains("PAUSED at Step 1"), "got:\n{rendered}");
-
-        // Test Skip ('S' + 'y')
-        state.handle_key(key(KeyCode::Char('S'))).unwrap();
-        assert_eq!(state.input_mode, InputMode::ConfirmModal);
-        state.handle_key(key(KeyCode::Char('y'))).unwrap();
-        let reloaded = load_pipeline_state(&run_dir).unwrap();
-        assert_eq!(reloaded.steps[0].status, StepOutcomeStatus::Skipped);
-        assert_eq!(reloaded.current_step_index, 1);
-
-        // Reset to Paused and test Resume ('r' + Enter)
-        save_pipeline_state(&run_dir, &paused_state).unwrap();
-        state.reload_all();
-        state.handle_key(key(KeyCode::Char('r'))).unwrap();
-        assert_eq!(state.input_mode, InputMode::EditingText);
-        state.handle_key(key(KeyCode::Enter)).unwrap();
-        let resumed = load_pipeline_state(&run_dir).unwrap();
-        assert_eq!(resumed.status, WorkflowRunStatus::Running);
-
-        // Reset to Paused and test Abort ('X' + 'y')
-        save_pipeline_state(&run_dir, &paused_state).unwrap();
-        state.reload_all();
-        state.handle_key(key(KeyCode::Char('X'))).unwrap();
-        assert_eq!(state.input_mode, InputMode::ConfirmModal);
-        state.handle_key(key(KeyCode::Char('y'))).unwrap();
-        let aborted = load_pipeline_state(&run_dir).unwrap();
-        assert_eq!(aborted.status, WorkflowRunStatus::Aborted);
+        assert!(!rendered.contains("PAUSED"), "got:\n{rendered}");
+        for ch in ['S', 'r', 'X'] {
+            state.handle_key(key(KeyCode::Char(ch))).unwrap();
+            assert_eq!(state.input_mode, InputMode::Normal, "key {ch}");
+        }
+        let unchanged = load_pipeline_state(&run_dir).unwrap();
+        assert_eq!(unchanged.status, WorkflowRunStatus::Paused);
+        assert_eq!(unchanged.steps[0].status, StepOutcomeStatus::Error);
     }
 
     #[test]
-    fn verdict_gate_role_scaffold_and_step_4_section_template_prepopulation() {
+    fn verdict_gate_role_scaffold_and_no_pipeline_editor_seeding() {
         let scaffold = build_role_scaffold("auditor", Provider::Claude, Some("sonnet"), true);
         assert!(scaffold.contains("input.md"));
         assert!(scaffold.contains("deterministic Gate"));
@@ -4731,13 +4179,10 @@ input_file = ".work/task.md"
         .unwrap();
 
         let mut state = WorkflowTuiState::new(tmp.path().to_path_buf(), None);
+        // 'e' no longer opens a pipeline step in $EDITOR or seeds its input file.
         state.handle_key(key(KeyCode::Char('e'))).unwrap();
-        let req = state.pending_editor.take().expect("pending_editor should be set");
-        let seeded = fs::read_to_string(&req.path).unwrap();
-        assert!(seeded.contains("## Goal / Symptom"));
-        assert!(seeded.contains("## Hypothesis (optional)"));
-        assert!(seeded.contains("## Definition of Done"));
-        assert!(seeded.contains("## Constraints (what not to change)"));
+        assert!(state.pending_editor.is_none());
+        assert!(!tmp.path().join(".work").join("task.md").exists());
     }
 
     #[test]
@@ -4818,7 +4263,7 @@ on_retry = "implement"
         let backend = ratatui::backend::TestBackend::new(120, 35);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
 
-        // Sub-tab [1] is labeled Pipelines
+        // Sub-tab [1] is labeled Loops; Pipelines is not shown
         terminal.draw(|f| state.render(f, f.area())).unwrap();
         let text_pipelines: String = terminal
             .backend()
@@ -4828,9 +4273,10 @@ on_retry = "implement"
             .map(|c| c.symbol())
             .collect();
         assert!(
-            text_pipelines.contains("[1] Pipelines"),
-            "missing [1] Pipelines label"
+            text_pipelines.contains("[1] Loops") && text_pipelines.contains("[2] Blocks"),
+            "missing sub-tab labels"
         );
+        assert!(!text_pipelines.contains("Pipelines"));
 
         // Switch to Loops and select "sample"
         state.sub_tab = WorkflowSubTab::Loops;

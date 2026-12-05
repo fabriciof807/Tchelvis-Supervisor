@@ -11,3 +11,9 @@
 
 - **Decision:** the ticket detail header is always two lines (`<id> <title>`, then the workflow), each truncated with `…` to the pane width by a pure function (`ticket_header_lines`). Status is not shown there because the left list already groups by status.
 - **Rationale:** wrapping gave an unpredictable header height that ate content space; truncation is deterministic and testable, and the full title stays visible in the list. Width is counted in `char`s, so wide CJK/emoji may overflow slightly (same limitation as `truncate_chars`).
+
+## 2026-12-05 - Terminology: block, loop, workflow, pipeline
+
+- **Decision:** block = a role or a gate; loop = a cycle of blocks; workflow = loops chained with roles between them (not implemented yet); pipeline = in development and hidden from the TUI. Defined in `GLOSSARY.md`. The TUI tab `[2]` is `Loops` with sub-tabs `Loops` and `Blocks` (keys `1`/`2`, `3` ignored); the `Pipelines` sub-tab and its keys/mouse/cancel handling were removed, while pipeline parsing and validation stay.
+- **Decision:** only labels change now. `.loops/workflows/`, `tchelvis loop run <name>` and the ticket field `workflow:` are not renamed; the docs say the field picks the loop to run. A future `loop:` field would keep `workflow:` as a read alias (ROADMAP, M11).
+- **Rationale:** renaming persisted names and subcommands would break existing repositories and configs; one meaning per word in the UI, CLI help and docs removes the confusion at no migration cost.

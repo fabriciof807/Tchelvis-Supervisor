@@ -233,7 +233,7 @@ impl TuiApp {
             }
         };
         let t0_lbl = " [1] Board & Runs ";
-        let t1_lbl = " [2] Workflows & Loops ";
+        let t1_lbl = " [2] Loops ";
         let t2_lbl = " [3] Assistant ";
 
         let line2 = Line::from(vec![
@@ -296,17 +296,14 @@ impl TuiApp {
         }
         let y = body_area.y;
         let prefix = " Sub-tabs: ".chars().count() as u16;
-        let t0 = " [1] Pipelines ".chars().count() as u16;
-        let t1 = " [2] Loops ".chars().count() as u16;
-        let t2 = " [3] Blocks (Roles & Gates) ".chars().count() as u16;
+        let t0 = " [1] Loops ".chars().count() as u16;
+        let t1 = " [2] Blocks (Roles & Gates) ".chars().count() as u16;
 
         let x0 = body_area.x.saturating_add(prefix);
         let x1 = x0.saturating_add(t0).saturating_add(1);
-        let x2 = x1.saturating_add(t1).saturating_add(1);
 
         self.hit_map.push(Rect::new(x0, y, t0, 1), HitTarget::SubTab(0));
         self.hit_map.push(Rect::new(x1, y, t1, 1), HitTarget::SubTab(1));
-        self.hit_map.push(Rect::new(x2, y, t2, 1), HitTarget::SubTab(2));
     }
 
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
@@ -348,10 +345,6 @@ impl TuiApp {
         match self.active_tab {
             TopTab::Board => self.board_tui.active_copy_text(),
             TopTab::Workflows => match self.workflow_tui.sub_tab {
-                WorkflowSubTab::Pipelines => self
-                    .workflow_tui
-                    .active_workflow()
-                    .map(|w| format!("{} ({})", w.name, w.path.display())),
                 WorkflowSubTab::Loops => self.workflow_tui.active_loop().map(|l| {
                     let p = l
                         .path
@@ -360,7 +353,7 @@ impl TuiApp {
                         .unwrap_or_default();
                     format!("{}{}", l.name, p)
                 }),
-                WorkflowSubTab::Blocos => Some("Blocks (Roles & Gates)".to_string()),
+                WorkflowSubTab::Blocks => Some("Blocks (Roles & Gates)".to_string()),
             },
             TopTab::Assistant => self.assistant_tui.active_copy_text(),
         }
@@ -475,17 +468,6 @@ fn run_tui_loop<B: Backend + io::Write>(
 
 fn handle_key_event(key: KeyEvent, app: &mut TuiApp) -> Result<KeyAction> {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-        if app.active_tab == TopTab::Workflows && app.workflow_tui.running_workflow_cancel.is_some()
-        {
-            let quit = app
-                .workflow_tui
-                .handle_key(KeyEvent::from(KeyCode::Char('C')))?;
-            return Ok(if quit {
-                KeyAction::Quit
-            } else {
-                KeyAction::Continue
-            });
-        }
         return Ok(KeyAction::Quit);
     }
 
@@ -512,7 +494,7 @@ fn handle_key_event(key: KeyEvent, app: &mut TuiApp) -> Result<KeyAction> {
                 app.active_tab = app.active_tab.next();
                 return Ok(KeyAction::Continue);
             }
-            // Plain 1/2/3 switch top tabs when not inside Workflows (where 1/2/3 switch sub-tabs)
+            // Plain 1/2/3 switch top tabs when not inside Workflows (where 1/2 switch sub-tabs; 3 is ignored)
             (KeyModifiers::NONE, KeyCode::Char('1')) if app.active_tab != TopTab::Workflows => {
                 app.active_tab = TopTab::Board;
                 return Ok(KeyAction::Continue);
@@ -595,9 +577,8 @@ fn handle_mouse_event(mouse: MouseEvent, app: &mut TuiApp) -> Result<KeyAction> 
                     HitTarget::TopTab(0) => app.active_tab = TopTab::Board,
                     HitTarget::TopTab(1) => app.active_tab = TopTab::Workflows,
                     HitTarget::TopTab(2) => app.active_tab = TopTab::Assistant,
-                    HitTarget::SubTab(0) => app.workflow_tui.sub_tab = WorkflowSubTab::Pipelines,
-                    HitTarget::SubTab(1) => app.workflow_tui.sub_tab = WorkflowSubTab::Loops,
-                    HitTarget::SubTab(2) => app.workflow_tui.sub_tab = WorkflowSubTab::Blocos,
+                    HitTarget::SubTab(0) => app.workflow_tui.sub_tab = WorkflowSubTab::Loops,
+                    HitTarget::SubTab(1) => app.workflow_tui.sub_tab = WorkflowSubTab::Blocks,
                     HitTarget::ListRow(idx) if app.active_tab == TopTab::Board => {
                         app.board_tui.click_row(idx);
                     }
@@ -662,7 +643,8 @@ mod tests {
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
         assert!(text.contains("Tchelvis"));
         assert!(text.contains("[1] Board & Runs"));
-        assert!(text.contains("[2] Workflows & Loops"));
+        assert!(text.contains("[2] Loops"));
+        assert!(!text.contains("Workflows & Loops"));
         assert!(text.contains("[3] Assistant"));
         assert!(text.contains("[M] Mouse: ON"));
         assert!(text.contains("[T] Theme: Default"));
@@ -682,10 +664,10 @@ mod tests {
         handle_key_event(KeyEvent::from(KeyCode::Char('2')), &mut app).unwrap();
         assert_eq!(app.active_tab, TopTab::Workflows);
 
-        // Re-render in Workflows tab and click SubTab(1) to switch to Loops
+        // Re-render in Workflows tab and click SubTab(1) to switch to Blocks
         terminal.draw(|f| app.render(f)).unwrap();
-        let loop_rect = Rect::new(28, 4, 10, 1);
-        app.hit_map.push(loop_rect, HitTarget::SubTab(1));
+        let blocks_rect = Rect::new(28, 4, 10, 1);
+        app.hit_map.push(blocks_rect, HitTarget::SubTab(1));
         handle_mouse_event(
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
@@ -696,7 +678,7 @@ mod tests {
             &mut app,
         )
         .unwrap();
-        assert_eq!(app.workflow_tui.sub_tab, WorkflowSubTab::Loops);
+        assert_eq!(app.workflow_tui.sub_tab, WorkflowSubTab::Blocks);
 
         // F3 switches to Assistant tab and renders live assistant UI
         handle_key_event(KeyEvent::from(KeyCode::F(3)), &mut app).unwrap();
@@ -710,5 +692,77 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(ast_text.contains("[i] Type"));
+    }
+
+    #[test]
+    fn loops_tab_registers_only_loops_and_blocks_subtab_hits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("orch.db");
+        let mut app = TuiApp::with_paths(tmp.path().to_path_buf(), db_path, Theme::default());
+        app.active_tab = TopTab::Workflows;
+
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("[1] Loops"));
+        assert!(text.contains("[2] Blocks"));
+        assert!(!text.contains("Pipelines"));
+        assert!(!text.contains("[3] Blocks"));
+
+        let mut subtab_targets = Vec::new();
+        for row in 0..30u16 {
+            for col in 0..120u16 {
+                if let Some(HitTarget::SubTab(n)) = app.hit_map.hit_test(col, row) {
+                    if !subtab_targets.contains(n) {
+                        subtab_targets.push(*n);
+                    }
+                }
+            }
+        }
+        subtab_targets.sort_unstable();
+        assert_eq!(subtab_targets, vec![0, 1]);
+    }
+
+    #[test]
+    fn loops_tab_clicks_map_subtab_zero_to_loops_and_one_to_blocks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("orch.db");
+        let mut app = TuiApp::with_paths(tmp.path().to_path_buf(), db_path, Theme::default());
+        app.active_tab = TopTab::Workflows;
+        app.workflow_tui.sub_tab = WorkflowSubTab::Blocks;
+        app.hit_map.push(Rect::new(0, 0, 5, 1), HitTarget::SubTab(0));
+        app.hit_map.push(Rect::new(10, 0, 5, 1), HitTarget::SubTab(1));
+        let click = |col| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse_event(click(1), &mut app).unwrap();
+        assert_eq!(app.workflow_tui.sub_tab, WorkflowSubTab::Loops);
+        handle_mouse_event(click(11), &mut app).unwrap();
+        assert_eq!(app.workflow_tui.sub_tab, WorkflowSubTab::Blocks);
+    }
+
+    #[test]
+    fn key_three_is_ignored_inside_loops_tab() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("orch.db");
+        let mut app = TuiApp::with_paths(tmp.path().to_path_buf(), db_path, Theme::default());
+        app.active_tab = TopTab::Workflows;
+        handle_key_event(KeyEvent::from(KeyCode::Char('2')), &mut app).unwrap();
+        assert_eq!(app.workflow_tui.sub_tab, WorkflowSubTab::Blocks);
+        handle_key_event(KeyEvent::from(KeyCode::Char('3')), &mut app).unwrap();
+        assert_eq!(app.active_tab, TopTab::Workflows);
+        assert_eq!(app.workflow_tui.sub_tab, WorkflowSubTab::Blocks);
+        handle_key_event(KeyEvent::from(KeyCode::Char('1')), &mut app).unwrap();
+        assert_eq!(app.workflow_tui.sub_tab, WorkflowSubTab::Loops);
     }
 }

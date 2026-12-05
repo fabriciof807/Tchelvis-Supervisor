@@ -42,7 +42,10 @@ pub struct PipelineStep {
     pub on_error: FailurePolicy,
 }
 
-/// Validated pipeline (workflow) definition loaded from `.loops/pipelines/<name>.toml`.
+/// Validated pipeline definition loaded from `.loops/pipelines/<name>.toml`.
+///
+/// Pipelines are in development and hidden from the TUI for now; parsing and
+/// validation are kept so the work can resume (see `GLOSSARY.md`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineDefinition {
     pub name: String,

@@ -1,7 +1,7 @@
 # Tchelvis orchestration: a guide for newcomers
 
 This guide explains `tchelvis orch` (coordinator and worker agents) and
-`tchelvis loop` (fixed multi-agent pipelines). It assumes you know what a
+`tchelvis loop` (multi-agent loops). It assumes you know what a
 coding agent is, but nothing about Tchelvis. The reference for every flag is
 `tchelvis <command> --help`; this page tells you which command to use and why.
 

@@ -80,13 +80,13 @@ tchelvis tui
 
 ### Top Tabs
 
-Switch tabs with `F1`–`F3`, `Alt+1`–`Alt+3`, `[` / `]`, or `1`–`3` (outside `[2] Workflows & Loops`, where `1`–`3` switch sub-tabs):
+Switch tabs with `F1`–`F3`, `Alt+1`–`Alt+3`, `[` / `]`, or `1`–`3` (outside `[2] Loops`, where `1`–`2` switch sub-tabs and `3` is ignored):
 
 - **`[1] Board & Runs`**:
   - Grouped DAG ticket board: `In Progress`, `Ready / Blocked`, `Backlog`, collapsible `Done` (toggle with `d` or `Enter`), plus `Runs Avulsos` for standalone loop runs.
   - Visual stage/cycle progress, Markdown briefing/summary pane, quick ticket creation (`n`), status selector modal (`s`: pick backlog, ready, needs_decision, done or cancelled; Esc cancels), ticket sync (`r`), open in `$EDITOR` (`e`), launch/stop loop (`l` / `x`), and on-demand raw log modal (`o`).
-- **`[2] Workflows & Loops`**:
-  - Sub-tabs `[1] Pipelines`, `[2] Loops` (with cycle-aware validator and ASCII transition diagram), and `[3] Blocos` (Roles & Gates).
+- **`[2] Loops`**:
+  - Sub-tabs `[1] Loops` (with cycle-aware validator and ASCII transition diagram) and `[2] Blocks` (Roles & Gates). See the [glossary](GLOSSARY.md) for the terms block, loop, workflow and pipeline.
 - **`[3] Assistente`**:
   - Interactive chat (`i` or `Enter` to type), `p` to prefill `/plan` for ticket generation, `s` to summarize the ticket selected in `[1] Board & Runs`, `A` to apply / `D` to discard proposed `orch.db` actions, and `c` to clear conversation history.
 

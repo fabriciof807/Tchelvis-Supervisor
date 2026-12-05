@@ -110,6 +110,9 @@ through symlink-safe `.tchelvis-loop/{in,out}` directories. Design:
     (`NO_PROGRESS` when `edits = true` after `RETRY` produces no tree change).
   - Opt-in persistent caches (intra-run `XDG_CACHE_HOME` in `bwrap`; inter-run CoW seed in
     `~/.config/tchelvis/loops.toml`).
+  - Proposal: rename the ticket frontmatter field `workflow:` to `loop:` (keep reading `workflow:` as a
+    compatibility alias) once the terminology in `docs/superpowers/specs/2026-12-05-pipeline-workflow-loop-terminology-design.md`
+    is in place.
   - Self-contained `report.html`, `codex` adapter, and `incus` sandbox.
   - _Explicitly deferred:_ `VERDICT: PASS_WITH_NOTES` and `--attach`.
 
@@ -134,8 +137,8 @@ Removed v1 subsystems that added runtime weight and tight coupling to Herdr Desk
 - **`[1] Board & Runs`:** grouped DAG ticket board (`In Progress`, `Ready / Blocked`, `Backlog`,
   collapsible `Done`, `Runs Avulsos`), Markdown briefing/summary pane, ticket creation/status/sync,
   `$EDITOR` integration, loop launch/stop, and on-demand raw log modal.
-- **`[2] Workflows & Loops`:** sub-tabs `[1] Pipelines`, `[2] Loops` (with cycle-aware validator
-  and ASCII flow diagram), and `[3] Blocos` (Roles & Gates).
+- **`[2] Loops`:** sub-tabs `[1] Loops` (with cycle-aware validator and ASCII flow diagram) and
+  `[2] Blocks` (Roles & Gates); pipelines are hidden from the TUI while in development.
 - **`[3] Assistente`:** interactive assistant chat with board context and action approval.
 - Built-in theme system (`Default`, `Kanagawa`, `Gruvbox`, `custom` via `theme.toml`), mouse
   `HitMap` toggle, and clipboard copy (`OSC 52` + `wl-copy`/`xclip`).
