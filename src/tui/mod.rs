@@ -1343,4 +1343,277 @@ mod tests {
         assert_eq!(app.active_tab, TopTab::Assistant);
         assert_eq!(app.assistant_tui.pending_actions.len(), 1);
     }
+
+    fn expected_key_token(id: &ActionId) -> String {
+        use assistant::AssistantUiAction as A;
+        use workflows::LoopAction as L;
+        match id {
+            ActionId::Board(a) => a.key().to_string(),
+            ActionId::Loops(a) => match a {
+                L::MaxCyclesDec => "-",
+                L::MaxCyclesInc => "+",
+                L::AddLlmStage => "L",
+                L::AddGateStage => "G",
+                L::RemoveStage => "d",
+                L::Toml => "v",
+                L::SelectStage(_) | L::OpenSettings => "Enter",
+            }
+            .to_string(),
+            ActionId::Assistant(a) => match a {
+                A::Plan => "p",
+                A::Summarize => "s",
+                A::Clear => "c",
+                A::AskBlocked => "b",
+                A::Send => "Enter",
+                A::Apply => "A",
+                A::Discard => "D",
+            }
+            .to_string(),
+        }
+    }
+
+    fn has_key(sections: &[keys::KeySection], token: &str) -> bool {
+        sections
+            .iter()
+            .flat_map(|s| s.entries.iter())
+            .any(|e| e.key.split(['/', ' ']).any(|k| k == token))
+    }
+
+    fn seeded_ticket(
+        repo: &str,
+        id: &str,
+        status: crate::tickets::TicketStatus,
+    ) -> crate::tickets::TicketRecord {
+        crate::tickets::TicketRecord {
+            id: id.to_string(),
+            repo_root: repo.to_string(),
+            feature: "general".to_string(),
+            title: format!("Ticket {id}"),
+            status,
+            blocked_by: vec![],
+            files: vec![],
+            workflow: None,
+            gate_cmds: vec![],
+            priority: "normal".to_string(),
+            source_path: None,
+            content_hash: None,
+            briefing_md: String::new(),
+            active_loop_run_id: None,
+            last_cycle: None,
+            last_stage: None,
+            last_verdict: None,
+            summary_md: None,
+            worktree_path: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        }
+    }
+
+    #[test]
+    fn every_screen_has_no_emoji_no_panic_and_every_clickable_action_has_a_key() {
+        use crate::tickets::TicketStatus as S;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(tmp.path()).unwrap();
+        let repo_str = repo.to_string_lossy().to_string();
+        let db_path = tmp.path().join("orch.db");
+        let store = crate::orch::store::OrchStore::open(&db_path).unwrap();
+        let statuses = [
+            S::Backlog,
+            S::Ready,
+            S::Running,
+            S::NeedsDecision,
+            S::Merged,
+            S::Done,
+            S::Failed,
+            S::Cancelled,
+        ];
+        for (i, st) in statuses.into_iter().enumerate() {
+            let mut t = seeded_ticket(&repo_str, &format!("{:02}", i + 1), st);
+            if st == S::Running {
+                t.active_loop_run_id = Some("run-1".to_string());
+                t.last_cycle = Some(2);
+                t.last_stage = Some("worker".to_string());
+            }
+            if st == S::Ready {
+                t.blocked_by = vec!["03".to_string()];
+            }
+            store.create_ticket(&t).unwrap();
+        }
+        store
+            .register_loop(&crate::orch::store::LoopRunRecord {
+                run_id: "run-1".to_string(),
+                workflow: "w".to_string(),
+                dir: String::new(),
+                status: "running".to_string(),
+                caller_terminal: None,
+                caller_created_ms: None,
+                engine_pid: None,
+                engine_start_ticks: None,
+                orch_run_id: None,
+                notify_state: "none".to_string(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            })
+            .unwrap();
+        store
+            .register_loop(&crate::orch::store::LoopRunRecord {
+                run_id: "run-2".to_string(),
+                workflow: "pipe".to_string(),
+                dir: String::new(),
+                status: "paused".to_string(),
+                caller_terminal: None,
+                caller_created_ms: None,
+                engine_pid: None,
+                engine_start_ticks: None,
+                orch_run_id: None,
+                notify_state: "none".to_string(),
+                created_at_ms: 2,
+                updated_at_ms: 2,
+            })
+            .unwrap();
+        drop(store);
+
+        // Loop, workflow with a paused run (with step executions), role and gate (Blocks).
+        let loops_dir = repo.join(".loops");
+        for sub in [
+            "loops",
+            "workflows",
+            "roles",
+            "gates",
+            "workflow-runs/run-2",
+        ] {
+            std::fs::create_dir_all(loops_dir.join(sub)).unwrap();
+        }
+        std::fs::write(
+            loops_dir.join("loops/sample.toml"),
+            "name = \"sample\"\nmax_cycles = 3\n\n\
+             [[stages]]\nid = \"implement\"\nrole = \"worker\"\nedits = true\nnext = \"gate\"\n\n\
+             [[stages]]\nid = \"gate\"\nchecks = [\"cargo test\"]\nwrites = \"gate.log\"\n\
+             on_pass = \"review\"\non_fail = \"implement\"\n\n\
+             [[stages]]\nid = \"review\"\nrole = \"reviewer\"\nreads = [\"gate.log\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            loops_dir.join("workflows/pipe.toml"),
+            "name = \"pipe\"\ndescription = \"demo\"\n\n\
+             [[steps]]\nid = \"s1\"\nloop = \"sample\"\nprompt = \"Step 1\"\n\n\
+             [[steps]]\nid = \"s2\"\nloop = \"sample\"\nprompt = \"Step 2\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            loops_dir.join("roles/custom.md"),
+            "Custom role.\nVERDICT: PASS\n",
+        )
+        .unwrap();
+        std::fs::write(
+            loops_dir.join("gates/fmt.toml"),
+            "name = \"fmt\"\nchecks = [\"cargo fmt --check\"]\n",
+        )
+        .unwrap();
+        {
+            use crate::loops::pipeline::{
+                save_pipeline_state, StepOutcomeStatus, StepRunRecord, WorkflowRunState,
+                WorkflowRunStatus, PIPELINE_STATE_SCHEMA_VERSION,
+            };
+            let step = |i: usize, status| StepRunRecord {
+                step_index: i,
+                step_id: format!("s{}", i + 1),
+                loop_name: "sample".to_string(),
+                loop_run_id: None,
+                status,
+                committed_sha: None,
+                prompt_override: None,
+                reason: None,
+            };
+            save_pipeline_state(
+                &loops_dir.join("workflow-runs/run-2"),
+                &WorkflowRunState {
+                    schema_version: PIPELINE_STATE_SCHEMA_VERSION,
+                    pipeline_run_id: "run-2".to_string(),
+                    workflow_name: "pipe".to_string(),
+                    status: WorkflowRunStatus::Paused,
+                    branch: "workflow/pipe-run-2".to_string(),
+                    base_commit: "abc".to_string(),
+                    current_head_commit: "abc".to_string(),
+                    current_step_index: 1,
+                    started_at_ms: 1000,
+                    finished_at_ms: None,
+                    steps: vec![
+                        step(0, StepOutcomeStatus::Pass),
+                        step(1, StepOutcomeStatus::Escalate),
+                    ],
+                    active_loop_run_id: None,
+                    runner_pid: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let mut app = TuiApp::with_paths(repo.clone(), db_path, Theme::default());
+        let _ = app.board_tui.refresh(false);
+
+        let mut seen = 0usize;
+        let mut sweep = |app: &mut TuiApp, label: &str| {
+            for (w, h) in [(120u16, 30u16), (80, 24)] {
+                let text = render_text(app, w, h).join("\n");
+                ui::assert_no_emoji(&text);
+                let (_, sections) = app.keybindings();
+                for id in app.hit_map.actions() {
+                    let token = expected_key_token(&id);
+                    assert!(
+                        has_key(&sections, &token),
+                        "{label} {w}x{h}: {id:?} has no key `{token}` in the keybindings"
+                    );
+                    seen += 1;
+                }
+                app.keys_modal = Some(0);
+                let text = render_text(app, w, h).join("\n");
+                ui::assert_no_emoji(&text);
+                app.keys_modal = None;
+            }
+        };
+
+        app.active_tab = TopTab::Board;
+        sweep(&mut app, "board");
+        app.workflow_tui.sub_tab = WorkflowSubTab::Workflows;
+        app.active_tab = TopTab::Workflows;
+        assert!(app
+            .workflow_tui
+            .active_workflow()
+            .and_then(|w| w.run_state.as_ref())
+            .is_some_and(|s| s.status == crate::loops::pipeline::WorkflowRunStatus::Paused));
+        sweep(&mut app, "workflows");
+        app.workflow_tui.sub_tab = WorkflowSubTab::Loops;
+        app.workflow_tui.active_loop_idx = app
+            .workflow_tui
+            .loops
+            .iter()
+            .position(|l| l.name == "sample")
+            .expect("seeded loop is loaded");
+        render_text(&mut app, 120, 30);
+        assert!(
+            app.hit_map
+                .actions()
+                .iter()
+                .any(|a| matches!(a, ActionId::Loops(_))),
+            "the seeded loop must register clickable Loops actions"
+        );
+        sweep(&mut app, "loops");
+        app.workflow_tui.sub_tab = WorkflowSubTab::Blocks;
+        sweep(&mut app, "blocks");
+
+        app.active_tab = TopTab::Assistant;
+        sweep(&mut app, "assistant empty");
+        let empty_actions = {
+            render_text(&mut app, 120, 30);
+            app.hit_map.actions()
+        };
+        assert!(empty_actions.contains(&ActionId::Assistant(
+            assistant::AssistantUiAction::AskBlocked
+        )));
+
+        app.assistant_tui.pending_actions = vec![assistant_action_fixture()];
+        sweep(&mut app, "assistant pending");
+        assert!(seen > 0, "the sweep must have checked some actions");
+    }
 }

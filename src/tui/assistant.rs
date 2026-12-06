@@ -324,6 +324,7 @@ impl AssistantTuiState {
                     KeyEntry::new("Ctrl+G", "Compose in $EDITOR"),
                     KeyEntry::new("p", "Start a /plan (fills the input)"),
                     KeyEntry::new("s", "Summarize the selected ticket"),
+                    KeyEntry::new("b", "Ask what is blocked right now"),
                     KeyEntry::new("A", "Apply proposed actions")
                         .unavailable_if(!has_pending, "no pending actions"),
                     KeyEntry::new("D", "Discard proposed actions")
@@ -642,6 +643,9 @@ impl AssistantTuiState {
             }
             KeyCode::Char('s') => {
                 self.handle_ui_action(AssistantUiAction::Summarize, selected_ticket_id)
+            }
+            KeyCode::Char('b') => {
+                self.handle_ui_action(AssistantUiAction::AskBlocked, selected_ticket_id)
             }
             KeyCode::Char('A') => {
                 let count = self.apply_pending_actions()?;
