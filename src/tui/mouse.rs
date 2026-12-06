@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 pub enum ActionId {
     Board(crate::tui::board::BoardAction),
     Loops(crate::tui::workflows::LoopAction),
+    Assistant(crate::tui::assistant::AssistantUiAction),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
