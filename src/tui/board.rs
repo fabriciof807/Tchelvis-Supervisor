@@ -1,3 +1,4 @@
+use crate::loops::pipeline::load_pipeline_state;
 use crate::loops::state::{load_state, Execution, RunState, RunStatus};
 use crate::loops::verdict::Verdict;
 use crate::loops::workflow::parse_workflow_unresolved;
@@ -26,7 +27,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -177,6 +178,8 @@ pub struct BoardTuiState {
     pub tickets: Vec<TicketRecord>,
     pub loop_runs: Vec<LoopRunRecord>,
     pub run_states: BTreeMap<String, RunState>,
+    /// Loop run ids that are steps of workflow runs (kept out of General).
+    workflow_linked_runs: BTreeSet<String>,
     pub projects: Vec<Project>,
     pub active_project: usize,
     /// Tickets plus standalone runs per project, parallel to `projects`.
@@ -216,6 +219,7 @@ impl BoardTuiState {
             tickets: Vec::new(),
             loop_runs: Vec::new(),
             run_states: BTreeMap::new(),
+            workflow_linked_runs: BTreeSet::new(),
             projects: Vec::new(),
             active_project: 0,
             project_counts: Vec::new(),
@@ -510,6 +514,7 @@ impl BoardTuiState {
             }
         }
 
+        self.workflow_linked_runs = collect_workflow_linked_runs(&self.projects);
         self.rebuild_rows();
         Ok(())
     }
@@ -523,7 +528,8 @@ impl BoardTuiState {
         let mut backlog = Vec::new();
         let mut done = Vec::new();
 
-        let mut groups = group_by_project(&self.tickets, &self.loop_runs);
+        let mut groups =
+            group_by_project(&self.tickets, &self.loop_runs, &self.workflow_linked_runs);
         // Runs without ticket live only in General, merged across all repos.
         let mut all_runs: Vec<LoopRunRecord> = groups
             .values_mut()
@@ -1628,10 +1634,11 @@ impl BoardTuiState {
     /// Cycle warning for the active tab's tickets, e.g. `▲ DAG cycle detected: A → B → A`.
     fn cycle_banner(&self) -> Option<String> {
         let key = self.active_key();
-        let active: Vec<TicketRecord> = group_by_project(&self.tickets, &self.loop_runs)
-            .remove(&key)
-            .map(|g| g.tickets)
-            .unwrap_or_default();
+        let active: Vec<TicketRecord> =
+            group_by_project(&self.tickets, &self.loop_runs, &self.workflow_linked_runs)
+                .remove(&key)
+                .map(|g| g.tickets)
+                .unwrap_or_default();
         let cycles = detect_ticket_cycles(&active);
         let first = cycles.first()?;
         let mut text = format!("▲ DAG cycle detected: {}", first.join(" → "));
@@ -2090,6 +2097,28 @@ fn section_header(title: &str, width: usize, theme: &Theme) -> Vec<Line<'static>
 }
 
 /// Stage ids of the loop definition (`.loops/loops/<name>.toml` under `repo`).
+/// Loop run ids cited by `.loops/workflow-runs/*/state.json` of each known
+/// repo. Unreadable or invalid state files are skipped.
+fn collect_workflow_linked_runs(projects: &[Project]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for p in projects {
+        let ProjectKey::Repo(repo) = &p.key else {
+            continue;
+        };
+        let Ok(entries) = fs::read_dir(repo.join(".loops/workflow-runs")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(st) = load_pipeline_state(&entry.path()) else {
+                continue;
+            };
+            out.extend(st.steps.into_iter().filter_map(|s| s.loop_run_id));
+            out.extend(st.active_loop_run_id);
+        }
+    }
+    out
+}
+
 fn load_stage_ids(repo: &Path, workflow: &str) -> Option<Vec<String>> {
     if workflow.is_empty()
         || !workflow
@@ -3307,6 +3336,46 @@ mod tests {
         assert_eq!(board.project_counts, vec![1, 1, 4]);
         // Header counters stay global.
         assert_eq!(board.header_counts().2, 3);
+    }
+
+    fn write_wf_state(repo: &Path, name: &str, body: &str) {
+        let dir = repo.join(".loops/workflow-runs").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("state.json"), body).unwrap();
+    }
+
+    #[test]
+    fn workflow_step_runs_are_excluded_from_runs_without_ticket() {
+        let w = two_repos();
+        let body = serde_json::json!({
+            "schema_version": 1, "pipeline_run_id": "p1", "workflow_name": "wf",
+            "status": "RUNNING", "branch": "b", "base_commit": "a",
+            "current_head_commit": "a", "current_step_index": 1, "started_at_ms": 1,
+            "finished_at_ms": null,
+            "steps": [{"step_index": 0, "step_id": "s0", "loop_name": "l",
+                "loop_run_id": "r-cur", "status": "PASS", "committed_sha": null,
+                "prompt_override": null, "reason": null}],
+            "active_loop_run_id": "r-oth", "runner_pid": null
+        });
+        write_wf_state(&w.current, "p1", &body.to_string());
+        let mut board = BoardTuiState::new(w.current.clone(), w.db.clone());
+        board.select_project(tab_of(&board, "General"));
+        let mut ids = visible_ids(&board);
+        ids.remove(0);
+        assert_eq!(ids, vec!["r-odd"]);
+    }
+
+    #[test]
+    fn corrupted_workflow_state_does_not_break_refresh() {
+        let w = two_repos();
+        write_wf_state(&w.current, "bad", "{not json");
+        let mut board = BoardTuiState::new(w.current.clone(), w.db.clone());
+        board.refresh(false).unwrap();
+        board.select_project(tab_of(&board, "General"));
+        let mut ids = visible_ids(&board);
+        ids.remove(0);
+        ids.sort();
+        assert_eq!(ids, vec!["r-cur", "r-odd", "r-oth"]);
     }
 
     #[test]
