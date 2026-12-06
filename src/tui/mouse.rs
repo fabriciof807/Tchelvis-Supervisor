@@ -21,6 +21,8 @@ pub enum HitTarget {
     ProjectTab(usize),
     Action(ActionId),
     AssistantInput(Rect),
+    /// Footer notice about pending assistant actions (outside the Assistant tab).
+    PendingNotice,
     ToggleMouse,
     CycleTheme,
     CopySelected,

@@ -253,6 +253,9 @@ impl TuiApp {
                 };
                 self.assistant_tui
                     .handle_ui_action(action, selected.as_deref());
+                if action == assistant::AssistantUiAction::Apply {
+                    let _ = self.board_tui.refresh(false);
+                }
                 Ok(())
             }
             ActionId::Board(_) | ActionId::Loops(_) | ActionId::Assistant(_) => Ok(()),
@@ -417,7 +420,7 @@ impl TuiApp {
         );
     }
 
-    fn render_footer(&self, frame: &mut Frame, area: Rect) {
+    fn render_footer(&mut self, frame: &mut Frame, area: Rect) {
         let mouse_state = if self.mouse_captured { "ON" } else { "OFF" };
         let spans = vec![
             Span::styled(
@@ -447,9 +450,67 @@ impl TuiApp {
             .map(|t| t.text.chars().count() as u16 + 2)
             .unwrap_or(0)
             .min(area.width / 2);
-        let [hints_area, toast_area] =
-            Layout::horizontal([Constraint::Min(0), Constraint::Length(toast_width)]).areas(area);
+        let pending = self.assistant_tui.pending_actions.len();
+        let notice = (pending > 0).then(|| {
+            (
+                format!("{pending} proposed action(s) — "),
+                "[A] Apply",
+                " │ ",
+                "[D] Discard",
+            )
+        });
+        let notice_width = notice
+            .as_ref()
+            .map(|(a, b, c, d)| {
+                (a.chars().count() + b.len() + c.chars().count() + d.len()) as u16 + 1
+            })
+            .unwrap_or(0)
+            .min(area.width);
+        let [hints_area, notice_area, toast_area] = Layout::horizontal([
+            Constraint::Min(0),
+            Constraint::Length(notice_width),
+            Constraint::Length(toast_width),
+        ])
+        .areas(area);
         frame.render_widget(Paragraph::new(Line::from(spans)), hints_area);
+        if let Some((label, apply, sep, discard)) = notice {
+            let warn = Style::default()
+                .fg(self.theme.warning)
+                .add_modifier(Modifier::BOLD);
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(label, warn),
+                    Span::styled(apply, Style::default().fg(self.theme.success)),
+                    Span::styled(sep, Style::default().fg(self.theme.border)),
+                    Span::styled(discard, Style::default().fg(self.theme.danger)),
+                    Span::raw(" "),
+                ]))
+                .alignment(ratatui::layout::Alignment::Right),
+                notice_area,
+            );
+            if self.active_tab == TopTab::Assistant {
+                // Same semantics as the banner buttons.
+                let dw = 11u16;
+                let aw = 9u16;
+                let end = notice_area.x + notice_area.width.saturating_sub(1);
+                if end >= dw + aw + 3 {
+                    let dx = end - dw;
+                    let ax = dx - 3 - aw;
+                    self.hit_map.push(
+                        Rect::new(ax, area.y, aw, 1),
+                        HitTarget::Action(ActionId::Assistant(assistant::AssistantUiAction::Apply)),
+                    );
+                    self.hit_map.push(
+                        Rect::new(dx, area.y, dw, 1),
+                        HitTarget::Action(ActionId::Assistant(
+                            assistant::AssistantUiAction::Discard,
+                        )),
+                    );
+                }
+            } else {
+                self.hit_map.push(notice_area, HitTarget::PendingNotice);
+            }
+        }
         if let Some(toast) = &self.toast {
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
@@ -742,6 +803,7 @@ fn handle_mouse_event(mouse: MouseEvent, app: &mut TuiApp) -> Result<KeyAction> 
                     HitTarget::AssistantInput(rect) if app.active_tab == TopTab::Assistant => {
                         app.assistant_tui.click_input(mouse.column, mouse.row, rect);
                     }
+                    HitTarget::PendingNotice => app.active_tab = TopTab::Assistant,
                     HitTarget::Action(id) => app.handle_action(id)?,
                     HitTarget::CycleTheme => app.cycle_theme(),
                     HitTarget::ToggleMouse => {
@@ -764,7 +826,7 @@ fn handle_mouse_event(mouse: MouseEvent, app: &mut TuiApp) -> Result<KeyAction> 
                 let _ = app.workflow_tui.handle_key(KeyEvent::from(KeyCode::Up))?;
             }
             TopTab::Assistant => {
-                app.assistant_tui.scroll_by(-3);
+                app.assistant_tui.scroll_at(mouse.column, mouse.row, -3);
             }
         },
         MouseEventKind::ScrollDown => match app.active_tab {
@@ -773,7 +835,7 @@ fn handle_mouse_event(mouse: MouseEvent, app: &mut TuiApp) -> Result<KeyAction> 
                 let _ = app.workflow_tui.handle_key(KeyEvent::from(KeyCode::Down))?;
             }
             TopTab::Assistant => {
-                app.assistant_tui.scroll_by(3);
+                app.assistant_tui.scroll_at(mouse.column, mouse.row, 3);
             }
         },
         _ => {}
@@ -1217,5 +1279,68 @@ mod tests {
             "[r] Sync [n] New [s] Set status [e] Edit [l] Loop [x] Stop [o] Log [d] Done"
         );
         assert!(rows.iter().any(|r| r.contains(&hints)));
+    }
+
+    fn app_with_pending() -> TuiApp {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("orch.db");
+        let mut app = TuiApp::with_paths(tmp.path().to_path_buf(), db_path, Theme::default());
+        std::mem::forget(tmp);
+        app.assistant_tui.pending_actions = vec![assistant_action_fixture()];
+        app
+    }
+
+    fn assistant_action_fixture() -> crate::assistant::context::AssistantAction {
+        serde_json::from_str(
+            r#"{"action":"create_ticket","id":"01","feature":"api","title":"T","status":"ready"}"#,
+        )
+        .unwrap()
+    }
+
+    fn footer_text(app: &mut TuiApp) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn board_d_keeps_pending_and_footer_warns() {
+        let mut app = app_with_pending();
+        assert_eq!(app.active_tab, TopTab::Board);
+        let text = footer_text(&mut app);
+        assert!(text.contains("1 proposed action(s) — [A] Apply │ [D] Discard"));
+        handle_key_event(KeyEvent::from(KeyCode::Char('D')), &mut app).unwrap();
+        assert_eq!(app.assistant_tui.pending_actions.len(), 1);
+    }
+
+    #[test]
+    fn clicking_footer_notice_outside_assistant_opens_assistant() {
+        let mut app = app_with_pending();
+        footer_text(&mut app);
+        let (w, h) = (140u16, 30u16);
+        let col = w - 20;
+        let row = h - 1;
+        assert_eq!(
+            app.hit_map.hit_test(col, row),
+            Some(&HitTarget::PendingNotice)
+        );
+        handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut app,
+        )
+        .unwrap();
+        assert_eq!(app.active_tab, TopTab::Assistant);
+        assert_eq!(app.assistant_tui.pending_actions.len(), 1);
     }
 }
