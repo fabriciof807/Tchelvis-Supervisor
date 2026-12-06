@@ -1,6 +1,6 @@
 use crate::loops::models::{load_project_models_from_repo, write_default_in_toml_file};
 use crate::loops::pipeline::{
-    load_pipeline_state, parse_pipeline_toml, save_pipeline_state, FailurePolicy,
+    is_run_interrupted, load_pipeline_state, parse_pipeline_toml, process_alive, FailurePolicy,
     PipelineDefinition, StepInput, StepOutcomeStatus, WorkflowRunState, WorkflowRunStatus,
     MAX_PIPELINE_NAME_LEN,
 };
@@ -33,7 +33,6 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// Number of loop-level fields that precede the stage fields in the field cursor.
@@ -84,6 +83,108 @@ pub enum InputMode {
 pub enum EditorModal {
     Stage,
     LoopSettings,
+    /// Workflow step fields (Workflows sub-tab).
+    Step,
+}
+
+/// Run-control actions of the Workflows sub-tab, gated by the last run's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunAction {
+    Stop,
+    Resume,
+    Skip,
+    Abort,
+    Logs,
+}
+
+impl RunAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stop => "[x] Stop",
+            Self::Resume => "[r] Resume",
+            Self::Skip => "[S] Skip",
+            Self::Abort => "[A] Abort",
+            Self::Logs => "[o] Logs",
+        }
+    }
+}
+
+/// Actions available for a run: `Running` can stop, `Paused` can resume/skip/abort and an
+/// interrupted (orphaned `Running`) run can only be aborted.
+pub fn run_actions(state: &WorkflowRunState, pid_alive: fn(u32) -> bool) -> Vec<RunAction> {
+    let mut out = match state.status {
+        WorkflowRunStatus::Running if is_run_interrupted(state, pid_alive) => {
+            vec![RunAction::Abort]
+        }
+        WorkflowRunStatus::Running => vec![RunAction::Stop],
+        WorkflowRunStatus::Paused => {
+            vec![RunAction::Resume, RunAction::Skip, RunAction::Abort]
+        }
+        _ => Vec::new(),
+    };
+    out.push(RunAction::Logs);
+    out
+}
+
+/// Status icon and label of a run; an orphaned `Running` run shows as interrupted.
+fn run_status_display(
+    state: &WorkflowRunState,
+    pid_alive: fn(u32) -> bool,
+    theme: &Theme,
+) -> (&'static str, &'static str, ratatui::style::Color) {
+    match state.status {
+        WorkflowRunStatus::Running if is_run_interrupted(state, pid_alive) => {
+            ("◌", "interrupted", theme.warning)
+        }
+        WorkflowRunStatus::Running => ("●", "running", theme.accent),
+        WorkflowRunStatus::Paused => ("!", "paused", theme.warning),
+        WorkflowRunStatus::Completed => ("✓", "completed", theme.success),
+        WorkflowRunStatus::Aborted => ("✗", "aborted", theme.danger),
+        WorkflowRunStatus::Cancelled => ("–", "cancelled", theme.muted),
+    }
+}
+
+fn step_status_icon(status: StepOutcomeStatus) -> &'static str {
+    match status {
+        StepOutcomeStatus::Pending => "·",
+        StepOutcomeStatus::Running => "●",
+        StepOutcomeStatus::Pass => "✓",
+        StepOutcomeStatus::Error => "✗",
+        StepOutcomeStatus::Escalate => "!",
+        StepOutcomeStatus::Cancelled => "–",
+        StepOutcomeStatus::Skipped => "»",
+    }
+}
+
+fn step_field_rows(step: &WorkflowStepDraft) -> Vec<(String, String)> {
+    let (kind, text_label, text) = match step.input_kind {
+        StepInputKind::Prompt => ("prompt", "prompt", step.prompt.as_str()),
+        StepInputKind::InputFile => ("input_file", "input_file", step.input_file.as_str()),
+    };
+    vec![
+        ("id".to_string(), step.id.clone()),
+        ("loop".to_string(), step.loop_name.clone()),
+        ("input type".to_string(), kind.to_string()),
+        (text_label.to_string(), text.replace('\n', " ")),
+        (
+            "on_escalate".to_string(),
+            policy_str(step.on_escalate).to_string(),
+        ),
+        (
+            "on_error".to_string(),
+            policy_str(step.on_error).to_string(),
+        ),
+    ]
+}
+
+const POLICY_OPTIONS: [&str; 3] = ["pause", "continue", "abort"];
+
+fn policy_index(p: FailurePolicy) -> usize {
+    match p {
+        FailurePolicy::Pause => 0,
+        FailurePolicy::Continue => 1,
+        FailurePolicy::Abort => 2,
+    }
 }
 
 /// Clickable actions of the Loops sub-tab; each has an equivalent key.
@@ -527,6 +628,7 @@ pub enum BlocoEntry {
 pub enum EditTarget {
     NewWorkflowName,
     NewLoopName,
+    WorkflowStepId(usize),
     WorkflowStepPrompt(usize),
     WorkflowStepInputFile(usize),
     LoopGlobalName,
@@ -604,9 +706,9 @@ pub enum ConfirmAction {
     DeleteLoopStage(usize),
     DeleteRole(usize),
     DeleteGateTemplate(usize),
+    RunWorkflow(String),
     SkipPausedStep(String),
     AbortPausedRun(String),
-    CancelRunningWorkflow,
     CopyPresetLoopToRepo(usize),
 }
 
@@ -684,9 +786,9 @@ pub struct WorkflowTuiState {
     // Pending external $EDITOR launch
     pub pending_editor: Option<PendingEditorRequest>,
 
-    // Running workflow cancellation
-    pub running_workflow_cancel: Option<Arc<AtomicBool>>,
-    pub running_workflow_name: Option<String>,
+    /// Liveness probe for `runner_pid` (injectable for tests).
+    pub pid_alive: fn(u32) -> bool,
+    pub toml_modal_title: String,
 
     // [Run Loop]
     pub run_modal: Option<RunModal>,
@@ -737,8 +839,8 @@ impl WorkflowTuiState {
             editor_modal: None,
             modal_cursor: 0,
             pending_editor: None,
-            running_workflow_cancel: None,
-            running_workflow_name: None,
+            pid_alive: process_alive,
+            toml_modal_title: " TOML Preview (read-only) [Esc/v] ".to_string(),
             run_modal: None,
             spawner: Arc::new(ProcessSpawner),
         };
@@ -969,6 +1071,23 @@ impl WorkflowTuiState {
         self.selected_step_idx = 0;
     }
 
+    /// Re-reads the latest run state of every workflow from `state.json`.
+    pub fn refresh_runs(&mut self) {
+        let runs_dir = self.repo_root.join(".loops").join("workflow-runs");
+        let latest = load_latest_runs_by_workflow(&runs_dir);
+        for wf in &mut self.workflows {
+            wf.run_state = latest.get(&wf.name).cloned();
+        }
+    }
+
+    /// Run-control actions allowed for the active workflow's last run.
+    pub fn available_run_actions(&self) -> Vec<RunAction> {
+        self.active_workflow()
+            .and_then(|w| w.run_state.as_ref())
+            .map(|st| run_actions(st, self.pid_alive))
+            .unwrap_or_default()
+    }
+
     pub fn active_workflow(&self) -> Option<&WorkflowFileDraft> {
         self.workflows.get(self.active_workflow_idx)
     }
@@ -1054,7 +1173,7 @@ impl WorkflowTuiState {
 
     pub fn active_validation_report(&self) -> LoopValidationReport {
         match self.sub_tab {
-            WorkflowSubTab::Workflows => LoopValidationReport::default(),
+            WorkflowSubTab::Workflows => self.workflow_validation_report(),
             WorkflowSubTab::Loops => self
                 .active_loop()
                 .map(|l| l.validation.clone())
@@ -1133,6 +1252,26 @@ impl WorkflowTuiState {
                 return Ok(false);
             }
             InputMode::Normal => {}
+        }
+
+        if self.sub_tab == WorkflowSubTab::Workflows {
+            self.refresh_runs();
+            let action = match key.code {
+                KeyCode::Char('x') => Some(RunAction::Stop),
+                KeyCode::Char('r') => Some(RunAction::Resume),
+                KeyCode::Char('S') => Some(RunAction::Skip),
+                KeyCode::Char('A') => Some(RunAction::Abort),
+                KeyCode::Char('o') => Some(RunAction::Logs),
+                _ => None,
+            };
+            if let Some(action) = action {
+                self.run_control(action);
+                return Ok(false);
+            }
+            if key.code == KeyCode::Delete {
+                self.request_delete_item();
+                return Ok(false);
+            }
         }
 
         if self.sub_tab == WorkflowSubTab::Loops {
@@ -1222,6 +1361,17 @@ impl WorkflowTuiState {
             return;
         }
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if self.sub_tab == WorkflowSubTab::Workflows {
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => self.move_left_selection(-1),
+                KeyCode::Down | KeyCode::Char('j') => self.move_left_selection(1),
+                KeyCode::Tab | KeyCode::Char('l') | KeyCode::Enter => {
+                    self.focus = FocusPane::Inspector;
+                }
+                _ => {}
+            }
+            return;
+        }
         match key.code {
             KeyCode::Up if shift => self.reorder_selected(-1),
             KeyCode::Down if shift => self.reorder_selected(1),
@@ -1295,7 +1445,13 @@ impl WorkflowTuiState {
     }
 
     fn open_editor_modal(&mut self, modal: EditorModal) {
-        if self.active_loop().is_none() {
+        let available = if modal == EditorModal::Step {
+            self.active_workflow()
+                .is_some_and(|w| self.selected_step_idx < w.steps.len())
+        } else {
+            self.active_loop().is_some()
+        };
+        if !available {
             return;
         }
         self.editor_modal = Some(modal);
@@ -1313,6 +1469,7 @@ impl WorkflowTuiState {
     fn editor_modal_len(&self) -> usize {
         match self.editor_modal {
             Some(EditorModal::LoopSettings) => LOOP_SETTINGS_FIELDS.len(),
+            Some(EditorModal::Step) => 6,
             Some(EditorModal::Stage) => self
                 .active_loop()
                 .and_then(|l| l.stages.get(self.selected_stage_idx))
@@ -1322,7 +1479,119 @@ impl WorkflowTuiState {
         }
     }
 
+    fn handle_step_modal_key(&mut self, key: KeyEvent) {
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let len = self.editor_modal_len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.editor_modal = None;
+                self.input_mode = InputMode::Normal;
+            }
+            KeyCode::Up | KeyCode::Char('k') if !shift => {
+                self.modal_cursor = self.modal_cursor.checked_sub(1).unwrap_or(len - 1);
+            }
+            KeyCode::Down | KeyCode::Char('j') if !shift => {
+                self.modal_cursor = (self.modal_cursor + 1) % len;
+            }
+            KeyCode::Char('v') => self.open_toml_modal(),
+            KeyCode::Enter | KeyCode::Char(' ') => self.activate_step_field(self.modal_cursor),
+            _ => {}
+        }
+    }
+
+    fn activate_step_field(&mut self, field: usize) {
+        let step_idx = self.selected_step_idx;
+        let Some(step) = self
+            .active_workflow()
+            .and_then(|w| w.steps.get(step_idx))
+            .cloned()
+        else {
+            return;
+        };
+        match field {
+            0 => self.begin_text_edit(
+                "Step id (slug [a-z0-9-]+):".to_string(),
+                step.id,
+                EditTarget::WorkflowStepId(step_idx),
+            ),
+            1 => {
+                let options: Vec<String> = self
+                    .loops
+                    .iter()
+                    .map(|l| {
+                        let badge = if l.validation.is_ok() { "✓" } else { "✗" };
+                        format!("{} [{badge}]", l.name)
+                    })
+                    .collect();
+                if !options.is_empty() {
+                    let selected = self
+                        .loops
+                        .iter()
+                        .position(|l| l.name == step.loop_name)
+                        .unwrap_or(0);
+                    self.option_picker = Some(OptionPicker {
+                        title: "Select Loop".to_string(),
+                        options,
+                        selected,
+                        kind: OptionPickerKind::WorkflowStepLoop(step_idx),
+                    });
+                    self.input_mode = InputMode::SelectingOption;
+                }
+            }
+            2 => {
+                if let Some(wf) = self.active_workflow_mut() {
+                    if let Some(st) = wf.steps.get_mut(step_idx) {
+                        st.input_kind = match st.input_kind {
+                            StepInputKind::Prompt => StepInputKind::InputFile,
+                            StepInputKind::InputFile => StepInputKind::Prompt,
+                        };
+                        wf.dirty = true;
+                    }
+                }
+            }
+            3 => match step.input_kind {
+                StepInputKind::Prompt => self.begin_text_edit(
+                    "Step inline prompt:".to_string(),
+                    step.prompt,
+                    EditTarget::WorkflowStepPrompt(step_idx),
+                ),
+                StepInputKind::InputFile => self.begin_text_edit(
+                    "Relative path (input_file):".to_string(),
+                    step.input_file,
+                    EditTarget::WorkflowStepInputFile(step_idx),
+                ),
+            },
+            4 | 5 => {
+                let (title, kind, current) = if field == 4 {
+                    (
+                        "on_escalate",
+                        OptionPickerKind::WorkflowStepOnEscalate(step_idx),
+                        step.on_escalate,
+                    )
+                } else {
+                    (
+                        "on_error",
+                        OptionPickerKind::WorkflowStepOnError(step_idx),
+                        step.on_error,
+                    )
+                };
+                self.option_picker = Some(OptionPicker {
+                    title: title.to_string(),
+                    options: POLICY_OPTIONS.iter().map(|s| s.to_string()).collect(),
+                    selected: policy_index(current),
+                    kind,
+                });
+                self.input_mode = InputMode::SelectingOption;
+            }
+            _ => {}
+        }
+    }
+
     fn handle_editor_modal_key(&mut self, key: KeyEvent) {
+        if self.editor_modal == Some(EditorModal::Step) {
+            self.handle_step_modal_key(key);
+            return;
+        }
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let len = self.editor_modal_len();
         let stage = self.editor_modal == Some(EditorModal::Stage);
@@ -1409,6 +1678,10 @@ impl WorkflowTuiState {
             self.handle_stage_cards_key(key);
             return;
         }
+        if self.sub_tab == WorkflowSubTab::Workflows {
+            self.handle_step_cards_key(key);
+            return;
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Char('h') => {
                 self.focus = FocusPane::LeftList;
@@ -1446,6 +1719,90 @@ impl WorkflowTuiState {
             KeyCode::Char('J') => self.reorder_selected_check(1),
             _ => {}
         }
+    }
+
+    fn handle_step_cards_key(&mut self, key: KeyEvent) {
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let len = self.active_workflow().map(|w| w.steps.len()).unwrap_or(0);
+        match key.code {
+            KeyCode::Esc | KeyCode::Tab | KeyCode::Char('h') => self.focus = FocusPane::LeftList,
+            KeyCode::Up if shift => self.reorder_selected(-1),
+            KeyCode::Down if shift => self.reorder_selected(1),
+            KeyCode::Char('K') => self.reorder_selected(-1),
+            KeyCode::Char('J') => self.reorder_selected(1),
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.selected_step_idx = self.selected_step_idx.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.selected_step_idx + 1 < len {
+                    self.selected_step_idx += 1;
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') if len > 0 => {
+                self.open_editor_modal(EditorModal::Step);
+            }
+            _ => {}
+        }
+    }
+
+    /// Run control (`[x]`/`[r]`/`[S]`/`[A]`/`[o]`): gated by the last run's state; every
+    /// effect goes through the CLI via the spawner.
+    fn run_control(&mut self, action: RunAction) {
+        if !self.available_run_actions().contains(&action) {
+            return;
+        }
+        let Some(run_id) = self
+            .active_workflow()
+            .and_then(|w| w.run_state.as_ref())
+            .map(|s| s.pipeline_run_id.clone())
+        else {
+            return;
+        };
+        match action {
+            RunAction::Stop => {
+                let args = launch::workflow_control_args("stop", &run_id);
+                self.spawn_cli(&args, format!("Stopping run {run_id}"));
+            }
+            RunAction::Resume => self.begin_text_edit(
+                "Resume prompt (empty keeps the step prompt):".to_string(),
+                String::new(),
+                EditTarget::ResumeStepPrompt(run_id),
+            ),
+            RunAction::Skip => {
+                self.confirm_prompt = Some((
+                    format!("Skip the current step of run {run_id}? [y/N]"),
+                    ConfirmAction::SkipPausedStep(run_id),
+                ));
+                self.input_mode = InputMode::ConfirmModal;
+            }
+            RunAction::Abort => {
+                self.confirm_prompt = Some((
+                    format!("Abort run {run_id}? [y/N]"),
+                    ConfirmAction::AbortPausedRun(run_id),
+                ));
+                self.input_mode = InputMode::ConfirmModal;
+            }
+            RunAction::Logs => {
+                let path = self
+                    .repo_root
+                    .join(".loops")
+                    .join("workflow-runs")
+                    .join(&run_id)
+                    .join("runner.log");
+                self.toml_modal_content = fs::read_to_string(&path)
+                    .unwrap_or_else(|_| format!("# No runner.log for run {run_id}"));
+                self.toml_modal_title = format!(" runner.log — {run_id} [Esc/q] ");
+                self.toml_modal_scroll = 0;
+                self.input_mode = InputMode::TomlModal;
+            }
+        }
+    }
+
+    fn spawn_cli(&mut self, args: &[String], ok_msg: String) {
+        self.status_message = Some(match self.spawner.spawn(&self.repo_root, args) {
+            Ok(()) => ok_msg,
+            Err(e) => format!("Failed to launch: {e}"),
+        });
     }
 
     fn handle_validation_key(&mut self, key: KeyEvent) {
@@ -1559,7 +1916,7 @@ impl WorkflowTuiState {
 
     fn move_left_selection(&mut self, delta: isize) {
         let len = match self.sub_tab {
-            WorkflowSubTab::Workflows => 0,
+            WorkflowSubTab::Workflows => self.workflows.len(),
             WorkflowSubTab::Loops => self.loops.len(),
             WorkflowSubTab::Blocks => self.roles.len() + self.gate_templates.len(),
         };
@@ -1567,7 +1924,7 @@ impl WorkflowTuiState {
             return;
         }
         let cur = match self.sub_tab {
-            WorkflowSubTab::Workflows => 0,
+            WorkflowSubTab::Workflows => self.active_workflow_idx,
             WorkflowSubTab::Loops => self.active_loop_idx,
             WorkflowSubTab::Blocks => self.selected_bloco_idx,
         };
@@ -1581,7 +1938,10 @@ impl WorkflowTuiState {
             (cur + 1) % len
         };
         match self.sub_tab {
-            WorkflowSubTab::Workflows => return,
+            WorkflowSubTab::Workflows => {
+                self.active_workflow_idx = next;
+                self.selected_step_idx = 0;
+            }
             WorkflowSubTab::Loops => {
                 self.active_loop_idx = next;
                 self.selected_stage_idx = 0;
@@ -1596,7 +1956,22 @@ impl WorkflowTuiState {
 
     fn reorder_selected(&mut self, delta: isize) {
         match self.sub_tab {
-            WorkflowSubTab::Workflows => {}
+            WorkflowSubTab::Workflows => {
+                let idx = self.selected_step_idx;
+                let Some(wf) = self.active_workflow_mut() else {
+                    return;
+                };
+                if wf.steps.len() < 2 {
+                    return;
+                }
+                let target = (idx as isize + delta).clamp(0, wf.steps.len() as isize - 1) as usize;
+                if target != idx {
+                    wf.steps.swap(idx, target);
+                    wf.dirty = true;
+                    self.selected_step_idx = target;
+                    self.status_message = Some(format!("Step moved to position {}.", target + 1));
+                }
+            }
             WorkflowSubTab::Loops => {
                 let idx = self.selected_stage_idx;
                 let roles = self.roles_map();
@@ -1646,7 +2021,10 @@ impl WorkflowTuiState {
 
     fn open_toml_modal(&mut self) {
         let content = match self.sub_tab {
-            WorkflowSubTab::Workflows => String::new(),
+            WorkflowSubTab::Workflows => self
+                .active_workflow()
+                .map(|w| w.to_toml())
+                .unwrap_or_else(|| "# No workflow selected".to_string()),
             WorkflowSubTab::Loops => self
                 .active_loop()
                 .map(|l| l.to_toml())
@@ -1669,13 +2047,46 @@ impl WorkflowTuiState {
             }
         };
         self.toml_modal_content = content;
+        self.toml_modal_title = " TOML Preview (read-only) [Esc/v] ".to_string();
         self.toml_modal_scroll = 0;
         self.input_mode = InputMode::TomlModal;
     }
 
+    fn save_workflow(&mut self) {
+        let Some(wf) = self.active_workflow() else {
+            return;
+        };
+        if wf.legacy {
+            self.status_message = Some("Legacy loop file: cannot save as workflow.".to_string());
+            return;
+        }
+        if let Err(e) = wf.to_pipeline_definition() {
+            self.status_message = Some(format!("Invalid workflow: {e}"));
+            return;
+        }
+        let raw = wf.to_toml();
+        let name = wf.name.clone();
+        let result =
+            ensure_dir_no_symlink(&self.repo_root, &[".loops", "workflows"]).and_then(|dir| {
+                let path = dir.join(format!("{name}.toml"));
+                atomic_write_no_symlink(&path, &raw, 0o644)?;
+                Ok(path)
+            });
+        match result {
+            Ok(path) => {
+                if let Some(wf) = self.active_workflow_mut() {
+                    wf.path = path.clone();
+                    wf.dirty = false;
+                }
+                self.status_message = Some(format!("Workflow saved to {}", path.display()));
+            }
+            Err(err) => self.status_message = Some(format!("Failed to save Workflow: {err}")),
+        }
+    }
+
     fn save_active_item(&mut self) {
         match self.sub_tab {
-            WorkflowSubTab::Workflows => {}
+            WorkflowSubTab::Workflows => self.save_workflow(),
             WorkflowSubTab::Loops => {
                 let Some(lp) = self.loops.get(self.active_loop_idx) else {
                     return;
@@ -1752,7 +2163,11 @@ impl WorkflowTuiState {
 
     fn start_create_new(&mut self) {
         match self.sub_tab {
-            WorkflowSubTab::Workflows => {}
+            WorkflowSubTab::Workflows => self.begin_text_edit(
+                "New Workflow (slug [a-z0-9-]+):".to_string(),
+                String::new(),
+                EditTarget::NewWorkflowName,
+            ),
             WorkflowSubTab::Loops => {
                 self.begin_text_edit(
                     "New Loop (slug [a-z0-9-]+):".to_string(),
@@ -1784,7 +2199,27 @@ impl WorkflowTuiState {
 
     fn start_add_item(&mut self) {
         match self.sub_tab {
-            WorkflowSubTab::Workflows => {}
+            WorkflowSubTab::Workflows => {
+                let first_loop = self.loops.first().map(|l| l.name.clone());
+                let Some(wf) = self.active_workflow_mut() else {
+                    return;
+                };
+                if wf.legacy {
+                    return;
+                }
+                let mut step = WorkflowStepDraft::default();
+                if let Some(name) = first_loop {
+                    step.loop_name = name;
+                }
+                let mut n = wf.steps.len() + 1;
+                while wf.steps.iter().any(|s| s.id == format!("step-{n}")) {
+                    n += 1;
+                }
+                step.id = format!("step-{n}");
+                wf.steps.push(step);
+                wf.dirty = true;
+                self.selected_step_idx = wf.steps.len() - 1;
+            }
             WorkflowSubTab::Loops => {
                 if self.active_loop().is_none() {
                     return;
@@ -1813,7 +2248,23 @@ impl WorkflowTuiState {
 
     fn request_delete_item(&mut self) {
         match self.sub_tab {
-            WorkflowSubTab::Workflows => {}
+            WorkflowSubTab::Workflows => {
+                let idx = self.selected_step_idx;
+                let Some(wf) = self.active_workflow() else {
+                    return;
+                };
+                if wf.steps.len() <= 1 {
+                    self.status_message = Some("A workflow needs at least one step.".to_string());
+                    return;
+                }
+                if let Some(st) = wf.steps.get(idx) {
+                    self.confirm_prompt = Some((
+                        format!("Remove Step '{}'? [y/N]", st.id),
+                        ConfirmAction::DeleteWorkflowStep(idx),
+                    ));
+                    self.input_mode = InputMode::ConfirmModal;
+                }
+            }
             WorkflowSubTab::Loops => {
                 let Some(lp) = self.active_loop() else {
                     return;
@@ -1975,7 +2426,35 @@ impl WorkflowTuiState {
 
     fn trigger_run(&mut self) {
         match self.sub_tab {
-            WorkflowSubTab::Workflows => {}
+            WorkflowSubTab::Workflows => {
+                let Some(wf) = self.active_workflow() else {
+                    self.status_message = Some("No Workflow selected.".to_string());
+                    return;
+                };
+                if wf.legacy {
+                    self.status_message =
+                        Some("Execution blocked: legacy loop file, not a workflow".to_string());
+                    return;
+                }
+                if let Some(err) = self.workflow_validation_report().errors.first() {
+                    self.status_message = Some(format!("Execution blocked: {}", err.message));
+                    return;
+                }
+                if wf.dirty {
+                    self.status_message =
+                        Some("Workflow has unsaved changes: save first (s)".to_string());
+                    return;
+                }
+                let name = wf.name.clone();
+                self.status_message = None;
+                self.confirm_prompt = Some((
+                    format!(
+                        "Run workflow {name}? A new branch workflow/{name}-<run-id> is created; your current branch is not touched. [y/N]"
+                    ),
+                    ConfirmAction::RunWorkflow(name),
+                ));
+                self.input_mode = InputMode::ConfirmModal;
+            }
             WorkflowSubTab::Loops => {
                 let Some(lp) = self.active_loop() else {
                     self.status_message = Some("No Loop selected.".to_string());
@@ -2581,6 +3060,28 @@ impl WorkflowTuiState {
                 self.selected_stage_idx = 0;
                 self.status_message = Some(format!("Loop '{slug}' criado."));
             }
+            EditTarget::WorkflowStepId(idx) => {
+                let id = val.trim().to_string();
+                if !is_valid_slug(&id, 48) {
+                    self.status_message = Some(format!("Invalid step id '{id}'."));
+                    return;
+                }
+                if let Some(wf) = self.active_workflow_mut() {
+                    if wf
+                        .steps
+                        .iter()
+                        .enumerate()
+                        .any(|(i, s)| i != idx && s.id == id)
+                    {
+                        self.status_message = Some(format!("Step id '{id}' already exists."));
+                        return;
+                    }
+                    if let Some(s) = wf.steps.get_mut(idx) {
+                        s.id = id;
+                        wf.dirty = true;
+                    }
+                }
+            }
             EditTarget::WorkflowStepPrompt(idx) => {
                 if let Some(wf) = self.active_workflow_mut() {
                     if let Some(s) = wf.steps.get_mut(idx) {
@@ -2860,30 +3361,8 @@ impl WorkflowTuiState {
                 }
             }
             EditTarget::ResumeStepPrompt(run_id) => {
-                let run_dir = self
-                    .repo_root
-                    .join(".loops")
-                    .join("workflow-runs")
-                    .join(&run_id);
-                if let Ok(mut state) = load_pipeline_state(&run_dir) {
-                    if state.status == WorkflowRunStatus::Paused {
-                        let idx = state.current_step_index;
-                        if !val.trim().is_empty() {
-                            if let Some(s) = state.steps.get_mut(idx) {
-                                s.prompt_override = Some(val);
-                            }
-                        }
-                        state.status = WorkflowRunStatus::Running;
-                        if let Some(s) = state.steps.get_mut(idx) {
-                            s.status = StepOutcomeStatus::Running;
-                        }
-                        let _ = save_pipeline_state(&run_dir, &state);
-                        if let Some(wf) = self.active_workflow_mut() {
-                            wf.run_state = Some(state);
-                        }
-                        self.status_message = Some(format!("Step {} retomado.", idx + 1));
-                    }
-                }
+                let args = launch::workflow_resume_args(&run_id, Some(&val));
+                self.spawn_cli(&args, format!("Resuming run {run_id}"));
             }
         }
     }
@@ -3176,56 +3655,17 @@ impl WorkflowTuiState {
                         Some(format!("Template '{}' removed.", tpl.template.name));
                 }
             }
+            ConfirmAction::RunWorkflow(name) => {
+                let args = launch::workflow_run_args(&name);
+                self.spawn_cli(&args, format!("Workflow '{name}' launched"));
+            }
             ConfirmAction::SkipPausedStep(run_id) => {
-                let run_dir = self
-                    .repo_root
-                    .join(".loops")
-                    .join("workflow-runs")
-                    .join(&run_id);
-                if let Ok(mut state) = load_pipeline_state(&run_dir) {
-                    if state.status == WorkflowRunStatus::Paused {
-                        let idx = state.current_step_index;
-                        if let Some(s) = state.steps.get_mut(idx) {
-                            s.status = StepOutcomeStatus::Skipped;
-                        }
-                        state.current_step_index += 1;
-                        if state.current_step_index >= state.steps.len() {
-                            state.status = WorkflowRunStatus::Completed;
-                        } else {
-                            state.status = WorkflowRunStatus::Running;
-                        }
-                        let _ = save_pipeline_state(&run_dir, &state);
-                        if let Some(wf) = self.active_workflow_mut() {
-                            wf.run_state = Some(state);
-                        }
-                        self.status_message = Some(format!("Step {} skipped (Skipped).", idx + 1));
-                    }
-                }
+                let args = launch::workflow_control_args("skip", &run_id);
+                self.spawn_cli(&args, format!("Skipping step of run {run_id}"));
             }
             ConfirmAction::AbortPausedRun(run_id) => {
-                let run_dir = self
-                    .repo_root
-                    .join(".loops")
-                    .join("workflow-runs")
-                    .join(&run_id);
-                if let Ok(mut state) = load_pipeline_state(&run_dir) {
-                    if state.status == WorkflowRunStatus::Paused {
-                        state.status = WorkflowRunStatus::Aborted;
-                        let _ = save_pipeline_state(&run_dir, &state);
-                        if let Some(wf) = self.active_workflow_mut() {
-                            wf.run_state = Some(state);
-                        }
-                        self.status_message = Some("Workflow aborted.".to_string());
-                    }
-                }
-            }
-            ConfirmAction::CancelRunningWorkflow => {
-                if let Some(flag) = &self.running_workflow_cancel {
-                    flag.store(true, Ordering::SeqCst);
-                }
-                self.running_workflow_cancel = None;
-                self.running_workflow_name = None;
-                self.status_message = Some("Run cancelled (CANCELLED).".to_string());
+                let args = launch::workflow_control_args("abort", &run_id);
+                self.spawn_cli(&args, format!("Aborting run {run_id}"));
             }
             ConfirmAction::CopyPresetLoopToRepo(idx) => {
                 if let Some(lp) = self.loops.get(idx).cloned() {
@@ -3327,7 +3767,24 @@ impl WorkflowTuiState {
                     "1 / 2 / 3",
                     "Switch sub-tab (Workflows / Loops / Blocks)",
                 )];
-                if self.sub_tab != WorkflowSubTab::Workflows {
+                if self.sub_tab == WorkflowSubTab::Workflows {
+                    entries.extend([
+                        KeyEntry::new("j/k ↑/↓", "Move selection").hint("Nav"),
+                        KeyEntry::new("Tab/Enter/l", "Toggle list / step cards").hint("Steps"),
+                        KeyEntry::new("Enter (cards)", "Edit the selected step").hint("Edit"),
+                        KeyEntry::new("n", "New workflow").hint("New"),
+                        KeyEntry::new("a", "Add a step").hint("Add"),
+                        KeyEntry::new("Delete/d", "Remove the step").hint("Del"),
+                        KeyEntry::new("J/K", "Reorder steps").hint("Reorder"),
+                        KeyEntry::new("s", "Save").hint("Save"),
+                        KeyEntry::new("v", "View TOML").hint("TOML"),
+                        KeyEntry::new("R", "Run Workflow").hint("Run"),
+                    ]);
+                    for a in self.available_run_actions() {
+                        let (key, desc) = a.label().split_once(' ').unwrap_or((a.label(), ""));
+                        entries.push(KeyEntry::new(key.trim_matches(['[', ']']), desc));
+                    }
+                } else {
                     entries.extend([
                         KeyEntry::new("j/k ↑/↓", "Move selection").hint("Nav"),
                         KeyEntry::new(
@@ -3383,40 +3840,8 @@ impl WorkflowTuiState {
             .split(chunks[1]);
 
         if self.sub_tab == WorkflowSubTab::Workflows {
-            let block = |title: &str| {
-                Block::default()
-                    .title(title.to_string())
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(theme.border))
-            };
-            let lines: Vec<Line> = if self.workflows.is_empty() {
-                vec![Line::from(Span::styled(
-                    " No workflows yet",
-                    Style::default().fg(theme.muted),
-                ))]
-            } else {
-                self.workflows
-                    .iter()
-                    .map(|w| {
-                        if w.legacy {
-                            Line::from(vec![
-                                Span::raw(format!(" {} ", w.name)),
-                                Span::styled(
-                                    "legacy loop file",
-                                    Style::default().fg(theme.warning),
-                                ),
-                            ])
-                        } else {
-                            Line::from(format!(" {}", w.name))
-                        }
-                    })
-                    .collect()
-            };
-            frame.render_widget(
-                Paragraph::new(lines).block(block(" Workflows ")),
-                body_chunks[0],
-            );
-            frame.render_widget(block(" Inspector "), body_chunks[1]);
+            self.render_workflows_list(frame, body_chunks[0], theme);
+            self.render_workflow_inspector(frame, body_chunks[1], theme);
         } else if self.sub_tab == WorkflowSubTab::Loops {
             self.render_loops_list(frame, body_chunks[0], theme);
             self.render_loop_inspector(frame, body_chunks[1], theme, hit_map);
@@ -3827,6 +4252,238 @@ impl WorkflowTuiState {
         frame.render_widget(para, area);
     }
 
+    fn render_workflows_list(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let border = if self.focus == FocusPane::LeftList {
+            theme.border_focus
+        } else {
+            theme.border
+        };
+        let items: Vec<ListItem> = if self.workflows.is_empty() {
+            vec![ListItem::new(Span::styled(
+                " No workflows yet",
+                Style::default().fg(theme.muted),
+            ))]
+        } else {
+            self.workflows
+                .iter()
+                .map(|w| {
+                    let mut spans = vec![Span::styled(
+                        w.name.clone(),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    )];
+                    if w.dirty {
+                        spans.push(Span::raw("*"));
+                    }
+                    if w.legacy {
+                        spans.push(Span::styled(
+                            "  legacy loop file",
+                            Style::default().fg(theme.warning),
+                        ));
+                    } else {
+                        spans.push(Span::styled(
+                            format!("  {} step(s)", w.steps.len()),
+                            Style::default().fg(theme.muted),
+                        ));
+                    }
+                    if let Some(st) = &w.run_state {
+                        let (icon, _, color) = run_status_display(st, self.pid_alive, theme);
+                        spans.push(Span::styled(format!(" {icon}"), Style::default().fg(color)));
+                    }
+                    ListItem::new(Line::from(spans))
+                })
+                .collect()
+        };
+        let mut state = ListState::default();
+        if !self.workflows.is_empty() {
+            state.select(Some(self.active_workflow_idx.min(self.workflows.len() - 1)));
+        }
+        let list = List::new(items)
+            .block(
+                Block::default()
+                    .title(format!(" Workflows ({}) ", self.workflows.len()))
+                    .title_top(
+                        Line::from(Span::styled(" + New ", Style::default().fg(theme.accent)))
+                            .right_aligned(),
+                    )
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(border)),
+            )
+            .highlight_style(
+                Style::default()
+                    .bg(theme.selection_bg)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("▶ ");
+        frame.render_stateful_widget(list, area, &mut state);
+    }
+
+    fn render_workflow_inspector(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let border = if self.focus == FocusPane::Inspector {
+            theme.border_focus
+        } else {
+            theme.border
+        };
+        let outer = Block::default()
+            .title(" Workflow Inspector ")
+            .title_top(
+                Line::from(Span::styled(
+                    " [View TOML] [Run Workflow] ",
+                    Style::default().fg(theme.accent),
+                ))
+                .right_aligned(),
+            )
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(border));
+        let inner = outer.inner(area);
+        frame.render_widget(outer, area);
+        let Some(wf) = self.active_workflow() else {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    " No Workflow — press [n]",
+                    Style::default().fg(theme.muted),
+                )),
+                inner,
+            );
+            return;
+        };
+        let run_h = if wf.run_state.is_some() { 5 } else { 0 };
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3.min(inner.height)),
+                Constraint::Min(0),
+                Constraint::Length(run_h.min(inner.height.saturating_sub(3))),
+            ])
+            .split(inner);
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled(
+                    format!("{}{}", wf.name, if wf.dirty { "*" } else { "" }),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    wf.description.clone(),
+                    Style::default().fg(theme.muted),
+                )),
+                Line::from(format!("Path: {}", wf.path.display())),
+            ]),
+            chunks[0],
+        );
+
+        // Step cards (4 rows each), scrolled to keep the selection visible.
+        const CARD_H: u16 = 4;
+        let cards_area = chunks[1];
+        let per_page = (cards_area.height / CARD_H) as usize;
+        if per_page > 0 {
+            let selected = self.selected_step_idx.min(wf.steps.len().saturating_sub(1));
+            let first = (selected + 1).saturating_sub(per_page);
+            for (row, (i, step)) in wf
+                .steps
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(per_page)
+                .enumerate()
+            {
+                let rect = Rect::new(
+                    cards_area.x,
+                    cards_area.y + row as u16 * CARD_H,
+                    cards_area.width,
+                    CARD_H,
+                );
+                let card_border = if i == selected && self.focus == FocusPane::Inspector {
+                    theme.border_focus
+                } else {
+                    theme.border
+                };
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(card_border));
+                let card_inner = block.inner(rect);
+                frame.render_widget(block, rect);
+                let width = card_inner.width as usize;
+                let loop_missing = !self.loops.iter().any(|l| l.name == step.loop_name);
+                let loop_style = if loop_missing {
+                    Style::default().fg(theme.danger)
+                } else {
+                    Style::default()
+                };
+                let policies = format!(
+                    "on_escalate={} · on_error={}",
+                    policy_str(step.on_escalate),
+                    policy_str(step.on_error)
+                );
+                let head = format!("{}. {} → loop: ", i + 1, step.id);
+                let loop_label = if loop_missing {
+                    format!("{} (not found)", step.loop_name)
+                } else {
+                    step.loop_name.clone()
+                };
+                let used = head.chars().count() + loop_label.chars().count();
+                let pad = width.saturating_sub(used + policies.chars().count()).max(1);
+                let line1 = Line::from(vec![
+                    Span::styled(head, Style::default().add_modifier(Modifier::BOLD)),
+                    Span::styled(loop_label, loop_style),
+                    Span::raw(" ".repeat(pad)),
+                    Span::styled(policies, Style::default().fg(theme.muted)),
+                ]);
+                let text = match step.input_kind {
+                    StepInputKind::Prompt => {
+                        format!("prompt: \"{}\"", step.prompt.replace('\n', " "))
+                    }
+                    StepInputKind::InputFile => format!("input_file: {}", step.input_file),
+                };
+                let icon = wf
+                    .run_state
+                    .as_ref()
+                    .and_then(|r| r.steps.get(i))
+                    .map(|r| step_status_icon(r.status))
+                    .unwrap_or("");
+                let text = truncate_chars(&text, width.saturating_sub(2));
+                let pad2 = width.saturating_sub(text.chars().count() + 1);
+                let line2 = Line::from(vec![
+                    Span::styled(text, Style::default().fg(theme.muted)),
+                    Span::raw(" ".repeat(pad2)),
+                    Span::raw(icon),
+                ]);
+                frame.render_widget(Paragraph::new(vec![line1, line2]), card_inner);
+            }
+        }
+
+        // Last run.
+        if let Some(st) = &wf.run_state {
+            let (icon, label, color) = run_status_display(st, self.pid_alive, theme);
+            let actions: Vec<Span> = run_actions(st, self.pid_alive)
+                .into_iter()
+                .flat_map(|a| {
+                    [
+                        Span::styled(a.label(), Style::default().fg(theme.accent)),
+                        Span::raw("  "),
+                    ]
+                })
+                .collect();
+            let lines = vec![
+                Line::from(vec![
+                    Span::raw(format!("{} ", st.pipeline_run_id)),
+                    Span::styled(format!("{icon} {label}"), Style::default().fg(color)),
+                ]),
+                Line::from(format!("branch {}", st.branch)),
+                Line::from(actions),
+            ];
+            frame.render_widget(
+                Paragraph::new(lines).block(
+                    Block::default()
+                        .title(" Last run ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(theme.border)),
+                ),
+                chunks[2],
+            );
+        }
+    }
+
     fn render_loops_list(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let border = if self.focus == FocusPane::LeftList {
             theme.border_focus
@@ -4109,10 +4766,27 @@ impl WorkflowTuiState {
         let Some(modal) = self.editor_modal else {
             return;
         };
+        if modal == EditorModal::Step {
+            let Some(step) = self
+                .active_workflow()
+                .and_then(|w| w.steps.get(self.selected_step_idx))
+            else {
+                return;
+            };
+            self.render_modal_rows(
+                frame,
+                area,
+                theme,
+                format!(" Edit step: {} ", step.id),
+                step_field_rows(step),
+            );
+            return;
+        }
         let Some(lp) = self.active_loop() else {
             return;
         };
         let (title, rows): (String, Vec<(String, String)>) = match modal {
+            EditorModal::Step => return,
             EditorModal::LoopSettings => (
                 " Loop settings ".to_string(),
                 vec![
@@ -4140,6 +4814,17 @@ impl WorkflowTuiState {
                 (format!(" Edit stage: {} ", st.id), stage_field_rows(st))
             }
         };
+        self.render_modal_rows(frame, area, theme, title, rows);
+    }
+
+    fn render_modal_rows(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        theme: &Theme,
+        title: String,
+        rows: Vec<(String, String)>,
+    ) {
         let popup = centered_rect(70, 70, area);
         frame.render_widget(Clear, popup);
         let items: Vec<ListItem> = rows
@@ -4172,7 +4857,7 @@ impl WorkflowTuiState {
         let para = Paragraph::new(self.toml_modal_content.as_str())
             .block(
                 Block::default()
-                    .title(" TOML Preview (read-only) [Esc/v] ")
+                    .title(self.toml_modal_title.as_str())
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(theme.border_focus)),
             )
@@ -4882,7 +5567,9 @@ pub fn render_loop_flow_diagram(stages: &[StageDraft], theme: &Theme) -> Vec<Lin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::loops::pipeline::{StepRunRecord, PIPELINE_STATE_SCHEMA_VERSION};
+    use crate::loops::pipeline::{
+        save_pipeline_state, StepRunRecord, PIPELINE_STATE_SCHEMA_VERSION,
+    };
     use ratatui::backend::TestBackend;
     use tempfile::TempDir;
 
@@ -5004,7 +5691,7 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_files_still_load_but_never_reach_the_ui() {
+    fn workflow_files_load_and_loops_tab_keys_never_touch_them() {
         let tmp = TempDir::new().unwrap();
         let pipelines_dir = tmp.path().join(".loops").join("workflows");
         fs::create_dir_all(&pipelines_dir).unwrap();
@@ -5014,22 +5701,18 @@ mod tests {
         )
         .unwrap();
         let mut state = WorkflowTuiState::new(tmp.path().to_path_buf(), None);
-        // Parse/load is kept for future use...
         assert!(state.workflows.iter().any(|w| w.name == "legacy"));
-        // ...but no key reaches pipeline state from either sub-tab.
-        let before = state.workflows.len();
-        for tab in ['1', '2'] {
-            state.handle_key(key(KeyCode::Char(tab))).unwrap();
-            for ch in ['J', 'K', 'a', 'd', 'R', 'C', 'r', 'S', 'X'] {
-                state.handle_key(key(KeyCode::Char(ch))).unwrap();
-                if state.input_mode != InputMode::Normal {
-                    state.handle_key(key(KeyCode::Esc)).unwrap();
-                }
+        state.handle_key(key(KeyCode::Char('2'))).unwrap();
+        for ch in ['J', 'K', 'a', 'd', 'R', 'r', 'S', 'X'] {
+            state.handle_key(key(KeyCode::Char(ch))).unwrap();
+            if state.input_mode != InputMode::Normal {
+                state.handle_key(key(KeyCode::Esc)).unwrap();
             }
         }
-        assert_eq!(state.workflows.len(), before);
-        assert!(state.workflows.iter().all(|w| !w.dirty));
-        assert!(state.running_workflow_cancel.is_none());
+        assert!(state
+            .workflows
+            .iter()
+            .all(|w| !w.dirty && w.steps.len() == 1));
     }
 
     #[test]
@@ -5273,40 +5956,12 @@ on_fail = "repro"
         assert_eq!(state.input_mode, InputMode::Normal);
     }
 
-    #[test]
-    fn paused_pipeline_state_still_loads_but_has_no_ui_actions() {
-        let tmp = TempDir::new().unwrap();
-        let pipelines_dir = tmp.path().join(".loops").join("workflows");
-        let run_dir = tmp
-            .path()
-            .join(".loops")
-            .join("workflow-runs")
-            .join("run-1");
-        fs::create_dir_all(&pipelines_dir).unwrap();
-        fs::create_dir_all(&run_dir).unwrap();
-
-        fs::write(
-            pipelines_dir.join("pipe.toml"),
-            r#"
-name = "pipe"
-[[steps]]
-id = "s1"
-loop = "fast-worker-reviewer"
-prompt = "Step 1"
-
-[[steps]]
-id = "s2"
-loop = "fast-worker-reviewer"
-prompt = "Step 2"
-"#,
-        )
-        .unwrap();
-
-        let paused_state = WorkflowRunState {
+    fn run_state_for(status: WorkflowRunStatus, pid: Option<u32>) -> WorkflowRunState {
+        WorkflowRunState {
             schema_version: PIPELINE_STATE_SCHEMA_VERSION,
             pipeline_run_id: "run-1".to_string(),
             workflow_name: "pipe".to_string(),
-            status: WorkflowRunStatus::Paused,
+            status,
             branch: "workflow/pipe-run-1".to_string(),
             base_commit: "abc".to_string(),
             current_head_commit: "abc".to_string(),
@@ -5314,12 +5969,12 @@ prompt = "Step 2"
             started_at_ms: 1000,
             finished_at_ms: None,
             active_loop_run_id: None,
-            runner_pid: None,
+            runner_pid: pid,
             steps: vec![
                 StepRunRecord {
                     step_index: 0,
                     step_id: "s1".to_string(),
-                    loop_name: "fast-worker-reviewer".to_string(),
+                    loop_name: "sample".to_string(),
                     loop_run_id: None,
                     status: StepOutcomeStatus::Error,
                     committed_sha: None,
@@ -5329,7 +5984,7 @@ prompt = "Step 2"
                 StepRunRecord {
                     step_index: 1,
                     step_id: "s2".to_string(),
-                    loop_name: "fast-worker-reviewer".to_string(),
+                    loop_name: "sample".to_string(),
                     loop_run_id: None,
                     status: StepOutcomeStatus::Pending,
                     committed_sha: None,
@@ -5337,23 +5992,236 @@ prompt = "Step 2"
                     reason: None,
                 },
             ],
-        };
-        save_pipeline_state(&run_dir, &paused_state).unwrap();
-
-        let mut state = WorkflowTuiState::new(tmp.path().to_path_buf(), None);
-        // The run state is still parsed for future use...
-        let loaded = state.active_workflow().unwrap().run_state.clone().unwrap();
-        assert_eq!(loaded.status, WorkflowRunStatus::Paused);
-        // ...but nothing in the UI renders it or acts on it.
-        let rendered = render_state(&state);
-        assert!(!rendered.contains("PAUSED"), "got:\n{rendered}");
-        for ch in ['S', 'r', 'X'] {
-            state.handle_key(key(KeyCode::Char(ch))).unwrap();
-            assert_eq!(state.input_mode, InputMode::Normal, "key {ch}");
         }
-        let unchanged = load_pipeline_state(&run_dir).unwrap();
-        assert_eq!(unchanged.status, WorkflowRunStatus::Paused);
-        assert_eq!(unchanged.steps[0].status, StepOutcomeStatus::Error);
+    }
+
+    const SAMPLE_WORKFLOW: &str = r#"
+name = "pipe"
+description = "demo"
+[[steps]]
+id = "s1"
+loop = "sample"
+prompt = "Step 1"
+
+[[steps]]
+id = "s2"
+loop = "ghost"
+input_file = "in.md"
+"#;
+
+    /// Workflows tab with `pipe` (2 steps; s2 points to a missing loop) and a stored run.
+    fn workflow_state_with_run(
+        tmp: &TempDir,
+        run: Option<WorkflowRunState>,
+        wf_toml: &str,
+    ) -> WorkflowTuiState {
+        let wf_dir = tmp.path().join(".loops").join("workflows");
+        fs::create_dir_all(&wf_dir).unwrap();
+        fs::write(wf_dir.join("pipe.toml"), wf_toml).unwrap();
+        let loops_dir = tmp.path().join(".loops").join("loops");
+        fs::create_dir_all(&loops_dir).unwrap();
+        fs::write(loops_dir.join("sample.toml"), SAMPLE_LOOP).unwrap();
+        if let Some(run) = run {
+            let run_dir = tmp
+                .path()
+                .join(".loops")
+                .join("workflow-runs")
+                .join("run-1");
+            fs::create_dir_all(&run_dir).unwrap();
+            save_pipeline_state(&run_dir, &run).unwrap();
+        }
+        let mut state = WorkflowTuiState::new(tmp.path().to_path_buf(), None);
+        state.sub_tab = WorkflowSubTab::Workflows;
+        state
+    }
+
+    #[test]
+    fn workflows_list_inspector_and_actions_follow_run_state() {
+        let cases = [
+            (
+                WorkflowRunStatus::Running,
+                Some(1),
+                true,
+                "[x] Stop",
+                &["[r] Resume", "[A] Abort"][..],
+            ),
+            (
+                WorkflowRunStatus::Paused,
+                None,
+                true,
+                "[r] Resume",
+                &["[x] Stop"][..],
+            ),
+            (
+                WorkflowRunStatus::Completed,
+                None,
+                true,
+                "[o] Logs",
+                &["[x] Stop", "[r] Resume", "[A] Abort"][..],
+            ),
+            (
+                WorkflowRunStatus::Running,
+                Some(1),
+                false,
+                "interrupted",
+                &["[x] Stop", "[r] Resume"][..],
+            ),
+        ];
+        for (status, pid, alive, expected, absent) in cases {
+            let tmp = TempDir::new().unwrap();
+            let mut state =
+                workflow_state_with_run(&tmp, Some(run_state_for(status, pid)), SAMPLE_WORKFLOW);
+            state.pid_alive = if alive { |_| true } else { |_| false };
+            let text = render_state(&state);
+            assert!(text.contains("Workflows (1)"), "{text}");
+            assert!(text.contains("+ New"));
+            assert!(text.contains("2 step(s)"));
+            assert!(text.contains("Workflow Inspector"));
+            assert!(text.contains("[View TOML]") && text.contains("[Run Workflow]"));
+            assert!(text.contains("1. s1 → loop: sample"));
+            assert!(text.contains("on_escalate=pause · on_error=pause"));
+            assert!(text.contains("prompt: \"Step 1\""));
+            assert!(text.contains("input_file: in.md"));
+            assert!(text.contains("ghost (not found)"));
+            assert!(text.contains("workflow/pipe-run-1"));
+            assert!(
+                text.contains(expected),
+                "{status:?}: missing {expected}\n{text}"
+            );
+            for a in absent {
+                assert!(!text.contains(a), "{status:?}: unexpected {a}");
+            }
+        }
+    }
+
+    #[test]
+    fn paused_run_controls_go_through_the_cli() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = workflow_state_with_run(
+            &tmp,
+            Some(run_state_for(WorkflowRunStatus::Paused, None)),
+            SAMPLE_WORKFLOW,
+        );
+        let fake = Arc::new(FakeSpawner::default());
+        state.spawner = fake.clone();
+
+        state.handle_key(key(KeyCode::Char('r'))).unwrap();
+        assert_eq!(state.input_mode, InputMode::EditingText);
+        type_text(&mut state, "go");
+        state.handle_key(key(KeyCode::Enter)).unwrap();
+        state.handle_key(key(KeyCode::Char('S'))).unwrap();
+        assert_eq!(state.input_mode, InputMode::ConfirmModal);
+        state.handle_key(key(KeyCode::Char('y'))).unwrap();
+        state.handle_key(key(KeyCode::Char('A'))).unwrap();
+        state.handle_key(key(KeyCode::Char('y'))).unwrap();
+        // Stop is not offered for a paused run.
+        state.handle_key(key(KeyCode::Char('x'))).unwrap();
+        assert_eq!(state.input_mode, InputMode::Normal);
+
+        let calls = fake.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                vec!["workflow", "resume", "run-1", "--prompt", "go"],
+                vec!["workflow", "skip", "run-1"],
+                vec!["workflow", "abort", "run-1"],
+            ]
+        );
+
+        // Logs show runner.log.
+        let log = tmp.path().join(".loops/workflow-runs/run-1/runner.log");
+        fs::write(&log, "hello log").unwrap();
+        state.handle_key(key(KeyCode::Char('o'))).unwrap();
+        assert_eq!(state.input_mode, InputMode::TomlModal);
+        assert!(render_state(&state).contains("hello log"));
+    }
+
+    #[test]
+    fn run_workflow_confirms_then_spawns_and_is_blocked_by_errors() {
+        let tmp = TempDir::new().unwrap();
+        let ok_toml = SAMPLE_WORKFLOW.replace("ghost", "sample");
+        let mut state = workflow_state_with_run(&tmp, None, &ok_toml);
+        let fake = Arc::new(FakeSpawner::default());
+        state.spawner = fake.clone();
+
+        state.handle_key(key(KeyCode::Char('R'))).unwrap();
+        assert_eq!(state.input_mode, InputMode::ConfirmModal);
+        let text = render_state(&state);
+        assert!(text.contains("Run workflow pipe?"), "{text}");
+        assert!(text.contains("workflow/pipe-"));
+        state.handle_key(key(KeyCode::Char('y'))).unwrap();
+        assert_eq!(
+            fake.calls.lock().unwrap().clone(),
+            vec![vec!["workflow", "run", "pipe", "--background"]]
+        );
+
+        // Missing loop: blocked with the first validation error.
+        let tmp2 = TempDir::new().unwrap();
+        let mut blocked = workflow_state_with_run(&tmp2, None, SAMPLE_WORKFLOW);
+        let fake2 = Arc::new(FakeSpawner::default());
+        blocked.spawner = fake2.clone();
+        blocked.handle_key(key(KeyCode::Char('R'))).unwrap();
+        assert_eq!(blocked.input_mode, InputMode::Normal);
+        assert!(blocked
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Execution blocked: Step 's2': Loop 'ghost' not found"));
+        assert!(fake2.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn editing_a_step_and_saving_writes_the_expected_toml() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = workflow_state_with_run(&tmp, None, SAMPLE_WORKFLOW);
+
+        // List -> cards -> second step -> modal.
+        state.handle_key(key(KeyCode::Tab)).unwrap();
+        assert_eq!(state.focus, FocusPane::Inspector);
+        state.handle_key(key(KeyCode::Char('j'))).unwrap();
+        state.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(state.input_mode, InputMode::EditorModal);
+        let text = render_state(&state);
+        assert!(text.contains("Edit step: s2"), "{text}");
+
+        // Field 0: id.
+        state.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(state.input_mode, InputMode::EditingText);
+        for _ in 0..2 {
+            state.handle_key(key(KeyCode::Backspace)).unwrap();
+        }
+        type_text(&mut state, "review");
+        state.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(state.input_mode, InputMode::EditorModal);
+        // Field 1: loop picker (first loop is `sample`).
+        state.handle_key(key(KeyCode::Down)).unwrap();
+        state.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(state.input_mode, InputMode::SelectingOption);
+        state.handle_key(key(KeyCode::Enter)).unwrap();
+        // Field 2: switch to prompt; field 3: text.
+        state.handle_key(key(KeyCode::Down)).unwrap();
+        state.handle_key(key(KeyCode::Enter)).unwrap();
+        state.handle_key(key(KeyCode::Down)).unwrap();
+        state.handle_key(key(KeyCode::Enter)).unwrap();
+        type_text(&mut state, "hi");
+        state.handle_key(key(KeyCode::Enter)).unwrap();
+        // Field 5: on_error -> abort.
+        state.handle_key(key(KeyCode::Down)).unwrap();
+        state.handle_key(key(KeyCode::Down)).unwrap();
+        state.handle_key(key(KeyCode::Enter)).unwrap();
+        state.handle_key(key(KeyCode::Down)).unwrap();
+        state.handle_key(key(KeyCode::Down)).unwrap();
+        state.handle_key(key(KeyCode::Enter)).unwrap();
+        state.handle_key(key(KeyCode::Esc)).unwrap();
+        assert_eq!(state.input_mode, InputMode::Normal);
+
+        state.handle_key(key(KeyCode::Char('s'))).unwrap();
+        let saved = fs::read_to_string(tmp.path().join(".loops/workflows/pipe.toml")).unwrap();
+        assert_eq!(
+            saved,
+            "name = \"pipe\"\ndescription = \"demo\"\n\n[[steps]]\nid = \"s1\"\nloop = \"sample\"\nprompt = \"Step 1\"\non_escalate = \"pause\"\non_error = \"pause\"\n\n[[steps]]\nid = \"review\"\nloop = \"sample\"\nprompt = \"hi\"\non_escalate = \"pause\"\non_error = \"abort\"\n"
+        );
+        assert!(!state.active_workflow().unwrap().dirty);
     }
 
     #[test]
