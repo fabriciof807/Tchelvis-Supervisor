@@ -43,7 +43,14 @@ pub enum AssistantUiAction {
     AskBlocked,
     /// Send the current input.
     Send,
+    /// Apply the pending proposed actions to orch.db.
+    Apply,
+    /// Discard the pending proposed actions.
+    Discard,
 }
+
+/// Max action rows shown in the pending-actions banner.
+const BANNER_MAX_ROWS: usize = 4;
 
 const ASK_BLOCKED_PROMPT: &str = "What is blocked right now?";
 
@@ -68,6 +75,9 @@ pub struct AssistantTuiState {
     config_file_override: Option<PathBuf>,
     last_input_width: usize,
     last_max_scroll: u16,
+    /// First visible action row in the pending-actions banner.
+    banner_scroll: usize,
+    banner_rect: Rect,
     in_flight: Option<Receiver<Result<String>>>,
     /// Index in `messages` where the window last sent to the model starts (0 = nothing cut).
     last_cut: usize,
@@ -116,6 +126,8 @@ impl AssistantTuiState {
             config_file_override: None,
             last_input_width: 60,
             last_max_scroll: 0,
+            banner_scroll: 0,
+            banner_rect: Rect::default(),
             in_flight: None,
             last_cut: 0,
             history_error: None,
@@ -340,6 +352,28 @@ impl AssistantTuiState {
         SPINNER_FRAMES[self.spinner_tick % SPINNER_FRAMES.len()]
     }
 
+    /// Scroll the pending-actions banner (one row per action).
+    pub fn scroll_banner_by(&mut self, delta: i32) {
+        let max = self.pending_actions.len().saturating_sub(BANNER_MAX_ROWS);
+        let next = (self.banner_scroll as i64 + delta as i64).clamp(0, max as i64);
+        self.banner_scroll = next as usize;
+    }
+
+    /// Mouse wheel: scrolls the banner when over it, otherwise the chat.
+    pub fn scroll_at(&mut self, col: u16, row: u16, delta: i32) {
+        let r = self.banner_rect;
+        let over = !self.pending_actions.is_empty()
+            && col >= r.x
+            && col < r.x + r.width
+            && row >= r.y
+            && row < r.y + r.height;
+        if over {
+            self.scroll_banner_by(delta.signum());
+        } else {
+            self.scroll_by(delta);
+        }
+    }
+
     pub fn scroll_by(&mut self, delta: i32) {
         if delta < 0 {
             self.follow_bottom = false;
@@ -463,6 +497,12 @@ impl AssistantTuiState {
                 self.editing_input = false;
                 self.start_chat(prompt, selected_ticket_id);
             }
+            AssistantUiAction::Apply => {
+                if let Err(e) = self.apply_pending_actions() {
+                    self.status_message = Some(format!("✗ Apply failed: {e}"));
+                }
+            }
+            AssistantUiAction::Discard => self.discard_pending_actions(),
             AssistantUiAction::Clear => {
                 self.messages.clear();
                 self.pending_actions.clear();
@@ -523,6 +563,14 @@ impl AssistantTuiState {
             let res = client.complete(&msgs);
             let _ = tx.send(res);
         });
+    }
+
+    pub fn discard_pending_actions(&mut self) {
+        self.pending_actions.clear();
+        if let Some(id) = self.pending_msg_id.take() {
+            self.persist_outcome(id, Outcome::Discarded);
+        }
+        self.status_message = Some("Actions discarded".to_string());
     }
 
     pub fn apply_pending_actions(&mut self) -> Result<usize> {
@@ -599,13 +647,7 @@ impl AssistantTuiState {
                 let count = self.apply_pending_actions()?;
                 return Ok(count > 0);
             }
-            KeyCode::Char('D') => {
-                self.pending_actions.clear();
-                if let Some(id) = self.pending_msg_id.take() {
-                    self.persist_outcome(id, Outcome::Discarded);
-                }
-                self.status_message = Some("Actions discarded".to_string());
-            }
+            KeyCode::Char('D') => self.discard_pending_actions(),
             KeyCode::Char('L') => {
                 self.discovered_models.clear();
                 self.discovered_idx = 0;
@@ -626,6 +668,8 @@ impl AssistantTuiState {
             KeyCode::Char('c') => {
                 self.handle_ui_action(AssistantUiAction::Clear, selected_ticket_id)
             }
+            KeyCode::Char('[') => self.scroll_banner_by(-1),
+            KeyCode::Char(']') => self.scroll_banner_by(1),
             KeyCode::Up | KeyCode::Char('k') => {
                 self.scroll_by(-1);
             }
@@ -660,7 +704,7 @@ impl AssistantTuiState {
         let preview_height = if self.pending_actions.is_empty() {
             0
         } else {
-            (self.pending_actions.len() as u16 + 3).min(8)
+            (self.pending_actions.len() as u16).clamp(1, BANNER_MAX_ROWS as u16) + 2
         };
         let input_inner_width = area.width.saturating_sub(2).max(1) as usize;
         self.last_input_width = input_inner_width;
@@ -809,64 +853,105 @@ impl AssistantTuiState {
             frame.render_widget(Paragraph::new(lines).scroll((self.scroll, 0)), chat_inner);
         }
 
-        // 3. Pending actions preview
+        // 3. Pending actions banner
         if preview_height > 0 {
+            let n = self.pending_actions.len();
             let act_block = Block::default()
-                .title(" ◇ Proposed actions ([A] Apply to orch.db │ [D] Discard) ")
+                .title(format!(
+                    " ◇ {n} proposed orch.db action(s) pending confirmation: "
+                ))
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(theme.warning));
-            let act_lines: Vec<Line<'static>> = self
+            let mut act_lines: Vec<Line<'static>> = Vec::new();
+            self.banner_scroll = self.banner_scroll.min(n.saturating_sub(BANNER_MAX_ROWS));
+            for a in self
                 .pending_actions
                 .iter()
-                .map(|a| match a {
+                .skip(self.banner_scroll)
+                .take(BANNER_MAX_ROWS)
+            {
+                let (sigil, color, text) = match a {
                     AssistantAction::CreateTicket {
                         feature, id, title, ..
-                    } => Line::from(vec![
-                        Span::styled(
-                            "+ ",
-                            Style::default()
-                                .fg(theme.success)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!(
-                                "create_ticket {}/{}: {}",
-                                if feature.is_empty() {
-                                    "general"
-                                } else {
-                                    feature
-                                },
-                                id.as_deref().unwrap_or("auto"),
-                                title
-                            ),
-                            Style::default().fg(theme.text),
-                        ),
-                    ]),
+                    } => {
+                        let full = match (feature.is_empty(), id) {
+                            (false, Some(id)) => format!("{feature}/{id}"),
+                            (true, Some(id)) => id.clone(),
+                            _ => "auto".to_string(),
+                        };
+                        ("+ ", theme.success, format!("create {full}: \"{title}\""))
+                    }
                     AssistantAction::UpdateTicket {
                         id,
                         status,
                         summary_md,
                         ..
-                    } => Line::from(vec![
-                        Span::styled(
+                    } => {
+                        let mut fields = Vec::new();
+                        if status.is_some() {
+                            fields.push("status");
+                        }
+                        if summary_md.is_some() {
+                            fields.push("summary");
+                        }
+                        (
                             "~ ",
-                            Style::default()
-                                .fg(theme.warning)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!(
-                                "update_ticket {} (status={:?}, summary={})",
-                                id,
-                                status,
-                                summary_md.is_some()
-                            ),
-                            Style::default().fg(theme.text),
-                        ),
-                    ]),
-                })
-                .collect();
-            frame.render_widget(Paragraph::new(act_lines).block(act_block), chunks[3]);
+                            theme.warning,
+                            format!("update {id}: {}", fields.join(", ")),
+                        )
+                    }
+                };
+                act_lines.push(Line::from(vec![
+                    Span::styled(
+                        sigil,
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(text, Style::default().fg(theme.text)),
+                ]));
+            }
+            let banner = chunks[3];
+            self.banner_rect = banner;
+            let inner = act_block.inner(banner);
+            frame.render_widget(act_block, banner);
+            frame.render_widget(Paragraph::new(act_lines), inner);
+
+            // Buttons, right-aligned on the top border row (title row).
+            let apply = "[A] Apply";
+            let discard = "[D] Discard";
+            let dw = discard.chars().count() as u16;
+            let aw = apply.chars().count() as u16;
+            if banner.width > aw + dw + 24 {
+                let dx = banner.x + banner.width - dw - 2;
+                let ax = dx - aw - 1;
+                let drect = Rect::new(dx, banner.y, dw, 1);
+                let arect = Rect::new(ax, banner.y, aw, 1);
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        apply,
+                        Style::default()
+                            .fg(theme.success)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    arect,
+                );
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        discard,
+                        Style::default()
+                            .fg(theme.danger)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    drect,
+                );
+                hit_map.push(
+                    arect,
+                    HitTarget::Action(ActionId::Assistant(AssistantUiAction::Apply)),
+                );
+                hit_map.push(
+                    drect,
+                    HitTarget::Action(ActionId::Assistant(AssistantUiAction::Discard)),
+                );
+            }
         }
 
         // 4. Input bar (multiline, soft-wrapped, mouse-clickable)
@@ -1090,7 +1175,7 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(text.contains("create_ticket api/01: Add status endpoint"));
+        assert!(text.contains("create api/01: \"Add status endpoint\""));
         assert!(
             !text.contains('⏳'),
             "emojis should be replaced by icons/spinner"
@@ -1509,5 +1594,58 @@ mod tests {
         assert!(text.contains("◈ Assistant"));
         assert!(text.contains("hello there"));
         assert!(text.contains("cargo test"));
+    }
+
+    #[test]
+    fn banner_lists_actions_and_buttons_apply_and_discard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("orch.db");
+        let mut a = new_state(tmp.path(), &db);
+        let reply = r###"```tchelvis-actions
+[{"action":"create_ticket","id":"01","feature":"api","title":"One","status":"ready"},
+ {"action":"create_ticket","id":"02","feature":"api","title":"Two","status":"ready"},
+ {"action":"create_ticket","id":"03","feature":"api","title":"Three","status":"ready"},
+ {"action":"create_ticket","id":"04","feature":"api","title":"Four","status":"ready"},
+ {"action":"create_ticket","id":"05","feature":"api","title":"Five","status":"ready"}]
+```"###;
+        exchange(&mut a, "plan", reply);
+        let (text, hits) = render_with_hits(&mut a);
+        assert!(text.contains("5 proposed orch.db action(s) pending confirmation:"));
+        assert!(text.contains("+ create api/01: \"One\""));
+        assert!(!text.contains("more") && !text.contains("api/05"),);
+        a.scroll_banner_by(5);
+        let (text, _) = render_with_hits(&mut a);
+        assert!(text.contains("api/05"));
+        a.scroll_banner_by(-5);
+        find_action(&hits, AssistantUiAction::Apply);
+        let (c, r) = find_action(&hits, AssistantUiAction::Discard);
+        assert_eq!(
+            hits.hit_test(c, r),
+            Some(&HitTarget::Action(ActionId::Assistant(
+                AssistantUiAction::Discard
+            )))
+        );
+        a.handle_ui_action(AssistantUiAction::Discard, None);
+        assert!(a.pending_actions.is_empty());
+        assert!(OrchStore::open(&db)
+            .unwrap()
+            .get_ticket("api/01")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn apply_button_writes_to_orch_db() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("orch.db");
+        let mut a = new_state(tmp.path(), &db);
+        exchange(&mut a, "plan", PLAN_REPLY);
+        a.handle_ui_action(AssistantUiAction::Apply, None);
+        assert!(a.pending_actions.is_empty());
+        assert!(OrchStore::open(&db)
+            .unwrap()
+            .get_ticket("api/01")
+            .unwrap()
+            .is_some());
     }
 }
