@@ -21,7 +21,10 @@ impl Spawner for ProcessSpawner {
         let exe = std::env::current_exe()?;
         let mut cmd = Command::new(exe);
         cmd.current_dir(cwd).args(args);
-        if std::env::var_os("HC_TERMINAL_ID").is_some() {
+        // `workflow` runs detach themselves (`--background`); it has no `--detach` flag.
+        if std::env::var_os("HC_TERMINAL_ID").is_some()
+            && args.first().map(String::as_str) != Some("workflow")
+        {
             cmd.arg("--detach");
         }
         cmd.stdin(Stdio::null())
@@ -46,4 +49,29 @@ pub fn run_input_file_args(loop_name: &str, path: &str) -> Vec<String> {
         "--input-file".into(),
         path.into(),
     ]
+}
+
+/// Args for starting a workflow run in the background.
+pub fn workflow_run_args(name: &str) -> Vec<String> {
+    vec![
+        "workflow".into(),
+        "run".into(),
+        name.into(),
+        "--background".into(),
+    ]
+}
+
+/// Args for resuming a paused workflow run, optionally replacing the step prompt.
+pub fn workflow_resume_args(run_id: &str, prompt: Option<&str>) -> Vec<String> {
+    let mut args = vec!["workflow".into(), "resume".into(), run_id.into()];
+    if let Some(p) = prompt.filter(|p| !p.trim().is_empty()) {
+        args.push("--prompt".into());
+        args.push(p.into());
+    }
+    args
+}
+
+/// Args for `workflow skip|abort|stop <run-id>`.
+pub fn workflow_control_args(verb: &str, run_id: &str) -> Vec<String> {
+    vec!["workflow".into(), verb.into(), run_id.into()]
 }
