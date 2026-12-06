@@ -1,5 +1,19 @@
 # Decisions
 
+## 2026-12-05 - TUI UX mockup adaptation and the Workflow's return
+
+- **Decision (reverts "Terminology: block, loop, workflow, pipeline"):** the `[2] Workflows & Loops` tab is back (the label `[2] Loops` is reverted) with three sub-tabs, `[1] Workflows`, `[2] Loops` and `[3] Blocks` (keys `1`/`2`/`3` inside the tab; the "`3` ignored" rule is reverted).
+- **Decision:** a **Workflow** is the old Pipeline under a new name: the same definition, validation and `PipelineRunner`, now with a real executor and the `tchelvis workflow` subcommand (`list`, `run`, `status`, `resume`, `skip`, `abort`, `stop`). "Pipeline" is only kept as a note in the glossary and in the migration doc.
+- **Decision (reverts "Board project tabs (one per repository) and General", in part):** project tabs stay, and the current project's tab is the active one on open. `Runs without ticket` leaves each project and exists only in the `General` tab, below the general tickets.
+- **Decision:** all UI text is in English.
+- **Decision:** `[e]` opens an edit modal for the ticket; `Ctrl+G` opens `$EDITOR` (the old `[e]` behaviour), as in the Assistant. `D` deletes a ticket after confirmation.
+- **Decision:** status icons are `● ○ ! ✓ ✗ ◌ –`; no emojis (the M2 rule), so the proposal's `⏳` became `◌` and `⚠` became `▲`.
+- **Decision:** the Loops sub-tab shows one card per stage plus the diagram; `Enter` on a card edits that stage's fields.
+- **Decision:** new on-disk layout: loops in `.loops/loops/*.toml`, workflows in `.loops/workflows/*.toml`, workflow runs in `.loops/workflow-runs/<id>/`. Existing repositories are migrated once by a standalone script (not a product feature); there is no read fallback, and the TUI and `tchelvis workflow run` warn `old .loops layout detected`. See `docs/migrations/2026-12-loops-layout.md`.
+- **Decision (adjusts "Fixed two-line ticket header"):** the header stays two lines; line 2 is `Loop: <name>` (plus `Priority` when not `normal`).
+- **Decision:** `?` opens a window listing the key bindings of the current screen (tab, sub-tab, focus and modal).
+- **Rationale:** the mockups make the TUI easier to scan, and chained loops were useful enough to bring back under a name that no longer clashes with the loop. Older entries below are kept as history. Spec: `docs/superpowers/specs/2026-12-05-tui-ux-mockup-adaptation-design.md`.
+
 ## 2026-12-05 - Manual ticket status targets in the board
 
 - **Decision:** the board status selector (`s`) offers only `backlog`, `ready`, `needs_decision`, `done` and `cancelled`. `running` and `merged` belong to the loop and `failed` is an execution result, so none of them is a manual target (to reopen a failed ticket, pick `ready` or `backlog`).
