@@ -4,16 +4,17 @@ use crate::assistant::context::{
     build_plan_tickets_messages, build_summarize_ticket_messages, parse_assistant_actions,
     AssistantAction,
 };
-use crate::assistant::history::{
-    append_message, clear_history, load_history, set_outcome, Outcome,
-};
 use crate::assistant::discover::{
     apply_discovered_model, discover_local_models, save_assistant_config, DiscoveredModel,
 };
+use crate::assistant::history::{
+    append_message, clear_history, load_history, set_outcome, Outcome,
+};
 use crate::config::{AssistantConfig, CockpitPaths};
 use crate::orch::store::OrchStore;
+use crate::tui::keys::{KeyContext, KeyEntry, KeySection};
 use crate::tui::markdown::render_markdown;
-use crate::tui::mouse::{HitMap, HitTarget};
+use crate::tui::mouse::{ActionId, HitMap, HitTarget};
 use crate::tui::text_input::TextInput;
 use crate::tui::theme::Theme;
 use anyhow::Result;
@@ -21,7 +22,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -29,6 +30,29 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_INPUT_VISIBLE_ROWS: u16 = 6;
+
+/// Clickable Assistant actions; each has an equivalent key and goes through `handle_ui_action`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssistantUiAction {
+    /// Fill the input with `/plan ` and focus it.
+    Plan,
+    /// Summarize the ticket selected in the Board.
+    Summarize,
+    Clear,
+    /// Send the canned "What is blocked right now?" question.
+    AskBlocked,
+    /// Send the current input.
+    Send,
+    /// Apply the pending proposed actions to orch.db.
+    Apply,
+    /// Discard the pending proposed actions.
+    Discard,
+}
+
+/// Max action rows shown in the pending-actions banner.
+const BANNER_MAX_ROWS: usize = 4;
+
+const ASK_BLOCKED_PROMPT: &str = "What is blocked right now?";
 
 pub struct AssistantTuiState {
     pub repo_root: PathBuf,
@@ -51,6 +75,9 @@ pub struct AssistantTuiState {
     config_file_override: Option<PathBuf>,
     last_input_width: usize,
     last_max_scroll: u16,
+    /// First visible action row in the pending-actions banner.
+    banner_scroll: usize,
+    banner_rect: Rect,
     in_flight: Option<Receiver<Result<String>>>,
     /// Index in `messages` where the window last sent to the model starts (0 = nothing cut).
     last_cut: usize,
@@ -60,6 +87,8 @@ pub struct AssistantTuiState {
     history_enabled: bool,
     /// Row id of the message that carries the pending actions, if persisted.
     pending_msg_id: Option<i64>,
+    /// Whether the Board has a ticket selected; set by the app before each render.
+    pub has_selected_ticket: bool,
 }
 
 fn unix_now_ms() -> i64 {
@@ -97,11 +126,14 @@ impl AssistantTuiState {
             config_file_override: None,
             last_input_width: 60,
             last_max_scroll: 0,
+            banner_scroll: 0,
+            banner_rect: Rect::default(),
             in_flight: None,
             last_cut: 0,
             history_error: None,
             history_enabled: true,
             pending_msg_id: None,
+            has_selected_ticket: false,
         }
     }
 
@@ -191,9 +223,8 @@ impl AssistantTuiState {
                 self.status_message =
                     Some("pending actions restored; review before applying".to_string());
             } else {
-                self.status_message = Some(
-                    "pending actions belong to another repository; not restored".to_string(),
-                );
+                self.status_message =
+                    Some("pending actions belong to another repository; not restored".to_string());
             }
         }
         self.follow_bottom = true;
@@ -210,10 +241,8 @@ impl AssistantTuiState {
     }
 
     pub fn request_external_editor(&mut self) -> Result<()> {
-        let tmp_path = std::env::temp_dir().join(format!(
-            "tchelvis-assistant-prompt-{}.md",
-            unix_now_ms()
-        ));
+        let tmp_path =
+            std::env::temp_dir().join(format!("tchelvis-assistant-prompt-{}.md", unix_now_ms()));
         std::fs::write(&tmp_path, self.input.text())?;
         self.pending_editor = Some(tmp_path);
         Ok(())
@@ -283,6 +312,33 @@ impl AssistantTuiState {
         !self.editing_input
     }
 
+    pub fn keybindings(&self) -> KeyContext {
+        let has_pending = !self.pending_actions.is_empty();
+        let has_models = !self.discovered_models.is_empty();
+        KeyContext {
+            screen: "Assistant".to_string(),
+            tab_sections: vec![KeySection::new(
+                "Assistant",
+                vec![
+                    KeyEntry::new("i/Enter", "Type a message (click Send ▸ to send)"),
+                    KeyEntry::new("Ctrl+G", "Compose in $EDITOR"),
+                    KeyEntry::new("p", "Start a /plan (fills the input)"),
+                    KeyEntry::new("s", "Summarize the selected ticket"),
+                    KeyEntry::new("b", "Ask what is blocked right now"),
+                    KeyEntry::new("A", "Apply proposed actions")
+                        .unavailable_if(!has_pending, "no pending actions"),
+                    KeyEntry::new("D", "Discard proposed actions")
+                        .unavailable_if(!has_pending, "no pending actions"),
+                    KeyEntry::new("L", "Scan local models"),
+                    KeyEntry::new("Y", "Accept the discovered model")
+                        .unavailable_if(!has_models, "no discovered models"),
+                    KeyEntry::new("c", "Clear the conversation"),
+                    KeyEntry::new("j/k ↑/↓ PgUp/PgDn", "Scroll"),
+                ],
+            )],
+        }
+    }
+
     pub fn is_busy(&self) -> bool {
         self.in_flight.is_some()
     }
@@ -295,6 +351,28 @@ impl AssistantTuiState {
 
     pub fn spinner_glyph(&self) -> &'static str {
         SPINNER_FRAMES[self.spinner_tick % SPINNER_FRAMES.len()]
+    }
+
+    /// Scroll the pending-actions banner (one row per action).
+    pub fn scroll_banner_by(&mut self, delta: i32) {
+        let max = self.pending_actions.len().saturating_sub(BANNER_MAX_ROWS);
+        let next = (self.banner_scroll as i64 + delta as i64).clamp(0, max as i64);
+        self.banner_scroll = next as usize;
+    }
+
+    /// Mouse wheel: scrolls the banner when over it, otherwise the chat.
+    pub fn scroll_at(&mut self, col: u16, row: u16, delta: i32) {
+        let r = self.banner_rect;
+        let over = !self.pending_actions.is_empty()
+            && col >= r.x
+            && col < r.x + r.width
+            && row >= r.y
+            && row < r.y + r.height;
+        if over {
+            self.scroll_banner_by(delta.signum());
+        } else {
+            self.scroll_by(delta);
+        }
     }
 
     pub fn scroll_by(&mut self, delta: i32) {
@@ -329,7 +407,9 @@ impl AssistantTuiState {
                     self.discovery_rx = None;
                     let filtered: Vec<DiscoveredModel> = models
                         .into_iter()
-                        .filter(|m| m.base_url != self.config.base_url || m.model != self.config.model)
+                        .filter(|m| {
+                            m.base_url != self.config.base_url || m.model != self.config.model
+                        })
                         .collect();
                     if !filtered.is_empty() {
                         self.discovered_models = filtered;
@@ -386,6 +466,61 @@ impl AssistantTuiState {
         }
     }
 
+    /// Single dispatch for clicks and their equivalent keys.
+    pub fn handle_ui_action(
+        &mut self,
+        action: AssistantUiAction,
+        selected_ticket_id: Option<&str>,
+    ) {
+        match action {
+            AssistantUiAction::Plan => {
+                if self.input.is_empty() {
+                    self.input.set_text("/plan ");
+                }
+                self.editing_input = true;
+            }
+            AssistantUiAction::Summarize => {
+                if let Some(tid) = selected_ticket_id {
+                    self.start_summarize_ticket(tid);
+                } else {
+                    self.status_message =
+                        Some("Select a ticket in [1] Board & Runs to summarize".to_string());
+                }
+            }
+            AssistantUiAction::AskBlocked => {
+                self.start_chat(ASK_BLOCKED_PROMPT.to_string(), selected_ticket_id);
+            }
+            AssistantUiAction::Send => {
+                if self.in_flight.is_some() {
+                    return;
+                }
+                let prompt = self.input.take();
+                self.editing_input = false;
+                self.start_chat(prompt, selected_ticket_id);
+            }
+            AssistantUiAction::Apply => {
+                if let Err(e) = self.apply_pending_actions() {
+                    self.status_message = Some(format!("✗ Apply failed: {e}"));
+                }
+            }
+            AssistantUiAction::Discard => self.discard_pending_actions(),
+            AssistantUiAction::Clear => {
+                self.messages.clear();
+                self.pending_actions.clear();
+                self.pending_msg_id = None;
+                self.last_cut = 0;
+                if let Some(store) = self.history_store() {
+                    if let Err(e) = clear_history(&store) {
+                        self.history_error = Some(format!("✗ History not cleared: {e}"));
+                    }
+                }
+                self.scroll = 0;
+                self.follow_bottom = true;
+                self.status_message = Some("Conversation cleared".to_string());
+            }
+        }
+    }
+
     pub fn start_chat(&mut self, prompt: String, selected_ticket_id: Option<&str>) {
         let trimmed = prompt.trim().to_string();
         if trimmed.is_empty() || self.in_flight.is_some() {
@@ -429,6 +564,14 @@ impl AssistantTuiState {
             let res = client.complete(&msgs);
             let _ = tx.send(res);
         });
+    }
+
+    pub fn discard_pending_actions(&mut self) {
+        self.pending_actions.clear();
+        if let Some(id) = self.pending_msg_id.take() {
+            self.persist_outcome(id, Outcome::Discarded);
+        }
+        self.status_message = Some("Actions discarded".to_string());
     }
 
     pub fn apply_pending_actions(&mut self) -> Result<usize> {
@@ -496,35 +639,24 @@ impl AssistantTuiState {
                 self.editing_input = true;
             }
             KeyCode::Char('p') => {
-                if self.input.is_empty() {
-                    self.input.set_text("/plan ");
-                }
-                self.editing_input = true;
+                self.handle_ui_action(AssistantUiAction::Plan, selected_ticket_id)
             }
             KeyCode::Char('s') => {
-                if let Some(tid) = selected_ticket_id {
-                    self.start_summarize_ticket(tid);
-                } else {
-                    self.status_message = Some(
-                        "Select a ticket in [1] Board & Runs to summarize".to_string(),
-                    );
-                }
+                self.handle_ui_action(AssistantUiAction::Summarize, selected_ticket_id)
+            }
+            KeyCode::Char('b') => {
+                self.handle_ui_action(AssistantUiAction::AskBlocked, selected_ticket_id)
             }
             KeyCode::Char('A') => {
                 let count = self.apply_pending_actions()?;
                 return Ok(count > 0);
             }
-            KeyCode::Char('D') => {
-                self.pending_actions.clear();
-                if let Some(id) = self.pending_msg_id.take() {
-                    self.persist_outcome(id, Outcome::Discarded);
-                }
-                self.status_message = Some("Actions discarded".to_string());
-            }
+            KeyCode::Char('D') => self.discard_pending_actions(),
             KeyCode::Char('L') => {
                 self.discovered_models.clear();
                 self.discovered_idx = 0;
-                self.status_message = Some("Scanning local models (Ollama / LM Studio / llama.cpp)...".to_string());
+                self.status_message =
+                    Some("Scanning local models (Ollama / LM Studio / llama.cpp)...".to_string());
                 self.start_local_discovery();
             }
             KeyCode::Char('Y') if !self.discovered_models.is_empty() => {
@@ -538,19 +670,10 @@ impl AssistantTuiState {
                 self.discovered_idx = 0;
             }
             KeyCode::Char('c') => {
-                self.messages.clear();
-                self.pending_actions.clear();
-                self.pending_msg_id = None;
-                self.last_cut = 0;
-                if let Some(store) = self.history_store() {
-                    if let Err(e) = clear_history(&store) {
-                        self.history_error = Some(format!("✗ History not cleared: {e}"));
-                    }
-                }
-                self.scroll = 0;
-                self.follow_bottom = true;
-                self.status_message = Some("Conversation cleared".to_string());
+                self.handle_ui_action(AssistantUiAction::Clear, selected_ticket_id)
             }
+            KeyCode::Char('[') => self.scroll_banner_by(-1),
+            KeyCode::Char(']') => self.scroll_banner_by(1),
             KeyCode::Up | KeyCode::Char('k') => {
                 self.scroll_by(-1);
             }
@@ -577,11 +700,15 @@ impl AssistantTuiState {
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme, hit_map: &mut HitMap) {
-        let discovery_height = if self.discovered_models.is_empty() { 0 } else { 1 };
+        let discovery_height = if self.discovered_models.is_empty() {
+            0
+        } else {
+            1
+        };
         let preview_height = if self.pending_actions.is_empty() {
             0
         } else {
-            (self.pending_actions.len() as u16 + 3).min(8)
+            (self.pending_actions.len() as u16).clamp(1, BANNER_MAX_ROWS as u16) + 2
         };
         let input_inner_width = area.width.saturating_sub(2).max(1) as usize;
         self.last_input_width = input_inner_width;
@@ -604,45 +731,56 @@ impl AssistantTuiState {
             ])
             .split(area);
 
-        // 1. Top status bar (no emojis — clean glyphs & animated Braille spinner)
-        let mut top_spans = vec![
-            Span::styled(
-                " ◆ Assistant ",
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("│ ", Style::default().fg(theme.border)),
-        ];
+        // 1. Header: title + provider on the left, clickable shortcuts on the right
+        let mut top_spans = vec![Span::styled(
+            " On-Demand Assistant ",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )];
         if self.in_flight.is_some() {
             top_spans.push(Span::styled(
-                format!("{} Querying LLM...", self.spinner_glyph()),
+                format!("{} Querying LLM... ", self.spinner_glyph()),
                 Style::default()
                     .fg(theme.warning)
                     .add_modifier(Modifier::BOLD),
             ));
-        } else {
-            top_spans.push(Span::styled("● Ready", Style::default().fg(theme.success)));
         }
-        top_spans.push(Span::styled(" │ ", Style::default().fg(theme.border)));
+        if let Some(err) = self.history_error.as_deref() {
+            top_spans.push(Span::styled(
+                format!("{err} "),
+                Style::default().fg(theme.danger),
+            ));
+        }
         top_spans.push(Span::styled(
-            format!("{} · {}", self.config.provider.as_str(), self.config.model),
+            format!("provider: {} · board-aware", self.config.provider.as_str()),
             Style::default().fg(theme.muted),
         ));
-        if let Some(err) = self.history_error.as_deref() {
-            top_spans.push(Span::styled(" │ ", Style::default().fg(theme.border)));
-            top_spans.push(Span::styled(err.to_string(), Style::default().fg(theme.danger)));
-        }
-        if let Some(status) = self.status_message.as_deref() {
-            top_spans.push(Span::styled(" │ ", Style::default().fg(theme.border)));
-            let color = if status.starts_with('✗') {
-                theme.danger
-            } else {
-                theme.info
-            };
-            top_spans.push(Span::styled(status.to_string(), Style::default().fg(color)));
-        }
         frame.render_widget(Paragraph::new(Line::from(top_spans)), chunks[0]);
+
+        let header_buttons = [
+            ("[p] /plan", AssistantUiAction::Plan),
+            ("[s] Summarize ticket", AssistantUiAction::Summarize),
+            ("[c] Clear", AssistantUiAction::Clear),
+        ];
+        let buttons_w: u16 = header_buttons
+            .iter()
+            .map(|(l, _)| l.chars().count() as u16 + 2)
+            .sum();
+        // Left text is ~50 columns; only draw the buttons when both fit.
+        if area.width >= buttons_w + 52 {
+            let mut x = chunks[0].x + chunks[0].width - buttons_w;
+            for (label, action) in header_buttons {
+                let w = label.chars().count() as u16;
+                let rect = Rect::new(x, chunks[0].y, w, 1);
+                frame.render_widget(
+                    Paragraph::new(Span::styled(label, Style::default().fg(theme.accent))),
+                    rect,
+                );
+                hit_map.push(rect, HitTarget::Action(ActionId::Assistant(action)));
+                x += w + 2;
+            }
+        }
 
         // 1b. Local model discovery banner (when local Ollama/LM Studio/llama.cpp models are found)
         if let Some(m) = self.discovered_models.get(self.discovered_idx) {
@@ -673,76 +811,28 @@ impl AssistantTuiState {
         }
 
         // 2. Conversation pane
-        let chat_title = if self.messages.is_empty() {
-            " Conversation ".to_string()
-        } else {
-            format!(" Conversation ({}) ", self.messages.len())
-        };
-        let chat_block = Block::default()
-            .title(chat_title)
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(theme.border));
-        let chat_inner = chat_block.inner(chunks[2]);
-        frame.render_widget(chat_block, chunks[2]);
-
-        let body_width = chat_inner.width.saturating_sub(3).max(8) as usize;
-        let mut lines: Vec<Line<'static>> = Vec::new();
+        let chat_inner = chunks[2];
         if self.messages.is_empty() {
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "  ◆ Tchelvis Assistant",
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
-            )));
-            lines.push(Line::from(Span::styled(
-                "  Ask about board state, plan tickets, or summarize deliveries.",
-                Style::default().fg(theme.muted),
-            )));
-            lines.push(Line::from(""));
-            for (key_hint, desc) in [
-                ("[i] or click below", "Type a message (Shift+Enter / Ctrl+J newline)"),
-                ("[Ctrl+G]", "Open prompt in $EDITOR for structured editing"),
-                ("[L]", "Scan local models (Ollama, LM Studio, llama.cpp)"),
-                ("[p]", "Start /plan to break a goal into tickets"),
-                ("[s]", "Summarize the ticket selected in Board"),
-            ] {
-                lines.push(Line::from(vec![
-                    Span::styled("    ▸ ", Style::default().fg(theme.accent)),
-                    Span::styled(
-                        format!("{key_hint:<22}"),
-                        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(desc, Style::default().fg(theme.muted)),
-                ]));
-            }
+            self.last_max_scroll = 0;
+            self.scroll = 0;
+            self.render_empty_state(frame, chat_inner, theme, hit_map);
         } else {
+            let card_w = chat_inner.width.max(12) as usize;
+            let mut lines: Vec<Line<'static>> = Vec::new();
             for (idx, msg) in self.messages.iter().enumerate() {
                 if idx > 0 && idx == self.last_cut {
                     lines.push(Line::from(Span::styled(
                         "── earlier messages not sent to the model ──",
                         Style::default().fg(theme.muted),
                     )));
-                    lines.push(Line::from(""));
                 }
-                let (glyph, who, accent_color, bar_color) = match msg.role {
-                    ChatRole::User => ("▸", "You", theme.accent, theme.accent),
-                    ChatRole::Assistant => ("◆", "Assistant", theme.success, theme.border),
-                    ChatRole::System => ("◇", "System", theme.muted, theme.border),
+                let (title, title_color, border_color) = match msg.role {
+                    ChatRole::User => ("› You", theme.accent, theme.accent),
+                    ChatRole::Assistant => ("◈ Assistant", theme.success, theme.border),
+                    ChatRole::System => ("◇ System", theme.muted, theme.border),
                 };
-                lines.push(Line::from(vec![Span::styled(
-                    format!("{glyph} {who}"),
-                    Style::default()
-                        .fg(accent_color)
-                        .add_modifier(Modifier::BOLD),
-                )]));
-                for md_line in render_markdown(&msg.content, body_width, theme) {
-                    let mut spans = Vec::with_capacity(md_line.spans.len() + 1);
-                    spans.push(Span::styled("│ ", Style::default().fg(bar_color)));
-                    spans.extend(md_line.spans);
-                    lines.push(Line::from(spans));
-                }
-                lines.push(Line::from(""));
+                let body = render_markdown(&msg.content, card_w.saturating_sub(4), theme);
+                lines.extend(card_lines(title, title_color, border_color, body, card_w));
             }
             if self.in_flight.is_some() {
                 lines.push(Line::from(vec![
@@ -755,99 +845,172 @@ impl AssistantTuiState {
                     Span::styled("Assistant thinking...", Style::default().fg(theme.muted)),
                 ]));
             }
+
+            let viewport_h = chat_inner.height as usize;
+            let max_scroll = lines.len().saturating_sub(viewport_h) as u16;
+            self.last_max_scroll = max_scroll;
+            if self.follow_bottom {
+                self.scroll = max_scroll;
+            } else {
+                self.scroll = self.scroll.min(max_scroll);
+            }
+            frame.render_widget(Paragraph::new(lines).scroll((self.scroll, 0)), chat_inner);
         }
 
-        let viewport_h = chat_inner.height as usize;
-        let max_scroll = lines.len().saturating_sub(viewport_h) as u16;
-        self.last_max_scroll = max_scroll;
-        if self.follow_bottom {
-            self.scroll = max_scroll;
-        } else {
-            self.scroll = self.scroll.min(max_scroll);
-        }
-
-        frame.render_widget(
-            Paragraph::new(lines)
-                .scroll((self.scroll, 0))
-                .wrap(Wrap { trim: false }),
-            chat_inner,
-        );
-
-        // 3. Pending actions preview
+        // 3. Pending actions banner
         if preview_height > 0 {
+            let n = self.pending_actions.len();
             let act_block = Block::default()
-                .title(" ◇ Proposed actions ([A] Apply to orch.db │ [D] Discard) ")
+                .title(format!(
+                    " ◇ {n} proposed orch.db action(s) pending confirmation: "
+                ))
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(theme.warning));
-            let act_lines: Vec<Line<'static>> = self
+            let mut act_lines: Vec<Line<'static>> = Vec::new();
+            self.banner_scroll = self.banner_scroll.min(n.saturating_sub(BANNER_MAX_ROWS));
+            for a in self
                 .pending_actions
                 .iter()
-                .map(|a| match a {
+                .skip(self.banner_scroll)
+                .take(BANNER_MAX_ROWS)
+            {
+                let (sigil, color, text) = match a {
                     AssistantAction::CreateTicket {
                         feature, id, title, ..
-                    } => Line::from(vec![
-                        Span::styled(
-                            "+ ",
-                            Style::default()
-                                .fg(theme.success)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!(
-                                "create_ticket {}/{}: {}",
-                                if feature.is_empty() { "general" } else { feature },
-                                id.as_deref().unwrap_or("auto"),
-                                title
-                            ),
-                            Style::default().fg(theme.text),
-                        ),
-                    ]),
+                    } => {
+                        let full = match (feature.is_empty(), id) {
+                            (false, Some(id)) => format!("{feature}/{id}"),
+                            (true, Some(id)) => id.clone(),
+                            _ => "auto".to_string(),
+                        };
+                        ("+ ", theme.success, format!("create {full}: \"{title}\""))
+                    }
                     AssistantAction::UpdateTicket {
                         id,
                         status,
                         summary_md,
                         ..
-                    } => Line::from(vec![
-                        Span::styled(
+                    } => {
+                        let mut fields = Vec::new();
+                        if status.is_some() {
+                            fields.push("status");
+                        }
+                        if summary_md.is_some() {
+                            fields.push("summary");
+                        }
+                        (
                             "~ ",
-                            Style::default()
-                                .fg(theme.warning)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!(
-                                "update_ticket {} (status={:?}, summary={})",
-                                id,
-                                status,
-                                summary_md.is_some()
-                            ),
-                            Style::default().fg(theme.text),
-                        ),
-                    ]),
-                })
-                .collect();
-            frame.render_widget(Paragraph::new(act_lines).block(act_block), chunks[3]);
+                            theme.warning,
+                            format!("update {id}: {}", fields.join(", ")),
+                        )
+                    }
+                };
+                act_lines.push(Line::from(vec![
+                    Span::styled(
+                        sigil,
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(text, Style::default().fg(theme.text)),
+                ]));
+            }
+            let banner = chunks[3];
+            self.banner_rect = banner;
+            let inner = act_block.inner(banner);
+            frame.render_widget(act_block, banner);
+            frame.render_widget(Paragraph::new(act_lines), inner);
+
+            // Buttons, right-aligned on the top border row (title row).
+            let apply = "[A] Apply";
+            let discard = "[D] Discard";
+            let dw = discard.chars().count() as u16;
+            let aw = apply.chars().count() as u16;
+            if banner.width > aw + dw + 24 {
+                let dx = banner.x + banner.width - dw - 2;
+                let ax = dx - aw - 1;
+                let drect = Rect::new(dx, banner.y, dw, 1);
+                let arect = Rect::new(ax, banner.y, aw, 1);
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        apply,
+                        Style::default()
+                            .fg(theme.success)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    arect,
+                );
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        discard,
+                        Style::default()
+                            .fg(theme.danger)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    drect,
+                );
+                hit_map.push(
+                    arect,
+                    HitTarget::Action(ActionId::Assistant(AssistantUiAction::Apply)),
+                );
+                hit_map.push(
+                    drect,
+                    HitTarget::Action(ActionId::Assistant(AssistantUiAction::Discard)),
+                );
+            }
         }
 
         // 4. Input bar (multiline, soft-wrapped, mouse-clickable)
-        let input_border = if self.editing_input {
-            theme.border_focus
-        } else {
-            theme.border
+        let hint = |on: bool, text: &str| {
+            if on {
+                format!(" │ {text}")
+            } else {
+                String::new()
+            }
         };
+        let has_pending = !self.pending_actions.is_empty();
         let input_title = if self.editing_input {
             " ▸ Message [Enter send │ Shift+Enter/Ctrl+J newline │ Ctrl+G $EDITOR │ Esc exit] "
+                .to_string()
         } else {
-            " [i] Type │ [Ctrl+G] $EDITOR │ [L] Local models │ [p] /plan │ [s] Summarize │ [c] Clear "
+            format!(
+                " [i] Type │ [p] /plan │ [s] Summarize selected{}{} │ [c] Clear │ [Ctrl+G] $EDITOR │ [L] Local models ",
+                hint(has_pending, "[A] Apply"),
+                hint(has_pending, "[D] Discard"),
+            )
         };
         let input_block = Block::default()
             .title(input_title)
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(input_border));
+            .border_style(Style::default().fg(theme.border_focus));
         let input_inner = input_block.inner(chunks[4]);
         frame.render_widget(input_block, chunks[4]);
 
         hit_map.push(chunks[4], HitTarget::AssistantInput(input_inner));
+
+        // Send button on the bottom border, right-aligned.
+        let send_label = " Send ▸ ";
+        let send_w = send_label.chars().count() as u16;
+        if chunks[4].width > send_w + 4 && chunks[4].height >= 2 {
+            let rect = Rect::new(
+                chunks[4].x + chunks[4].width - send_w - 2,
+                chunks[4].y + chunks[4].height - 1,
+                send_w,
+                1,
+            );
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    send_label,
+                    Style::default()
+                        .fg(theme.accent_fg)
+                        .bg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                rect,
+            );
+            hit_map.push(
+                rect,
+                HitTarget::Action(ActionId::Assistant(AssistantUiAction::Send)),
+            );
+        }
 
         let rendered_input = self.input.render_lines(
             (input_inner.width as usize).max(1),
@@ -858,6 +1021,104 @@ impl AssistantTuiState {
         );
         frame.render_widget(Paragraph::new(rendered_input), input_inner);
     }
+
+    fn render_empty_state(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        theme: &Theme,
+        hit_map: &mut HitMap,
+    ) {
+        let heading = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "  Tchelvis Board Assistant",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                "  Ask about board state, plan tickets, or summarize deliveries.",
+                Style::default().fg(theme.muted),
+            )),
+        ];
+        let heading_h = heading.len() as u16;
+        frame.render_widget(
+            Paragraph::new(heading),
+            Rect::new(area.x, area.y, area.width, heading_h.min(area.height)),
+        );
+
+        let mut suggestions = vec![
+            (
+                format!("Ask: \"{ASK_BLOCKED_PROMPT}\""),
+                AssistantUiAction::AskBlocked,
+            ),
+            ("Try: /plan <goal>".to_string(), AssistantUiAction::Plan),
+        ];
+        if self.has_selected_ticket {
+            suggestions.push((
+                "Summarize selected ticket".to_string(),
+                AssistantUiAction::Summarize,
+            ));
+        }
+        let box_w = area.width.saturating_sub(4).min(60);
+        let mut y = area.y + heading_h + 1;
+        for (label, action) in suggestions {
+            if y + 3 > area.y + area.height || box_w < 4 {
+                break;
+            }
+            let rect = Rect::new(area.x + 2, y, box_w, 3);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.border));
+            frame.render_widget(
+                Paragraph::new(Span::styled(label, Style::default().fg(theme.text))).block(block),
+                rect,
+            );
+            hit_map.push(rect, HitTarget::Action(ActionId::Assistant(action)));
+            y += 3;
+        }
+    }
+}
+
+/// Wraps `body` in a rounded card of total width `width` with `title` on the top border.
+fn card_lines(
+    title: &str,
+    title_color: ratatui::style::Color,
+    border_color: ratatui::style::Color,
+    body: Vec<Line<'static>>,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let border = Style::default().fg(border_color);
+    let inner = width.saturating_sub(4);
+    let title_w = title.chars().count();
+    let mut out = Vec::with_capacity(body.len() + 2);
+    out.push(Line::from(vec![
+        Span::styled("╭─ ", border),
+        Span::styled(
+            title.to_string(),
+            Style::default()
+                .fg(title_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {}╮", "─".repeat(width.saturating_sub(title_w + 5))),
+            border,
+        ),
+    ]));
+    for line in body {
+        let pad = inner.saturating_sub(line.width());
+        let mut spans = Vec::with_capacity(line.spans.len() + 2);
+        spans.push(Span::styled("│ ", border));
+        spans.extend(line.spans);
+        spans.push(Span::styled(format!("{} │", " ".repeat(pad)), border));
+        out.push(Line::from(spans));
+    }
+    out.push(Line::from(Span::styled(
+        format!("╰{}╯", "─".repeat(width.saturating_sub(2))),
+        border,
+    )));
+    out
 }
 
 #[cfg(test)]
@@ -898,7 +1159,7 @@ mod tests {
   }
 ]
 ```"###
-        .to_string()))
+            .to_string()))
             .unwrap();
 
         assistant.poll_response();
@@ -918,8 +1179,11 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(text.contains("create_ticket api/01: Add status endpoint"));
-        assert!(!text.contains('⏳'), "emojis should be replaced by icons/spinner");
+        assert!(text.contains("create api/01: \"Add status endpoint\""));
+        assert!(
+            !text.contains('⏳'),
+            "emojis should be replaced by icons/spinner"
+        );
 
         let changed = assistant
             .handle_key(KeyEvent::from(KeyCode::Char('A')), None)
@@ -941,12 +1205,7 @@ mod tests {
         let db_path = tmp.path().join("orch.db");
         let _ = OrchStore::open(&db_path).unwrap();
 
-        let mut assistant = AssistantTuiState::new(
-            repo,
-            db_path,
-            AssistantConfig::default(),
-            None,
-        );
+        let mut assistant = AssistantTuiState::new(repo, db_path, AssistantConfig::default(), None);
 
         let (_tx, rx) = mpsc::channel::<Result<String>>();
         assistant.in_flight = Some(rx);
@@ -1009,19 +1268,17 @@ mod tests {
         let _ = OrchStore::open(&db_path).unwrap();
         let cfg_path = tmp.path().join("config.toml");
 
-        let mut assistant = AssistantTuiState::new(
-            repo,
-            db_path,
-            AssistantConfig::default(),
-            None,
-        );
+        let mut assistant = AssistantTuiState::new(repo, db_path, AssistantConfig::default(), None);
         assistant.config_file_override = Some(cfg_path.clone());
 
         // Ctrl+J inserts newline while editing
         assistant.editing_input = true;
         assistant.input.set_text("line1");
         assistant
-            .handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL), None)
+            .handle_key(
+                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+                None,
+            )
             .unwrap();
         assistant
             .handle_key(KeyEvent::from(KeyCode::Char('2')), None)
@@ -1030,7 +1287,10 @@ mod tests {
 
         // Ctrl+G stages temp file for $EDITOR and complete_editor reloads it
         assistant
-            .handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL), None)
+            .handle_key(
+                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+                None,
+            )
             .unwrap();
         let editor_path = assistant
             .pending_editor
@@ -1039,7 +1299,10 @@ mod tests {
         assert_eq!(fs::read_to_string(&editor_path).unwrap(), "line1\n2");
         fs::write(&editor_path, "# Structured Prompt\n\nDetails here.\n").unwrap();
         assistant.complete_editor(editor_path.clone(), Ok(()));
-        assert_eq!(assistant.input.text(), "# Structured Prompt\n\nDetails here.");
+        assert_eq!(
+            assistant.input.text(),
+            "# Structured Prompt\n\nDetails here."
+        );
         assert!(!editor_path.exists());
 
         // Local discovery banner -> cycle with 'n' and accept with 'Y'
@@ -1142,7 +1405,11 @@ mod tests {
         assert!(second
             .handle_key(KeyEvent::from(KeyCode::Char('A')), None)
             .unwrap());
-        assert!(OrchStore::open(&db).unwrap().get_ticket("api/01").unwrap().is_some());
+        assert!(OrchStore::open(&db)
+            .unwrap()
+            .get_ticket("api/01")
+            .unwrap()
+            .is_some());
 
         let mut third = new_state(&repo, &db);
         third.load_persisted_history();
@@ -1228,5 +1495,161 @@ mod tests {
         assert!(render_text(&mut assistant).contains("earlier messages not sent to the model"));
         assistant.last_cut = 0;
         assert!(!render_text(&mut assistant).contains("earlier messages not sent to the model"));
+    }
+
+    fn render_with_hits(assistant: &mut AssistantTuiState) -> (String, HitMap) {
+        let theme = Theme::default();
+        let mut hit_map = HitMap::default();
+        let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        terminal
+            .draw(|f| assistant.render(f, f.area(), &theme, &mut hit_map))
+            .unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        (text, hit_map)
+    }
+
+    fn find_action(hit_map: &HitMap, action: AssistantUiAction) -> (u16, u16) {
+        for row in 0..30 {
+            for col in 0..110 {
+                if hit_map.hit_test(col, row)
+                    == Some(&HitTarget::Action(ActionId::Assistant(action)))
+                {
+                    return (col, row);
+                }
+            }
+        }
+        panic!("no hit target for {action:?}");
+    }
+
+    #[test]
+    fn empty_state_shows_suggestions_and_omits_summarize_without_ticket() {
+        let (_tmp, repo, db) = setup();
+        let mut a = new_state(&repo, &db);
+        let (text, hits) = render_with_hits(&mut a);
+        assert!(text.contains("Tchelvis Board Assistant"));
+        assert!(text.contains("On-Demand Assistant"));
+        assert!(text.contains("What is blocked right now?"));
+        assert!(text.contains("Try: /plan <goal>"));
+        assert!(!text.contains("Summarize selected ticket"));
+        find_action(&hits, AssistantUiAction::AskBlocked);
+        find_action(&hits, AssistantUiAction::Plan);
+        find_action(&hits, AssistantUiAction::Clear);
+
+        a.has_selected_ticket = true;
+        let (text, hits) = render_with_hits(&mut a);
+        assert!(text.contains("Summarize selected ticket"));
+        find_action(&hits, AssistantUiAction::Summarize);
+    }
+
+    #[test]
+    fn suggestion_actions_have_their_effects() {
+        let (_tmp, repo, db) = setup();
+        let mut a = new_state(&repo, &db);
+
+        a.handle_ui_action(AssistantUiAction::Plan, None);
+        assert_eq!(a.input.text(), "/plan ");
+        assert!(a.editing_input);
+
+        a.handle_ui_action(AssistantUiAction::Summarize, None);
+        assert!(a
+            .status_message
+            .as_deref()
+            .unwrap()
+            .contains("Select a ticket"));
+        assert!(!a.is_busy());
+
+        a.handle_ui_action(AssistantUiAction::AskBlocked, None);
+        assert!(a.is_busy());
+        assert_eq!(a.messages[0].content, ASK_BLOCKED_PROMPT);
+
+        a.in_flight = None;
+        a.handle_ui_action(AssistantUiAction::Summarize, Some("api/01"));
+        assert!(a.is_busy());
+        assert_eq!(a.messages[1].content, "Summarize ticket api/01");
+
+        a.in_flight = None;
+        a.handle_ui_action(AssistantUiAction::Clear, None);
+        assert!(a.messages.is_empty());
+    }
+
+    #[test]
+    fn send_button_sends_input_and_cards_render_roles() {
+        let (_tmp, repo, db) = setup();
+        let mut a = new_state(&repo, &db);
+        a.input.set_text("hello there");
+        let (_, hits) = render_with_hits(&mut a);
+        find_action(&hits, AssistantUiAction::Send);
+        a.handle_ui_action(AssistantUiAction::Send, None);
+        assert!(a.input.is_empty());
+        assert!(a.is_busy());
+        a.in_flight = None;
+        a.messages.push(ChatMessage {
+            role: ChatRole::Assistant,
+            content: "use `cargo test` here".to_string(),
+        });
+        let (text, _) = render_with_hits(&mut a);
+        assert!(text.contains("› You"));
+        assert!(text.contains("◈ Assistant"));
+        assert!(text.contains("hello there"));
+        assert!(text.contains("cargo test"));
+    }
+
+    #[test]
+    fn banner_lists_actions_and_buttons_apply_and_discard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("orch.db");
+        let mut a = new_state(tmp.path(), &db);
+        let reply = r###"```tchelvis-actions
+[{"action":"create_ticket","id":"01","feature":"api","title":"One","status":"ready"},
+ {"action":"create_ticket","id":"02","feature":"api","title":"Two","status":"ready"},
+ {"action":"create_ticket","id":"03","feature":"api","title":"Three","status":"ready"},
+ {"action":"create_ticket","id":"04","feature":"api","title":"Four","status":"ready"},
+ {"action":"create_ticket","id":"05","feature":"api","title":"Five","status":"ready"}]
+```"###;
+        exchange(&mut a, "plan", reply);
+        let (text, hits) = render_with_hits(&mut a);
+        assert!(text.contains("5 proposed orch.db action(s) pending confirmation:"));
+        assert!(text.contains("+ create api/01: \"One\""));
+        assert!(!text.contains("more") && !text.contains("api/05"),);
+        a.scroll_banner_by(5);
+        let (text, _) = render_with_hits(&mut a);
+        assert!(text.contains("api/05"));
+        a.scroll_banner_by(-5);
+        find_action(&hits, AssistantUiAction::Apply);
+        let (c, r) = find_action(&hits, AssistantUiAction::Discard);
+        assert_eq!(
+            hits.hit_test(c, r),
+            Some(&HitTarget::Action(ActionId::Assistant(
+                AssistantUiAction::Discard
+            )))
+        );
+        a.handle_ui_action(AssistantUiAction::Discard, None);
+        assert!(a.pending_actions.is_empty());
+        assert!(OrchStore::open(&db)
+            .unwrap()
+            .get_ticket("api/01")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn apply_button_writes_to_orch_db() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("orch.db");
+        let mut a = new_state(tmp.path(), &db);
+        exchange(&mut a, "plan", PLAN_REPLY);
+        a.handle_ui_action(AssistantUiAction::Apply, None);
+        assert!(a.pending_actions.is_empty());
+        assert!(OrchStore::open(&db)
+            .unwrap()
+            .get_ticket("api/01")
+            .unwrap()
+            .is_some());
     }
 }

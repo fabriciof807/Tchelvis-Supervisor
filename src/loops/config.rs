@@ -378,7 +378,10 @@ pub fn validate_dirty_tree_ignore_path(raw: &str) -> Result<String> {
     for comp in path.components() {
         match comp {
             Component::Normal(_) => {}
-            Component::CurDir | Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+            Component::CurDir
+            | Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_) => {
                 bail!("dirty_tree_ignore deve usar caminho normalizado sem '..': '{raw}'");
             }
         }
@@ -393,16 +396,15 @@ pub fn load_project_loops_config(repo_root: &Path) -> Result<Option<ProjectLoops
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
             return Err(err).with_context(|| {
-                format!("falha ao ler configuração do projeto em {}", cfg_path.display())
+                format!(
+                    "falha ao ler configuração do projeto em {}",
+                    cfg_path.display()
+                )
             });
         }
     };
-    let mut parsed: ProjectLoopsConfig = toml::from_str(&raw).with_context(|| {
-        format!(
-            "configuração inválida em {}",
-            cfg_path.display()
-        )
-    })?;
+    let mut parsed: ProjectLoopsConfig = toml::from_str(&raw)
+        .with_context(|| format!("configuração inválida em {}", cfg_path.display()))?;
     if let Some(paths) = &parsed.dirty_tree_ignore {
         let normalized = paths
             .iter()

@@ -137,12 +137,10 @@ async fn test_integration_uds_ipc_and_setup_doctor_rollback() {
         }
     });
 
-    let ping_resp: serde_json::Value = query_socket_once(
-        &sock_path,
-        &IpcRequest { op: IpcOp::Ping },
-    )
-    .await
-    .unwrap();
+    let ping_resp: serde_json::Value =
+        query_socket_once(&sock_path, &IpcRequest { op: IpcOp::Ping })
+            .await
+            .unwrap();
     assert_eq!(ping_resp["ok"], true);
     assert_eq!(ping_resp["pid"], 123);
 
@@ -215,4 +213,3 @@ fn test_agent_classification_fixture_and_no_hardcoded_home_ubuntu() {
         violations.join("\n")
     );
 }
-

@@ -1,0 +1,7 @@
+[defaults.worker]
+provider = "claude"
+model = "claude-sonnet-5-5"
+
+[defaults.reviewer]
+provider = "pi"
+model = "opencode-go/glm-5.3"

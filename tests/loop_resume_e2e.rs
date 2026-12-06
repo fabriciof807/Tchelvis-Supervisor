@@ -103,7 +103,7 @@ impl LoopHarness {
         self.git(&["config", "user.name", "Test User"]);
         self.git(&["config", "user.email", "test@example.com"]);
         fs::create_dir_all(self.repo.join("src")).unwrap();
-        fs::create_dir_all(self.repo.join(".loops/workflows")).unwrap();
+        fs::create_dir_all(self.repo.join(".loops/loops")).unwrap();
         fs::write(self.repo.join("README.md"), "# Test Repo\n").unwrap();
         fs::write(
             self.repo.join("src/lib.rs"),
@@ -113,7 +113,7 @@ impl LoopHarness {
         fs::write(self.repo.join(".gitignore"), "target/\n.loops/\n").unwrap();
         // Commit the two-stage workflow so `git checkout` / `--from-ref` / `--strict` all have it cleanly.
         fs::write(
-            self.repo.join(".loops/workflows/two-stage.toml"),
+            self.repo.join(".loops/loops/two-stage.toml"),
             "name = \"two-stage\"\n\
              description = \"implement and review\"\n\
              max_cycles = 3\n\
@@ -135,7 +135,7 @@ impl LoopHarness {
              on_retry = \"implement\"\n",
         )
         .unwrap();
-        self.git(&["add", "-f", ".loops/workflows/two-stage.toml"]);
+        self.git(&["add", "-f", ".loops/loops/two-stage.toml"]);
         self.git(&["add", "-A"]);
         self.git(&["commit", "-m", "initial commit"]);
     }

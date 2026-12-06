@@ -89,7 +89,7 @@ const OPENCODE_SHELL_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum LoopCommands {
     /// Initialize .loops/ and ~/.config/tchelvis/loops.toml (preserves existing files)
     Init,
-    /// Create a new loop in .loops/workflows/<name>.toml
+    /// Create a new loop in .loops/loops/<name>.toml
     New {
         /// Loop name ([a-z0-9-]+)
         name: String,
@@ -170,6 +170,9 @@ pub enum LoopCommands {
         /// Publica/commita a branch do loop apenas se o loop terminar em PASS
         #[arg(long)]
         commit_on_pass: bool,
+        /// Use this run id instead of generating one (internal: workflow executor)
+        #[arg(long, hide = true)]
+        run_id: Option<String>,
     },
     /// Resume an unfinished run (ESCALATE, ERROR, STALLED, or CANCELLED) from its saved branch/state
     Resume {
@@ -801,7 +804,7 @@ fn load_workflow_unresolved(
 
     let mut found: Option<(String, WorkflowOrigin)> = None;
     if let Some(repo) = repo_root {
-        if let Some(wf_dir) = open_dir_nofollow_from_root(repo, &[".loops", "workflows"])? {
+        if let Some(wf_dir) = open_dir_nofollow_from_root(repo, &[".loops", "loops"])? {
             if let Some(raw) =
                 read_regular_file_at(wf_dir.as_fd(), &filename, MAX_WORKFLOW_TOML_BYTES)?
             {
@@ -1855,8 +1858,8 @@ pub(crate) fn default_loops_toml_template() -> &'static str {
 }
 
 fn init_usage_dir(repo: &Path) -> Result<PathBuf, LoopError> {
-    let _ = ensure_dir_no_symlink(repo, &[".loops"])
-        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let _ =
+        ensure_dir_no_symlink(repo, &[".loops"]).map_err(|e| LoopError::err(format!("{e:#}")))?;
     let usage_dir = ensure_dir_no_symlink(repo, &[".loops", "loop-usage"])
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
     let _ = write_if_absent_nofollow(&usage_dir.join(".gitignore"), "*\n", 0o644)
@@ -1914,10 +1917,8 @@ fn cmd_init(paths: &CockpitPaths) -> Result<(), LoopError> {
         ))
     })?;
     let global_cfg = paths.config_dir.join("loops.toml");
-    let outcome = init_loops_config_with_confirm(&global_cfg, |p| {
-        prompt_overwrite_loops_config(p)
-    })
-    .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let outcome = init_loops_config_with_confirm(&global_cfg, prompt_overwrite_loops_config)
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
 
     match outcome {
         LoopsConfigInitOutcome::Created => {
@@ -1940,7 +1941,7 @@ fn cmd_init(paths: &CockpitPaths) -> Result<(), LoopError> {
     if let Some(repo) = try_find_git_repo_root() {
         let _ = ensure_dir_no_symlink(&repo, &[".loops"])
             .map_err(|e| LoopError::err(format!("{e:#}")))?;
-        let wf_dir = ensure_dir_no_symlink(&repo, &[".loops", "workflows"])
+        let wf_dir = ensure_dir_no_symlink(&repo, &[".loops", "loops"])
             .map_err(|e| LoopError::err(format!("{e:#}")))?;
         let roles_dir = ensure_dir_no_symlink(&repo, &[".loops", "roles"])
             .map_err(|e| LoopError::err(format!("{e:#}")))?;
@@ -1982,7 +1983,7 @@ fn cmd_new(paths: &CockpitPaths, name: &str, stages: &[String]) -> Result<(), Lo
         )));
     }
 
-    if let Some(dir) = open_dir_nofollow_from_root(&repo, &[".loops", "workflows"])
+    if let Some(dir) = open_dir_nofollow_from_root(&repo, &[".loops", "loops"])
         .map_err(|e| LoopError::usage(format!("{e:#}")))?
     {
         if read_regular_file_at(
@@ -1995,13 +1996,13 @@ fn cmd_new(paths: &CockpitPaths, name: &str, stages: &[String]) -> Result<(), Lo
         {
             return Err(LoopError::usage(format!(
                 "workflow '{name}' já existe em {}",
-                repo.join(".loops/workflows")
+                repo.join(".loops/loops")
                     .join(format!("{name}.toml"))
                     .display()
             )));
         }
     }
-    let target_wf_path = repo.join(".loops/workflows").join(format!("{name}.toml"));
+    let target_wf_path = repo.join(".loops/loops").join(format!("{name}.toml"));
     if fs::symlink_metadata(&target_wf_path).is_ok() {
         return Err(LoopError::usage(format!(
             "arquivo '{}' já existe",
@@ -2014,7 +2015,7 @@ fn cmd_new(paths: &CockpitPaths, name: &str, stages: &[String]) -> Result<(), Lo
 
     let _ =
         ensure_dir_no_symlink(&repo, &[".loops"]).map_err(|e| LoopError::err(format!("{e:#}")))?;
-    let wf_dir = ensure_dir_no_symlink(&repo, &[".loops", "workflows"])
+    let wf_dir = ensure_dir_no_symlink(&repo, &[".loops", "loops"])
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
     let roles_dir = ensure_dir_no_symlink(&repo, &[".loops", "roles"])
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
@@ -2079,8 +2080,8 @@ fn collect_workflow_catalog(
         }
     }
     if let Some(repo) = repo_root {
-        if let Some(dir) = open_dir_nofollow_from_root(repo, &[".loops", "workflows"])? {
-            let repo_wf_path = repo.join(".loops/workflows");
+        if let Some(dir) = open_dir_nofollow_from_root(repo, &[".loops", "loops"])? {
+            let repo_wf_path = repo.join(".loops/loops");
             if let Ok(entries) = fs::read_dir(&repo_wf_path) {
                 for entry in entries.flatten() {
                     let fname = entry.file_name().to_string_lossy().into_owned();
@@ -3362,7 +3363,11 @@ async fn cmd_run(
     ticket_id: Option<String>,
     cli_gate_cmds: Vec<String>,
     commit_on_pass: bool,
+    forced_run_id: Option<String>,
 ) -> Result<i32, LoopError> {
+    if let Some(ref id) = forced_run_id {
+        validate_run_id(id).map_err(LoopError::usage)?;
+    }
     if let Some(mc) = max_cycles {
         if !(1..=20).contains(&mc) {
             return Err(LoopError::usage("--max-cycles deve ficar entre 1 e 20"));
@@ -3477,7 +3482,8 @@ async fn cmd_run(
         &cfg.defaults,
     )
     .map_err(|errs| LoopError::usage(errs.join("\n")))?;
-    if !effective_gate_cmds.is_empty() && !resolution.workflow.inject_gate_cmds(&effective_gate_cmds)
+    if !effective_gate_cmds.is_empty()
+        && !resolution.workflow.inject_gate_cmds(&effective_gate_cmds)
     {
         eprintln!(
             "aviso: workflow '{}' não possui etapa gate; gate_cmds ignorados",
@@ -3494,10 +3500,13 @@ async fn cmd_run(
     let roles = load_roles_for_workflow(&resolution.workflow, Some(&repo), paths)
         .map_err(|e| LoopError::usage(format!("{e:#}")))?;
 
-    let mut run_id = generate_run_id();
+    let mut run_id = forced_run_id.clone().unwrap_or_else(generate_run_id);
     while repo.join(".loops/runs").join(&run_id).exists()
         || paths.state_dir.join("loops").join(&run_id).exists()
     {
+        if forced_run_id.is_some() {
+            return Err(LoopError::usage(format!("run_id '{run_id}' já existe")));
+        }
         run_id = generate_run_id();
     }
     let run_dir = repo.join(".loops/runs").join(&run_id);
@@ -3632,7 +3641,12 @@ async fn cmd_run(
     let dirty_check = if from_ref.is_some() && !strict {
         DirtyTreeCheck::FromHead
     } else {
-        crate::loops::config::resolve_dirty_tree_check(&cfg, project_cfg.as_ref(), from_head, strict)
+        crate::loops::config::resolve_dirty_tree_check(
+            &cfg,
+            project_cfg.as_ref(),
+            from_head,
+            strict,
+        )
     };
     let branch = format!("loop/{}-{run_id}", resolution.workflow.name);
     let repo_info = GitWorkspace::preflight_check_repo_from_ref(
@@ -3747,7 +3761,11 @@ async fn cmd_run(
     created.keep = true;
 
     if let Some(ref t) = bound_ticket {
-        let ws_path_str = frozen.workspace.workspace_path.to_string_lossy().into_owned();
+        let ws_path_str = frozen
+            .workspace
+            .workspace_path
+            .to_string_lossy()
+            .into_owned();
         let _ = store.link_ticket_loop(&t.id, &run_id, Some(&ws_path_str), now_ms);
         if let Some(ref src) = t.source_path {
             let src_path = Path::new(src);
@@ -3861,14 +3879,10 @@ fn compute_resume_point(
             if extra < 1 {
                 return Err("extra-cycles deve ser >= 1".to_string());
             }
-            let base = parent_state
-                .max_cycles
-                .max(start_cycle.saturating_sub(1));
+            let base = parent_state.max_cycles.max(start_cycle.saturating_sub(1));
             let target = base.saturating_add(extra);
             if target > 20 {
-                return Err(format!(
-                    "limite máximo de ciclos excedido ({target} > 20)"
-                ));
+                return Err(format!("limite máximo de ciclos excedido ({target} > 20)"));
             }
             target
         }
@@ -4346,8 +4360,7 @@ async fn cmd_resume(
     created.keep = true;
 
     if detach {
-        launch_detached_engine(caller.as_ref(), &repo, &new_run_id, &store, &extra_secrets)
-            .await?;
+        launch_detached_engine(caller.as_ref(), &repo, &new_run_id, &store, &extra_secrets).await?;
         println!("{new_run_id}");
         return Ok(EXIT_PASS);
     }
@@ -4580,7 +4593,9 @@ async fn run_frozen_engine_with_cancel(
         );
         record_ticket_final(&store, &final_state);
     }
-    let req = IpcRequest { op: IpcOp::OrchWake };
+    let req = IpcRequest {
+        op: IpcOp::OrchWake,
+    };
     let _ = crate::daemon::query_socket_once::<Value>(&paths.socket_file(), &req).await;
 
     println!("{}", format_result(&final_state));
@@ -4820,11 +4835,7 @@ fn cmd_result(
     Ok(())
 }
 
-fn cmd_stats(
-    since: Option<&str>,
-    by: StatsGroupByArg,
-    json: bool,
-) -> Result<(), LoopError> {
+fn cmd_stats(since: Option<&str>, by: StatsGroupByArg, json: bool) -> Result<(), LoopError> {
     let repo = find_git_repo_root().map_err(|e| LoopError::usage(format!("{e:#}")))?;
     let since_ms = match since {
         Some(raw) => Some(parse_since_ms(raw).map_err(|e| LoopError::usage(format!("{e:#}")))?),
@@ -4854,11 +4865,7 @@ fn secrets_of_run(run_dir: &Path) -> Vec<String> {
     collect_extra_secrets(key.as_deref())
 }
 
-fn cmd_inspect(
-    paths: &CockpitPaths,
-    run_id: Option<&str>,
-    json: bool,
-) -> Result<(), LoopError> {
+fn cmd_inspect(paths: &CockpitPaths, run_id: Option<&str>, json: bool) -> Result<(), LoopError> {
     let (id, run_dir) = find_run_dir(run_id, paths)?;
     if run_dir_missing(&run_dir) {
         let rec = registered_run(&id, paths)?;
@@ -4882,8 +4889,8 @@ fn cmd_inspect(
         &extra_refs,
     );
     if json {
-        let out = serde_json::to_string_pretty(&inspect)
-            .map_err(|e| LoopError::err(format!("{e:#}")))?;
+        let out =
+            serde_json::to_string_pretty(&inspect).map_err(|e| LoopError::err(format!("{e:#}")))?;
         println!("{out}");
     } else {
         print!("{}", render_run_inspect_human(&inspect));
@@ -5191,6 +5198,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
             ticket,
             gate_cmds,
             commit_on_pass,
+            run_id,
         } => {
             cmd_run(
                 paths,
@@ -5207,6 +5215,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
                 ticket,
                 gate_cmds,
                 commit_on_pass,
+                run_id,
             )
             .await
         }
@@ -6264,9 +6273,9 @@ mod tests {
                     timeout_secs: None,
                     max_output_bytes: None,
                     gate_retries: 0,
-            checks: Vec::new(),
-            gate_mode: crate::loops::workflow::GateMode::FailFast,
-            expect_fail: false,
+                    checks: Vec::new(),
+                    gate_mode: crate::loops::workflow::GateMode::FailFast,
+                    expect_fail: false,
                     provider: Some(Provider::Claude),
                     model: Some("sonnet".to_string()),
                     reads: Vec::new(),
@@ -6287,9 +6296,9 @@ mod tests {
                     timeout_secs: Some(300),
                     max_output_bytes: None,
                     gate_retries: 0,
-            checks: Vec::new(),
-            gate_mode: crate::loops::workflow::GateMode::FailFast,
-            expect_fail: false,
+                    checks: Vec::new(),
+                    gate_mode: crate::loops::workflow::GateMode::FailFast,
+                    expect_fail: false,
                     provider: None,
                     model: None,
                     reads: Vec::new(),
@@ -6332,9 +6341,9 @@ mod tests {
                     timeout_secs: None,
                     max_output_bytes: None,
                     gate_retries: 0,
-            checks: Vec::new(),
-            gate_mode: crate::loops::workflow::GateMode::FailFast,
-            expect_fail: false,
+                    checks: Vec::new(),
+                    gate_mode: crate::loops::workflow::GateMode::FailFast,
+                    expect_fail: false,
                     provider: Some(Provider::Claude),
                     model: Some("haiku".to_string()),
                     reads: Vec::new(),
@@ -6364,9 +6373,9 @@ mod tests {
                     timeout_secs: Some(300),
                     max_output_bytes: None,
                     gate_retries: 0,
-            checks: Vec::new(),
-            gate_mode: crate::loops::workflow::GateMode::FailFast,
-            expect_fail: false,
+                    checks: Vec::new(),
+                    gate_mode: crate::loops::workflow::GateMode::FailFast,
+                    expect_fail: false,
                     provider: None,
                     model: None,
                     reads: Vec::new(),
@@ -6414,9 +6423,9 @@ mod tests {
                     timeout_secs: Some(900),
                     max_output_bytes: None,
                     gate_retries: 0,
-            checks: Vec::new(),
-            gate_mode: crate::loops::workflow::GateMode::FailFast,
-            expect_fail: false,
+                    checks: Vec::new(),
+                    gate_mode: crate::loops::workflow::GateMode::FailFast,
+                    expect_fail: false,
                     provider: Some(Provider::Claude),
                     model: Some("haiku".to_string()),
                     reads: Vec::new(),
@@ -6446,9 +6455,9 @@ mod tests {
                     timeout_secs: Some(1500),
                     max_output_bytes: None,
                     gate_retries: 0,
-            checks: Vec::new(),
-            gate_mode: crate::loops::workflow::GateMode::FailFast,
-            expect_fail: false,
+                    checks: Vec::new(),
+                    gate_mode: crate::loops::workflow::GateMode::FailFast,
+                    expect_fail: false,
                     provider: None,
                     model: None,
                     reads: Vec::new(),
@@ -6864,15 +6873,9 @@ mod tests {
     fn resume_from_ref_inspect_and_logs_json_cli_parsing() {
         use clap::Parser;
 
-        let run_ref = TestLoopCli::try_parse_from([
-            "loop",
-            "run",
-            "wf",
-            "task",
-            "--from-ref",
-            "feature/x",
-        ])
-        .unwrap();
+        let run_ref =
+            TestLoopCli::try_parse_from(["loop", "run", "wf", "task", "--from-ref", "feature/x"])
+                .unwrap();
         assert!(matches!(
             run_ref.cmd,
             LoopCommands::Run {
@@ -6943,7 +6946,8 @@ mod tests {
         ])
         .is_err());
 
-        let inspect_cmd = TestLoopCli::try_parse_from(["loop", "inspect", "r-1", "--json"]).unwrap();
+        let inspect_cmd =
+            TestLoopCli::try_parse_from(["loop", "inspect", "r-1", "--json"]).unwrap();
         assert!(matches!(
             inspect_cmd.cmd,
             LoopCommands::Inspect {
@@ -6983,7 +6987,10 @@ mod tests {
         fs::write(&cfg_path, "max_concurrent = 9\n").unwrap();
         let out2 = init_loops_config_with_confirm(&cfg_path, |_| false).unwrap();
         assert_eq!(out2, LoopsConfigInitOutcome::Kept);
-        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), "max_concurrent = 9\n");
+        assert_eq!(
+            fs::read_to_string(&cfg_path).unwrap(),
+            "max_concurrent = 9\n"
+        );
 
         // 3. Exists + confirm=true -> overwrites with defaults
         let out3 = init_loops_config_with_confirm(&cfg_path, |_| true).unwrap();

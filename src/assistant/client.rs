@@ -65,7 +65,10 @@ impl HttpLlmClient {
         }
         let resp = match req.send_json(payload) {
             Ok(r) => r,
-            Err(e) => bail!("OpenAI-compatible request failed: {}", self.redact(&e.to_string())),
+            Err(e) => bail!(
+                "OpenAI-compatible request failed: {}",
+                self.redact(&e.to_string())
+            ),
         };
         let body: Value = resp
             .into_json()
@@ -122,7 +125,11 @@ impl HttpLlmClient {
             .with_context(|| format!("failed invoking assistant CLI '{bin}'"))?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            bail!("assistant CLI '{bin}' exited with {}: {}", out.status, stderr.trim());
+            bail!(
+                "assistant CLI '{bin}' exited with {}: {}",
+                out.status,
+                stderr.trim()
+            );
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
@@ -163,7 +170,9 @@ pub fn extract_openai_content(body: &Value) -> Result<String> {
         .and_then(|s| s.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("OpenAI-compatible response missing choices[0].message.content"))
+        .ok_or_else(|| {
+            anyhow::anyhow!("OpenAI-compatible response missing choices[0].message.content")
+        })
 }
 
 pub fn build_anthropic_payload(model: &str, messages: &[ChatMessage]) -> Value {
@@ -237,7 +246,10 @@ mod tests {
         let ant_resp = json!({
             "content": [{ "type": "text", "text": "Claude reply" }]
         });
-        assert_eq!(extract_anthropic_content(&ant_resp).unwrap(), "Claude reply");
+        assert_eq!(
+            extract_anthropic_content(&ant_resp).unwrap(),
+            "Claude reply"
+        );
     }
 
     #[test]

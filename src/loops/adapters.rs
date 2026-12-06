@@ -1472,7 +1472,8 @@ mod tests {
         assert!(ro_prompt.contains("` (exit 0)"));
         assert!(ro_prompt.contains("test result: ok. 12 passed; 0 failed"));
         assert!(ro_prompt.contains("- `gate-lint`: `cargo clippy --all-targets` (exit 0)"));
-        assert!(ro_prompt.contains("- `repro-gate`: `cargo test bug_repro` ([expect_fail: OK, exit 101])"));
+        assert!(ro_prompt
+            .contains("- `repro-gate`: `cargo test bug_repro` ([expect_fail: OK, exit 101])"));
         assert!(ro_prompt.contains("Não re-execute build, testes ou linters já cobertos acima."));
         assert!(!ro_prompt.contains("\x1b[32m"));
         assert!(!ro_prompt.contains("ghp_1234567890abcdef1234"));

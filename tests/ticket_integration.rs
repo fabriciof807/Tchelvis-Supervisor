@@ -135,7 +135,11 @@ fn ticket_create_materialize_and_update_writes_frontmatter() {
     );
     let created: Value = serde_json::from_slice(&create.stdout).unwrap();
     let src_path = PathBuf::from(created["source_path"].as_str().unwrap());
-    assert!(src_path.is_file(), "expected materialized file at {}", src_path.display());
+    assert!(
+        src_path.is_file(),
+        "expected materialized file at {}",
+        src_path.display()
+    );
 
     let upd = cmd_in(&repo, &home)
         .args(["ticket", "update", "api/01", "--status", "done", "--json"])
@@ -144,7 +148,10 @@ fn ticket_create_materialize_and_update_writes_frontmatter() {
     assert!(upd.status.success());
 
     let md = fs::read_to_string(&src_path).unwrap();
-    assert!(md.contains("status: done"), "frontmatter not updated:\n{md}");
+    assert!(
+        md.contains("status: done"),
+        "frontmatter not updated:\n{md}"
+    );
 }
 
 #[test]
@@ -170,7 +177,9 @@ fn ticket_list_triggers_one_time_daily_tasks_migration() {
     assert!(list1.status.success());
     let arr1: Vec<Value> = serde_json::from_slice(&list1.stdout).unwrap();
     assert!(arr1.iter().any(|t| t["id"] == "legacy/t-1"));
-    assert!(arr1.iter().any(|t| t["id"] == "legacy/t-2" && t["status"] == "done"));
+    assert!(arr1
+        .iter()
+        .any(|t| t["id"] == "legacy/t-2" && t["status"] == "done"));
 
     let del = cmd_in(&repo, &home)
         .args(["ticket", "delete", "legacy/t-1"])
@@ -225,10 +234,10 @@ fn loop_run_with_ticket_injects_gate_cmds_and_updates_orch_db() {
     )
     .unwrap();
 
-    fs::create_dir_all(repo.join(".loops/workflows")).unwrap();
+    fs::create_dir_all(repo.join(".loops/loops")).unwrap();
     fs::create_dir_all(repo.join(".loops/tickets/api")).unwrap();
     fs::write(
-        repo.join(".loops/workflows/gate-ticket.toml"),
+        repo.join(".loops/loops/gate-ticket.toml"),
         "name = \"gate-ticket\"\nmax_cycles = 1\n\n[[stages]]\nid = \"implement\"\nrole = \"worker\"\nedits = true\nnext = \"gate\"\n\n[[stages]]\nid = \"gate\"\ncommand = \"true\"\nwrites = \"gate.log\"\non_pass = \"done\"\non_fail = \"implement\"\n",
     )
     .unwrap();

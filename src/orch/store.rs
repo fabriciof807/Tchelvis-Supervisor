@@ -2915,7 +2915,11 @@ impl OrchStore {
             ],
         )?;
         if changed == 0 {
-            bail!("ticket '{}' not found when linking loop '{}'", ticket_id, run_id);
+            bail!(
+                "ticket '{}' not found when linking loop '{}'",
+                ticket_id,
+                run_id
+            );
         }
         Ok(())
     }
@@ -3510,16 +3514,25 @@ mod tests {
         // One-time migration of daily_tasks.json
         let tmp = tempfile::tempdir().unwrap();
         let legacy_path = tmp.path().join("daily_tasks.json");
-        assert_eq!(store.migrate_legacy_daily_tasks(&legacy_path, 400).unwrap(), 0);
+        assert_eq!(
+            store.migrate_legacy_daily_tasks(&legacy_path, 400).unwrap(),
+            0
+        );
 
         std::fs::write(
             &legacy_path,
             r#"{"version":1,"next_id":3,"tasks":[{"id":"t-1","title":"Review PR","project":"infra","priority":"high","done":false,"created_at":10},{"id":"t-2","title":"Old done","done":true,"created_at":5,"completed_at":9}]}"#,
         )
         .unwrap();
-        assert_eq!(store.migrate_legacy_daily_tasks(&legacy_path, 500).unwrap(), 2);
+        assert_eq!(
+            store.migrate_legacy_daily_tasks(&legacy_path, 500).unwrap(),
+            2
+        );
         // Second call is a no-op
-        assert_eq!(store.migrate_legacy_daily_tasks(&legacy_path, 600).unwrap(), 0);
+        assert_eq!(
+            store.migrate_legacy_daily_tasks(&legacy_path, 600).unwrap(),
+            0
+        );
 
         let leg1 = store.get_ticket("legacy/t-1").unwrap().unwrap();
         assert_eq!(leg1.feature, "infra");

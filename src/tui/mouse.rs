@@ -4,14 +4,25 @@ use ratatui::layout::Rect;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
+/// A clickable action. One variant group per tab; each action has an
+/// equivalent key and both paths go through the tab's `handle_action`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionId {
+    Board(crate::tui::board::BoardAction),
+    Loops(crate::tui::workflows::LoopAction),
+    Assistant(crate::tui::assistant::AssistantUiAction),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HitTarget {
     TopTab(usize),
     SubTab(usize),
     ListRow(usize),
     ProjectTab(usize),
-    Action(String),
+    Action(ActionId),
     AssistantInput(Rect),
+    /// Footer notice about pending assistant actions (outside the Assistant tab).
+    PendingNotice,
     ToggleMouse,
     CycleTheme,
     CopySelected,
@@ -31,6 +42,18 @@ impl HitMap {
         if rect.width > 0 && rect.height > 0 {
             self.entries.push((rect, target));
         }
+    }
+
+    /// Every `HitTarget::Action` registered by the last render.
+    #[cfg(test)]
+    pub fn actions(&self) -> Vec<ActionId> {
+        self.entries
+            .iter()
+            .filter_map(|(_, t)| match t {
+                HitTarget::Action(id) => Some(*id),
+                _ => None,
+            })
+            .collect()
     }
 
     pub fn hit_test(&self, col: u16, row: u16) -> Option<&HitTarget> {

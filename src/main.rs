@@ -129,6 +129,11 @@ enum Commands {
         #[command(subcommand)]
         action: tchelvis::loops::cli::LoopCommands,
     },
+    /// Run and control chained-loop workflows (one at a time per repository)
+    Workflow {
+        #[command(subcommand)]
+        action: tchelvis::loops::workflow_cli::WorkflowCommands,
+    },
     /// Manage unified tickets, markdown sync, and DAG dependencies in orch.db
     Ticket {
         #[command(subcommand)]
@@ -330,7 +335,20 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Commands::Ticket { action } => tchelvis::tickets::cli::execute_ticket_command(action, &paths),
+        Commands::Workflow { action } => {
+            let code = tokio::task::spawn_blocking(move || {
+                tchelvis::loops::workflow_cli::execute_workflow_command(action)
+            })
+            .await
+            .context("workflow task panicked")?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Commands::Ticket { action } => {
+            tchelvis::tickets::cli::execute_ticket_command(action, &paths)
+        }
         Commands::Assistant { action } => {
             tchelvis::assistant::cli::execute_assistant_command(action, &cfg, &paths)
         }
@@ -396,6 +414,15 @@ mod tests {
                 !confirm_replace_skill_io(p, &mut cursor, &mut out),
                 "expected false for {no:?}"
             );
+        }
+    }
+
+    #[test]
+    fn workflow_help_lists_subcommands() {
+        let err = Cli::try_parse_from(["tchelvis", "workflow", "--help"]).unwrap_err();
+        let help = err.to_string();
+        for sub in ["list", "run", "status", "resume", "skip", "abort", "stop"] {
+            assert!(help.contains(sub), "missing {sub}: {help}");
         }
     }
 

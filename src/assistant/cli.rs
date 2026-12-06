@@ -1,7 +1,7 @@
 use crate::assistant::client::{resolve_assistant_key, HttpLlmClient, LlmClient};
 use crate::assistant::context::{
-    apply_assistant_actions, build_board_context, build_chat_messages,
-    build_plan_tickets_messages, build_summarize_ticket_messages, parse_assistant_actions,
+    apply_assistant_actions, build_board_context, build_chat_messages, build_plan_tickets_messages,
+    build_summarize_ticket_messages, parse_assistant_actions,
 };
 use crate::assistant::key_store;
 use crate::config::{CockpitConfig, CockpitPaths};
@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use std::fs;
 use std::io::Read as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -149,7 +149,7 @@ pub fn execute_assistant_command(
 
 fn run_and_print(
     store: &OrchStore,
-    repo: &PathBuf,
+    repo: &Path,
     cfg: &CockpitConfig,
     paths: &CockpitPaths,
     msgs: &[crate::assistant::client::ChatMessage],
