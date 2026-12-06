@@ -4127,7 +4127,7 @@ mod tests {
             .into_iter()
             .filter_map(|id| match id {
                 ActionId::Board(a) => Some(a.key()),
-                ActionId::Loops(_) => None,
+                ActionId::Loops(_) | ActionId::Assistant(_) => None,
             })
             .collect()
     }

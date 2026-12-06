@@ -246,7 +246,16 @@ impl TuiApp {
                 self.workflow_tui.handle_action(action);
                 Ok(())
             }
-            ActionId::Board(_) | ActionId::Loops(_) => Ok(()),
+            ActionId::Assistant(action) if self.active_tab == TopTab::Assistant => {
+                let selected = match self.board_tui.selected_item() {
+                    Some(BoardItem::Ticket(t)) => Some(t.id.clone()),
+                    _ => None,
+                };
+                self.assistant_tui
+                    .handle_ui_action(action, selected.as_deref());
+                Ok(())
+            }
+            ActionId::Board(_) | ActionId::Loops(_) | ActionId::Assistant(_) => Ok(()),
         }
     }
 
@@ -281,6 +290,8 @@ impl TuiApp {
                     .render(frame, root_chunks[1], &self.theme, &mut self.hit_map);
             }
             TopTab::Assistant => {
+                self.assistant_tui.has_selected_ticket =
+                    matches!(self.board_tui.selected_item(), Some(BoardItem::Ticket(_)));
                 self.assistant_tui
                     .render(frame, root_chunks[1], &self.theme, &mut self.hit_map);
             }
