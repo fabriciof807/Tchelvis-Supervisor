@@ -44,6 +44,18 @@ impl HitMap {
         }
     }
 
+    /// Every `HitTarget::Action` registered by the last render.
+    #[cfg(test)]
+    pub fn actions(&self) -> Vec<ActionId> {
+        self.entries
+            .iter()
+            .filter_map(|(_, t)| match t {
+                HitTarget::Action(id) => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn hit_test(&self, col: u16, row: u16) -> Option<&HitTarget> {
         self.entries.iter().rev().find_map(|(r, target)| {
             let in_x = col >= r.x && col < r.x.saturating_add(r.width);
