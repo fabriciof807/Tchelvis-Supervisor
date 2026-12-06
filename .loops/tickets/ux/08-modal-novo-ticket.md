@@ -1,12 +1,12 @@
 ---
 id: "08"
 title: Board - modal de novo ticket com vários campos
-status: ready
+status: merged
 blocked_by: ["07"]
 files: ["src/tui/ticket_form.rs", "src/tui/board.rs", "src/tui/mod.rs"]
 workflow: planner-worker-reviewer
 gate_cmds: ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"]
-run_id:
+run_id: 20261205-205636-5238
 ---
 ## Goal
 `[n]` abre um formulário com Title, Feature, Loop, Blocked by e Briefing e cria o ticket com esses campos.

@@ -1,7 +1,7 @@
 ---
 id: "15"
 title: Novo layout em disco .loops/loops, workflows e workflow-runs
-status: needs_decision
+status: merged
 blocked_by: ["14"]
 files: ["src/tui/board.rs", "src/loops/cli.rs", "src/loops/workspace.rs", "src/loops/workflow.rs", "src/loops/pipeline.rs", "src/setup.rs", "src/tickets/cli.rs", "src/tui/workflows.rs", "tests/loop_integration.rs", "tests/loop_resume_e2e.rs", "tests/ticket_integration.rs"]
 workflow: planner-worker-reviewer

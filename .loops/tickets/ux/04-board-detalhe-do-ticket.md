@@ -1,12 +1,12 @@
 ---
 id: "04"
 title: Board - detalhe do ticket com dependências e caixa de progresso
-status: ready
+status: merged
 blocked_by: ["03"]
 files: ["src/tui/board.rs", "src/tui/markdown.rs"]
 workflow: planner-worker-reviewer
 gate_cmds: ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"]
-run_id:
+run_id: 20261205-195214-eab3
 ---
 ## Goal
 O painel Details & Progress mostra dependências ✓/◌, caixa de progresso com estágios em caixas e seções SUMMARY/BRIEFING.

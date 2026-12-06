@@ -1,7 +1,7 @@
 ---
 id: "22"
 title: Assistant - cabeçalho, estado vazio com sugestões e mensagens em cards
-status: needs_decision
+status: merged
 blocked_by: ["02"]
 files: ["src/tui/assistant.rs", "src/tui/board.rs", "src/tui/mod.rs", "src/tui/mouse.rs"]
 workflow: planner-worker-reviewer

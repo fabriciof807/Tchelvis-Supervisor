@@ -1,12 +1,12 @@
 ---
 id: "20"
 title: Sub-aba Workflows - lista, inspetor, edição e execução
-status: ready
+status: merged
 blocked_by: ["19"]
 files: ["src/tui/workflows.rs", "src/tui/launch.rs"]
 workflow: planner-worker-reviewer
 gate_cmds: ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"]
-run_id:
+run_id: 20261206-001028-2993
 ---
 ## Goal
 Na sub-aba Workflows o usuário vê, edita e roda workflows, e controla runs pausados ou em execução.

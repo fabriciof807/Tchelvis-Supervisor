@@ -1,7 +1,7 @@
 ---
 id: "25"
 title: Integração - varredura sem emoji, 80x24 e suíte completa
-status: needs_decision
+status: merged
 blocked_by: ["24"]
 files: ["src/tui/mod.rs", "src/tui/assistant.rs", "src/tui/mouse.rs"]
 workflow: planner-worker-reviewer

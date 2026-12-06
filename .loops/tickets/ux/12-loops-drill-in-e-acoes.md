@@ -1,7 +1,7 @@
 ---
 id: "12"
 title: Loops - drill-in de estágio, max_cycles e ações clicáveis
-status: needs_decision
+status: merged
 blocked_by: ["11"]
 files: ["src/tui/workflows.rs", "src/tui/mouse.rs", "src/tui/mod.rs", "src/tui/board.rs"]
 workflow: planner-worker-reviewer

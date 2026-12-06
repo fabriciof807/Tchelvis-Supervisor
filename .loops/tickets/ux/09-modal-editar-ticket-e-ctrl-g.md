@@ -1,7 +1,7 @@
 ---
 id: "09"
 title: Board - modal de edição em [e] e $EDITOR em Ctrl+G
-status: needs_decision
+status: merged
 blocked_by: ["08"]
 files: ["src/tickets/markdown.rs", "src/tui/ticket_form.rs", "src/tui/board.rs", "src/tui/mod.rs"]
 workflow: planner-worker-reviewer

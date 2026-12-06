@@ -1,7 +1,7 @@
 ---
 id: "18"
 title: LoopEngineExecutor - executor real de step de workflow
-status: needs_decision
+status: merged
 blocked_by: ["17"]
 files: ["src/loops/workflow_exec.rs", "src/loops/mod.rs", "src/loops/cli.rs", "src/loops/pipeline.rs"]
 workflow: planner-worker-reviewer

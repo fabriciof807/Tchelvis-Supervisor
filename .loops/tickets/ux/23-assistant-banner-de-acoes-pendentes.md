@@ -1,7 +1,7 @@
 ---
 id: "23"
 title: Assistant - banner de ações pendentes e aviso no rodapé
-status: needs_decision
+status: merged
 blocked_by: ["22", "13"]
 files: ["src/tui/assistant.rs", "src/tui/mod.rs", "src/tui/mouse.rs"]
 workflow: planner-worker-reviewer

@@ -1,12 +1,12 @@
 ---
 id: "11"
 title: Loops - lista de loops, cards de estágio e caixa de validação
-status: ready
+status: merged
 blocked_by: ["10"]
 files: ["src/tui/workflows.rs"]
 workflow: planner-worker-reviewer
 gate_cmds: ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"]
-run_id:
+run_id: 20261205-221005-ee5e
 ---
 ## Goal
 A sub-aba Loops lista os loops à esquerda e mostra, à direita, validação com diagrama e um card por estágio.

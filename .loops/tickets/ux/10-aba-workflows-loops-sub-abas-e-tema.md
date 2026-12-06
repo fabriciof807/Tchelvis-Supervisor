@@ -1,12 +1,12 @@
 ---
 id: "10"
 title: Aba Workflows & Loops com três sub-abas e tema
-status: ready
+status: merged
 blocked_by: ["09"]
 files: ["src/tui/workflows.rs", "src/tui/mod.rs"]
 workflow: planner-worker-reviewer
 gate_cmds: ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"]
-run_id:
+run_id: 20261205-211851-7860
 ---
 ## Goal
 A aba `[2] Workflows & Loops` tem as sub-abas `[1] Workflows`, `[2] Loops`, `[3] Blocks`, todas com cores do tema.

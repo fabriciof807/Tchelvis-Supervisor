@@ -1,12 +1,12 @@
 ---
 id: "14"
 title: Blocks - lista agrupada, Markdown renderizado e checks em caixas
-status: ready
+status: merged
 blocked_by: ["13"]
 files: ["src/tui/workflows.rs"]
 workflow: planner-worker-reviewer
 gate_cmds: ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"]
-run_id:
+run_id: 20261205-225051-9141
 ---
 ## Goal
 A sub-aba Blocks fica igual ao mockup: Roles e Gate Templates agrupados, prompt de role renderizado e checks do gate em caixas.

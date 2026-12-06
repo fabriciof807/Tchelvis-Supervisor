@@ -1,12 +1,12 @@
 ---
 id: "21"
 title: Board exclui runs de steps de workflow de Runs without ticket
-status: ready
+status: merged
 blocked_by: ["09", "17"]
 files: ["src/tui/board.rs", "src/tui/projects.rs"]
 workflow: planner-worker-reviewer
 gate_cmds: ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"]
-run_id:
+run_id: 20261206-001956-f1d7
 ---
 ## Goal
 Os loops executados como step de workflow não poluem `Runs without ticket` no General.

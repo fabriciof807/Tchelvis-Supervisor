@@ -1,7 +1,7 @@
 ---
 id: "17"
 title: Runner de workflow - estado aditivo, interrupted e continue descarta
-status: needs_decision
+status: merged
 blocked_by: ["15"]
 files: ["src/loops/pipeline.rs", "src/tui/workflows.rs"]
 workflow: planner-worker-reviewer
