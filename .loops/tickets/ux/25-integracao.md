@@ -1,12 +1,12 @@
 ---
 id: "25"
 title: Integração - varredura sem emoji, 80x24 e suíte completa
-status: failed
+status: needs_decision
 blocked_by: ["24"]
-files: ["src/tui/mod.rs", "src/tui/assistant.rs"]
+files: ["src/tui/mod.rs", "src/tui/assistant.rs", "src/tui/mouse.rs"]
 workflow: planner-worker-reviewer
 gate_cmds: ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"]
-run_id: 20261206-005657-b057
+run_id: 20261206-015113-9f38
 ---
 ## Goal
 Garantir que as fatias funcionam juntas: nenhuma tela com emoji, nenhuma quebra em 80×24, toda ação visível com tecla e clique, suíte verde.
