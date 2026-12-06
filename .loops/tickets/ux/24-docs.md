@@ -1,12 +1,12 @@
 ---
 id: "24"
 title: Docs - glossário, decisões, README, ROADMAP, CHANGELOG e llms.txt
-status: ready
+status: merged
 blocked_by: ["16", "20", "21", "23"]
 files: ["GLOSSARY.md", "docs/DECISIONS.md", "README.md", "ROADMAP.md", "CHANGELOG.md", "llms.txt"]
 workflow: planner-worker-reviewer
 gate_cmds: ["cargo test"]
-run_id:
+run_id: 20261206-004652-6d38
 ---
 ## Goal
 Os docs descrevem a TUI, o Workflow e o layout novo exatamente como implementados.

@@ -1,12 +1,12 @@
 ---
 id: "18"
 title: LoopEngineExecutor - executor real de step de workflow
-status: ready
+status: merged
 blocked_by: ["17"]
-files: ["src/loops/workflow_exec.rs", "src/loops/mod.rs"]
+files: ["src/loops/workflow_exec.rs", "src/loops/mod.rs", "src/loops/cli.rs", "src/loops/pipeline.rs"]
 workflow: planner-worker-reviewer
 gate_cmds: ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"]
-run_id:
+run_id: 20261205-233122-f9fa
 ---
 ## Goal
 Cada step de workflow roda um loop de verdade a partir do commit base e devolve status e árvore final.

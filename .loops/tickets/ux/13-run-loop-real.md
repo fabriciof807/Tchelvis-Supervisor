@@ -1,12 +1,12 @@
 ---
 id: "13"
 title: Loops - [Run Loop] dispara execução real
-status: ready
+status: merged
 blocked_by: ["12"]
 files: ["src/tui/launch.rs", "src/tui/workflows.rs", "src/tui/mod.rs"]
 workflow: planner-worker-reviewer
 gate_cmds: ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"]
-run_id:
+run_id: 20261205-224625-3308
 ---
 ## Goal
 `R`/`[Run Loop]` abre um modal com prompt ou input file e lança o loop de verdade; o run aparece em General.

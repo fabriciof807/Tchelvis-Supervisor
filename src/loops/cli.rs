@@ -89,7 +89,7 @@ const OPENCODE_SHELL_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum LoopCommands {
     /// Initialize .loops/ and ~/.config/tchelvis/loops.toml (preserves existing files)
     Init,
-    /// Create a new loop in .loops/workflows/<name>.toml
+    /// Create a new loop in .loops/loops/<name>.toml
     New {
         /// Loop name ([a-z0-9-]+)
         name: String,
@@ -170,6 +170,9 @@ pub enum LoopCommands {
         /// Publica/commita a branch do loop apenas se o loop terminar em PASS
         #[arg(long)]
         commit_on_pass: bool,
+        /// Use this run id instead of generating one (internal: workflow executor)
+        #[arg(long, hide = true)]
+        run_id: Option<String>,
     },
     /// Resume an unfinished run (ESCALATE, ERROR, STALLED, or CANCELLED) from its saved branch/state
     Resume {
@@ -801,7 +804,7 @@ fn load_workflow_unresolved(
 
     let mut found: Option<(String, WorkflowOrigin)> = None;
     if let Some(repo) = repo_root {
-        if let Some(wf_dir) = open_dir_nofollow_from_root(repo, &[".loops", "workflows"])? {
+        if let Some(wf_dir) = open_dir_nofollow_from_root(repo, &[".loops", "loops"])? {
             if let Some(raw) =
                 read_regular_file_at(wf_dir.as_fd(), &filename, MAX_WORKFLOW_TOML_BYTES)?
             {
@@ -1938,7 +1941,7 @@ fn cmd_init(paths: &CockpitPaths) -> Result<(), LoopError> {
     if let Some(repo) = try_find_git_repo_root() {
         let _ = ensure_dir_no_symlink(&repo, &[".loops"])
             .map_err(|e| LoopError::err(format!("{e:#}")))?;
-        let wf_dir = ensure_dir_no_symlink(&repo, &[".loops", "workflows"])
+        let wf_dir = ensure_dir_no_symlink(&repo, &[".loops", "loops"])
             .map_err(|e| LoopError::err(format!("{e:#}")))?;
         let roles_dir = ensure_dir_no_symlink(&repo, &[".loops", "roles"])
             .map_err(|e| LoopError::err(format!("{e:#}")))?;
@@ -1980,7 +1983,7 @@ fn cmd_new(paths: &CockpitPaths, name: &str, stages: &[String]) -> Result<(), Lo
         )));
     }
 
-    if let Some(dir) = open_dir_nofollow_from_root(&repo, &[".loops", "workflows"])
+    if let Some(dir) = open_dir_nofollow_from_root(&repo, &[".loops", "loops"])
         .map_err(|e| LoopError::usage(format!("{e:#}")))?
     {
         if read_regular_file_at(
@@ -1993,13 +1996,13 @@ fn cmd_new(paths: &CockpitPaths, name: &str, stages: &[String]) -> Result<(), Lo
         {
             return Err(LoopError::usage(format!(
                 "workflow '{name}' já existe em {}",
-                repo.join(".loops/workflows")
+                repo.join(".loops/loops")
                     .join(format!("{name}.toml"))
                     .display()
             )));
         }
     }
-    let target_wf_path = repo.join(".loops/workflows").join(format!("{name}.toml"));
+    let target_wf_path = repo.join(".loops/loops").join(format!("{name}.toml"));
     if fs::symlink_metadata(&target_wf_path).is_ok() {
         return Err(LoopError::usage(format!(
             "arquivo '{}' já existe",
@@ -2012,7 +2015,7 @@ fn cmd_new(paths: &CockpitPaths, name: &str, stages: &[String]) -> Result<(), Lo
 
     let _ =
         ensure_dir_no_symlink(&repo, &[".loops"]).map_err(|e| LoopError::err(format!("{e:#}")))?;
-    let wf_dir = ensure_dir_no_symlink(&repo, &[".loops", "workflows"])
+    let wf_dir = ensure_dir_no_symlink(&repo, &[".loops", "loops"])
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
     let roles_dir = ensure_dir_no_symlink(&repo, &[".loops", "roles"])
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
@@ -2077,8 +2080,8 @@ fn collect_workflow_catalog(
         }
     }
     if let Some(repo) = repo_root {
-        if let Some(dir) = open_dir_nofollow_from_root(repo, &[".loops", "workflows"])? {
-            let repo_wf_path = repo.join(".loops/workflows");
+        if let Some(dir) = open_dir_nofollow_from_root(repo, &[".loops", "loops"])? {
+            let repo_wf_path = repo.join(".loops/loops");
             if let Ok(entries) = fs::read_dir(&repo_wf_path) {
                 for entry in entries.flatten() {
                     let fname = entry.file_name().to_string_lossy().into_owned();
@@ -3360,7 +3363,11 @@ async fn cmd_run(
     ticket_id: Option<String>,
     cli_gate_cmds: Vec<String>,
     commit_on_pass: bool,
+    forced_run_id: Option<String>,
 ) -> Result<i32, LoopError> {
+    if let Some(ref id) = forced_run_id {
+        validate_run_id(id).map_err(LoopError::usage)?;
+    }
     if let Some(mc) = max_cycles {
         if !(1..=20).contains(&mc) {
             return Err(LoopError::usage("--max-cycles deve ficar entre 1 e 20"));
@@ -3493,10 +3500,13 @@ async fn cmd_run(
     let roles = load_roles_for_workflow(&resolution.workflow, Some(&repo), paths)
         .map_err(|e| LoopError::usage(format!("{e:#}")))?;
 
-    let mut run_id = generate_run_id();
+    let mut run_id = forced_run_id.clone().unwrap_or_else(generate_run_id);
     while repo.join(".loops/runs").join(&run_id).exists()
         || paths.state_dir.join("loops").join(&run_id).exists()
     {
+        if forced_run_id.is_some() {
+            return Err(LoopError::usage(format!("run_id '{run_id}' já existe")));
+        }
         run_id = generate_run_id();
     }
     let run_dir = repo.join(".loops/runs").join(&run_id);
@@ -5188,6 +5198,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
             ticket,
             gate_cmds,
             commit_on_pass,
+            run_id,
         } => {
             cmd_run(
                 paths,
@@ -5204,6 +5215,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
                 ticket,
                 gate_cmds,
                 commit_on_pass,
+                run_id,
             )
             .await
         }

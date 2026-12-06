@@ -1,11 +1,13 @@
 pub mod assistant;
 pub mod board;
 pub mod keys;
+pub mod launch;
 pub mod markdown;
 pub mod mouse;
 pub mod projects;
 pub mod text_input;
 pub mod theme;
+pub mod ticket_form;
 pub mod ui;
 pub mod workflows;
 
@@ -208,7 +210,7 @@ impl TuiApp {
         match self.active_tab {
             TopTab::Board => matches!(
                 self.board_tui.input_mode,
-                board::BoardInputMode::NewTicketTitle { .. }
+                board::BoardInputMode::NewTicket(_)
             ),
             TopTab::Workflows => self.workflow_tui.input_mode == InputMode::EditingText,
             TopTab::Assistant => !self.assistant_tui.is_normal_mode(),
@@ -230,9 +232,33 @@ impl TuiApp {
     pub fn handle_action(&mut self, id: ActionId) -> Result<()> {
         match id {
             ActionId::Board(action) if self.active_tab == TopTab::Board => {
+                if action == board::BoardAction::Summarize {
+                    if let Some(BoardItem::Ticket(t)) = self.board_tui.selected_item() {
+                        let tid = t.id.clone();
+                        self.active_tab = TopTab::Assistant;
+                        self.assistant_tui.start_summarize_ticket(&tid);
+                    }
+                    return Ok(());
+                }
                 self.board_tui.handle_action(action)
             }
-            ActionId::Board(_) => Ok(()),
+            ActionId::Loops(action) if self.active_tab == TopTab::Workflows => {
+                self.workflow_tui.handle_action(action);
+                Ok(())
+            }
+            ActionId::Assistant(action) if self.active_tab == TopTab::Assistant => {
+                let selected = match self.board_tui.selected_item() {
+                    Some(BoardItem::Ticket(t)) => Some(t.id.clone()),
+                    _ => None,
+                };
+                self.assistant_tui
+                    .handle_ui_action(action, selected.as_deref());
+                if action == assistant::AssistantUiAction::Apply {
+                    let _ = self.board_tui.refresh(false);
+                }
+                Ok(())
+            }
+            ActionId::Board(_) | ActionId::Loops(_) | ActionId::Assistant(_) => Ok(()),
         }
     }
 
@@ -263,10 +289,12 @@ impl TuiApp {
                     .render(frame, root_chunks[1], &self.theme, &mut self.hit_map);
             }
             TopTab::Workflows => {
-                self.workflow_tui.render(frame, root_chunks[1]);
-                self.register_subtab_hits(root_chunks[1]);
+                self.workflow_tui
+                    .render(frame, root_chunks[1], &self.theme, &mut self.hit_map);
             }
             TopTab::Assistant => {
+                self.assistant_tui.has_selected_ticket =
+                    matches!(self.board_tui.selected_item(), Some(BoardItem::Ticket(_)));
                 self.assistant_tui
                     .render(frame, root_chunks[1], &self.theme, &mut self.hit_map);
             }
@@ -330,7 +358,7 @@ impl TuiApp {
             }
         };
         let t0_lbl = " [1] Board & Runs ";
-        let t1_lbl = " [2] Loops ";
+        let t1_lbl = " [2] Workflows & Loops ";
         let t2_lbl = " [3] Assistant ";
 
         let line2 = Line::from(vec![
@@ -392,25 +420,7 @@ impl TuiApp {
         );
     }
 
-    fn register_subtab_hits(&mut self, body_area: Rect) {
-        if body_area.height == 0 {
-            return;
-        }
-        let y = body_area.y;
-        let prefix = " Sub-tabs: ".chars().count() as u16;
-        let t0 = " [1] Loops ".chars().count() as u16;
-        let t1 = " [2] Blocks (Roles & Gates) ".chars().count() as u16;
-
-        let x0 = body_area.x.saturating_add(prefix);
-        let x1 = x0.saturating_add(t0).saturating_add(1);
-
-        self.hit_map
-            .push(Rect::new(x0, y, t0, 1), HitTarget::SubTab(0));
-        self.hit_map
-            .push(Rect::new(x1, y, t1, 1), HitTarget::SubTab(1));
-    }
-
-    fn render_footer(&self, frame: &mut Frame, area: Rect) {
+    fn render_footer(&mut self, frame: &mut Frame, area: Rect) {
         let mouse_state = if self.mouse_captured { "ON" } else { "OFF" };
         let spans = vec![
             Span::styled(
@@ -440,9 +450,67 @@ impl TuiApp {
             .map(|t| t.text.chars().count() as u16 + 2)
             .unwrap_or(0)
             .min(area.width / 2);
-        let [hints_area, toast_area] =
-            Layout::horizontal([Constraint::Min(0), Constraint::Length(toast_width)]).areas(area);
+        let pending = self.assistant_tui.pending_actions.len();
+        let notice = (pending > 0).then(|| {
+            (
+                format!("{pending} proposed action(s) — "),
+                "[A] Apply",
+                " │ ",
+                "[D] Discard",
+            )
+        });
+        let notice_width = notice
+            .as_ref()
+            .map(|(a, b, c, d)| {
+                (a.chars().count() + b.len() + c.chars().count() + d.len()) as u16 + 1
+            })
+            .unwrap_or(0)
+            .min(area.width);
+        let [hints_area, notice_area, toast_area] = Layout::horizontal([
+            Constraint::Min(0),
+            Constraint::Length(notice_width),
+            Constraint::Length(toast_width),
+        ])
+        .areas(area);
         frame.render_widget(Paragraph::new(Line::from(spans)), hints_area);
+        if let Some((label, apply, sep, discard)) = notice {
+            let warn = Style::default()
+                .fg(self.theme.warning)
+                .add_modifier(Modifier::BOLD);
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(label, warn),
+                    Span::styled(apply, Style::default().fg(self.theme.success)),
+                    Span::styled(sep, Style::default().fg(self.theme.border)),
+                    Span::styled(discard, Style::default().fg(self.theme.danger)),
+                    Span::raw(" "),
+                ]))
+                .alignment(ratatui::layout::Alignment::Right),
+                notice_area,
+            );
+            if self.active_tab == TopTab::Assistant {
+                // Same semantics as the banner buttons.
+                let dw = 11u16;
+                let aw = 9u16;
+                let end = notice_area.x + notice_area.width.saturating_sub(1);
+                if end >= dw + aw + 3 {
+                    let dx = end - dw;
+                    let ax = dx - 3 - aw;
+                    self.hit_map.push(
+                        Rect::new(ax, area.y, aw, 1),
+                        HitTarget::Action(ActionId::Assistant(assistant::AssistantUiAction::Apply)),
+                    );
+                    self.hit_map.push(
+                        Rect::new(dx, area.y, dw, 1),
+                        HitTarget::Action(ActionId::Assistant(
+                            assistant::AssistantUiAction::Discard,
+                        )),
+                    );
+                }
+            } else {
+                self.hit_map.push(notice_area, HitTarget::PendingNotice);
+            }
+        }
         if let Some(toast) = &self.toast {
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
@@ -473,6 +541,7 @@ impl TuiApp {
                         .unwrap_or_default();
                     format!("{}{}", l.name, p)
                 }),
+                WorkflowSubTab::Workflows => None,
                 WorkflowSubTab::Blocks => Some("Blocks (Roles & Gates)".to_string()),
             },
             TopTab::Assistant => self.assistant_tui.active_copy_text(),
@@ -635,7 +704,7 @@ fn handle_key_event(key: KeyEvent, app: &mut TuiApp) -> Result<KeyAction> {
                 app.active_tab = app.active_tab.next();
                 return Ok(KeyAction::Continue);
             }
-            // Plain 1/2/3 switch top tabs when not inside Workflows (where 1/2 switch sub-tabs; 3 is ignored)
+            // Plain 1/2/3 switch top tabs when not inside Workflows (where 1/2/3 switch sub-tabs)
             (KeyModifiers::NONE, KeyCode::Char('1')) if app.active_tab != TopTab::Workflows => {
                 app.active_tab = TopTab::Board;
                 return Ok(KeyAction::Continue);
@@ -718,8 +787,13 @@ fn handle_mouse_event(mouse: MouseEvent, app: &mut TuiApp) -> Result<KeyAction> 
                     HitTarget::TopTab(0) => app.active_tab = TopTab::Board,
                     HitTarget::TopTab(1) => app.active_tab = TopTab::Workflows,
                     HitTarget::TopTab(2) => app.active_tab = TopTab::Assistant,
-                    HitTarget::SubTab(0) => app.workflow_tui.sub_tab = WorkflowSubTab::Loops,
-                    HitTarget::SubTab(1) => app.workflow_tui.sub_tab = WorkflowSubTab::Blocks,
+                    HitTarget::SubTab(idx) if app.active_tab == TopTab::Workflows => {
+                        app.workflow_tui.sub_tab = match idx {
+                            0 => WorkflowSubTab::Workflows,
+                            1 => WorkflowSubTab::Loops,
+                            _ => WorkflowSubTab::Blocks,
+                        };
+                    }
                     HitTarget::ListRow(idx) if app.active_tab == TopTab::Board => {
                         app.board_tui.click_row(idx);
                     }
@@ -729,6 +803,7 @@ fn handle_mouse_event(mouse: MouseEvent, app: &mut TuiApp) -> Result<KeyAction> 
                     HitTarget::AssistantInput(rect) if app.active_tab == TopTab::Assistant => {
                         app.assistant_tui.click_input(mouse.column, mouse.row, rect);
                     }
+                    HitTarget::PendingNotice => app.active_tab = TopTab::Assistant,
                     HitTarget::Action(id) => app.handle_action(id)?,
                     HitTarget::CycleTheme => app.cycle_theme(),
                     HitTarget::ToggleMouse => {
@@ -751,7 +826,7 @@ fn handle_mouse_event(mouse: MouseEvent, app: &mut TuiApp) -> Result<KeyAction> 
                 let _ = app.workflow_tui.handle_key(KeyEvent::from(KeyCode::Up))?;
             }
             TopTab::Assistant => {
-                app.assistant_tui.scroll_by(-3);
+                app.assistant_tui.scroll_at(mouse.column, mouse.row, -3);
             }
         },
         MouseEventKind::ScrollDown => match app.active_tab {
@@ -760,7 +835,7 @@ fn handle_mouse_event(mouse: MouseEvent, app: &mut TuiApp) -> Result<KeyAction> 
                 let _ = app.workflow_tui.handle_key(KeyEvent::from(KeyCode::Down))?;
             }
             TopTab::Assistant => {
-                app.assistant_tui.scroll_by(3);
+                app.assistant_tui.scroll_at(mouse.column, mouse.row, 3);
             }
         },
         _ => {}
@@ -788,8 +863,7 @@ mod tests {
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
         assert!(text.contains("Tchelvis"));
         assert!(text.contains("[1] Board & Runs"));
-        assert!(text.contains("[2] Loops"));
-        assert!(!text.contains("Workflows & Loops"));
+        assert!(text.contains("[2] Workflows & Loops"));
         assert!(text.contains("[3] Assistant"));
         assert!(text.contains("[M] Mouse: ON"));
         assert!(text.contains("[T] Theme: Default"));
@@ -809,15 +883,14 @@ mod tests {
         handle_key_event(KeyEvent::from(KeyCode::Char('2')), &mut app).unwrap();
         assert_eq!(app.active_tab, TopTab::Workflows);
 
-        // Re-render in Workflows tab and click SubTab(1) to switch to Blocks
+        // Re-render in Workflows tab and click the rendered Blocks sub-tab
         terminal.draw(|f| app.render(f)).unwrap();
-        let blocks_rect = Rect::new(28, 4, 10, 1);
-        app.hit_map.push(blocks_rect, HitTarget::SubTab(1));
+        let (col, row) = find_subtab_cell(&app, 2);
         handle_mouse_event(
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
-                column: 30,
-                row: 4,
+                column: col,
+                row,
                 modifiers: KeyModifiers::NONE,
             },
             &mut app,
@@ -862,27 +935,30 @@ mod tests {
         assert_eq!(app.board_tui.active_project, 0);
     }
 
+    fn find_subtab_cell(app: &TuiApp, n: usize) -> (u16, u16) {
+        for row in 0..30u16 {
+            for col in 0..120u16 {
+                if app.hit_map.hit_test(col, row) == Some(&HitTarget::SubTab(n)) {
+                    return (col, row);
+                }
+            }
+        }
+        panic!("no hit rect for SubTab({n})");
+    }
+
     #[test]
-    fn loops_tab_registers_only_loops_and_blocks_subtab_hits() {
+    fn workflows_tab_registers_three_subtab_hits_from_rendered_text() {
         let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("orch.db");
         let mut app = TuiApp::with_paths(tmp.path().to_path_buf(), db_path, Theme::default());
         app.active_tab = TopTab::Workflows;
 
-        let backend = TestBackend::new(120, 30);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| app.render(f)).unwrap();
-        let text: String = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|c| c.symbol())
-            .collect();
-        assert!(text.contains("[1] Loops"));
-        assert!(text.contains("[2] Blocks"));
+        let rows = render_text(&mut app, 120, 30);
+        let text = rows.join("\n");
+        assert!(text.contains("[1] Workflows"));
+        assert!(text.contains("[2] Loops"));
+        assert!(text.contains("[3] Blocks"));
         assert!(!text.contains("Pipelines"));
-        assert!(!text.contains("[3] Blocks"));
 
         let mut subtab_targets = Vec::new();
         for row in 0..30u16 {
@@ -895,44 +971,57 @@ mod tests {
             }
         }
         subtab_targets.sort_unstable();
-        assert_eq!(subtab_targets, vec![0, 1]);
+        assert_eq!(subtab_targets, vec![0, 1, 2]);
+
+        // Each hit rect starts on its rendered label.
+        for (n, label) in [(0, "[1] Workflows"), (1, "[2] Loops"), (2, "[3] Blocks")] {
+            let (col, row) = find_subtab_cell(&app, n);
+            let line: Vec<char> = rows[row as usize].chars().collect();
+            let at: String = line[col as usize..].iter().collect();
+            assert!(at.trim_start().starts_with(label), "{n}: {at}");
+        }
     }
 
     #[test]
-    fn loops_tab_clicks_map_subtab_zero_to_loops_and_one_to_blocks() {
+    fn clicking_each_subtab_selects_its_target() {
         let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("orch.db");
         let mut app = TuiApp::with_paths(tmp.path().to_path_buf(), db_path, Theme::default());
         app.active_tab = TopTab::Workflows;
-        app.workflow_tui.sub_tab = WorkflowSubTab::Blocks;
-        app.hit_map
-            .push(Rect::new(0, 0, 5, 1), HitTarget::SubTab(0));
-        app.hit_map
-            .push(Rect::new(10, 0, 5, 1), HitTarget::SubTab(1));
-        let click = |col| MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: col,
-            row: 0,
-            modifiers: KeyModifiers::NONE,
-        };
-        handle_mouse_event(click(1), &mut app).unwrap();
+        render_text(&mut app, 120, 30);
+        for (n, want) in [
+            (0, WorkflowSubTab::Workflows),
+            (2, WorkflowSubTab::Blocks),
+            (1, WorkflowSubTab::Loops),
+        ] {
+            let (col, row) = find_subtab_cell(&app, n);
+            handle_mouse_event(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: col,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &mut app,
+            )
+            .unwrap();
+            assert_eq!(app.workflow_tui.sub_tab, want);
+        }
+    }
+
+    #[test]
+    fn digit_keys_switch_subtabs_inside_workflows_tab() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("orch.db");
+        let mut app = TuiApp::with_paths(tmp.path().to_path_buf(), db_path, Theme::default());
+        app.active_tab = TopTab::Workflows;
         assert_eq!(app.workflow_tui.sub_tab, WorkflowSubTab::Loops);
-        handle_mouse_event(click(11), &mut app).unwrap();
-        assert_eq!(app.workflow_tui.sub_tab, WorkflowSubTab::Blocks);
-    }
-
-    #[test]
-    fn key_three_is_ignored_inside_loops_tab() {
-        let tmp = tempfile::tempdir().unwrap();
-        let db_path = tmp.path().join("orch.db");
-        let mut app = TuiApp::with_paths(tmp.path().to_path_buf(), db_path, Theme::default());
-        app.active_tab = TopTab::Workflows;
-        handle_key_event(KeyEvent::from(KeyCode::Char('2')), &mut app).unwrap();
-        assert_eq!(app.workflow_tui.sub_tab, WorkflowSubTab::Blocks);
         handle_key_event(KeyEvent::from(KeyCode::Char('3')), &mut app).unwrap();
         assert_eq!(app.active_tab, TopTab::Workflows);
         assert_eq!(app.workflow_tui.sub_tab, WorkflowSubTab::Blocks);
         handle_key_event(KeyEvent::from(KeyCode::Char('1')), &mut app).unwrap();
+        assert_eq!(app.workflow_tui.sub_tab, WorkflowSubTab::Workflows);
+        handle_key_event(KeyEvent::from(KeyCode::Char('2')), &mut app).unwrap();
         assert_eq!(app.workflow_tui.sub_tab, WorkflowSubTab::Loops);
     }
 
@@ -1121,7 +1210,7 @@ mod tests {
         assert!(app.keys_modal.is_none());
         assert!(matches!(
             &app.board_tui.input_mode,
-            board::BoardInputMode::NewTicketTitle { buf } if buf == "?"
+            board::BoardInputMode::NewTicket(form) if form.title() == "?"
         ));
     }
 
@@ -1187,8 +1276,344 @@ mod tests {
         let hints = keys::hint_line(&app.board_tui.keybindings().tab_sections);
         assert_eq!(
             hints,
-            "[r] Sync [n] New [s] Set status [e] $EDITOR [l] Loop [x] Stop [o] Log [d] Done"
+            "[r] Sync [n] New [s] Set status [e] Edit [l] Loop [x] Stop [o] Log [d] Done"
         );
         assert!(rows.iter().any(|r| r.contains(&hints)));
+    }
+
+    fn app_with_pending() -> TuiApp {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("orch.db");
+        let mut app = TuiApp::with_paths(tmp.path().to_path_buf(), db_path, Theme::default());
+        std::mem::forget(tmp);
+        app.assistant_tui.pending_actions = vec![assistant_action_fixture()];
+        app
+    }
+
+    fn assistant_action_fixture() -> crate::assistant::context::AssistantAction {
+        serde_json::from_str(
+            r#"{"action":"create_ticket","id":"01","feature":"api","title":"T","status":"ready"}"#,
+        )
+        .unwrap()
+    }
+
+    fn footer_text(app: &mut TuiApp) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn board_d_keeps_pending_and_footer_warns() {
+        let mut app = app_with_pending();
+        assert_eq!(app.active_tab, TopTab::Board);
+        let text = footer_text(&mut app);
+        assert!(text.contains("1 proposed action(s) — [A] Apply │ [D] Discard"));
+        handle_key_event(KeyEvent::from(KeyCode::Char('D')), &mut app).unwrap();
+        assert_eq!(app.assistant_tui.pending_actions.len(), 1);
+    }
+
+    #[test]
+    fn clicking_footer_notice_outside_assistant_opens_assistant() {
+        let mut app = app_with_pending();
+        footer_text(&mut app);
+        let (w, h) = (140u16, 30u16);
+        let col = w - 20;
+        let row = h - 1;
+        assert_eq!(
+            app.hit_map.hit_test(col, row),
+            Some(&HitTarget::PendingNotice)
+        );
+        handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut app,
+        )
+        .unwrap();
+        assert_eq!(app.active_tab, TopTab::Assistant);
+        assert_eq!(app.assistant_tui.pending_actions.len(), 1);
+    }
+
+    fn expected_key_token(id: &ActionId) -> String {
+        use assistant::AssistantUiAction as A;
+        use workflows::LoopAction as L;
+        match id {
+            ActionId::Board(a) => a.key().to_string(),
+            ActionId::Loops(a) => match a {
+                L::MaxCyclesDec => "-",
+                L::MaxCyclesInc => "+",
+                L::AddLlmStage => "L",
+                L::AddGateStage => "G",
+                L::RemoveStage => "d",
+                L::Toml => "v",
+                L::SelectStage(_) | L::OpenSettings => "Enter",
+            }
+            .to_string(),
+            ActionId::Assistant(a) => match a {
+                A::Plan => "p",
+                A::Summarize => "s",
+                A::Clear => "c",
+                A::AskBlocked => "b",
+                A::Send => "Enter",
+                A::Apply => "A",
+                A::Discard => "D",
+            }
+            .to_string(),
+        }
+    }
+
+    fn has_key(sections: &[keys::KeySection], token: &str) -> bool {
+        sections
+            .iter()
+            .flat_map(|s| s.entries.iter())
+            .any(|e| e.key.split(['/', ' ']).any(|k| k == token))
+    }
+
+    fn seeded_ticket(
+        repo: &str,
+        id: &str,
+        status: crate::tickets::TicketStatus,
+    ) -> crate::tickets::TicketRecord {
+        crate::tickets::TicketRecord {
+            id: id.to_string(),
+            repo_root: repo.to_string(),
+            feature: "general".to_string(),
+            title: format!("Ticket {id}"),
+            status,
+            blocked_by: vec![],
+            files: vec![],
+            workflow: None,
+            gate_cmds: vec![],
+            priority: "normal".to_string(),
+            source_path: None,
+            content_hash: None,
+            briefing_md: String::new(),
+            active_loop_run_id: None,
+            last_cycle: None,
+            last_stage: None,
+            last_verdict: None,
+            summary_md: None,
+            worktree_path: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        }
+    }
+
+    #[test]
+    fn every_screen_has_no_emoji_no_panic_and_every_clickable_action_has_a_key() {
+        use crate::tickets::TicketStatus as S;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(tmp.path()).unwrap();
+        let repo_str = repo.to_string_lossy().to_string();
+        let db_path = tmp.path().join("orch.db");
+        let store = crate::orch::store::OrchStore::open(&db_path).unwrap();
+        let statuses = [
+            S::Backlog,
+            S::Ready,
+            S::Running,
+            S::NeedsDecision,
+            S::Merged,
+            S::Done,
+            S::Failed,
+            S::Cancelled,
+        ];
+        for (i, st) in statuses.into_iter().enumerate() {
+            let mut t = seeded_ticket(&repo_str, &format!("{:02}", i + 1), st);
+            if st == S::Running {
+                t.active_loop_run_id = Some("run-1".to_string());
+                t.last_cycle = Some(2);
+                t.last_stage = Some("worker".to_string());
+            }
+            if st == S::Ready {
+                t.blocked_by = vec!["03".to_string()];
+            }
+            store.create_ticket(&t).unwrap();
+        }
+        store
+            .register_loop(&crate::orch::store::LoopRunRecord {
+                run_id: "run-1".to_string(),
+                workflow: "w".to_string(),
+                dir: String::new(),
+                status: "running".to_string(),
+                caller_terminal: None,
+                caller_created_ms: None,
+                engine_pid: None,
+                engine_start_ticks: None,
+                orch_run_id: None,
+                notify_state: "none".to_string(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            })
+            .unwrap();
+        store
+            .register_loop(&crate::orch::store::LoopRunRecord {
+                run_id: "run-2".to_string(),
+                workflow: "pipe".to_string(),
+                dir: String::new(),
+                status: "paused".to_string(),
+                caller_terminal: None,
+                caller_created_ms: None,
+                engine_pid: None,
+                engine_start_ticks: None,
+                orch_run_id: None,
+                notify_state: "none".to_string(),
+                created_at_ms: 2,
+                updated_at_ms: 2,
+            })
+            .unwrap();
+        drop(store);
+
+        // Loop, workflow with a paused run (with step executions), role and gate (Blocks).
+        let loops_dir = repo.join(".loops");
+        for sub in [
+            "loops",
+            "workflows",
+            "roles",
+            "gates",
+            "workflow-runs/run-2",
+        ] {
+            std::fs::create_dir_all(loops_dir.join(sub)).unwrap();
+        }
+        std::fs::write(
+            loops_dir.join("loops/sample.toml"),
+            "name = \"sample\"\nmax_cycles = 3\n\n\
+             [[stages]]\nid = \"implement\"\nrole = \"worker\"\nedits = true\nnext = \"gate\"\n\n\
+             [[stages]]\nid = \"gate\"\nchecks = [\"cargo test\"]\nwrites = \"gate.log\"\n\
+             on_pass = \"review\"\non_fail = \"implement\"\n\n\
+             [[stages]]\nid = \"review\"\nrole = \"reviewer\"\nreads = [\"gate.log\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            loops_dir.join("workflows/pipe.toml"),
+            "name = \"pipe\"\ndescription = \"demo\"\n\n\
+             [[steps]]\nid = \"s1\"\nloop = \"sample\"\nprompt = \"Step 1\"\n\n\
+             [[steps]]\nid = \"s2\"\nloop = \"sample\"\nprompt = \"Step 2\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            loops_dir.join("roles/custom.md"),
+            "Custom role.\nVERDICT: PASS\n",
+        )
+        .unwrap();
+        std::fs::write(
+            loops_dir.join("gates/fmt.toml"),
+            "name = \"fmt\"\nchecks = [\"cargo fmt --check\"]\n",
+        )
+        .unwrap();
+        {
+            use crate::loops::pipeline::{
+                save_pipeline_state, StepOutcomeStatus, StepRunRecord, WorkflowRunState,
+                WorkflowRunStatus, PIPELINE_STATE_SCHEMA_VERSION,
+            };
+            let step = |i: usize, status| StepRunRecord {
+                step_index: i,
+                step_id: format!("s{}", i + 1),
+                loop_name: "sample".to_string(),
+                loop_run_id: None,
+                status,
+                committed_sha: None,
+                prompt_override: None,
+                reason: None,
+            };
+            save_pipeline_state(
+                &loops_dir.join("workflow-runs/run-2"),
+                &WorkflowRunState {
+                    schema_version: PIPELINE_STATE_SCHEMA_VERSION,
+                    pipeline_run_id: "run-2".to_string(),
+                    workflow_name: "pipe".to_string(),
+                    status: WorkflowRunStatus::Paused,
+                    branch: "workflow/pipe-run-2".to_string(),
+                    base_commit: "abc".to_string(),
+                    current_head_commit: "abc".to_string(),
+                    current_step_index: 1,
+                    started_at_ms: 1000,
+                    finished_at_ms: None,
+                    steps: vec![
+                        step(0, StepOutcomeStatus::Pass),
+                        step(1, StepOutcomeStatus::Escalate),
+                    ],
+                    active_loop_run_id: None,
+                    runner_pid: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let mut app = TuiApp::with_paths(repo.clone(), db_path, Theme::default());
+        let _ = app.board_tui.refresh(false);
+
+        let mut seen = 0usize;
+        let mut sweep = |app: &mut TuiApp, label: &str| {
+            for (w, h) in [(120u16, 30u16), (80, 24)] {
+                let text = render_text(app, w, h).join("\n");
+                ui::assert_no_emoji(&text);
+                let (_, sections) = app.keybindings();
+                for id in app.hit_map.actions() {
+                    let token = expected_key_token(&id);
+                    assert!(
+                        has_key(&sections, &token),
+                        "{label} {w}x{h}: {id:?} has no key `{token}` in the keybindings"
+                    );
+                    seen += 1;
+                }
+                app.keys_modal = Some(0);
+                let text = render_text(app, w, h).join("\n");
+                ui::assert_no_emoji(&text);
+                app.keys_modal = None;
+            }
+        };
+
+        app.active_tab = TopTab::Board;
+        sweep(&mut app, "board");
+        app.workflow_tui.sub_tab = WorkflowSubTab::Workflows;
+        app.active_tab = TopTab::Workflows;
+        assert!(app
+            .workflow_tui
+            .active_workflow()
+            .and_then(|w| w.run_state.as_ref())
+            .is_some_and(|s| s.status == crate::loops::pipeline::WorkflowRunStatus::Paused));
+        sweep(&mut app, "workflows");
+        app.workflow_tui.sub_tab = WorkflowSubTab::Loops;
+        app.workflow_tui.active_loop_idx = app
+            .workflow_tui
+            .loops
+            .iter()
+            .position(|l| l.name == "sample")
+            .expect("seeded loop is loaded");
+        render_text(&mut app, 120, 30);
+        assert!(
+            app.hit_map
+                .actions()
+                .iter()
+                .any(|a| matches!(a, ActionId::Loops(_))),
+            "the seeded loop must register clickable Loops actions"
+        );
+        sweep(&mut app, "loops");
+        app.workflow_tui.sub_tab = WorkflowSubTab::Blocks;
+        sweep(&mut app, "blocks");
+
+        app.active_tab = TopTab::Assistant;
+        sweep(&mut app, "assistant empty");
+        let empty_actions = {
+            render_text(&mut app, 120, 30);
+            app.hit_map.actions()
+        };
+        assert!(empty_actions.contains(&ActionId::Assistant(
+            assistant::AssistantUiAction::AskBlocked
+        )));
+
+        app.assistant_tui.pending_actions = vec![assistant_action_fixture()];
+        sweep(&mut app, "assistant pending");
+        assert!(seen > 0, "the sweep must have checked some actions");
     }
 }

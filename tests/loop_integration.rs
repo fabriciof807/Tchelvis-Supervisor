@@ -665,7 +665,7 @@ fn init_twice_keeps_edited_files_and_does_not_touch_repo_gitignore() {
     let custom_cfg =
         "# user customized\nauto_approve_in_sandbox = true\n[sandbox]\nkind = \"inherited\"\n";
     let role_path = h.repo.join(".loops/roles/worker.md");
-    let wf_path = h.repo.join(".loops/workflows/worker-reviewer.toml");
+    let wf_path = h.repo.join(".loops/loops/worker-reviewer.toml");
     fs::write(&cfg_path, custom_cfg).unwrap();
     fs::write(&role_path, "# customized worker\n").unwrap();
     fs::write(&wf_path, "# customized workflow\n").unwrap();
@@ -761,9 +761,9 @@ fn loop_new_generates_valid_workflows_keeps_existing_roles_and_rejects_invalid()
         let res = h.cmd().args(&args).output().unwrap();
         assert_eq!(res.status.code(), Some(2), "expected exit 2 for {:?}", args);
     }
-    assert!(!h.repo.join(".loops/workflows/no-edit.toml").exists());
-    assert!(!h.repo.join(".loops/workflows/edit-last.toml").exists());
-    assert!(!h.repo.join(".loops/workflows/bad-role.toml").exists());
+    assert!(!h.repo.join(".loops/loops/no-edit.toml").exists());
+    assert!(!h.repo.join(".loops/loops/edit-last.toml").exists());
+    assert!(!h.repo.join(".loops/loops/bad-role.toml").exists());
 }
 
 #[test]
@@ -1270,9 +1270,9 @@ fn models_precedence_confirmation_set_comments_and_check_behavior() {
     );
 
     // Custom workflow with 3 stages: stage `implement` sets Level 3 workflow choice; `review` & `audit` omit provider.
-    fs::create_dir_all(h.repo.join(".loops/workflows")).unwrap();
+    fs::create_dir_all(h.repo.join(".loops/loops")).unwrap();
     fs::write(
-        h.repo.join(".loops/workflows/mix-test.toml"),
+        h.repo.join(".loops/loops/mix-test.toml"),
         "name = \"mix-test\"\n\
          description = \"precedence\"\n\
          [[stages]]\n\
@@ -2120,7 +2120,7 @@ fn terminal_output_never_carries_escape_sequences() {
     h.write_default_inherited_config(2, true);
     h.write_accounts();
     h.cmd().args(["loop", "init"]).output().unwrap();
-    let wf = h.repo.join(".loops/workflows/worker-reviewer.toml");
+    let wf = h.repo.join(".loops/loops/worker-reviewer.toml");
     let raw = fs::read_to_string(&wf).unwrap();
     let start = raw.find("description").unwrap();
     let end = start + raw[start..].find('\n').unwrap();
@@ -3908,7 +3908,7 @@ fn command_stage_fails_cycle_one_delivers_gate_log_and_passes_cycle_two() {
     h.write_default_inherited_config(2, true);
     h.write_accounts();
 
-    let wf_dir = h.repo.join(".loops/workflows");
+    let wf_dir = h.repo.join(".loops/loops");
     fs::create_dir_all(&wf_dir).unwrap();
     fs::write(
         wf_dir.join("cmd-gate.toml"),
@@ -4043,7 +4043,7 @@ fn repo_command_stage_requires_confirmation_and_invalidates_on_command_change() 
     h.write_default_inherited_config(2, true);
     h.write_accounts();
 
-    let wf_dir = h.repo.join(".loops/workflows");
+    let wf_dir = h.repo.join(".loops/loops");
     fs::create_dir_all(&wf_dir).unwrap();
     let wf_path = wf_dir.join("cmd-confirm.toml");
     let make_wf = |cmd: &str| {
@@ -4145,7 +4145,7 @@ fn fallback_activates_on_reviewer_quota_error_and_passes() {
     h.write_default_inherited_config(2, true);
     h.write_accounts();
 
-    let wf_dir = h.repo.join(".loops/workflows");
+    let wf_dir = h.repo.join(".loops/loops");
     fs::create_dir_all(&wf_dir).unwrap();
     fs::write(
         wf_dir.join("fb-review.toml"),
@@ -4258,7 +4258,7 @@ fn escalate_ladder_switches_model_from_cycle_two_and_records_in_state_and_report
     h.write_default_inherited_config(2, true);
     h.write_accounts();
 
-    let wf_dir = h.repo.join(".loops/workflows");
+    let wf_dir = h.repo.join(".loops/loops");
     fs::create_dir_all(&wf_dir).unwrap();
     fs::write(
         wf_dir.join("esc-ladder.toml"),

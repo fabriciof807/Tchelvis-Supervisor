@@ -1,12 +1,12 @@
 ---
 id: "23"
 title: Assistant - banner de ações pendentes e aviso no rodapé
-status: ready
+status: merged
 blocked_by: ["22", "13"]
-files: ["src/tui/assistant.rs", "src/tui/mod.rs"]
+files: ["src/tui/assistant.rs", "src/tui/mod.rs", "src/tui/mouse.rs"]
 workflow: planner-worker-reviewer
 gate_cmds: ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"]
-run_id:
+run_id: 20261206-003400-19ab
 ---
 ## Goal
 Ações propostas aparecem num banner acima do input com botões Apply/Discard; o rodapé avisa em todas as abas enquanto houver pendências.

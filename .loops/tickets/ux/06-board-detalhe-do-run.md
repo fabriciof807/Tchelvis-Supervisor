@@ -1,12 +1,12 @@
 ---
 id: "06"
 title: Board - detalhe do run com Stage Executions e relatório
-status: ready
+status: merged
 blocked_by: ["05"]
 files: ["src/tui/board.rs"]
 workflow: planner-worker-reviewer
 gate_cmds: ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"]
-run_id:
+run_id: 20261205-200232-0e94
 ---
 ## Goal
 Selecionar um run mostra cabeçalho, caixa de progresso, um card por execução de estágio e o relatório do loop.

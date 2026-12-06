@@ -165,14 +165,17 @@ fn disambiguated_name(path: &Path) -> String {
 
 /// Splits tickets and unlinked runs by project. A run is "linked" when any
 /// ticket (of any project) points at it through `active_loop_run_id`; linked
-/// runs show up through their ticket, never as standalone runs.
+/// runs show up through their ticket, never as standalone runs. Runs listed in
+/// `workflow_linked` (steps of workflow runs) are excluded the same way.
 pub fn group_by_project(
     tickets: &[TicketRecord],
     runs: &[LoopRunRecord],
+    workflow_linked: &BTreeSet<String>,
 ) -> BTreeMap<ProjectKey, ProjectItems> {
     let linked: BTreeSet<&str> = tickets
         .iter()
         .filter_map(|t| t.active_loop_run_id.as_deref())
+        .chain(workflow_linked.iter().map(String::as_str))
         .collect();
     let mut groups: BTreeMap<ProjectKey, ProjectItems> = BTreeMap::new();
     for t in tickets {
@@ -350,7 +353,7 @@ mod tests {
             // linked to a ticket of repo a, though its dir is in repo b.
             run("r-linked", "/repos/b/.loops/runs/r-linked"),
         ];
-        let groups = group_by_project(&tickets, &runs);
+        let groups = group_by_project(&tickets, &runs, &BTreeSet::new());
         let ids = |k: &ProjectKey| -> (Vec<String>, Vec<String>) {
             let g = &groups[k];
             (

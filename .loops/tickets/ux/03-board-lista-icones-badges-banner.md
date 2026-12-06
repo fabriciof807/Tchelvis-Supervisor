@@ -1,12 +1,12 @@
 ---
 id: "03"
 title: Board - lista com ícones, badges à direita e banner de ciclo
-status: ready
+status: merged
 blocked_by: ["02"]
 files: ["src/tui/board.rs"]
 workflow: planner-worker-reviewer
 gate_cmds: ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"]
-run_id:
+run_id: 20261205-194605-af3e
 ---
 ## Goal
 A lista do Board fica igual ao mockup: ícones da proposta, título que usa a largura disponível, badge alinhado à direita e aviso de ciclo no DAG.

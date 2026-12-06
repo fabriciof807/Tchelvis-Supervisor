@@ -1,12 +1,12 @@
 ---
 id: "22"
 title: Assistant - cabeçalho, estado vazio com sugestões e mensagens em cards
-status: ready
+status: merged
 blocked_by: ["02"]
-files: ["src/tui/assistant.rs"]
+files: ["src/tui/assistant.rs", "src/tui/board.rs", "src/tui/mod.rs", "src/tui/mouse.rs"]
 workflow: planner-worker-reviewer
 gate_cmds: ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"]
-run_id:
+run_id: 20261206-002338-445f
 ---
 ## Goal
 O Assistant ganha cabeçalho com atalhos clicáveis, estado vazio com três sugestões clicáveis e mensagens em cards.

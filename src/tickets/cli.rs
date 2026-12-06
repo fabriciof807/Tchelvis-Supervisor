@@ -56,7 +56,7 @@ pub enum TicketCommands {
         /// Files owned by this ticket (repeatable)
         #[arg(long = "file")]
         files: Vec<String>,
-        /// Loop (definition in .loops/workflows/) to run
+        /// Loop (definition in .loops/loops/) to run
         #[arg(long)]
         workflow: Option<String>,
         /// Targeted gate commands to inject into loop gate stage (repeatable)
@@ -88,7 +88,7 @@ pub enum TicketCommands {
         /// Replace blocked_by dependencies (repeatable)
         #[arg(long = "blocked-by")]
         blocked_by: Option<Vec<String>>,
-        /// Loop (definition in .loops/workflows/) to run
+        /// Loop (definition in .loops/loops/) to run
         #[arg(long)]
         workflow: Option<String>,
         /// Set summary_md
@@ -450,7 +450,7 @@ mod tests {
         for sub in ["create", "update"] {
             let help = subcommand_help(sub);
             assert!(
-                help.contains("Loop (definition in .loops/workflows/) to run"),
+                help.contains("Loop (definition in .loops/loops/) to run"),
                 "{sub} help:\n{help}"
             );
         }

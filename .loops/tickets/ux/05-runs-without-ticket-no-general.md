@@ -1,12 +1,12 @@
 ---
 id: "05"
 title: Runs without ticket só na aba General
-status: ready
+status: merged
 blocked_by: ["04"]
 files: ["src/tui/board.rs", "src/tui/projects.rs"]
 workflow: planner-worker-reviewer
 gate_cmds: ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"]
-run_id:
+run_id: 20261205-195740-fd0a
 ---
 ## Goal
 O grupo `Runs without ticket` sai das abas de repo e aparece só em General, abaixo dos tickets gerais, juntando runs de todos os repositórios.

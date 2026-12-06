@@ -7,7 +7,7 @@ AI agents asked to install, update, or configure this project should follow the 
 ## Docs
 
 - [Agent install guide](https://raw.githubusercontent.com/fabriciof807/Tchelvis-Supervisor/main/docs/agent-install.md): detection steps, components, setup/verification procedures, and troubleshooting, written for AI agents
-- [README](https://raw.githubusercontent.com/fabriciof807/Tchelvis-Supervisor/main/README.md): full user documentation, TUI/CLI reference, and assistant configuration
+- [README](https://raw.githubusercontent.com/fabriciof807/Tchelvis-Supervisor/main/README.md): full user documentation, TUI/CLI reference (including `tchelvis workflow` for chained loops), and assistant configuration
 - [Orchestrator guide](https://raw.githubusercontent.com/fabriciof807/Tchelvis-Supervisor/main/docs/TCHELVIS-ORCH.md): multi-agent DAG orchestration and loop workflows
 - [Changelog](https://raw.githubusercontent.com/fabriciof807/Tchelvis-Supervisor/main/CHANGELOG.md): changes per version
 

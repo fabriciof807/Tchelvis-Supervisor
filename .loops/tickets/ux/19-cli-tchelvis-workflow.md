@@ -1,12 +1,12 @@
 ---
 id: "19"
 title: CLI tchelvis workflow (list, run, status, resume, skip, abort, stop)
-status: ready
+status: merged
 blocked_by: ["18"]
 files: ["src/loops/workflow_cli.rs", "src/loops/mod.rs", "src/main.rs"]
 workflow: planner-worker-reviewer
 gate_cmds: ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"]
-run_id:
+run_id: 20261206-000532-664c
 ---
 ## Goal
 O usuário e a TUI controlam workflows pela CLI, com um workflow por repo e log em arquivo.

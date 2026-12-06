@@ -1,12 +1,12 @@
 ---
 id: "25"
 title: Integração - varredura sem emoji, 80x24 e suíte completa
-status: ready
+status: merged
 blocked_by: ["24"]
-files: ["src/tui/mod.rs"]
+files: ["src/tui/mod.rs", "src/tui/assistant.rs", "src/tui/mouse.rs"]
 workflow: planner-worker-reviewer
 gate_cmds: ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"]
-run_id:
+run_id: 20261206-015113-9f38
 ---
 ## Goal
 Garantir que as fatias funcionam juntas: nenhuma tela com emoji, nenhuma quebra em 80×24, toda ação visível com tecla e clique, suíte verde.
@@ -16,6 +16,8 @@ Garantir que as fatias funcionam juntas: nenhuma tela com emoji, nenhuma quebra 
 - Teste em `tui::tests` que renderiza, com dados de exemplo (tickets em todos os status, run com execuções, loop, workflow pausado, blocks, assistant com pendências), cada aba e sub-aba e o modal `?`, em 120×30 e 80×24, e aplica `assert_no_emoji`.
 - Para cada `HitTarget::Action` registrado nessas telas, existe entrada em `keybindings(ctx)`.
 - Corrigir quebras de integração entre fatias nos arquivos onde aparecerem (registrar no Handoff o que foi tocado fora de `src/tui/mod.rs`).
+
+- Decisão do usuário: `AssistantUiAction::AskBlocked` (sugestão clicável do estado vazio do Assistant) NÃO tem tecla. Dê uma tecla livre a ela em `src/tui/assistant.rs` (entrada em `AssistantTuiState::keybindings` + braço em `handle_key`) e faça o teste de varredura cobrir também o estado vazio do Assistant, sem nenhuma isenção silenciosa (`None`/`continue`). Registre no Handoff o que foi tocado fora de `src/tui/mod.rs`.
 
 ## Start Here
 - Helpers de teste dos tickets 01 e 02.

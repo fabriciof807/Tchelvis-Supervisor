@@ -1,12 +1,12 @@
 ---
 id: "09"
 title: Board - modal de edição em [e] e $EDITOR em Ctrl+G
-status: ready
+status: merged
 blocked_by: ["08"]
-files: ["src/tickets/markdown.rs", "src/tui/ticket_form.rs", "src/tui/board.rs"]
+files: ["src/tickets/markdown.rs", "src/tui/ticket_form.rs", "src/tui/board.rs", "src/tui/mod.rs"]
 workflow: planner-worker-reviewer
 gate_cmds: ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings", "cargo test"]
-run_id:
+run_id: 20261205-210307-fb97
 ---
 ## Goal
 `[e]` edita o ticket num modal que grava DB e frontmatter sem perder formatação; `Ctrl+G` passa a abrir o `$EDITOR`.

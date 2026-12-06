@@ -1744,8 +1744,8 @@ mod tests {
     fn untracked_loops_directory_is_not_a_dirty_repository() {
         let tmp = TempDir::new().unwrap();
         let (repo, run) = new_repo(&tmp);
-        fs::create_dir_all(repo.join(".loops/workflows")).unwrap();
-        fs::write(repo.join(".loops/workflows/w.toml"), "x").unwrap();
+        fs::create_dir_all(repo.join(".loops/loops")).unwrap();
+        fs::write(repo.join(".loops/loops/w.toml"), "x").unwrap();
         assert!(GitWorkspace::create(&repo, &run, "loop/l", false).is_ok());
     }
 
