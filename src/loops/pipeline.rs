@@ -381,7 +381,7 @@ fn write_if_absent_nofollow(path: &Path, content: &str, mode: u32) -> Result<boo
     Ok(true)
 }
 
-fn ensure_pipeline_run_dir(repo_root: &Path, pipeline_run_id: &str) -> Result<PathBuf> {
+pub(crate) fn ensure_pipeline_run_dir(repo_root: &Path, pipeline_run_id: &str) -> Result<PathBuf> {
     if !is_valid_slug(pipeline_run_id, MAX_PIPELINE_RUN_ID_LEN) {
         bail!("pipeline_run_id inválido: '{pipeline_run_id}'");
     }

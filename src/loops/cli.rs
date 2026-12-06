@@ -170,6 +170,9 @@ pub enum LoopCommands {
         /// Publica/commita a branch do loop apenas se o loop terminar em PASS
         #[arg(long)]
         commit_on_pass: bool,
+        /// Use this run id instead of generating one (internal: workflow executor)
+        #[arg(long, hide = true)]
+        run_id: Option<String>,
     },
     /// Resume an unfinished run (ESCALATE, ERROR, STALLED, or CANCELLED) from its saved branch/state
     Resume {
@@ -3360,7 +3363,11 @@ async fn cmd_run(
     ticket_id: Option<String>,
     cli_gate_cmds: Vec<String>,
     commit_on_pass: bool,
+    forced_run_id: Option<String>,
 ) -> Result<i32, LoopError> {
+    if let Some(ref id) = forced_run_id {
+        validate_run_id(id).map_err(LoopError::usage)?;
+    }
     if let Some(mc) = max_cycles {
         if !(1..=20).contains(&mc) {
             return Err(LoopError::usage("--max-cycles deve ficar entre 1 e 20"));
@@ -3493,10 +3500,13 @@ async fn cmd_run(
     let roles = load_roles_for_workflow(&resolution.workflow, Some(&repo), paths)
         .map_err(|e| LoopError::usage(format!("{e:#}")))?;
 
-    let mut run_id = generate_run_id();
+    let mut run_id = forced_run_id.clone().unwrap_or_else(generate_run_id);
     while repo.join(".loops/runs").join(&run_id).exists()
         || paths.state_dir.join("loops").join(&run_id).exists()
     {
+        if forced_run_id.is_some() {
+            return Err(LoopError::usage(format!("run_id '{run_id}' já existe")));
+        }
         run_id = generate_run_id();
     }
     let run_dir = repo.join(".loops/runs").join(&run_id);
@@ -5188,6 +5198,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
             ticket,
             gate_cmds,
             commit_on_pass,
+            run_id,
         } => {
             cmd_run(
                 paths,
@@ -5204,6 +5215,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
                 ticket,
                 gate_cmds,
                 commit_on_pass,
+                run_id,
             )
             .await
         }

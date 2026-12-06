@@ -18,4 +18,5 @@ pub mod usage_report;
 pub mod verdict;
 pub mod watch;
 pub mod workflow;
+pub mod workflow_exec;
 pub mod workspace;
