@@ -665,7 +665,7 @@ fn init_twice_keeps_edited_files_and_does_not_touch_repo_gitignore() {
     let custom_cfg =
         "# user customized\nauto_approve_in_sandbox = true\n[sandbox]\nkind = \"inherited\"\n";
     let role_path = h.repo.join(".loops/roles/worker.md");
-    let wf_path = h.repo.join(".loops/workflows/worker-reviewer.toml");
+    let wf_path = h.repo.join(".loops/loops/worker-reviewer.toml");
     fs::write(&cfg_path, custom_cfg).unwrap();
     fs::write(&role_path, "# customized worker\n").unwrap();
     fs::write(&wf_path, "# customized workflow\n").unwrap();
@@ -761,9 +761,9 @@ fn loop_new_generates_valid_workflows_keeps_existing_roles_and_rejects_invalid()
         let res = h.cmd().args(&args).output().unwrap();
         assert_eq!(res.status.code(), Some(2), "expected exit 2 for {:?}", args);
     }
-    assert!(!h.repo.join(".loops/workflows/no-edit.toml").exists());
-    assert!(!h.repo.join(".loops/workflows/edit-last.toml").exists());
-    assert!(!h.repo.join(".loops/workflows/bad-role.toml").exists());
+    assert!(!h.repo.join(".loops/loops/no-edit.toml").exists());
+    assert!(!h.repo.join(".loops/loops/edit-last.toml").exists());
+    assert!(!h.repo.join(".loops/loops/bad-role.toml").exists());
 }
 
 #[test]
@@ -954,13 +954,7 @@ fn usage_errors_missing_bwrap_and_path_like_run_id_refused() {
     fs::write(&inp, "task from file\n").unwrap();
     let conflict = h
         .cmd()
-        .args([
-            "loop",
-            "run",
-            "worker-reviewer",
-            "inline",
-            "--input-file",
-        ])
+        .args(["loop", "run", "worker-reviewer", "inline", "--input-file"])
         .arg(&inp)
         .output()
         .unwrap();
@@ -1276,9 +1270,9 @@ fn models_precedence_confirmation_set_comments_and_check_behavior() {
     );
 
     // Custom workflow with 3 stages: stage `implement` sets Level 3 workflow choice; `review` & `audit` omit provider.
-    fs::create_dir_all(h.repo.join(".loops/workflows")).unwrap();
+    fs::create_dir_all(h.repo.join(".loops/loops")).unwrap();
     fs::write(
-        h.repo.join(".loops/workflows/mix-test.toml"),
+        h.repo.join(".loops/loops/mix-test.toml"),
         "name = \"mix-test\"\n\
          description = \"precedence\"\n\
          [[stages]]\n\
@@ -1307,7 +1301,11 @@ fn models_precedence_confirmation_set_comments_and_check_behavior() {
     .unwrap();
 
     fs::create_dir_all(h.repo.join(".loops/roles")).unwrap();
-    fs::write(h.repo.join(".loops/roles/critic.md"), "# Critic\nVERDICT: PASS\n").unwrap();
+    fs::write(
+        h.repo.join(".loops/roles/critic.md"),
+        "# Critic\nVERDICT: PASS\n",
+    )
+    .unwrap();
     // `models set --project` writes `.loops/models.toml` preserving comments
     fs::write(
         h.repo.join(".loops/models.toml"),
@@ -1757,13 +1755,7 @@ fn workspace_models_toml_is_ignored_and_engine_refuses_duplicate_lock() {
         .cmd()
         .env("HC_TERMINAL_ID", "t1")
         .env("LOOP_TEST_HC_SKIP_SPAWN", "1")
-        .args([
-            "loop",
-            "run",
-            "worker-reviewer",
-            "lock check",
-            "--detach",
-        ])
+        .args(["loop", "run", "worker-reviewer", "lock check", "--detach"])
         .output()
         .unwrap();
     assert_eq!(det.status.code(), Some(0));
@@ -2128,7 +2120,7 @@ fn terminal_output_never_carries_escape_sequences() {
     h.write_default_inherited_config(2, true);
     h.write_accounts();
     h.cmd().args(["loop", "init"]).output().unwrap();
-    let wf = h.repo.join(".loops/workflows/worker-reviewer.toml");
+    let wf = h.repo.join(".loops/loops/worker-reviewer.toml");
     let raw = fs::read_to_string(&wf).unwrap();
     let start = raw.find("description").unwrap();
     let end = start + raw[start..].find('\n').unwrap();
@@ -2456,12 +2448,7 @@ fn preflight_auto_caches_evidence_discards_only_failed_stage_and_keeps_on_verdic
         h.clear_traces();
         let next_ok = h
             .cmd()
-            .args([
-                "loop",
-                "run",
-                "worker-reviewer",
-                "after non-stage error",
-            ])
+            .args(["loop", "run", "worker-reviewer", "after non-stage error"])
             .output()
             .unwrap();
         assert_eq!(
@@ -2547,7 +2534,12 @@ fn preflight_free_and_always_modes_work_end_to_end() {
     fs::remove_file(&claude_cred).unwrap();
     let logged_out = h
         .cmd()
-        .args(["loop", "run", "planner-worker-reviewer", "logged out claude"])
+        .args([
+            "loop",
+            "run",
+            "planner-worker-reviewer",
+            "logged out claude",
+        ])
         .output()
         .unwrap();
     assert_eq!(logged_out.status.code(), Some(1));
@@ -2751,12 +2743,7 @@ fn a_failed_probe_discards_the_evidence_of_its_own_pair() {
     h.clear_traces();
     let run = h
         .cmd()
-        .args([
-            "loop",
-            "run",
-            "worker-reviewer",
-            "after a failed probe",
-        ])
+        .args(["loop", "run", "worker-reviewer", "after a failed probe"])
         .output()
         .unwrap();
     assert_eq!(
@@ -3013,13 +3000,7 @@ fn detach_passes_loop_name_and_retries_without_name_only_on_name_rejection() {
         .env("HC_TERMINAL_ID", "t1")
         .env("LOOP_TEST_HC_SKIP_SPAWN", "1")
         .env("LOOP_TEST_HC_REJECT_NAME", "1")
-        .args([
-            "loop",
-            "run",
-            "worker-reviewer",
-            "name reject",
-            "--detach",
-        ])
+        .args(["loop", "run", "worker-reviewer", "name reject", "--detach"])
         .output()
         .unwrap();
     assert_eq!(
@@ -3043,13 +3024,7 @@ fn detach_passes_loop_name_and_retries_without_name_only_on_name_rejection() {
         .cmd()
         .env("HC_TERMINAL_ID", "t1")
         .env("LOOP_TEST_HC_FAIL", "1")
-        .args([
-            "loop",
-            "run",
-            "worker-reviewer",
-            "generic fail",
-            "--detach",
-        ])
+        .args(["loop", "run", "worker-reviewer", "generic fail", "--detach"])
         .output()
         .unwrap();
     assert_eq!(failed.status.code(), Some(1));
@@ -3385,12 +3360,7 @@ fn inherited_sandbox_ignores_agy_loop_login_and_empty_default() {
 
     let run_out = h
         .cmd()
-        .args([
-            "loop",
-            "run",
-            "worker-reviewer",
-            "inherited ignores loop",
-        ])
+        .args(["loop", "run", "worker-reviewer", "inherited ignores loop"])
         .output()
         .unwrap();
     assert_eq!(run_out.status.code(), Some(1));
@@ -3607,12 +3577,7 @@ print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "usage": {"
     let run2 = h
         .cmd()
         .env("PATH", &path_with_home_bin)
-        .args([
-            "loop",
-            "run",
-            "worker-reviewer",
-            "after default deleted",
-        ])
+        .args(["loop", "run", "worker-reviewer", "after default deleted"])
         .output()
         .unwrap();
     assert_eq!(
@@ -3943,7 +3908,7 @@ fn command_stage_fails_cycle_one_delivers_gate_log_and_passes_cycle_two() {
     h.write_default_inherited_config(2, true);
     h.write_accounts();
 
-    let wf_dir = h.repo.join(".loops/workflows");
+    let wf_dir = h.repo.join(".loops/loops");
     fs::create_dir_all(&wf_dir).unwrap();
     fs::write(
         wf_dir.join("cmd-gate.toml"),
@@ -4078,7 +4043,7 @@ fn repo_command_stage_requires_confirmation_and_invalidates_on_command_change() 
     h.write_default_inherited_config(2, true);
     h.write_accounts();
 
-    let wf_dir = h.repo.join(".loops/workflows");
+    let wf_dir = h.repo.join(".loops/loops");
     fs::create_dir_all(&wf_dir).unwrap();
     let wf_path = wf_dir.join("cmd-confirm.toml");
     let make_wf = |cmd: &str| {
@@ -4180,7 +4145,7 @@ fn fallback_activates_on_reviewer_quota_error_and_passes() {
     h.write_default_inherited_config(2, true);
     h.write_accounts();
 
-    let wf_dir = h.repo.join(".loops/workflows");
+    let wf_dir = h.repo.join(".loops/loops");
     fs::create_dir_all(&wf_dir).unwrap();
     fs::write(
         wf_dir.join("fb-review.toml"),
@@ -4293,7 +4258,7 @@ fn escalate_ladder_switches_model_from_cycle_two_and_records_in_state_and_report
     h.write_default_inherited_config(2, true);
     h.write_accounts();
 
-    let wf_dir = h.repo.join(".loops/workflows");
+    let wf_dir = h.repo.join(".loops/loops");
     fs::create_dir_all(&wf_dir).unwrap();
     fs::write(
         wf_dir.join("esc-ladder.toml"),
@@ -4634,10 +4599,7 @@ fn loop_run_from_ref_starts_from_branch_commit() {
     let state = load_state(&h.repo.join(".loops/runs").join(&run_id)).unwrap();
     let branch = state.branch.expect("branch must be recorded");
     let show = h.git(&["show", &format!("{branch}:from_ref_marker.txt")]);
-    assert_eq!(
-        String::from_utf8_lossy(&show.stdout),
-        "from-ref-content\n"
-    );
+    assert_eq!(String::from_utf8_lossy(&show.stdout), "from-ref-content\n");
 }
 
 #[test]

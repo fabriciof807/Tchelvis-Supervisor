@@ -33,7 +33,7 @@ and an on-demand relay daemon (`tchelvis daemon`): **Orchestrator & Loops** (`M6
 | M12 | v2 Pruning & Slim Daemon (TUI-first architecture) | M6 | **Done** |
 | M13 | Unified Tickets + DAG (`tchelvis ticket` in `orch.db`) | M12 | **Done** |
 | M14 | Interactive Ratatui TUI (`tchelvis tui`) | M13, M11 | **Done** |
-| M15 | On-Demand LLM Assistant (`tchelvis assistant` + `[3] Assistente` tab) | M13, M14 | **Phase A Done**; durable history / multi-client planned |
+| M15 | On-Demand LLM Assistant (`tchelvis assistant` + `[3] Assistant` tab) | M13, M14 | **Phase A Done**; Phase B durable history done (single 1000-message SQLite history); sessions/compaction planned |
 
 ---
 
@@ -70,13 +70,15 @@ Design: [M6 spec](docs/designs/m6-orchestration.md).
   prompt.
 
 ### M11 — Declarative multi-agent loops (Phase A & B core implemented; remaining Phase B & Incus planned)
+Chained loops are now **Workflows** (`tchelvis workflow`, formerly the hidden "pipeline"), stored in
+`.loops/workflows/`; loops moved to `.loops/loops/` ([migration](docs/migrations/2026-12-loops-layout.md)).
 `tchelvis loop`: a fixed engine runs headless worker/reviewer/critic and deterministic `command`
-stages from TOML workflows inside a mandatory sandbox (`bwrap` default, `inherited` inside
+stages from TOML loops inside a mandatory sandbox (`bwrap` default, `inherited` inside
 containers, `none` unsandboxed behind `allow_unsandboxed = true`, `incus` planned), exchanging files
 through symlink-safe `.tchelvis-loop/{in,out}` directories. Design:
 [loop engine spec](docs/superpowers/specs/2026-11-23-loop-engine-design.md).
 - **Operational guarantees & security:**
-  - Never merges or pushes (commits only to a local `loop/<workflow>-<run-id>` branch).
+  - Never merges or pushes (commits only to a local `loop/<name>-<run-id>` branch).
   - `auto_approve_in_sandbox` must be enabled in `~/.config/tchelvis/loops.toml`.
   - `bwrap` keeps `/` read-only and binds only the cloned run workspace writable.
   - Preflight probe per distinct `provider:model` pair before starting; `OPENCODE_API_KEY` is passed
@@ -110,6 +112,9 @@ through symlink-safe `.tchelvis-loop/{in,out}` directories. Design:
     (`NO_PROGRESS` when `edits = true` after `RETRY` produces no tree change).
   - Opt-in persistent caches (intra-run `XDG_CACHE_HOME` in `bwrap`; inter-run CoW seed in
     `~/.config/tchelvis/loops.toml`).
+  - Proposal: rename the ticket frontmatter field `workflow:` to `loop:` (keep reading `workflow:` as a
+    compatibility alias) once the terminology in `docs/superpowers/specs/2026-12-05-pipeline-workflow-loop-terminology-design.md`
+    is in place.
   - Self-contained `report.html`, `codex` adapter, and `incus` sandbox.
   - _Explicitly deferred:_ `VERDICT: PASS_WITH_NOTES` and `--attach`.
 
@@ -132,24 +137,28 @@ Removed v1 subsystems that added runtime weight and tight coupling to Herdr Desk
 ### M14 — Interactive Ratatui TUI (Done)
 `tchelvis tui`: keyboard- and mouse-friendly terminal dashboard with three top-level tabs:
 - **`[1] Board & Runs`:** grouped DAG ticket board (`In Progress`, `Ready / Blocked`, `Backlog`,
-  collapsible `Done`, `Runs Avulsos`), Markdown briefing/summary pane, ticket creation/status/sync,
+  collapsible `Done`, `Runs without ticket`) with one tab per project (repository, plus `General`),
+  Markdown briefing/summary pane, ticket creation/status/sync,
   `$EDITOR` integration, loop launch/stop, and on-demand raw log modal.
-- **`[2] Workflows & Loops`:** sub-tabs `[1] Pipelines`, `[2] Loops` (with cycle-aware validator
-  and ASCII flow diagram), and `[3] Blocos` (Roles & Gates).
-- **`[3] Assistente`:** interactive assistant chat with board context and action approval.
+- **`[2] Workflows & Loops`:** sub-tabs `[1] Workflows` (list, step cards, run/resume/skip/abort/stop),
+  `[2] Loops` (stage cards, cycle-aware validator and ASCII flow diagram) and `[3] Blocks`
+  (Roles & Gates). `Runs without ticket` lives only in `General`; `[e]` edits in a modal, `Ctrl+G`
+  opens `$EDITOR`, `?` lists the key bindings of the screen.
+- **`[3] Assistant`:** interactive assistant chat with board context and action approval.
 - Built-in theme system (`Default`, `Kanagawa`, `Gruvbox`, `custom` via `theme.toml`), mouse
   `HitMap` toggle, and clipboard copy (`OSC 52` + `wl-copy`/`xclip`).
 
-### M15 — On-Demand LLM Assistant (Phase A Done; Phase B Planned)
+### M15 — On-Demand LLM Assistant (Phase A and B Done; sessions/compaction Planned)
 Evolves the old supervisor chat into a lightweight, on-demand assistant (`tchelvis assistant`)
 configured under `[assistant]` in `~/.config/tchelvis/config.toml` (`open_ai_compat`, `anthropic`,
 `headless_cli`):
 - **Phase A (Done):** stateless CLI (`ask`, `summarize`, `plan`, `set-key`, `status`) with optional
-  `--apply` and interactive `[3] Assistente` TUI tab with `[A]`/`[D]` approval for proposed
+  `--apply` and interactive `[3] Assistant` TUI tab with `[A]`/`[D]` approval for proposed
   `orch.db` actions.
-- **Phase B (Planned):** persistent conversation history across restarts, background context
-  compaction, and optional multi-client/durable execution (e.g., Pi Durable or native SQLite
-  threads).
+- **Phase B (Done):** native SQLite durable history in `orch.db`: one general history capped at
+  1000 messages (FIFO), resumed when the TUI opens; the model prompt stays windowed (40 messages /
+  24,000 characters). Sessions, a session picker, age-based retention and a 0600 permission check
+  are deferred (t-250541); background context compaction and multi-client use stay planned.
 
 ---
 

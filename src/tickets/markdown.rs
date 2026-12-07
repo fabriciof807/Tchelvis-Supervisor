@@ -16,7 +16,9 @@ pub struct ParsedTicketFrontmatter {
     pub files: Vec<String>,
     pub workflow: Option<String>,
     pub gate_cmds: Vec<String>,
+    pub domain: Vec<String>,
     pub run_id: Option<String>,
+    pub priority: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,8 +195,9 @@ pub fn parse_ticket_markdown(raw: &str) -> Result<ParsedTicketMarkdown> {
                     if let Some(val) = unquote_yaml_scalar(item_raw.trim()) {
                         match key {
                             "blocked_by" | "depends_on" => fm.blocked_by.push(val),
-                            "files" => fm.files.push(val),
+                            "files" | "owns" => fm.files.push(val),
                             "gate_cmds" => fm.gate_cmds.push(val),
+                            "domain" => fm.domain.push(val),
                             _ => {}
                         }
                     }
@@ -210,7 +213,11 @@ pub fn parse_ticket_markdown(raw: &str) -> Result<ParsedTicketMarkdown> {
         let key = key_raw.trim();
         let val_trimmed = strip_unquoted_comment(val_raw).trim();
 
-        if val_trimmed.is_empty() && matches!(key, "blocked_by" | "depends_on" | "files" | "gate_cmds")
+        if val_trimmed.is_empty()
+            && matches!(
+                key,
+                "blocked_by" | "depends_on" | "files" | "owns" | "gate_cmds" | "domain"
+            )
         {
             current_list_key = Some(key.to_string());
             continue;
@@ -224,8 +231,9 @@ pub fn parse_ticket_markdown(raw: &str) -> Result<ParsedTicketMarkdown> {
                     fm.status = Some(TicketStatus::from_str(&s)?);
                 }
             }
-            "workflow" => fm.workflow = unquote_yaml_scalar(val_raw),
+            "workflow" | "loop" | "loop_profile" => fm.workflow = unquote_yaml_scalar(val_raw),
             "run_id" => fm.run_id = unquote_yaml_scalar(val_raw),
+            "priority" => fm.priority = unquote_yaml_scalar(val_raw),
             "blocked_by" | "depends_on" => {
                 if val_trimmed.starts_with('[') {
                     fm.blocked_by.extend(parse_inline_yaml_list(val_raw)?);
@@ -233,9 +241,9 @@ pub fn parse_ticket_markdown(raw: &str) -> Result<ParsedTicketMarkdown> {
                     fm.blocked_by.push(single);
                 }
             }
-            "files" => {
+            "files" | "owns" => {
                 if val_trimmed.starts_with('[') {
-                    fm.files = parse_inline_yaml_list(val_raw)?;
+                    fm.files.extend(parse_inline_yaml_list(val_raw)?);
                 } else if let Some(single) = unquote_yaml_scalar(val_raw) {
                     fm.files.push(single);
                 }
@@ -245,6 +253,13 @@ pub fn parse_ticket_markdown(raw: &str) -> Result<ParsedTicketMarkdown> {
                     fm.gate_cmds = parse_inline_yaml_list(val_raw)?;
                 } else if let Some(single) = unquote_yaml_scalar(val_raw) {
                     fm.gate_cmds.push(single);
+                }
+            }
+            "domain" => {
+                if val_trimmed.starts_with('[') {
+                    fm.domain.extend(parse_inline_yaml_list(val_raw)?);
+                } else if let Some(single) = unquote_yaml_scalar(val_raw) {
+                    fm.domain.push(single);
                 }
             }
             _ => {}
@@ -380,22 +395,18 @@ pub fn sync_repo_tickets(
         let raw = match fs::read_to_string(&file_path) {
             Ok(s) => s,
             Err(err) => {
-                report.warnings.push(format!(
-                    "failed reading {}: {}",
-                    file_path.display(),
-                    err
-                ));
+                report
+                    .warnings
+                    .push(format!("failed reading {}: {}", file_path.display(), err));
                 continue;
             }
         };
         let parsed = match parse_ticket_markdown(&raw) {
             Ok(p) => p,
             Err(err) => {
-                report.warnings.push(format!(
-                    "failed parsing {}: {}",
-                    file_path.display(),
-                    err
-                ));
+                report
+                    .warnings
+                    .push(format!("failed parsing {}: {}", file_path.display(), err));
                 continue;
             }
         };
@@ -432,7 +443,12 @@ pub fn sync_repo_tickets(
             files: parsed.frontmatter.files,
             workflow: parsed.frontmatter.workflow,
             gate_cmds: parsed.frontmatter.gate_cmds,
-            priority: "normal".to_string(),
+            domain: parsed.frontmatter.domain,
+            priority: parsed
+                .frontmatter
+                .priority
+                .filter(|p| !p.trim().is_empty())
+                .unwrap_or_else(|| "normal".to_string()),
             source_path: Some(canon_file.to_string_lossy().to_string()),
             content_hash: Some(parsed.content_hash),
             briefing_md: parsed.body,
@@ -456,6 +472,42 @@ pub fn sync_repo_tickets(
     Ok(report)
 }
 
+/// Field-level changes applied to a ticket file in place. Only the keys that
+/// are `Some` are touched; unknown frontmatter keys, comments and (unless
+/// `body` is set) the body are preserved verbatim.
+#[derive(Debug, Clone, Default)]
+pub struct TicketFilePatch {
+    pub title: Option<String>,
+    pub status: Option<TicketStatus>,
+    pub run_id: Option<String>,
+    /// Dependencies exactly as they should be written (feature-local ids).
+    pub blocked_by: Option<Vec<String>>,
+    pub files: Option<Vec<String>>,
+    pub workflow: Option<Option<String>>,
+    pub gate_cmds: Option<Vec<String>>,
+    pub domain: Option<Vec<String>>,
+    pub priority: Option<String>,
+    pub body: Option<String>,
+}
+
+/// Dependency id as written in a ticket file: local when inside `feature`.
+pub fn local_dependency_id(feature: &str, dep: &str) -> String {
+    if !feature.is_empty() {
+        if let Some(rest) = dep.strip_prefix(&format!("{feature}/")) {
+            return rest.to_string();
+        }
+    }
+    dep.to_string()
+}
+
+fn frontmatter_close_index(lines: &[String]) -> Option<usize> {
+    lines
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(idx, l)| (l.trim() == "---").then_some(idx))
+}
+
 pub fn update_ticket_frontmatter_file(
     path: &Path,
     new_status: Option<TicketStatus>,
@@ -464,6 +516,17 @@ pub fn update_ticket_frontmatter_file(
     if new_status.is_none() && new_run_id.is_none() {
         return Ok(());
     }
+    patch_ticket_file(
+        path,
+        &TicketFilePatch {
+            status: new_status,
+            run_id: new_run_id.map(str::to_string),
+            ..Default::default()
+        },
+    )
+}
+
+pub fn patch_ticket_file(path: &Path, patch: &TicketFilePatch) -> Result<()> {
     let raw = fs::read_to_string(path)
         .with_context(|| format!("failed reading ticket file {}", path.display()))?;
     let line_ending = if raw.contains("\r\n") { "\r\n" } else { "\n" };
@@ -471,58 +534,105 @@ pub fn update_ticket_frontmatter_file(
     if lines.first().map(|l| l.trim()) != Some("---") {
         bail!("missing opening '---' in {}", path.display());
     }
-    let Some(close_idx) = lines.iter().enumerate().skip(1).find_map(|(idx, l)| {
-        if l.trim() == "---" {
-            Some(idx)
-        } else {
-            None
-        }
-    }) else {
+    if frontmatter_close_index(&lines).is_none() {
         bail!("missing closing '---' in {}", path.display());
-    };
+    }
 
-    let mut replaced_status = false;
-    let mut replaced_run_id = false;
-    for line in &mut lines[1..close_idx] {
-        let is_status = line.trim_start().starts_with("status:");
-        let is_run_id = line.trim_start().starts_with("run_id:");
-        if is_status {
-            if let Some(status) = new_status {
-                let comment = split_inline_comment(line);
-                *line = format!("status: {}{}", status.as_str(), comment);
-                replaced_status = true;
+    let list = |items: &Vec<String>| format_yaml_inline_list(items);
+    let edits: Vec<(&[&str], String)> = [
+        patch
+            .title
+            .as_ref()
+            .map(|v| (&["title"][..], format_yaml_scalar(v))),
+        patch
+            .status
+            .map(|s| (&["status"][..], s.as_str().to_string())),
+        patch
+            .blocked_by
+            .as_ref()
+            .map(|v| (&["blocked_by", "depends_on"][..], list(v))),
+        patch.files.as_ref().map(|v| (&["files", "owns"][..], list(v))),
+        patch.workflow.as_ref().map(|v| {
+            (
+                &["workflow", "loop", "loop_profile"][..],
+                v.as_deref().map(format_yaml_scalar).unwrap_or_default(),
+            )
+        }),
+        patch
+            .gate_cmds
+            .as_ref()
+            .map(|v| (&["gate_cmds"][..], list(v))),
+        patch.domain.as_ref().map(|v| (&["domain"][..], list(v))),
+        patch
+            .priority
+            .as_ref()
+            .map(|v| (&["priority"][..], format_yaml_scalar(v))),
+        patch
+            .run_id
+            .as_ref()
+            .map(|v| (&["run_id"][..], format_yaml_scalar(v))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    for (keys, value) in edits {
+        let close = frontmatter_close_index(&lines).unwrap_or(lines.len());
+        let found = (1..close).find(|&i| {
+            let l = &lines[i];
+            !l.starts_with(char::is_whitespace)
+                && l.split_once(':')
+                    .is_some_and(|(k, _)| keys.contains(&k.trim()))
+        });
+        let render = |key: &str, comment: &str| {
+            if value.is_empty() {
+                format!("{key}:{comment}")
+            } else {
+                format!("{key}: {value}{comment}")
             }
-        } else if is_run_id {
-            if let Some(run_id) = new_run_id {
-                let comment = split_inline_comment(line);
-                *line = format!("run_id: {}{}", format_yaml_scalar(run_id), comment);
-                replaced_run_id = true;
+        };
+        match found {
+            Some(i) => {
+                let key = lines[i]
+                    .split_once(':')
+                    .map(|(k, _)| k.trim().to_string())
+                    .unwrap_or_default();
+                lines[i] = render(&key, &split_inline_comment(&lines[i]));
+                // Drop block-style continuation lines of the replaced value.
+                let mut end = i + 1;
+                while end < close
+                    && (lines[end].starts_with(char::is_whitespace)
+                        || lines[end].trim_start().starts_with('-'))
+                {
+                    end += 1;
+                }
+                lines.drain(i + 1..end);
             }
+            None => lines.insert(close, render(keys[0], "")),
         }
     }
 
-    let mut insert_pos = close_idx;
-    if let Some(status) = new_status {
-        if !replaced_status {
-            lines.insert(insert_pos, format!("status: {}", status.as_str()));
-            insert_pos += 1;
-        }
-    }
-    if let Some(run_id) = new_run_id {
-        if !replaced_run_id {
-            lines.insert(insert_pos, format!("run_id: {}", format_yaml_scalar(run_id)));
-        }
+    if let Some(body) = &patch.body {
+        let close = frontmatter_close_index(&lines).unwrap_or(lines.len() - 1);
+        let blank = lines[close + 1..]
+            .iter()
+            .take_while(|l| l.trim().is_empty())
+            .count();
+        lines.truncate(close + 1 + blank);
+        lines.extend(body.trim_end().lines().map(ToString::to_string));
     }
 
     let mut out = lines.join(line_ending);
-    if raw.ends_with('\n') {
+    if raw.ends_with('\n') || patch.body.is_some() {
         out.push_str(line_ending);
     }
 
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp_path = parent.join(format!(
         ".{}.tmp.{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("ticket"),
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("ticket"),
         std::process::id()
     ));
     fs::write(&tmp_path, out.as_bytes())
@@ -600,13 +710,21 @@ pub fn render_loop_ticket_markdown(ticket: &TicketRecord) -> String {
         format_yaml_inline_list(&ticket.files)
     ));
     match &ticket.workflow {
-        Some(wf) if !wf.is_empty() => out.push_str(&format!("workflow: {}\n", format_yaml_scalar(wf))),
+        Some(wf) if !wf.is_empty() => {
+            out.push_str(&format!("workflow: {}\n", format_yaml_scalar(wf)))
+        }
         _ => out.push_str("workflow:\n"),
     }
     out.push_str(&format!(
         "gate_cmds: {}\n",
         format_yaml_inline_list(&ticket.gate_cmds)
     ));
+    if !ticket.domain.is_empty() {
+        out.push_str(&format!(
+            "domain: {}\n",
+            format_yaml_inline_list(&ticket.domain)
+        ));
+    }
     match &ticket.active_loop_run_id {
         Some(run_id) if !run_id.is_empty() => {
             out.push_str(&format!("run_id: {}\n", format_yaml_scalar(run_id)))
@@ -746,12 +864,8 @@ Body here.
         assert_eq!(id, "ui/02");
         assert_eq!(deps, vec!["ui/01", "auth/01"]);
 
-        let (legacy_id, legacy_deps) = resolve_ticket_id_and_deps(
-            None,
-            Some("T-010"),
-            "T-010",
-            &["T-009".to_string()],
-        );
+        let (legacy_id, legacy_deps) =
+            resolve_ticket_id_and_deps(None, Some("T-010"), "T-010", &["T-009".to_string()]);
         assert_eq!(legacy_id, "T-010");
         assert_eq!(legacy_deps, vec!["T-009"]);
     }
@@ -787,6 +901,7 @@ Body here.
             files: vec!["src/api.rs".to_string()],
             workflow: Some("implement-gate-review".to_string()),
             gate_cmds: vec!["cargo test --test api".to_string()],
+            domain: vec!["rust-api".to_string()],
             priority: "normal".to_string(),
             source_path: None,
             content_hash: None,
@@ -856,5 +971,35 @@ Body here.
         assert_eq!(t1_after.status, TicketStatus::Running);
         assert_eq!(t1_after.active_loop_run_id.as_deref(), Some("run_abc"));
         assert_eq!(t1_after.worktree_path.as_deref(), Some("/tmp/wt"));
+    }
+
+    #[test]
+    fn parses_owns_loop_profile_and_domain_aliases() {
+        let raw = r#"---
+id: "03"
+title: Shader pass
+status: ready
+depends_on: ["01"]
+owns: [shaders/glow.gdshader, scenes/fx.tscn]
+loop_profile: worker-reviewer-critic
+domain: [godot-shaders, gamedev-vfx]
+---
+## Goal
+Add glow shader.
+"#;
+        let parsed = parse_ticket_markdown(raw).unwrap();
+        assert_eq!(parsed.frontmatter.blocked_by, vec!["01"]);
+        assert_eq!(
+            parsed.frontmatter.files,
+            vec!["shaders/glow.gdshader", "scenes/fx.tscn"]
+        );
+        assert_eq!(
+            parsed.frontmatter.workflow.as_deref(),
+            Some("worker-reviewer-critic")
+        );
+        assert_eq!(
+            parsed.frontmatter.domain,
+            vec!["godot-shaders", "gamedev-vfx"]
+        );
     }
 }

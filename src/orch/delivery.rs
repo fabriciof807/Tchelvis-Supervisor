@@ -1202,12 +1202,15 @@ mod tests {
         let mut tracker = FleetTracker::new();
         tracker.apply_snapshot(vec![make_terminal("t1", "live", "idle")], 1_000);
 
-        let mut scheduler = DeliveryScheduler::with_runtime(runtime.clone(), Duration::from_secs(1));
+        let mut scheduler =
+            DeliveryScheduler::with_runtime(runtime.clone(), Duration::from_secs(1));
         let sched = scheduler.schedule_pending(&store, &tracker, 1_000).unwrap();
         assert_eq!(sched.spawned_count, 1);
 
         let completed = scheduler.recv_completed().await.unwrap();
-        assert!(scheduler.handle_completed(&store, completed, 1_050).unwrap());
+        assert!(scheduler
+            .handle_completed(&store, completed, 1_050)
+            .unwrap());
         assert!(store.pending_pointer_targets(1_100).unwrap().is_empty());
 
         let sent = runtime.recorded_sends();

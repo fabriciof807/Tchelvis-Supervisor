@@ -874,6 +874,7 @@ pub fn build_prompt(
     stage: &Stage,
     available_reads: &[String],
     passed_gates: &[PassedGate],
+    is_retry: bool,
 ) -> String {
     let mut out = String::new();
     let trimmed_role = role.trim();
@@ -903,6 +904,16 @@ pub fn build_prompt(
         }
     }
 
+    if stage.edits && is_retry {
+        out.push_str(
+            "\n## Protocolo de Retry (falha anterior detectada)\n\
+             1. Leia primeiro o erro exato em `.tchelvis-loop/in/gate.log` e/ou `review.md`.\n\
+             2. Identifique a causa raiz antes de editar — não aplique chutes em cascata.\n\
+             3. Nunca enfraqueça, ignore ou apague testes para mascarar um bug.\n\
+             4. Se o bloqueio for ambiguidade na spec, arquivo fora do escopo ou dependência ausente na sandbox, registre o bloqueio sem gambiarras.\n",
+        );
+    }
+
     if !stage.edits && !passed_gates.is_empty() {
         out.push_str(&render_passed_gates_section(passed_gates));
     }
@@ -916,7 +927,11 @@ pub fn build_prompt(
         if stage.verdict_gate {
             let _ = writeln!(
                 out,
-                "Encerre `.tchelvis-loop/out/{output_name}` com uma linha única de resumo (até 140 caracteres) e, na última linha não vazia, escreva exatamente `VERDICT: PASS` ou `VERDICT: RETRY`."
+                "Use `VERDICT: RETRY` apenas para falhas recuperáveis na sandbox (compilação, bug de implementação, edge case ou critério não atendido). Use `VERDICT: ESCALATE` se houver ambiguidade/contradição na spec, necessidade de editar fora de `owns`/`files`, ou dependência ausente na sandbox."
+            );
+            let _ = writeln!(
+                out,
+                "Encerre `.tchelvis-loop/out/{output_name}` com uma linha única de resumo (até 140 caracteres) e, na última linha não vazia, escreva exatamente `VERDICT: PASS`, `VERDICT: RETRY` ou `VERDICT: ESCALATE`."
             );
         }
     }
@@ -1403,6 +1418,7 @@ mod tests {
             &stage,
             &["input.md".into(), "current.diff".into()],
             &[],
+            false,
         );
         assert!(prompt.contains("Voce e o critic."));
         assert!(prompt.contains(".tchelvis-loop/in/input.md"));
@@ -1411,7 +1427,9 @@ mod tests {
         assert!(prompt.contains(".tchelvis-loop/out/critic.md"));
         assert!(prompt.contains("VERDICT: PASS"));
         assert!(prompt.contains("VERDICT: RETRY"));
+        assert!(prompt.contains("VERDICT: ESCALATE"));
         assert!(!prompt.contains("Verificações determinísticas já aprovadas"));
+        assert!(!prompt.contains("Protocolo de Retry"));
     }
 
     #[test]
@@ -1466,13 +1484,15 @@ mod tests {
             },
         ];
 
-        let ro_prompt = build_prompt("Reviewer.", &stage, &["input.md".into()], &gates);
+        let ro_prompt = build_prompt("Reviewer.", &stage, &["input.md".into()], &gates, true);
+        assert!(!ro_prompt.contains("Protocolo de Retry"));
         assert!(ro_prompt.contains("## Verificações determinísticas já aprovadas"));
         assert!(ro_prompt.contains("- `gate-test`: `"));
         assert!(ro_prompt.contains("` (exit 0)"));
         assert!(ro_prompt.contains("test result: ok. 12 passed; 0 failed"));
         assert!(ro_prompt.contains("- `gate-lint`: `cargo clippy --all-targets` (exit 0)"));
-        assert!(ro_prompt.contains("- `repro-gate`: `cargo test bug_repro` ([expect_fail: OK, exit 101])"));
+        assert!(ro_prompt
+            .contains("- `repro-gate`: `cargo test bug_repro` ([expect_fail: OK, exit 101])"));
         assert!(ro_prompt.contains("Não re-execute build, testes ou linters já cobertos acima."));
         assert!(!ro_prompt.contains("\x1b[32m"));
         assert!(!ro_prompt.contains("ghp_1234567890abcdef1234"));
@@ -1493,10 +1513,15 @@ mod tests {
             cmd_part.chars().count()
         );
 
-        // edits = true must NOT include passed_gates
+        // edits = true must NOT include passed_gates; retry micro-block only when is_retry = true
         stage.edits = true;
-        let rw_prompt = build_prompt("Worker.", &stage, &["input.md".into()], &gates);
+        let rw_prompt = build_prompt("Worker.", &stage, &["input.md".into()], &gates, false);
         assert!(!rw_prompt.contains("Verificações determinísticas já aprovadas"));
+        assert!(!rw_prompt.contains("Protocolo de Retry"));
+
+        let rw_retry_prompt = build_prompt("Worker.", &stage, &["input.md".into()], &gates, true);
+        assert!(!rw_retry_prompt.contains("Verificações determinísticas já aprovadas"));
+        assert!(rw_retry_prompt.contains("Protocolo de Retry"));
     }
 
     #[test]
@@ -1554,7 +1579,7 @@ mod tests {
             "section bytes = {}",
             section.len()
         );
-        let prompt = build_prompt("Reviewer.", &stage, &["input.md".into()], &gates);
+        let prompt = build_prompt("Reviewer.", &stage, &["input.md".into()], &gates, false);
         assert!(prompt.contains(&section));
         // Every exact command must still be preserved
         for i in 0..18 {

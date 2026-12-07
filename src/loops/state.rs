@@ -617,9 +617,7 @@ pub fn build_result_receipt(s: &RunState, report_path: Option<&Path>) -> ResultR
             stage_id: stage_id.clone(),
             kind: kind.to_string(),
             outcome: sanitize_single_line(&exec.outcome, None),
-            verdict: exec
-                .verdict
-                .map(|v| sanitize_single_line(v.as_str(), None)),
+            verdict: exec.verdict.map(|v| sanitize_single_line(v.as_str(), None)),
             cycle: exec.cycle,
         };
         if let Some(pos) = gates.iter().position(|g| g.stage_id == stage_id) {

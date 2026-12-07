@@ -96,10 +96,7 @@ pub fn build_board_context(
     if !loops.is_empty() {
         out.push_str("\nRecent Loop Runs:\n");
         for r in loops.iter().rev().take(10) {
-            out.push_str(&format!(
-                "- {} ({}) [{}]\n",
-                r.run_id, r.workflow, r.status
-            ));
+            out.push_str(&format!("- {} ({}) [{}]\n", r.run_id, r.workflow, r.status));
         }
     }
 
@@ -239,6 +236,7 @@ pub fn apply_assistant_actions(
                     files: files.clone(),
                     workflow: workflow.clone(),
                     gate_cmds: gate_cmds.clone(),
+                    domain: Vec::new(),
                     priority: "normal".to_string(),
                     source_path: None,
                     content_hash: None,
@@ -288,7 +286,11 @@ pub fn apply_assistant_actions(
                         }
                     }
                 }
-                applied.push(format!("Updated ticket {} [{}]", updated.id, updated.status.as_str()));
+                applied.push(format!(
+                    "Updated ticket {} [{}]",
+                    updated.id,
+                    updated.status.as_str()
+                ));
             }
         }
     }
@@ -301,23 +303,67 @@ If you propose creating or updating tickets in orch.db, append a fenced ```tchel
 - {\"action\":\"create_ticket\",\"id\":\"01\",\"feature\":\"feat\",\"title\":\"...\",\"status\":\"ready\",\"blocked_by\":[],\"files\":[],\"workflow\":\"worker-reviewer\",\"gate_cmds\":[],\"briefing_md\":\"...\"}\n\
 - {\"action\":\"update_ticket\",\"id\":\"feat/01\",\"status\":\"done\",\"summary_md\":\"...\"}\n";
 
+/// Max characters of conversation history sent to the model per request.
+pub const MAX_HISTORY_CHARS: usize = 24_000;
+/// Max number of history messages sent to the model per request.
+pub const MAX_HISTORY_MSGS: usize = 40;
+
+/// Keeps the most recent messages that fit the budget; returns them with the index in
+/// `history` where the kept window starts (0 when nothing was cut). The last message is
+/// always kept, truncated when it alone exceeds `max_chars`.
+pub fn window_history(
+    history: &[ChatMessage],
+    max_chars: usize,
+    max_msgs: usize,
+) -> (Vec<ChatMessage>, usize) {
+    let Some(last) = history.last() else {
+        return (Vec::new(), 0);
+    };
+    let mut used = last.content.chars().count().min(max_chars);
+    let mut start = history.len() - 1;
+    while start > 0 && history.len() - start < max_msgs {
+        let len = history[start - 1].content.chars().count();
+        if used + len > max_chars {
+            break;
+        }
+        used += len;
+        start -= 1;
+    }
+    let mut window = history[start..].to_vec();
+    if let Some(l) = window.last_mut() {
+        l.content = truncate_chars(&l.content, max_chars);
+    }
+    (window, start)
+}
+
 pub fn build_chat_messages(
     context: &str,
     history: &[ChatMessage],
     user_input: &str,
 ) -> Vec<ChatMessage> {
+    build_chat_messages_windowed(context, history, user_input).0
+}
+
+/// Like `build_chat_messages`, but also returns the index in `history` where the window
+/// sent to the model starts, so the UI can mark older messages as not sent.
+pub fn build_chat_messages_windowed(
+    context: &str,
+    history: &[ChatMessage],
+    user_input: &str,
+) -> (Vec<ChatMessage>, usize) {
+    let (window, cut) = window_history(history, MAX_HISTORY_CHARS, MAX_HISTORY_MSGS);
     let mut out = vec![ChatMessage {
         role: ChatRole::System,
         content: format!(
             "You are Tchelvis Assistant, a concise technical assistant for managing tickets, DAG dependencies, and loop summaries.\n\n{ACTION_SCHEMA_GUIDE}\nCurrent Board Context:\n{context}"
         ),
     }];
-    out.extend(history.iter().cloned());
+    out.extend(window);
     out.push(ChatMessage {
         role: ChatRole::User,
         content: user_input.to_string(),
     });
-    out
+    (out, cut)
 }
 
 pub fn build_summarize_ticket_messages(context: &str, ticket_id: &str) -> Vec<ChatMessage> {
@@ -400,5 +446,66 @@ mod tests {
         let ctx = build_board_context(&store, &repo, Some("auth/01")).unwrap();
         assert!(ctx.contains("auth/01"));
         assert!(ctx.contains("Validate bearer tokens."));
+    }
+
+    fn msg(role: ChatRole, text: &str) -> ChatMessage {
+        ChatMessage {
+            role,
+            content: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn window_history_below_limits_is_unchanged() {
+        let h = vec![msg(ChatRole::User, "a"), msg(ChatRole::Assistant, "b")];
+        let (w, cut) = window_history(&h, 100, 10);
+        assert_eq!(w, h);
+        assert_eq!(cut, 0);
+        assert_eq!(window_history(&[], 100, 10), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn window_history_drops_oldest_whole_messages_over_char_budget() {
+        let h = vec![
+            msg(ChatRole::User, "aaaa"),
+            msg(ChatRole::Assistant, "bbbb"),
+            msg(ChatRole::User, "cccc"),
+        ];
+        let (w, cut) = window_history(&h, 9, 10);
+        assert_eq!(cut, 1);
+        assert_eq!(w, h[1..].to_vec());
+    }
+
+    #[test]
+    fn window_history_limits_message_count() {
+        let h: Vec<ChatMessage> = (0..5)
+            .map(|i| msg(ChatRole::User, &i.to_string()))
+            .collect();
+        let (w, cut) = window_history(&h, 1000, 2);
+        assert_eq!(cut, 3);
+        assert_eq!(w, h[3..].to_vec());
+    }
+
+    #[test]
+    fn window_history_keeps_and_truncates_last_message_when_alone_too_big() {
+        let h = vec![
+            msg(ChatRole::User, "old"),
+            msg(ChatRole::User, "abcdefghij"),
+        ];
+        let (w, cut) = window_history(&h, 5, 10);
+        assert_eq!(cut, 1);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].content, "abcd…");
+    }
+
+    #[test]
+    fn build_chat_messages_applies_the_history_window() {
+        let h: Vec<ChatMessage> = (0..MAX_HISTORY_MSGS + 5)
+            .map(|i| msg(ChatRole::User, &i.to_string()))
+            .collect();
+        let (out, cut) = build_chat_messages_windowed("ctx", &h, "now");
+        assert_eq!(cut, 5);
+        assert_eq!(out.len(), 1 + MAX_HISTORY_MSGS + 1);
+        assert_eq!(build_chat_messages("ctx", &h, "now"), out);
     }
 }

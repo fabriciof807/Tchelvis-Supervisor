@@ -89,40 +89,40 @@ const OPENCODE_SHELL_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum LoopCommands {
     /// Initialize .loops/ and ~/.config/tchelvis/loops.toml (preserves existing files)
     Init,
-    /// Create a new workflow in .loops/workflows/<name>.toml
+    /// Create a new loop in .loops/loops/<name>.toml
     New {
-        /// Workflow name ([a-z0-9-]+)
+        /// Loop name ([a-z0-9-]+)
         name: String,
         /// Comma-separated list of stage roles in order
         #[arg(long, required = true, value_delimiter = ',')]
         stages: Vec<String>,
     },
-    /// List available workflows or recorded runs (--runs / --active)
+    /// List available loops or recorded runs (--runs / --active)
     List {
-        /// List recorded runs instead of workflows
+        /// List recorded runs instead of loops
         #[arg(long)]
         runs: bool,
         /// List only currently active runs
         #[arg(long)]
         active: bool,
     },
-    /// Validate workflow, config, models, and sandbox (no tokens spent unless --live)
+    /// Validate loop, config, models, and sandbox (no tokens spent unless --live)
     Check {
-        /// Workflow name
+        /// Loop name
         workflow: String,
-        /// Also run live preflight probes on the workflow models
+        /// Also run live preflight probes on the loop models
         #[arg(long)]
         live: bool,
         /// Override CLI/model for a stage (stage=cli[:model])
         #[arg(long = "use")]
         use_overrides: Vec<String>,
     },
-    /// Inspect or configure models per workflow and role
+    /// Inspect or configure models per loop and role
     #[command(args_conflicts_with_subcommands = true)]
     Models {
         #[command(subcommand)]
         action: Option<ModelsSubcommand>,
-        /// Workflow name (`tchelvis loop models <workflow>`)
+        /// Loop name (`tchelvis loop models <workflow>`)
         workflow: Option<String>,
     },
     /// Check CLI accounts or open official login via Herdr
@@ -131,10 +131,10 @@ pub enum LoopCommands {
         #[command(subcommand)]
         action: Option<AuthSubcommand>,
     },
-    /// Run a multi-agent workflow in a sandbox
+    /// Run a multi-agent loop in a sandbox
     Run {
-        /// Workflow name
-        workflow: String,
+        /// Loop name (optional when --ticket or --input-file defines workflow/loop_profile)
+        workflow: Option<String>,
         /// Task/prompt (mutually exclusive with --input-file)
         prompt: Option<String>,
         /// Read the task/prompt from a file (mutually exclusive with prompt)
@@ -164,12 +164,15 @@ pub enum LoopCommands {
         /// Link the run to a ticket in orch.db (loads briefing and gate_cmds)
         #[arg(long)]
         ticket: Option<String>,
-        /// Extra commands to inject into the workflow gate stage (repeatable)
+        /// Extra commands to inject into the loop gate stage (repeatable)
         #[arg(long = "gate-cmd")]
         gate_cmds: Vec<String>,
         /// Publica/commita a branch do loop apenas se o loop terminar em PASS
         #[arg(long)]
         commit_on_pass: bool,
+        /// Use this run id instead of generating one (internal: workflow executor)
+        #[arg(long, hide = true)]
+        run_id: Option<String>,
     },
     /// Resume an unfinished run (ESCALATE, ERROR, STALLED, or CANCELLED) from its saved branch/state
     Resume {
@@ -190,7 +193,7 @@ pub enum LoopCommands {
         /// File with manual guidance to inject alongside the last feedback (conflicts with --note)
         #[arg(long, conflicts_with = "note")]
         note_file: Option<PathBuf>,
-        /// Explicitly resume starting from this workflow stage
+        /// Explicitly resume starting from this loop stage
         #[arg(long)]
         from_stage: Option<String>,
         /// Start the engine in a Herdr terminal and return only the new RUN_ID
@@ -306,9 +309,9 @@ pub enum ModelsSubcommand {
         #[arg(long, conflicts_with = "project")]
         global: bool,
     },
-    /// Record confirmation for repository-defined models in this workflow
+    /// Record confirmation for repository-defined models in this loop
     Confirm {
-        /// Workflow name
+        /// Loop name
         workflow: String,
     },
 }
@@ -355,6 +358,10 @@ struct FrozenRunConfig {
     resumed_from: Option<String>,
     #[serde(default)]
     parent_branch: Option<String>,
+    #[serde(default)]
+    allowed_files: Vec<String>,
+    #[serde(default)]
+    domain_skills: BTreeMap<String, String>,
 }
 
 struct TempDirGuard(PathBuf);
@@ -801,7 +808,7 @@ fn load_workflow_unresolved(
 
     let mut found: Option<(String, WorkflowOrigin)> = None;
     if let Some(repo) = repo_root {
-        if let Some(wf_dir) = open_dir_nofollow_from_root(repo, &[".loops", "workflows"])? {
+        if let Some(wf_dir) = open_dir_nofollow_from_root(repo, &[".loops", "loops"])? {
             if let Some(raw) =
                 read_regular_file_at(wf_dir.as_fd(), &filename, MAX_WORKFLOW_TOML_BYTES)?
             {
@@ -1855,8 +1862,8 @@ pub(crate) fn default_loops_toml_template() -> &'static str {
 }
 
 fn init_usage_dir(repo: &Path) -> Result<PathBuf, LoopError> {
-    let _ = ensure_dir_no_symlink(repo, &[".loops"])
-        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let _ =
+        ensure_dir_no_symlink(repo, &[".loops"]).map_err(|e| LoopError::err(format!("{e:#}")))?;
     let usage_dir = ensure_dir_no_symlink(repo, &[".loops", "loop-usage"])
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
     let _ = write_if_absent_nofollow(&usage_dir.join(".gitignore"), "*\n", 0o644)
@@ -1914,10 +1921,8 @@ fn cmd_init(paths: &CockpitPaths) -> Result<(), LoopError> {
         ))
     })?;
     let global_cfg = paths.config_dir.join("loops.toml");
-    let outcome = init_loops_config_with_confirm(&global_cfg, |p| {
-        prompt_overwrite_loops_config(p)
-    })
-    .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let outcome = init_loops_config_with_confirm(&global_cfg, prompt_overwrite_loops_config)
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
 
     match outcome {
         LoopsConfigInitOutcome::Created => {
@@ -1940,7 +1945,7 @@ fn cmd_init(paths: &CockpitPaths) -> Result<(), LoopError> {
     if let Some(repo) = try_find_git_repo_root() {
         let _ = ensure_dir_no_symlink(&repo, &[".loops"])
             .map_err(|e| LoopError::err(format!("{e:#}")))?;
-        let wf_dir = ensure_dir_no_symlink(&repo, &[".loops", "workflows"])
+        let wf_dir = ensure_dir_no_symlink(&repo, &[".loops", "loops"])
             .map_err(|e| LoopError::err(format!("{e:#}")))?;
         let roles_dir = ensure_dir_no_symlink(&repo, &[".loops", "roles"])
             .map_err(|e| LoopError::err(format!("{e:#}")))?;
@@ -1982,7 +1987,7 @@ fn cmd_new(paths: &CockpitPaths, name: &str, stages: &[String]) -> Result<(), Lo
         )));
     }
 
-    if let Some(dir) = open_dir_nofollow_from_root(&repo, &[".loops", "workflows"])
+    if let Some(dir) = open_dir_nofollow_from_root(&repo, &[".loops", "loops"])
         .map_err(|e| LoopError::usage(format!("{e:#}")))?
     {
         if read_regular_file_at(
@@ -1995,13 +2000,13 @@ fn cmd_new(paths: &CockpitPaths, name: &str, stages: &[String]) -> Result<(), Lo
         {
             return Err(LoopError::usage(format!(
                 "workflow '{name}' já existe em {}",
-                repo.join(".loops/workflows")
+                repo.join(".loops/loops")
                     .join(format!("{name}.toml"))
                     .display()
             )));
         }
     }
-    let target_wf_path = repo.join(".loops/workflows").join(format!("{name}.toml"));
+    let target_wf_path = repo.join(".loops/loops").join(format!("{name}.toml"));
     if fs::symlink_metadata(&target_wf_path).is_ok() {
         return Err(LoopError::usage(format!(
             "arquivo '{}' já existe",
@@ -2014,7 +2019,7 @@ fn cmd_new(paths: &CockpitPaths, name: &str, stages: &[String]) -> Result<(), Lo
 
     let _ =
         ensure_dir_no_symlink(&repo, &[".loops"]).map_err(|e| LoopError::err(format!("{e:#}")))?;
-    let wf_dir = ensure_dir_no_symlink(&repo, &[".loops", "workflows"])
+    let wf_dir = ensure_dir_no_symlink(&repo, &[".loops", "loops"])
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
     let roles_dir = ensure_dir_no_symlink(&repo, &[".loops", "roles"])
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
@@ -2079,8 +2084,8 @@ fn collect_workflow_catalog(
         }
     }
     if let Some(repo) = repo_root {
-        if let Some(dir) = open_dir_nofollow_from_root(repo, &[".loops", "workflows"])? {
-            let repo_wf_path = repo.join(".loops/workflows");
+        if let Some(dir) = open_dir_nofollow_from_root(repo, &[".loops", "loops"])? {
+            let repo_wf_path = repo.join(".loops/loops");
             if let Ok(entries) = fs::read_dir(&repo_wf_path) {
                 for entry in entries.flatten() {
                     let fname = entry.file_name().to_string_lossy().into_owned();
@@ -3346,10 +3351,86 @@ async fn launch_detached_engine(
     Ok(())
 }
 
+fn validate_domain_tag(tag: &str) -> Result<&str> {
+    let trimmed = tag.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed.starts_with('.')
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        bail!("tag de domínio inválida: '{tag}' (use apenas [a-zA-Z0-9_-])");
+    }
+    Ok(trimmed)
+}
+
+fn load_domain_skills(tags: &[String], home_dir: &Path) -> Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    if tags.is_empty() {
+        return Ok(out);
+    }
+    let canon_home = fs::canonicalize(home_dir)
+        .with_context(|| format!("falha ao resolver HOME '{}'", home_dir.display()))?;
+    let forbidden_roots = [
+        canon_home.join(".config/tchelvis"),
+        canon_home.join(".local/share/tchelvis"),
+        canon_home.join(".local/state/tchelvis"),
+    ];
+
+    for raw_tag in tags {
+        let tag = validate_domain_tag(raw_tag)?;
+        let skill_path = home_dir.join(".agents/skills").join(tag).join("SKILL.md");
+        let canon_skill = fs::canonicalize(&skill_path).with_context(|| {
+            format!(
+                "skill de domínio '{tag}' não encontrada em {}",
+                skill_path.display()
+            )
+        })?;
+        if !canon_skill.starts_with(&canon_home) {
+            bail!(
+                "skill de domínio '{tag}' aponta para fora de HOME ({})",
+                canon_skill.display()
+            );
+        }
+        if forbidden_roots.iter().any(|r| canon_skill.starts_with(r)) {
+            bail!(
+                "skill de domínio '{tag}' aponta para diretório interno do tchelvis ({})",
+                canon_skill.display()
+            );
+        }
+        let meta = fs::metadata(&canon_skill).with_context(|| {
+            format!(
+                "falha ao inspecionar skill de domínio '{tag}' em {}",
+                canon_skill.display()
+            )
+        })?;
+        if !meta.is_file() {
+            bail!(
+                "skill de domínio '{tag}' não é um arquivo regular: {}",
+                canon_skill.display()
+            );
+        }
+        if meta.len() > MAX_ROLE_MD_BYTES as u64 {
+            bail!(
+                "skill de domínio '{tag}' excede o tamanho máximo permitido ({MAX_ROLE_MD_BYTES} bytes)"
+            );
+        }
+        let content = fs::read_to_string(&canon_skill).with_context(|| {
+            format!(
+                "falha ao ler skill de domínio '{tag}' em {}",
+                canon_skill.display()
+            )
+        })?;
+        out.insert(format!("domain-{tag}.md"), content);
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_run(
     paths: &CockpitPaths,
-    workflow_name: String,
+    workflow_arg: Option<String>,
     prompt_arg: Option<String>,
     input_file: Option<PathBuf>,
     from_head: bool,
@@ -3362,7 +3443,11 @@ async fn cmd_run(
     ticket_id: Option<String>,
     cli_gate_cmds: Vec<String>,
     commit_on_pass: bool,
+    forced_run_id: Option<String>,
 ) -> Result<i32, LoopError> {
+    if let Some(ref id) = forced_run_id {
+        validate_run_id(id).map_err(LoopError::usage)?;
+    }
     if let Some(mc) = max_cycles {
         if !(1..=20).contains(&mc) {
             return Err(LoopError::usage("--max-cycles deve ficar entre 1 e 20"));
@@ -3424,20 +3509,70 @@ async fn cmd_run(
         return Err(LoopError::usage("a tarefa (prompt) não pode estar vazia"));
     }
 
+    let parsed_input_fm = if input_file.is_some() {
+        crate::tickets::markdown::parse_ticket_markdown(&input_prompt)
+            .ok()
+            .map(|p| p.frontmatter)
+    } else {
+        None
+    };
+
+    let workflow_name = workflow_arg
+        .filter(|w| !w.trim().is_empty())
+        .or_else(|| {
+            bound_ticket
+                .as_ref()
+                .and_then(|t| t.workflow.clone())
+                .filter(|w| !w.trim().is_empty())
+        })
+        .or_else(|| {
+            parsed_input_fm
+                .as_ref()
+                .and_then(|fm| fm.workflow.clone())
+                .filter(|w| !w.trim().is_empty())
+        })
+        .ok_or_else(|| {
+            LoopError::usage(
+                "informe <workflow> ou defina 'workflow:' / 'loop_profile:' no ticket",
+            )
+        })?;
+
     let mut effective_gate_cmds: Vec<String> = Vec::new();
+    let mut allowed_files: Vec<String> = Vec::new();
+    let mut effective_domains: Vec<String> = Vec::new();
     if let Some(ref t) = bound_ticket {
         for cmd in &t.gate_cmds {
             if !effective_gate_cmds.contains(cmd) {
                 effective_gate_cmds.push(cmd.clone());
             }
         }
+        for f in &t.files {
+            if !allowed_files.contains(f) {
+                allowed_files.push(f.clone());
+            }
+        }
+        for d in &t.domain {
+            if !effective_domains.contains(d) {
+                effective_domains.push(d.clone());
+            }
+        }
     }
-    if input_file.is_some() {
-        if let Ok(parsed) = crate::tickets::markdown::parse_ticket_markdown(&input_prompt) {
-            for cmd in parsed.frontmatter.gate_cmds {
-                if !effective_gate_cmds.contains(&cmd) {
-                    effective_gate_cmds.push(cmd);
+    if let Some(ref fm) = parsed_input_fm {
+        for cmd in &fm.gate_cmds {
+            if !effective_gate_cmds.contains(cmd) {
+                effective_gate_cmds.push(cmd.clone());
+            }
+        }
+        if allowed_files.is_empty() {
+            for f in &fm.files {
+                if !allowed_files.contains(f) {
+                    allowed_files.push(f.clone());
                 }
+            }
+        }
+        for d in &fm.domain {
+            if !effective_domains.contains(d) {
+                effective_domains.push(d.clone());
             }
         }
     }
@@ -3446,6 +3581,8 @@ async fn cmd_run(
             effective_gate_cmds.push(cmd);
         }
     }
+    let domain_skills = load_domain_skills(&effective_domains, &paths.home_dir)
+        .map_err(|e| LoopError::usage(format!("{e:#}")))?;
 
     let use_overrides = parse_use_overrides(&use_overrides_raw)?;
 
@@ -3477,7 +3614,8 @@ async fn cmd_run(
         &cfg.defaults,
     )
     .map_err(|errs| LoopError::usage(errs.join("\n")))?;
-    if !effective_gate_cmds.is_empty() && !resolution.workflow.inject_gate_cmds(&effective_gate_cmds)
+    if !effective_gate_cmds.is_empty()
+        && !resolution.workflow.inject_gate_cmds(&effective_gate_cmds)
     {
         eprintln!(
             "aviso: workflow '{}' não possui etapa gate; gate_cmds ignorados",
@@ -3494,10 +3632,13 @@ async fn cmd_run(
     let roles = load_roles_for_workflow(&resolution.workflow, Some(&repo), paths)
         .map_err(|e| LoopError::usage(format!("{e:#}")))?;
 
-    let mut run_id = generate_run_id();
+    let mut run_id = forced_run_id.clone().unwrap_or_else(generate_run_id);
     while repo.join(".loops/runs").join(&run_id).exists()
         || paths.state_dir.join("loops").join(&run_id).exists()
     {
+        if forced_run_id.is_some() {
+            return Err(LoopError::usage(format!("run_id '{run_id}' já existe")));
+        }
         run_id = generate_run_id();
     }
     let run_dir = repo.join(".loops/runs").join(&run_id);
@@ -3632,7 +3773,12 @@ async fn cmd_run(
     let dirty_check = if from_ref.is_some() && !strict {
         DirtyTreeCheck::FromHead
     } else {
-        crate::loops::config::resolve_dirty_tree_check(&cfg, project_cfg.as_ref(), from_head, strict)
+        crate::loops::config::resolve_dirty_tree_check(
+            &cfg,
+            project_cfg.as_ref(),
+            from_head,
+            strict,
+        )
     };
     let branch = format!("loop/{}-{run_id}", resolution.workflow.name);
     let repo_info = GitWorkspace::preflight_check_repo_from_ref(
@@ -3710,6 +3856,8 @@ async fn cmd_run(
         start_stage: None,
         resumed_from: None,
         parent_branch: None,
+        allowed_files,
+        domain_skills,
     };
     let frozen_bytes = serde_json::to_vec_pretty(&frozen)
         .map_err(|e| LoopError::err(format!("falha ao serializar frozen.json: {e:#}")))?;
@@ -3747,7 +3895,11 @@ async fn cmd_run(
     created.keep = true;
 
     if let Some(ref t) = bound_ticket {
-        let ws_path_str = frozen.workspace.workspace_path.to_string_lossy().into_owned();
+        let ws_path_str = frozen
+            .workspace
+            .workspace_path
+            .to_string_lossy()
+            .into_owned();
         let _ = store.link_ticket_loop(&t.id, &run_id, Some(&ws_path_str), now_ms);
         if let Some(ref src) = t.source_path {
             let src_path = Path::new(src);
@@ -3861,14 +4013,10 @@ fn compute_resume_point(
             if extra < 1 {
                 return Err("extra-cycles deve ser >= 1".to_string());
             }
-            let base = parent_state
-                .max_cycles
-                .max(start_cycle.saturating_sub(1));
+            let base = parent_state.max_cycles.max(start_cycle.saturating_sub(1));
             let target = base.saturating_add(extra);
             if target > 20 {
-                return Err(format!(
-                    "limite máximo de ciclos excedido ({target} > 20)"
-                ));
+                return Err(format!("limite máximo de ciclos excedido ({target} > 20)"));
             }
             target
         }
@@ -4309,6 +4457,8 @@ async fn cmd_resume(
         start_stage: Some(resume_pt.start_stage),
         resumed_from: Some(parent_run_id),
         parent_branch,
+        allowed_files: parent_frozen.allowed_files.clone(),
+        domain_skills: parent_frozen.domain_skills.clone(),
     };
     let frozen_bytes = serde_json::to_vec_pretty(&frozen)
         .map_err(|e| LoopError::err(format!("falha ao serializar frozen.json: {e:#}")))?;
@@ -4346,8 +4496,7 @@ async fn cmd_resume(
     created.keep = true;
 
     if detach {
-        launch_detached_engine(caller.as_ref(), &repo, &new_run_id, &store, &extra_secrets)
-            .await?;
+        launch_detached_engine(caller.as_ref(), &repo, &new_run_id, &store, &extra_secrets).await?;
         println!("{new_run_id}");
         return Ok(EXIT_PASS);
     }
@@ -4542,6 +4691,8 @@ async fn run_frozen_engine_with_cancel(
             base_commit: frozen.base_commit,
             caller: frozen.caller,
             cancel: cancel_for_thread,
+            allowed_files: frozen.allowed_files,
+            domain_skills: frozen.domain_skills,
         };
         let recorder = StoreEvidenceRecorder {
             path: ev_path,
@@ -4580,7 +4731,9 @@ async fn run_frozen_engine_with_cancel(
         );
         record_ticket_final(&store, &final_state);
     }
-    let req = IpcRequest { op: IpcOp::OrchWake };
+    let req = IpcRequest {
+        op: IpcOp::OrchWake,
+    };
     let _ = crate::daemon::query_socket_once::<Value>(&paths.socket_file(), &req).await;
 
     println!("{}", format_result(&final_state));
@@ -4820,11 +4973,7 @@ fn cmd_result(
     Ok(())
 }
 
-fn cmd_stats(
-    since: Option<&str>,
-    by: StatsGroupByArg,
-    json: bool,
-) -> Result<(), LoopError> {
+fn cmd_stats(since: Option<&str>, by: StatsGroupByArg, json: bool) -> Result<(), LoopError> {
     let repo = find_git_repo_root().map_err(|e| LoopError::usage(format!("{e:#}")))?;
     let since_ms = match since {
         Some(raw) => Some(parse_since_ms(raw).map_err(|e| LoopError::usage(format!("{e:#}")))?),
@@ -4854,11 +5003,7 @@ fn secrets_of_run(run_dir: &Path) -> Vec<String> {
     collect_extra_secrets(key.as_deref())
 }
 
-fn cmd_inspect(
-    paths: &CockpitPaths,
-    run_id: Option<&str>,
-    json: bool,
-) -> Result<(), LoopError> {
+fn cmd_inspect(paths: &CockpitPaths, run_id: Option<&str>, json: bool) -> Result<(), LoopError> {
     let (id, run_dir) = find_run_dir(run_id, paths)?;
     if run_dir_missing(&run_dir) {
         let rec = registered_run(&id, paths)?;
@@ -4882,8 +5027,8 @@ fn cmd_inspect(
         &extra_refs,
     );
     if json {
-        let out = serde_json::to_string_pretty(&inspect)
-            .map_err(|e| LoopError::err(format!("{e:#}")))?;
+        let out =
+            serde_json::to_string_pretty(&inspect).map_err(|e| LoopError::err(format!("{e:#}")))?;
         println!("{out}");
     } else {
         print!("{}", render_run_inspect_human(&inspect));
@@ -5191,6 +5336,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
             ticket,
             gate_cmds,
             commit_on_pass,
+            run_id,
         } => {
             cmd_run(
                 paths,
@@ -5207,6 +5353,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
                 ticket,
                 gate_cmds,
                 commit_on_pass,
+                run_id,
             )
             .await
         }
@@ -6264,9 +6411,9 @@ mod tests {
                     timeout_secs: None,
                     max_output_bytes: None,
                     gate_retries: 0,
-            checks: Vec::new(),
-            gate_mode: crate::loops::workflow::GateMode::FailFast,
-            expect_fail: false,
+                    checks: Vec::new(),
+                    gate_mode: crate::loops::workflow::GateMode::FailFast,
+                    expect_fail: false,
                     provider: Some(Provider::Claude),
                     model: Some("sonnet".to_string()),
                     reads: Vec::new(),
@@ -6287,9 +6434,9 @@ mod tests {
                     timeout_secs: Some(300),
                     max_output_bytes: None,
                     gate_retries: 0,
-            checks: Vec::new(),
-            gate_mode: crate::loops::workflow::GateMode::FailFast,
-            expect_fail: false,
+                    checks: Vec::new(),
+                    gate_mode: crate::loops::workflow::GateMode::FailFast,
+                    expect_fail: false,
                     provider: None,
                     model: None,
                     reads: Vec::new(),
@@ -6332,9 +6479,9 @@ mod tests {
                     timeout_secs: None,
                     max_output_bytes: None,
                     gate_retries: 0,
-            checks: Vec::new(),
-            gate_mode: crate::loops::workflow::GateMode::FailFast,
-            expect_fail: false,
+                    checks: Vec::new(),
+                    gate_mode: crate::loops::workflow::GateMode::FailFast,
+                    expect_fail: false,
                     provider: Some(Provider::Claude),
                     model: Some("haiku".to_string()),
                     reads: Vec::new(),
@@ -6364,9 +6511,9 @@ mod tests {
                     timeout_secs: Some(300),
                     max_output_bytes: None,
                     gate_retries: 0,
-            checks: Vec::new(),
-            gate_mode: crate::loops::workflow::GateMode::FailFast,
-            expect_fail: false,
+                    checks: Vec::new(),
+                    gate_mode: crate::loops::workflow::GateMode::FailFast,
+                    expect_fail: false,
                     provider: None,
                     model: None,
                     reads: Vec::new(),
@@ -6414,9 +6561,9 @@ mod tests {
                     timeout_secs: Some(900),
                     max_output_bytes: None,
                     gate_retries: 0,
-            checks: Vec::new(),
-            gate_mode: crate::loops::workflow::GateMode::FailFast,
-            expect_fail: false,
+                    checks: Vec::new(),
+                    gate_mode: crate::loops::workflow::GateMode::FailFast,
+                    expect_fail: false,
                     provider: Some(Provider::Claude),
                     model: Some("haiku".to_string()),
                     reads: Vec::new(),
@@ -6446,9 +6593,9 @@ mod tests {
                     timeout_secs: Some(1500),
                     max_output_bytes: None,
                     gate_retries: 0,
-            checks: Vec::new(),
-            gate_mode: crate::loops::workflow::GateMode::FailFast,
-            expect_fail: false,
+                    checks: Vec::new(),
+                    gate_mode: crate::loops::workflow::GateMode::FailFast,
+                    expect_fail: false,
                     provider: None,
                     model: None,
                     reads: Vec::new(),
@@ -6497,6 +6644,8 @@ mod tests {
             start_stage: None,
             resumed_from: None,
             parent_branch: None,
+            allowed_files: Vec::new(),
+            domain_skills: BTreeMap::new(),
         };
 
         let json = serde_json::to_string(&frozen).unwrap();
@@ -6606,6 +6755,26 @@ mod tests {
     struct TestLoopCli {
         #[command(subcommand)]
         cmd: LoopCommands,
+    }
+
+    #[test]
+    fn loop_help_text_calls_the_unit_a_loop_and_keeps_argument_names() {
+        use clap::CommandFactory;
+        let help_of = |name: &str| {
+            let mut cmd = TestLoopCli::command();
+            cmd.find_subcommand_mut(name)
+                .expect("subcommand exists")
+                .render_help()
+                .to_string()
+        };
+        let new_help = help_of("new");
+        assert!(new_help.contains("Create a new loop"), "{new_help}");
+        let run_help = help_of("run");
+        assert!(run_help.contains("Run a multi-agent loop"), "{run_help}");
+        assert!(run_help.contains("Loop name"), "{run_help}");
+        // The positional argument keeps its name (only help text changes).
+        assert!(run_help.contains("[WORKFLOW]"), "{run_help}");
+        assert!(help_of("list").contains("List available loops"));
     }
 
     #[test]
@@ -6844,22 +7013,28 @@ mod tests {
     fn resume_from_ref_inspect_and_logs_json_cli_parsing() {
         use clap::Parser;
 
-        let run_ref = TestLoopCli::try_parse_from([
-            "loop",
-            "run",
-            "wf",
-            "task",
-            "--from-ref",
-            "feature/x",
-        ])
-        .unwrap();
+        let run_ref =
+            TestLoopCli::try_parse_from(["loop", "run", "wf", "task", "--from-ref", "feature/x"])
+                .unwrap();
         assert!(matches!(
             run_ref.cmd,
             LoopCommands::Run {
+                workflow: Some(ref w),
                 from_ref: Some(ref r),
                 from_head: false,
                 ..
-            } if r == "feature/x"
+            } if w == "wf" && r == "feature/x"
+        ));
+        let run_ticket_only =
+            TestLoopCli::try_parse_from(["loop", "run", "--ticket", "ui/01", "--detach"]).unwrap();
+        assert!(matches!(
+            run_ticket_only.cmd,
+            LoopCommands::Run {
+                workflow: None,
+                ticket: Some(ref t),
+                detach: true,
+                ..
+            } if t == "ui/01"
         ));
         assert!(TestLoopCli::try_parse_from([
             "loop",
@@ -6923,7 +7098,8 @@ mod tests {
         ])
         .is_err());
 
-        let inspect_cmd = TestLoopCli::try_parse_from(["loop", "inspect", "r-1", "--json"]).unwrap();
+        let inspect_cmd =
+            TestLoopCli::try_parse_from(["loop", "inspect", "r-1", "--json"]).unwrap();
         assert!(matches!(
             inspect_cmd.cmd,
             LoopCommands::Inspect {
@@ -6963,7 +7139,10 @@ mod tests {
         fs::write(&cfg_path, "max_concurrent = 9\n").unwrap();
         let out2 = init_loops_config_with_confirm(&cfg_path, |_| false).unwrap();
         assert_eq!(out2, LoopsConfigInitOutcome::Kept);
-        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), "max_concurrent = 9\n");
+        assert_eq!(
+            fs::read_to_string(&cfg_path).unwrap(),
+            "max_concurrent = 9\n"
+        );
 
         // 3. Exists + confirm=true -> overwrites with defaults
         let out3 = init_loops_config_with_confirm(&cfg_path, |_| true).unwrap();
@@ -6972,5 +7151,35 @@ mod tests {
             fs::read_to_string(&cfg_path).unwrap(),
             default_loops_toml_template()
         );
+    }
+
+    #[test]
+    fn load_domain_skills_follows_home_symlinks_and_rejects_escapes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let outside = tmp.path().join("outside");
+        let hub = home.join(".agent-hub/skills/godot-shaders");
+        let skills_dir = home.join(".agents/skills");
+        fs::create_dir_all(&hub).unwrap();
+        fs::create_dir_all(&skills_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        fs::write(hub.join("SKILL.md"), "# Godot Shaders\nUse canvas_item.\n").unwrap();
+        fs::write(outside.join("SKILL.md"), "secret").unwrap();
+
+        std::os::unix::fs::symlink(&hub, skills_dir.join("godot-shaders")).unwrap();
+        std::os::unix::fs::symlink(&outside, skills_dir.join("escape")).unwrap();
+
+        let loaded = load_domain_skills(&["godot-shaders".to_string()], &home).unwrap();
+        assert_eq!(
+            loaded.get("domain-godot-shaders.md").map(String::as_str),
+            Some("# Godot Shaders\nUse canvas_item.\n")
+        );
+
+        let err = load_domain_skills(&["escape".to_string()], &home).unwrap_err();
+        assert!(err.to_string().contains("fora de HOME"), "got: {err}");
+
+        let bad_tag = load_domain_skills(&["../etc".to_string()], &home).unwrap_err();
+        assert!(bad_tag.to_string().contains("inválida"), "got: {bad_tag}");
     }
 }

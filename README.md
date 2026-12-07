@@ -58,14 +58,14 @@ Tchelvis v2 focuses on three local-first pillars backed by a single SQLite WAL s
 
 1. **Orchestrator & Sandboxed Loops (`tchelvis orch`, `tchelvis loop`)**
    - Event-driven parent-child agent orchestration over Herdr (`hc`) terminals with zero polling and deterministic wakeups.
-   - Declarative multi-agent loops (`worker-reviewer-critic`, `spec-feature`, `planner-worker-tester-critic`, `worker-gate-review`, or custom `.loops/workflows/*.toml`) running headless in a `bwrap` (or `inherited` / opt-in `none`) sandbox.
+   - Declarative multi-agent loops (`worker-reviewer-critic`, `spec-feature`, `planner-worker-tester-critic`, `worker-gate-review`, or custom `.loops/loops/*.toml`) running headless in a `bwrap` (or `inherited` / opt-in `none`) sandbox.
    - Configurable working-tree cleanliness via `dirty_tree_policy` (`ignore_paths` by default, ignoring `.loops`, `.work`, `.tickets`, `AGENTS.md`), per-project overrides in `.loops/config.toml`, `--strict`, and `--from-head`.
    - Deterministic `gate_cmds` injection into loop gate stages via `--ticket <id>` or repeatable `--gate-cmd <cmd>`.
 2. **Unified Tickets + DAG in `orch.db` (`tchelvis ticket`)**
    - Full ticket lifecycle (`list`, `show`, `create`, `update`, `sync`, `delete`, `migrate-legacy`) stored in `orch.db`.
    - Canonical `.loops/tickets/<feature>/NN-<slug>.md` (`loop-ticket.md` contract) alongside `.tickets/` and legacy `tickets/T-*.md` compatibility, plus one-time migration from `~/.local/state/tchelvis/daily_tasks.json`.
 3. **On-Demand LLM Assistant (`tchelvis assistant`)**
-   - Stateless CLI (`ask`, `summarize`, `plan`, `set-key`, `status`) and interactive TUI tab (`[3] Assistente`) with optional `--apply` / `[A]` persistence of proposed `orch.db` actions.
+   - Stateless CLI (`ask`, `summarize`, `plan`, `set-key`, `status`) and interactive TUI tab (`[3] Assistant`) with optional `--apply` / `[A]` persistence of proposed `orch.db` actions.
    - Configured under `[assistant]` in `~/.config/tchelvis/config.toml` supporting `open_ai_compat`, `anthropic`, and `headless_cli`.
 
 ---
@@ -80,15 +80,18 @@ tchelvis tui
 
 ### Top Tabs
 
-Switch tabs with `F1`–`F3`, `Alt+1`–`Alt+3`, `[` / `]`, or `1`–`3` (outside `[2] Workflows & Loops`, where `1`–`3` switch sub-tabs):
+Switch tabs with `F1`–`F3`, `Alt+1`–`Alt+3`, `[` / `]`, or `1`–`3` (inside `[2] Workflows & Loops`, `1`–`3` switch sub-tabs instead):
 
 - **`[1] Board & Runs`**:
-  - Grouped DAG ticket board: `In Progress`, `Ready / Blocked`, `Backlog`, collapsible `Done` (toggle with `d` or `Enter`), plus `Runs Avulsos` for standalone loop runs.
-  - Visual stage/cycle progress, Markdown briefing/summary pane, quick ticket creation (`n`), status cycling (`s`), ticket sync (`r`), open in `$EDITOR` (`e`), launch/stop loop (`l` / `x`), and on-demand raw log modal (`o`).
+  - Grouped DAG ticket board: `In Progress`, `Ready / Blocked`, `Backlog`, collapsible `Done` (toggle with `d` or `Enter`), plus, only in the `General` tab, `Runs without ticket` for loop runs with no linked ticket.
+  - One tab per project (repository) above the list: the current repo first, the others alphabetical, `General` last for tickets without a repo. Switch with `Tab` / `Shift+Tab`, `←` / `→` or a click; header counters stay global. Projects come from `orch.db` plus optional `[[projects]]` entries (`path = "..."`) in `config.toml`. Outside the current repo the board is read-only for `l` / `x` (`read-only outside the current repository`); `n`, `r` and `e` act on the repo of the active tab, and `General` tickets exist only in `orch.db` (`e` answers `no file for General tickets`). Legacy tickets with an empty `repo_root` now sit in `General`: to reassign one, put its `.md` under `.loops/tickets/` of the right repo and press `r` (or run `tchelvis ticket sync`) there.
+  - Visual stage/cycle progress, Markdown briefing/summary pane, quick ticket creation (`n`), status selector modal (`s`: pick backlog, ready, needs_decision, done or cancelled; Esc cancels), ticket sync (`r`), edit the ticket in a modal (`e`; `Ctrl+G` opens the file in `$EDITOR`), delete it after confirmation (`D`), launch/stop loop (`l` / `x`), and on-demand raw log modal (`o`).
 - **`[2] Workflows & Loops`**:
-  - Sub-tabs `[1] Pipelines`, `[2] Loops` (with cycle-aware validator and ASCII transition diagram), and `[3] Blocos` (Roles & Gates).
-- **`[3] Assistente`**:
-  - Interactive chat (`i` or `Enter` to type), `p` to prefill `/plan` for ticket generation, `s` to summarize the ticket selected in `[1] Board & Runs`, `A` to apply / `D` to discard proposed `orch.db` actions, and `c` to clear conversation history.
+  - Sub-tabs `[1] Workflows` (list, step cards, run, resume `r`, skip `S`, abort `A`, stop `x`), `[2] Loops` (stage cards with cycle-aware validator and ASCII transition diagram) and `[3] Blocks` (Roles & Gates, rendered Markdown). See the [glossary](GLOSSARY.md) for the terms block, loop and workflow.
+- **`[3] Assistant`**:
+  - Interactive chat (`i` or `Enter` to type), `Ctrl+G` to compose in `$EDITOR`, `p` to prefill `/plan` for ticket generation, `s` to summarize the ticket selected in `[1] Board & Runs`, `A` to apply / `D` to discard proposed `orch.db` actions, and `c` to clear the conversation. The conversation is saved in `orch.db` (one general history of up to 1000 messages, oldest dropped first) and resumes when the TUI reopens; the most recent pending action is restored only in the same repository, and `c` also deletes the saved history. Only the most recent messages (up to 40 / 24,000 characters) are sent to the model, with a separator marking where older ones stop. Saved text is plain in `orch.db`: do not paste secrets into the chat.
+
+Press `?` on any screen to open a window with the key bindings of the current tab, sub-tab, focus and modal.
 
 ### Themes, Mouse & Clipboard
 
@@ -125,7 +128,7 @@ Event-driven coordinator/worker orchestration over Herdr (`hc`) terminals, backe
 
 ### Sandboxed Loops (`tchelvis loop`)
 
-Run repeatable multi-agent workflows in isolated clones (`~/.local/state/tchelvis/loops/<run-id>/workspace`), committing only to a local `loop/<workflow>-<run-id>` branch.
+Run repeatable multi-agent loops in isolated clones (`~/.local/state/tchelvis/loops/<run-id>/workspace`), committing only to a local `loop/<name>-<run-id>` branch.
 
 #### Dirty-tree policy & `.loops/config.toml`
 
@@ -138,29 +141,45 @@ dirty_tree_ignore = [".loops", ".work", ".tickets", "AGENTS.md"]
 ```
 
 On the CLI:
-- `tchelvis loop run <workflow> ... --strict` enforces a completely clean working tree (disables `dirty_tree_ignore` and `from_head`).
-- `tchelvis loop run <workflow> ... --from-head` starts from `HEAD` even with uncommitted changes.
+- `tchelvis loop run <name> ... --strict` enforces a completely clean working tree (disables `dirty_tree_ignore` and `from_head`).
+- `tchelvis loop run <name> ... --from-head` starts from `HEAD` even with uncommitted changes.
 
 #### Ticket binding & `gate_cmds` injection
 
-Link a loop run to a ticket in `orch.db` or inject deterministic verification commands into the workflow's `gate` stage:
+Link a loop run to a ticket in `orch.db` or inject deterministic verification commands into the loop's `gate` stage:
 
 ```bash
 tchelvis loop run worker-gate-review --ticket ui/01 --detach
 tchelvis loop run worker-gate-review "Implement header" --gate-cmd "cargo test --test header_test" --gate-cmd "cargo clippy --tests"
 ```
 
+#### Workflows (`tchelvis workflow`)
+
+A workflow chains loops in steps (`.loops/workflows/<name>.toml`); one workflow runs at a time per repository, on its own `workflow/<name>-<run-id>` branch, with state in `.loops/workflow-runs/<id>/`.
+
+| Command | Effect |
+| :--- | :--- |
+| `tchelvis workflow list` | Workflow definitions and their latest runs |
+| `tchelvis workflow run <name> [--background]` | Start a run and print its run id (`--background` detaches; output goes to `runner.log`) |
+| `tchelvis workflow status <run-id> [--json]` | State of a run |
+| `tchelvis workflow resume <run-id> [--prompt <text> \| --prompt-file <path>]` | Resume a paused run |
+| `tchelvis workflow skip <run-id>` / `abort <run-id>` / `stop <run-id>` | Skip the current step / abort / stop the active loop |
+
+#### `.loops/` layout
+
+Loops live in `.loops/loops/*.toml`, workflows in `.loops/workflows/*.toml` and workflow runs in `.loops/workflow-runs/<id>/`. Repositories created before 2026-12 (loops in `.loops/workflows/`, pipelines in `.loops/pipelines/`) must be migrated once: see [`docs/migrations/2026-12-loops-layout.md`](docs/migrations/2026-12-loops-layout.md).
+
 #### Loop subcommands
 
 | Subcommand | Purpose & Key Flags |
 | :--- | :--- |
 | `tchelvis loop init` | Initialize `~/.config/tchelvis/loops.toml` (`0600`) and `<repo>/.loops/` |
-| `tchelvis loop new <name> --stages <csv>` | Create `.loops/workflows/<name>.toml` and missing custom role `.md` files |
-| `tchelvis loop list [--runs \| --active]` | List workflows, recorded runs (`--runs`), or active runs (`--active`) |
-| `tchelvis loop check <workflow> [--live] [--use ...]` | Validate workflow, config, sandbox, and model plan (`--live` probes models) |
-| `tchelvis loop models <workflow>` | Show resolved CLI/model per stage (`models set`, `models confirm`) |
+| `tchelvis loop new <name> --stages <csv>` | Create `.loops/loops/<name>.toml` and missing custom role `.md` files |
+| `tchelvis loop list [--runs \| --active]` | List loops, recorded runs (`--runs`), or active runs (`--active`) |
+| `tchelvis loop check <name> [--live] [--use ...]` | Validate the loop, config, sandbox, and model plan (`--live` probes models) |
+| `tchelvis loop models <name>` | Show resolved CLI/model per stage (`models set`, `models confirm`) |
 | `tchelvis loop auth` / `auth login <cli>` | Run sandboxed CLI auth checks or open login in a Herdr terminal |
-| `tchelvis loop run <workflow> [prompt \| --input-file <path>]` | Run preflight and stages (`[--ticket <id>] [--gate-cmd <cmd>] [--strict \| --from-head] [--max-cycles N] [--use ...] [--detach] [--verbose]`) |
+| `tchelvis loop run <name> [prompt \| --input-file <path>]` | Run preflight and stages (`[--ticket <id>] [--gate-cmd <cmd>] [--strict \| --from-head] [--max-cycles N] [--use ...] [--detach] [--verbose]`) |
 | `tchelvis loop status [run_id] [--json]` | Inspect current or final run state (`PASS`/`ERROR`/`ESCALATE`/`CANCELLED`) |
 | `tchelvis loop result [run_id] [--json \| --yaml]` | Print compact 5-line summary or structured receipt |
 | `tchelvis loop stats [--since <date>] [--by workflow\|provider\|model]` | Aggregate usage, cost, cache hits, and stalls from `.loops/loop-usage/` |

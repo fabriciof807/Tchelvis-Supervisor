@@ -27,6 +27,10 @@ pub const PRESET_WORKFLOWS: &[(&str, &str)] = &[
         include_str!("../../assets/loops/workflows/worker-reviewer.toml"),
     ),
     (
+        "worker-reviewer-critic",
+        include_str!("../../assets/loops/workflows/worker-reviewer-critic.toml"),
+    ),
+    (
         "worker",
         include_str!("../../assets/loops/workflows/worker.toml"),
     ),
@@ -42,6 +46,7 @@ pub const DEFAULT_ROLES: &[(&str, &str)] = &[
         "reviewer",
         include_str!("../../assets/loops/roles/reviewer.md"),
     ),
+    ("critic", include_str!("../../assets/loops/roles/critic.md")),
 ];
 
 const WORKFLOW_KEYS: &[&str] = &[
@@ -1160,15 +1165,11 @@ fn parse_workflow_inner(
             }
             let on_pass = read_opt_str("on_pass", &mut errors);
             if on_pass.is_none() && !st.contains_key("on_pass") {
-                errors.push(format!(
-                    "etapa '{label}': etapa de gate exige 'on_pass'"
-                ));
+                errors.push(format!("etapa '{label}': etapa de gate exige 'on_pass'"));
             }
             let on_fail = read_opt_str("on_fail", &mut errors);
             if on_fail.is_none() && !st.contains_key("on_fail") {
-                errors.push(format!(
-                    "etapa '{label}': etapa de gate exige 'on_fail'"
-                ));
+                errors.push(format!("etapa '{label}': etapa de gate exige 'on_fail'"));
             }
             (
                 String::new(),
@@ -1684,9 +1685,7 @@ pub fn parse_gate_template(raw: &str) -> Result<GateTemplate, Vec<String>> {
         } else if chk.contains('\0') {
             errors.push(format!("checks[{idx}] não pode conter byte nulo"));
         } else if chk.len() > MAX_COMMAND_BYTES {
-            errors.push(format!(
-                "checks[{idx}] excede {MAX_COMMAND_BYTES} bytes"
-            ));
+            errors.push(format!("checks[{idx}] excede {MAX_COMMAND_BYTES} bytes"));
         }
     }
     if let Some(secs) = tpl.timeout_secs {
@@ -2489,8 +2488,8 @@ next = "done"
     #[test]
     fn presets_validate_with_defaults() {
         let defaults = full_defaults();
-        assert_eq!(PRESET_WORKFLOWS.len(), 3);
-        assert_eq!(DEFAULT_ROLES.len(), 3);
+        assert_eq!(PRESET_WORKFLOWS.len(), 4);
+        assert_eq!(DEFAULT_ROLES.len(), 4);
         for (name, raw) in PRESET_WORKFLOWS {
             let wf = parse_workflow(raw, &defaults)
                 .unwrap_or_else(|e| panic!("preset '{name}' failed validation: {e:?}"));
@@ -3199,8 +3198,14 @@ on_fail = "implement"
         let mut roles = BTreeMap::new();
         roles.insert("worker".into(), "You are worker.".into());
         roles.insert("planner".into(), "You are planner.".into());
-        roles.insert("reviewer".into(), "You are reviewer.\nVERDICT: PASS / VERDICT: RETRY".into());
-        roles.insert("no-verdict".into(), "You are reviewer without marker.".into());
+        roles.insert(
+            "reviewer".into(),
+            "You are reviewer.\nVERDICT: PASS / VERDICT: RETRY".into(),
+        );
+        roles.insert(
+            "no-verdict".into(),
+            "You are reviewer without marker.".into(),
+        );
 
         // Blocking errors
         let blocking_cases = [
@@ -3235,7 +3240,10 @@ on_fail = "implement"
         ];
         for (label, raw) in blocking_cases {
             let rep = validate_loop_for_tui(raw, &roles, false);
-            assert!(!rep.errors.is_empty(), "expected blocking error for '{label}'");
+            assert!(
+                !rep.errors.is_empty(),
+                "expected blocking error for '{label}'"
+            );
         }
 
         // Non-blocking warnings (with zero blocking errors)
@@ -3277,9 +3285,18 @@ on_retry = "implement"
         assert!(rep.errors.is_empty(), "unexpected errors: {:?}", rep.errors);
         let codes: Vec<&str> = rep.warnings.iter().map(|w| w.code.as_str()).collect();
         assert!(codes.contains(&"reads_future_artifact"), "codes: {codes:?}");
-        assert!(codes.contains(&"missing_verdict_marker"), "codes: {codes:?}");
-        assert!(codes.contains(&"reviewer_context_isolation"), "codes: {codes:?}");
-        assert!(codes.contains(&"pending_repo_confirmation"), "codes: {codes:?}");
+        assert!(
+            codes.contains(&"missing_verdict_marker"),
+            "codes: {codes:?}"
+        );
+        assert!(
+            codes.contains(&"reviewer_context_isolation"),
+            "codes: {codes:?}"
+        );
+        assert!(
+            codes.contains(&"pending_repo_confirmation"),
+            "codes: {codes:?}"
+        );
 
         // Only worker/edits=true artifact triggers reviewer_context_isolation, not plan.md or gate.log
         let isolation_warnings: Vec<_> = rep
@@ -3353,7 +3370,7 @@ on_retry = "implement"
     #[test]
     fn validate_loop_for_tui_allows_cycle_feedback_artifacts() {
         let mut roles = BTreeMap::new();
-        for r in ["planner", "worker", "reviewer"] {
+        for r in ["planner", "worker", "reviewer", "critic"] {
             roles.insert(r.to_string(), "VERDICT: PASS\nVERDICT: RETRY\n".to_string());
         }
 
@@ -3361,7 +3378,9 @@ on_retry = "implement"
             let rep = validate_loop_for_tui(raw, &roles, false);
             assert!(rep.errors.is_empty(), "errors on {name}: {:?}", rep.errors);
             assert!(
-                !rep.warnings.iter().any(|w| w.code == "reads_future_artifact"),
+                !rep.warnings
+                    .iter()
+                    .any(|w| w.code == "reads_future_artifact"),
                 "unexpected reads_future_artifact on {name}: {:?}",
                 rep.warnings
             );

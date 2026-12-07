@@ -9,13 +9,13 @@ use crate::loops::process::{
     run_process_diagnosed, Clock, Limits, Outcome, StopSnapshot, ToolWatch,
 };
 use crate::loops::report::{render_report_with_secrets, sanitize_multiline};
-use crate::loops::usage_report::write_usage_report;
 use crate::loops::sandbox::{wrap_for_command, wrap_for_provider, Sandbox};
 use crate::loops::state::{
     redact_loop_text, sanitize_single_line, save_state, ActiveStage, CallerInfo, Execution,
     RunState, RunStatus, StopDiagnostic, StopLimit, StopProcess, ToolSignal, ToolSilence, Usage,
     LOOP_STATE_SCHEMA_VERSION,
 };
+use crate::loops::usage_report::write_usage_report;
 use crate::loops::verdict::{parse_verdict, summary_line, MAX_SUMMARY_CHARS};
 use crate::loops::workflow::{
     GateMode, ModelChoice, Provider, Stage, Workflow, DEFAULT_COMMAND_ARTIFACT_BYTES,
@@ -576,6 +576,60 @@ pub struct EngineConfig {
     pub base_commit: Option<String>,
     pub caller: Option<CallerInfo>,
     pub cancel: Arc<AtomicBool>,
+    pub allowed_files: Vec<String>,
+    pub domain_skills: BTreeMap<String, String>,
+}
+
+fn normalize_rel_path(raw: &str) -> &str {
+    let mut s = raw.trim();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s
+}
+
+fn pattern_matches_path(path: &str, raw_pattern: &str) -> bool {
+    let pat = normalize_rel_path(raw_pattern);
+    if pat.is_empty() {
+        return false;
+    }
+    if path == pat {
+        return true;
+    }
+    if let Some(prefix) = pat.strip_suffix("/**") {
+        let dir = prefix.trim_end_matches('/');
+        return !dir.is_empty() && path.starts_with(&format!("{dir}/"));
+    }
+    if let Some(prefix) = pat.strip_suffix("/*") {
+        let dir = prefix.trim_end_matches('/');
+        return !dir.is_empty() && path.starts_with(&format!("{dir}/"));
+    }
+    if pat.ends_with('/') {
+        return path.starts_with(pat);
+    }
+    false
+}
+
+pub(crate) fn find_scope_violations(changed: &[String], allowed: &[String]) -> Vec<String> {
+    if allowed.is_empty() {
+        return Vec::new();
+    }
+    let mut violations = Vec::new();
+    for raw in changed {
+        let path = normalize_rel_path(raw);
+        if path.is_empty() {
+            continue;
+        }
+        let base = path.rsplit('/').next().unwrap_or(path);
+        if base == ".gitattributes" || base == ".gitmodules" {
+            violations.push(path.to_string());
+            continue;
+        }
+        if !allowed.iter().any(|pat| pattern_matches_path(path, pat)) {
+            violations.push(path.to_string());
+        }
+    }
+    violations
 }
 
 pub type FinalHook = Box<dyn FnOnce(&RunState) + Send>;
@@ -1041,6 +1095,16 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                 );
                 return;
             }
+            for (name, content) in &self.config.domain_skills {
+                if let Err(e) = write_text_file(&self.config.run_dir.join(name), content) {
+                    end_run(
+                        RunStatus::Error,
+                        Some(format!("falha ao gravar skill de domínio '{name}': {e:#}")),
+                        None,
+                    );
+                    return;
+                }
+            }
             if let Err(err) = persist_now() {
                 end_run(RunStatus::Error, Some(err), None);
                 return;
@@ -1088,6 +1152,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             let mut failed_models_in_run: BTreeSet<(Provider, Option<String>)> = BTreeSet::new();
             let mut passed_gates: Vec<PassedGate> = Vec::new();
             let mut gate_retries_used: BTreeMap<String, u32> = BTreeMap::new();
+            let mut last_gate_failure: BTreeMap<String, String> = BTreeMap::new();
             let max_dur_ms = self.config.workflow.max_duration_secs.saturating_mul(1000);
             let stall_ms = self.config.workflow.stall_secs.saturating_mul(1000);
 
@@ -1159,8 +1224,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     let mut check_records: Vec<CheckOutcomeRecord> =
                         Vec::with_capacity(checks_to_run.len());
                     let mut aborted_gate = false;
-                    let is_legacy_single =
-                        stage.command.is_some() && checks_to_run.len() == 1;
+                    let is_legacy_single = stage.command.is_some() && checks_to_run.len() == 1;
 
                     for (chk_idx, cmd_str) in checks_to_run.iter().enumerate() {
                         let loop_elapsed = self.clock.monotonic_ms().saturating_sub(start_mono_ms);
@@ -1173,7 +1237,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             if loop_remaining == 0 {
                                 end_run(
                                     RunStatus::Escalate,
-                                    Some("tempo máximo do loop atingido (MAX_DURATION)".to_string()),
+                                    Some(
+                                        "tempo máximo do loop atingido (MAX_DURATION)".to_string(),
+                                    ),
                                     None,
                                 );
                             } else {
@@ -1545,6 +1611,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     }
 
                     if gate_passed {
+                        last_gate_failure.remove(&stage.id);
                         gate_retries_used.remove(&stage.id);
                         passed_gates.retain(|g| g.stage_id != stage.id);
                         for rec in &check_records {
@@ -1578,60 +1645,93 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                 break;
                             }
                         }
-                    } else if let Some(next_used) = gate_retry_attempt {
-                        gate_retries_used.insert(stage.id.clone(), next_used);
-                        match stage.on_fail.as_deref() {
-                            Some(target) if target != "done" => {
-                                current_stage_id = target.to_string();
-                                malformed_retried = false;
-                            }
-                            _ => {
-                                end_run(
-                                    RunStatus::Error,
-                                    Some(format!("etapa '{}' com 'on_fail' inválido", stage.id)),
-                                    None,
-                                );
-                                break;
-                            }
-                        }
                     } else {
-                        if current_cycle >= self.config.workflow.max_cycles {
+                        let failure_sig = check_records
+                            .iter()
+                            .filter(|r| !r.passed)
+                            .map(|r| format!("{}|{}|{}", r.command, r.exit_code, r.output_summary))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let repeated_root_cause = last_gate_failure
+                            .get(&stage.id)
+                            .is_some_and(|prev_sig| *prev_sig == failure_sig);
+                        if repeated_root_cause {
                             let failed_rec = check_records.iter().rfind(|c| !c.passed);
                             let sum = failed_rec
                                 .and_then(|r| last_non_empty_log_line(&r.log_path, extra_secrets))
                                 .unwrap_or_else(|| {
-                                    if stage.expect_fail {
-                                        "comando com expect_fail=true retornou código 0"
-                                            .to_string()
-                                    } else {
-                                        let code = failed_rec.map(|r| r.exit_code).unwrap_or(1);
-                                        format!("comando retornou código {code}")
-                                    }
+                                    let code = failed_rec.map(|r| r.exit_code).unwrap_or(1);
+                                    format!("comando retornou código {code}")
                                 });
                             end_run(
                                 RunStatus::Escalate,
                                 Some(format!(
-                                    "máximo de ciclos atingido ({}/{})",
-                                    current_cycle, self.config.workflow.max_cycles
+                                    "etapa '{}' falhou 2 vezes consecutivas pela mesma causa raiz",
+                                    stage.id
                                 )),
                                 Some(sum),
                             );
                             break;
                         }
-                        match stage.on_fail.as_deref() {
-                            Some(target) if target != "done" => {
-                                gate_retries_used.remove(&stage.id);
-                                current_cycle += 1;
-                                current_stage_id = target.to_string();
-                                malformed_retried = false;
+                        last_gate_failure.insert(stage.id.clone(), failure_sig);
+
+                        if let Some(next_used) = gate_retry_attempt {
+                            gate_retries_used.insert(stage.id.clone(), next_used);
+                            match stage.on_fail.as_deref() {
+                                Some(target) if target != "done" => {
+                                    current_stage_id = target.to_string();
+                                    malformed_retried = false;
+                                }
+                                _ => {
+                                    end_run(
+                                        RunStatus::Error,
+                                        Some(format!("etapa '{}' com 'on_fail' inválido", stage.id)),
+                                        None,
+                                    );
+                                    break;
+                                }
                             }
-                            _ => {
+                        } else {
+                            if current_cycle >= self.config.workflow.max_cycles {
+                                let failed_rec = check_records.iter().rfind(|c| !c.passed);
+                                let sum = failed_rec
+                                    .and_then(|r| {
+                                        last_non_empty_log_line(&r.log_path, extra_secrets)
+                                    })
+                                    .unwrap_or_else(|| {
+                                        if stage.expect_fail {
+                                            "comando com expect_fail=true retornou código 0"
+                                                .to_string()
+                                        } else {
+                                            let code = failed_rec.map(|r| r.exit_code).unwrap_or(1);
+                                            format!("comando retornou código {code}")
+                                        }
+                                    });
                                 end_run(
-                                    RunStatus::Error,
-                                    Some(format!("etapa '{}' com 'on_fail' inválido", stage.id)),
-                                    None,
+                                    RunStatus::Escalate,
+                                    Some(format!(
+                                        "máximo de ciclos atingido ({}/{})",
+                                        current_cycle, self.config.workflow.max_cycles
+                                    )),
+                                    Some(sum),
                                 );
                                 break;
+                            }
+                            match stage.on_fail.as_deref() {
+                                Some(target) if target != "done" => {
+                                    gate_retries_used.remove(&stage.id);
+                                    current_cycle += 1;
+                                    current_stage_id = target.to_string();
+                                    malformed_retried = false;
+                                }
+                                _ => {
+                                    end_run(
+                                        RunStatus::Error,
+                                        Some(format!("etapa '{}' com 'on_fail' inválido", stage.id)),
+                                        None,
+                                    );
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1700,6 +1800,15 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     available_reads.push("resume.md".to_string());
                     reads_to_copy.push(("resume.md".to_string(), resume_path));
                 }
+                if stage.edits || stage.reads.iter().any(|r| r == "domain") {
+                    for name in self.config.domain_skills.keys() {
+                        let path = self.config.run_dir.join(name);
+                        if path.is_file() && !available_reads.iter().any(|n| n == name) {
+                            available_reads.push(name.clone());
+                            reads_to_copy.push((name.clone(), path));
+                        }
+                    }
+                }
 
                 if let Err(e) = prepare_exchange(self.workspace.path(), &reads_to_copy) {
                     end_run(
@@ -1713,7 +1822,15 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     break;
                 }
 
-                let prompt = build_prompt(role_text, stage, &available_reads, &passed_gates);
+                let is_retry =
+                    current_cycle > 1 || gate_retries_used.values().any(|&v| v > 0);
+                let prompt = build_prompt(
+                    role_text,
+                    stage,
+                    &available_reads,
+                    &passed_gates,
+                    is_retry,
+                );
                 let (candidates, escalated_from_cycle) =
                     select_stage_candidates(stage, current_cycle, &failed_models_in_run);
                 let base_model_source = self.model_sources.get(&stage.id).copied();
@@ -2145,6 +2262,36 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         if stage.edits && new_tree != prev_tree {
                             passed_gates.clear();
                         }
+                        if stage.edits && !self.config.allowed_files.is_empty() {
+                            match self.workspace.changed_files(&new_tree) {
+                                Ok(changed) => {
+                                    let violations = find_scope_violations(
+                                        &changed,
+                                        &self.config.allowed_files,
+                                    );
+                                    if !violations.is_empty() {
+                                        current_tree = Some(new_tree);
+                                        let msg = format!(
+                                            "etapa '{}' alterou arquivos fora do escopo permitido (owns/files): {}",
+                                            stage.id,
+                                            violations.join(", ")
+                                        );
+                                        push_exec("SCOPE_VIOLATION", None, Some(msg.clone()));
+                                        end_run(RunStatus::Escalate, Some(msg), None);
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    let msg = format!(
+                                        "falha ao verificar escopo de arquivos após '{}': {e:#}",
+                                        stage.id
+                                    );
+                                    push_exec("ERROR", None, Some(msg.clone()));
+                                    end_run(RunStatus::Error, Some(msg), None);
+                                    break;
+                                }
+                            }
+                        }
                         current_tree = Some(new_tree);
                     }
                     Err(e) => {
@@ -2212,6 +2359,25 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                     break;
                                 }
                             }
+                        }
+                        Some(crate::loops::verdict::Verdict::Escalate) => {
+                            push_exec(
+                                "ESCALATE",
+                                Some(crate::loops::verdict::Verdict::Escalate),
+                                None,
+                            );
+                            let sum = summary_line(output_text);
+                            let reason = if sum.is_empty() {
+                                format!("etapa '{}' solicitou ESCALATE", stage.id)
+                            } else {
+                                format!("etapa '{}' solicitou ESCALATE: {sum}", stage.id)
+                            };
+                            end_run(
+                                RunStatus::Escalate,
+                                Some(reason),
+                                (!sum.is_empty()).then_some(sum),
+                            );
+                            break;
                         }
                         None => {
                             let err_msg = "veredito ausente ou malformado".to_string();
@@ -2623,6 +2789,8 @@ on_retry = "implement"
             base_commit: Some("deadbeef".to_string()),
             caller: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            allowed_files: Vec::new(),
+            domain_skills: BTreeMap::new(),
         }
     }
 
@@ -5307,7 +5475,8 @@ on_retry = "implement"
         .unwrap();
         assert!(truncated_default.contains("HEAD_LINE_01"));
         assert!(truncated_default.contains("TAIL_ERROR_LINE"));
-        assert!(truncated_default.contains("[... tchelvis: saída truncada; log completo em logs/c1-01-gate.log ...]"));
+        assert!(truncated_default
+            .contains("[... tchelvis: saída truncada; log completo em logs/c1-01-gate.log ...]"));
         assert!(truncated_default.len() <= DEFAULT_COMMAND_ARTIFACT_BYTES + 128);
 
         // 3. Custom max_output_bytes = 2048 -> 1/8 head (<= 256) + marker + 7/8 tail (<= 1792)
@@ -5717,7 +5886,8 @@ next = "review"
         // Cycle 2: review must NOT see passed_gates
         runner.push(|req| {
             assert!(
-                !req.prompt.contains("Verificações determinísticas já aprovadas"),
+                !req.prompt
+                    .contains("Verificações determinísticas já aprovadas"),
                 "passed_gates should be cleared after edits=true change: {}",
                 req.prompt
             );
@@ -5766,9 +5936,13 @@ on_fail = "implement"
             outcome: StageOutcome::NonZeroExit(1),
             ..StageResult::default()
         });
-        let state_fail =
-            Engine::new(make_config(&tmp_fail, wf_fail), ws_fail, runner_fail, FakeClock::new())
-                .run();
+        let state_fail = Engine::new(
+            make_config(&tmp_fail, wf_fail),
+            ws_fail,
+            runner_fail,
+            FakeClock::new(),
+        )
+        .run();
         assert_eq!(state_fail.status, RunStatus::Escalate);
         assert!(
             state_fail.branch.is_none(),
@@ -5790,9 +5964,13 @@ on_fail = "implement"
             outcome: StageOutcome::Ok,
             ..StageResult::default()
         });
-        let state_pass =
-            Engine::new(make_config(&tmp_pass, wf_pass), ws_pass, runner_pass, FakeClock::new())
-                .run();
+        let state_pass = Engine::new(
+            make_config(&tmp_pass, wf_pass),
+            ws_pass,
+            runner_pass,
+            FakeClock::new(),
+        )
+        .run();
         assert_eq!(state_pass.status, RunStatus::Pass);
         assert!(
             state_pass.branch.is_some(),
@@ -5886,5 +6064,200 @@ on_fail = "implement"
         assert_eq!(state.status, RunStatus::Pass);
         assert_eq!(state.branch.as_deref(), Some("loop/parent-branch"));
         assert_eq!(state.resumed_from.as_deref(), Some("20261201-100000-prev"));
+    }
+
+    #[test]
+    fn verdict_escalate_stops_immediately_without_burning_cycles() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let mut runner = ScriptedRunner::new();
+
+        runner.push(|req| {
+            fs::write(req.workspace.join("a.rs"), "pub fn a() {}\n").unwrap();
+            StageResult::default()
+        });
+        runner.push(|req| {
+            write_out(req.workspace, "review.md", "ok\n");
+            StageResult::default()
+        });
+        runner.push(|req| {
+            write_out(
+                req.workspace,
+                "critic.md",
+                "Spec contradiz contrato em disk.\nVERDICT: ESCALATE\n",
+            );
+            StageResult::default()
+        });
+
+        let state = Engine::new(make_config(&tmp, wrc_workflow(3)), ws, runner, FakeClock::new()).run();
+        assert_eq!(state.status, RunStatus::Escalate);
+        assert_eq!(state.current_cycle, 1);
+        assert_eq!(state.summary, "Spec contradiz contrato em disk.");
+        assert!(state
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("ESCALATE"));
+        assert_eq!(state.executions.len(), 3);
+        assert_eq!(state.executions[2].verdict, Some(crate::loops::verdict::Verdict::Escalate));
+    }
+
+    #[test]
+    fn scope_violation_escalates_before_reviewer_runs() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let mut runner = ScriptedRunner::new();
+
+        runner.push(|req| {
+            fs::write(req.workspace.join("allowed.rs"), "ok\n").unwrap();
+            fs::write(req.workspace.join("outside.rs"), "nope\n").unwrap();
+            StageResult::default()
+        });
+
+        let mut cfg = make_config(&tmp, wrc_workflow(3));
+        cfg.allowed_files = vec!["allowed.rs".to_string()];
+        let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
+        assert_eq!(state.status, RunStatus::Escalate);
+        assert_eq!(state.executions.len(), 1);
+        assert_eq!(state.executions[0].outcome, "SCOPE_VIOLATION");
+        assert!(state
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("outside.rs"));
+
+        assert_eq!(
+            find_scope_violations(
+                &["src/a.rs".to_string(), ".gitattributes".to_string()],
+                &["src/".to_string(), ".gitattributes".to_string()],
+            ),
+            vec![".gitattributes".to_string()]
+        );
+    }
+
+    #[test]
+    fn repeated_identical_gate_failure_escalates_on_second_failure() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let mut runner = ScriptedRunner::new();
+
+        let mut defaults: RoleDefaults = BTreeMap::new();
+        defaults.insert(
+            "worker".to_string(),
+            RoleDefault {
+                provider: Provider::Claude,
+                model: None,
+                fallback: Vec::new(),
+                escalate: Vec::new(),
+            },
+        );
+        let raw = r#"
+name = "gate-repeat"
+description = "test"
+max_cycles = 5
+
+[[stages]]
+id = "implement"
+role = "worker"
+reads = ["input.md", "gate.log"]
+edits = true
+next = "gate"
+
+[[stages]]
+id = "gate"
+command = "cargo test"
+writes = "gate.log"
+on_pass = "done"
+on_fail = "implement"
+"#;
+        let wf = parse_workflow(raw, &defaults).unwrap();
+
+        // Cycle 1: worker edits, gate fails
+        runner.push(|req| {
+            fs::write(req.workspace.join("a.rs"), "v1\n").unwrap();
+            StageResult::default()
+        });
+        runner.push(|req| {
+            fs::write(req.log_path, "error[E0308]: mismatched types\n").unwrap();
+            StageResult {
+                outcome: StageOutcome::NonZeroExit(1),
+                ..StageResult::default()
+            }
+        });
+        // Cycle 2: worker edits something else, gate fails with exact same signature
+        runner.push(|req| {
+            fs::write(req.workspace.join("a.rs"), "v2\n").unwrap();
+            StageResult::default()
+        });
+        runner.push(|req| {
+            fs::write(req.log_path, "error[E0308]: mismatched types\n").unwrap();
+            StageResult {
+                outcome: StageOutcome::NonZeroExit(1),
+                ..StageResult::default()
+            }
+        });
+
+        let state = Engine::new(make_config(&tmp, wf), ws, runner, FakeClock::new()).run();
+        assert_eq!(state.status, RunStatus::Escalate);
+        assert_eq!(state.current_cycle, 2);
+        assert!(state
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("2 vezes consecutivas"));
+    }
+
+    #[test]
+    fn domain_skills_and_retry_micro_block_injected_selectively() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let mut runner = ScriptedRunner::new();
+
+        // Cycle 1: worker (no retry block, gets domain skill), reviewer (no domain skill), critic (RETRY)
+        runner.push(|req| {
+            assert!(!req.prompt.contains("Protocolo de Retry"));
+            assert!(req.prompt.contains("domain-godot-shaders.md"));
+            assert!(req
+                .workspace
+                .join(EXCHANGE_DIR)
+                .join(IN_DIR)
+                .join("domain-godot-shaders.md")
+                .is_file());
+            fs::write(req.workspace.join("a.rs"), "v1\n").unwrap();
+            StageResult::default()
+        });
+        runner.push(|req| {
+            assert!(!req.prompt.contains("domain-godot-shaders.md"));
+            write_out(req.workspace, "review.md", "ok\n");
+            StageResult::default()
+        });
+        runner.push(|req| {
+            write_out(req.workspace, "critic.md", "Falta edge case.\nVERDICT: RETRY\n");
+            StageResult::default()
+        });
+        // Cycle 2: worker gets retry micro-block + domain skill
+        runner.push(|req| {
+            assert!(req.prompt.contains("Protocolo de Retry"));
+            assert!(req.prompt.contains("domain-godot-shaders.md"));
+            fs::write(req.workspace.join("a.rs"), "v2\n").unwrap();
+            StageResult::default()
+        });
+        runner.push(|req| {
+            write_out(req.workspace, "review.md", "ok\n");
+            StageResult::default()
+        });
+        runner.push(|req| {
+            write_out(req.workspace, "critic.md", "Tudo certo.\nVERDICT: PASS\n");
+            StageResult::default()
+        });
+
+        let mut cfg = make_config(&tmp, wrc_workflow(3));
+        cfg.domain_skills.insert(
+            "domain-godot-shaders.md".to_string(),
+            "# Godot Shaders\nUse canvas_item.\n".to_string(),
+        );
+        let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
+        assert_eq!(state.status, RunStatus::Pass);
+        assert_eq!(state.current_cycle, 2);
     }
 }

@@ -263,7 +263,14 @@ pub async fn run_daemon_with_idle_timeout(
     custom_socket: Option<PathBuf>,
     idle_timeout: Duration,
 ) -> Result<()> {
-    run_daemon_with_herdr(cfg, paths, custom_socket, HerdrClient::default(), idle_timeout).await
+    run_daemon_with_herdr(
+        cfg,
+        paths,
+        custom_socket,
+        HerdrClient::default(),
+        idle_timeout,
+    )
+    .await
 }
 
 async fn run_daemon_with_herdr(

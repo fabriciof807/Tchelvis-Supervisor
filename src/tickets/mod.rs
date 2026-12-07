@@ -106,6 +106,8 @@ pub struct TicketRecord {
     pub files: Vec<String>,
     pub workflow: Option<String>,
     pub gate_cmds: Vec<String>,
+    #[serde(default)]
+    pub domain: Vec<String>,
     pub priority: String,
     pub source_path: Option<String>,
     pub content_hash: Option<String>,
@@ -128,6 +130,7 @@ pub struct TicketPatch {
     pub files: Option<Vec<String>>,
     pub workflow: Option<Option<String>>,
     pub gate_cmds: Option<Vec<String>>,
+    pub domain: Option<Vec<String>>,
     pub priority: Option<String>,
     pub source_path: Option<Option<String>>,
     pub content_hash: Option<Option<String>>,
@@ -170,17 +173,13 @@ pub fn unmet_dependencies(
         .collect()
 }
 
-pub fn is_ticket_unblocked(
-    ticket: &TicketRecord,
-    by_id: &BTreeMap<String, TicketRecord>,
-) -> bool {
+pub fn is_ticket_unblocked(ticket: &TicketRecord, by_id: &BTreeMap<String, TicketRecord>) -> bool {
     unmet_dependencies(ticket, by_id).is_empty()
 }
 
 /// Returns any dependency cycles found in `tickets` as lists of ticket IDs.
 pub fn detect_ticket_cycles(tickets: &[TicketRecord]) -> Vec<Vec<String>> {
-    let by_id: BTreeMap<&str, &TicketRecord> =
-        tickets.iter().map(|t| (t.id.as_str(), t)).collect();
+    let by_id: BTreeMap<&str, &TicketRecord> = tickets.iter().map(|t| (t.id.as_str(), t)).collect();
     let mut state: BTreeMap<&str, u8> = BTreeMap::new(); // 0 = unvisited, 1 = visiting, 2 = done
     let mut stack: Vec<String> = Vec::new();
     let mut cycles: Vec<Vec<String>> = Vec::new();
@@ -255,6 +254,7 @@ mod tests {
             files: vec![],
             workflow: None,
             gate_cmds: vec![],
+            domain: vec![],
             priority: "normal".to_string(),
             source_path: None,
             content_hash: None,
