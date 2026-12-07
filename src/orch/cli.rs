@@ -2,7 +2,7 @@ use crate::config::{CockpitConfig, CockpitPaths};
 use crate::daemon::query_socket_once;
 use crate::git::resolve_git_workspace;
 use crate::herdr::{HcRunError, HerdrClient, DEFAULT_HC_SEND_TIMEOUT};
-use crate::runtime::guarded::{classify_pane_for_send, send_guarded};
+use crate::runtime::guarded::{classify_pane_for_send_with_caps, send_guarded};
 use crate::runtime::{GuardedSendOutcome, Multiplexer, Pane, SpawnRequest};
 use crate::model::{IpcOp, IpcRequest};
 use crate::orch::preamble::{build_dispatch_preamble, orchestration_skill_markdown};
@@ -494,12 +494,7 @@ fn non_empty_trimmed(val: Option<String>) -> Option<String> {
 }
 
 pub(crate) fn resolve_caller_env_id() -> Option<String> {
-    for var in ["TCHELVIS_PANE_ID", "HC_TERMINAL_ID", "TMUX_PANE", "ZELLIJ_PANE_ID"] {
-        if let Some(val) = non_empty_trimmed(std::env::var(var).ok()) {
-            return Some(val);
-        }
-    }
-    None
+    crate::runtime::select::resolve_caller_pane_env()
 }
 
 async fn resolve_caller_terminal_with_env(
@@ -1277,7 +1272,8 @@ pub async fn execute_release(
 }
 
 async fn send_guarded_pane(mux: &dyn Multiplexer, pane: &Pane, msg: &str) -> GuardedSendOutcome {
-    let (_status, mode_res) = classify_pane_for_send(Some(pane), None);
+    let (_status, mode_res) =
+        classify_pane_for_send_with_caps(Some(pane), None, mux.capabilities().native_status);
     match mode_res {
         Ok(mode) => send_guarded(mux, &pane.id, msg, mode, DEFAULT_HC_SEND_TIMEOUT).await,
         Err(reason) => GuardedSendOutcome::Deferred {
@@ -2273,7 +2269,11 @@ pub async fn execute_send_to(
         !args.body.contains('\n') && !args.body.contains('\r') && args.body.len() <= 500;
 
     let delivered_immediately = if can_try_immediate {
-        let (_status, mode_res) = classify_pane_for_send(Some(&worker_term), None);
+        let (_status, mode_res) = classify_pane_for_send_with_caps(
+            Some(&worker_term),
+            None,
+            mux.capabilities().native_status,
+        );
         match mode_res {
             Ok(mode) => send_guarded(mux, &worker_term.id, &args.body, mode, DEFAULT_HC_SEND_TIMEOUT)
                 .await

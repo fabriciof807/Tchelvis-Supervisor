@@ -376,9 +376,7 @@ async fn main() -> Result<()> {
                     .ok()
                     .filter(|v| !v.trim().is_empty())
             });
-            let resolved_pane_id = std::env::var("TCHELVIS_PANE_ID")
-                .ok()
-                .filter(|v| !v.trim().is_empty());
+            let resolved_pane_id = tchelvis::runtime::select::resolve_caller_pane_env();
 
             let orch = OrchStore::open(&paths.orch_db_file())?;
             let store = PaneStore::new(orch);

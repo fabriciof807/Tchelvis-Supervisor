@@ -6,6 +6,14 @@ pub fn classify_pane_for_send(
     pane: Option<&Pane>,
     attention_override: Option<AttentionState>,
 ) -> (String, std::result::Result<GuardedSendMode, &'static str>) {
+    classify_pane_for_send_with_caps(pane, attention_override, true)
+}
+
+pub fn classify_pane_for_send_with_caps(
+    pane: Option<&Pane>,
+    attention_override: Option<AttentionState>,
+    native_status: bool,
+) -> (String, std::result::Result<GuardedSendMode, &'static str>) {
     let Some(pane) = pane else {
         return ("missing".to_string(), Err("terminal_missing_from_tracker"));
     };
@@ -41,7 +49,16 @@ pub fn classify_pane_for_send(
         Some("working") => ("working".to_string(), Err("terminal_working")),
         Some("blocked") => ("blocked".to_string(), Err("terminal_blocked")),
         Some("error") | Some("failed") => ("error".to_string(), Err("terminal_error")),
-        None | Some("") => ("unknown".to_string(), Err("terminal_unknown")),
+        None | Some("") => {
+            if native_status {
+                ("unknown".to_string(), Err("terminal_unknown"))
+            } else {
+                (
+                    "idle".to_string(),
+                    Ok(GuardedSendMode::DoneRecheckThenPlain),
+                )
+            }
+        }
         Some(other) => (other.to_string(), Err("terminal_unknown")),
     }
 }
@@ -88,7 +105,8 @@ pub async fn send_guarded(
         }
     };
 
-    let (_status, mode_res) = classify_pane_for_send(Some(&pane), None);
+    let (_status, mode_res) =
+        classify_pane_for_send_with_caps(Some(&pane), None, mux.capabilities().native_status);
     let effective_mode = match mode_res {
         Ok(m) => m,
         Err(reason) => {
@@ -125,5 +143,49 @@ pub async fn send_guarded(
             reason: "send_timeout".to_string(),
             detail: Some(format!("send timed out after {}ms", timeout.as_millis())),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::AgentLifecycle;
+    use crate::runtime::model::{ProgramState, ProgramStatus};
+
+    #[test]
+    fn classify_pane_for_send_with_caps_allows_none_on_non_native_status() {
+        let mut live_unknown = Pane {
+            id: "25769803802".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_pane_for_send_with_caps(Some(&live_unknown), None, true),
+            ("unknown".to_string(), Err("terminal_unknown"))
+        );
+        assert_eq!(
+            classify_pane_for_send_with_caps(Some(&live_unknown), None, false),
+            ("idle".to_string(), Ok(GuardedSendMode::DoneRecheckThenPlain))
+        );
+
+        live_unknown.status = Some(ProgramStatus {
+            state: ProgramState::Working,
+            ..Default::default()
+        });
+        assert_eq!(
+            classify_pane_for_send_with_caps(Some(&live_unknown), None, false),
+            ("working".to_string(), Err("terminal_working"))
+        );
+
+        live_unknown.status = None;
+        live_unknown.state_raw = "finished".to_string();
+        live_unknown.lifecycle = AgentLifecycle::Finished {
+            exit_code: Some(0),
+            finished_ms: None,
+            reason: None,
+        };
+        assert_eq!(
+            classify_pane_for_send_with_caps(Some(&live_unknown), None, false),
+            ("finished".to_string(), Err("terminal_finished"))
+        );
     }
 }

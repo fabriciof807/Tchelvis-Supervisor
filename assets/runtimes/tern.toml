@@ -1,9 +1,9 @@
-# EXPERIMENTAL — commands/flags unverified against official docs/binaries; subject to change during beta.
+# EXPERIMENTAL — verified against Tern 0.9.44 CLI schema; subject to change during beta.
 name = "tern"
 experimental = true
 timeout_ms = 5000
-not_found_patterns = ["session not found", "unknown session"]
-server_down_patterns = ["daemon not running", "connection refused"]
+not_found_patterns = ["block not found", "unknown block", "no such block", "session not found", "unknown session"]
+server_down_patterns = ["daemon not running", "connection refused", "not running", "failed to connect"]
 
 [probe]
 [[probe.steps]]
@@ -11,24 +11,27 @@ cmd = ["tern", "--version"]
 
 [list]
 [[list.steps]]
-cmd = ["tern", "status", "--json"]
+cmd = ["tern", "ls", "--json"]
 parse = "json"
-items = "/sessions"
-fields = { id = "/id", name = "/name", cwd = "/cwd", pid = "/pid", command = "/agent" }
+items = ["/sessions/*/tabs/*/blocks", "/detached"]
+fields = { id = "/id", name = "/title", cwd = "/cwd", command = "/program", dead = "/exited" }
 
 [read]
 [[read.steps]]
-cmd = ["tern", "read", "{id}", "-n", "{lines}"]
+cmd = ["tern", "capture", "{id}", "--scrollback"]
 
 [send]
 [[send.steps]]
-cmd = ["tern", "send", "{id}", "{text}"]
+cmd = ["tern", "send", "{id}", "text", "{text}"]
+
+[[send.steps]]
+cmd = ["tern", "send", "{id}", "keys", "Enter"]
 
 [spawn]
-id_from = "stdout-trim"
+id_from = "json:/block_id|/block/id|/block|/id"
 
 [[spawn.steps]]
-cmd = ["tern", "new", "--cwd", "{cwd}", "--name", "{name}", "--", "{argv...}"]
+cmd = ["tern", "new", "tab", "--json", "--keep-open", "--cwd", "{cwd}", "--", "{argv...}"]
 
 [close]
 [[close.steps]]

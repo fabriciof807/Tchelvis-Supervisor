@@ -17,6 +17,33 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+pub const CALLER_PANE_ENV_VARS: &[&str] = &[
+    "TCHELVIS_PANE_ID",
+    "HC_TERMINAL_ID",
+    "TMUX_PANE",
+    "ZELLIJ_PANE_ID",
+    "TERN_PANE",
+];
+
+pub fn resolve_caller_pane_env_with<F>(mut lookup: F) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    for var in CALLER_PANE_ENV_VARS {
+        if let Some(val) = lookup(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_caller_pane_env() -> Option<String> {
+    resolve_caller_pane_env_with(|var| std::env::var(var).ok())
+}
+
 const PANE_STORE_RECONCILE_TTL_MS: i64 = 5 * 60 * 1000;
 static SPAWN_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -134,7 +161,7 @@ fn wrap_runtime(
 /// Precedence:
 /// 1. `TCHELVIS_RUNTIME` (`"herdr"` or `"command:<profile>"`)
 /// 2. `cfg.runtime.backend` / `cfg.runtime.profile`
-/// 3. Autodetect: `HerdrClient::probe()`, then `$TMUX`, then `$ZELLIJ`
+/// 3. Autodetect: `HerdrClient::probe()`, then `$TMUX`, then `$ZELLIJ`, then `$TERN_PANE`
 pub async fn select_runtime(cfg: &CockpitConfig, paths: &CockpitPaths) -> Result<SelectedRuntime> {
     let choice = if let Ok(raw) = std::env::var("TCHELVIS_RUNTIME") {
         if !raw.trim().is_empty() {
@@ -174,8 +201,15 @@ async fn autodetect_choice() -> Result<RuntimeChoice> {
         return Ok(RuntimeChoice::Command("zellij".to_string()));
     }
 
+    if std::env::var_os("TERN_PANE").is_some_and(|v| !v.is_empty()) {
+        tracing::warn!(
+            "autodetected experimental runtime profile 'tern' from $TERN_PANE; tmux or herdr is recommended"
+        );
+        return Ok(RuntimeChoice::Command("tern".to_string()));
+    }
+
     bail!(
-        "no supported terminal multiplexer detected (checked herdr, $TMUX, $ZELLIJ); run `tchelvis doctor` for diagnostics"
+        "no supported terminal multiplexer detected (checked herdr, $TMUX, $ZELLIJ, $TERN_PANE); run `tchelvis doctor` for diagnostics"
     )
 }
 
@@ -331,6 +365,11 @@ impl Multiplexer for RuntimeService {
                     if let Some(rec) = by_id.get(&pane.id) {
                         merge_pane_with_record(pane, rec, caps, allow_shim_status);
                     }
+                    if !pane.is_finished() && pane.created_ms.is_none() {
+                        if let Ok(ts) = store.ensure_seen(backend, &pane.id, now_ms) {
+                            pane.created_ms = Some(ts);
+                        }
+                    }
                 }
             }
 
@@ -347,13 +386,20 @@ impl Multiplexer for RuntimeService {
             if !self.needs_store_merge() {
                 return Ok(pane);
             }
-            if let Ok(Some(rec)) = store.get_pane(self.inner.backend_name(), &pane.id) {
+            let backend = self.inner.backend_name();
+            if let Ok(Some(rec)) = store.get_pane(backend, &pane.id) {
                 merge_pane_with_record(
                     &mut pane,
                     &rec,
                     self.inner.capabilities(),
                     self.status_shim == StatusShimMode::Always,
                 );
+            }
+            if !pane.is_finished() && pane.created_ms.is_none() {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                if let Ok(ts) = store.ensure_seen(backend, &pane.id, now_ms) {
+                    pane.created_ms = Some(ts);
+                }
             }
             Ok(pane)
         })
@@ -662,5 +708,93 @@ mod tests {
             fetched.status.as_ref().map(|s| s.state),
             Some(ProgramState::Working)
         );
+    }
+
+    #[test]
+    fn resolve_caller_pane_env_with_checks_tern_pane_and_precedence() {
+        let tern_only = resolve_caller_pane_env_with(|k| match k {
+            "TERN_PANE" => Some(" 25769803802 ".to_string()),
+            _ => None,
+        });
+        assert_eq!(tern_only.as_deref(), Some("25769803802"));
+
+        let hc_wins = resolve_caller_pane_env_with(|k| match k {
+            "HC_TERMINAL_ID" => Some("t1".to_string()),
+            "TERN_PANE" => Some("25769803802".to_string()),
+            _ => None,
+        });
+        assert_eq!(hc_wins.as_deref(), Some("t1"));
+    }
+
+    #[tokio::test]
+    async fn runtime_service_populates_stable_created_ms_for_preexisting_live_panes() {
+        let (_dir, store) = make_store();
+        let fake = FakeRuntime::new();
+        let spawned = fake
+            .spawn(SpawnRequest {
+                cwd: PathBuf::from("/tmp"),
+                argv: vec!["bash".to_string()],
+                name: Some("coord".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        struct NoCreatedMsMux {
+            inner: FakeRuntime,
+        }
+        impl Multiplexer for NoCreatedMsMux {
+            fn backend_name(&self) -> &str {
+                "command"
+            }
+            fn capabilities(&self) -> Capabilities {
+                Capabilities::default()
+            }
+            fn probe(&self) -> BoxFuture<'_, Result<RuntimeInfo, RuntimeError>> {
+                self.inner.probe()
+            }
+            fn list(&self) -> BoxFuture<'_, Result<Vec<Pane>, RuntimeError>> {
+                Box::pin(async move {
+                    let mut panes = self.inner.list().await?;
+                    for p in &mut panes {
+                        p.created_ms = None;
+                    }
+                    Ok(panes)
+                })
+            }
+            fn read_tail<'a>(
+                &'a self,
+                id: &'a str,
+                lines: usize,
+            ) -> BoxFuture<'a, Result<String, RuntimeError>> {
+                self.inner.read_tail(id, lines)
+            }
+            fn send_text<'a>(
+                &'a self,
+                id: &'a str,
+                text: &'a str,
+            ) -> BoxFuture<'a, Result<(), RuntimeError>> {
+                self.inner.send_text(id, text)
+            }
+            fn spawn(&self, req: SpawnRequest) -> BoxFuture<'_, Result<Pane, RuntimeError>> {
+                self.inner.spawn(req)
+            }
+            fn close<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), RuntimeError>> {
+                self.inner.close(id)
+            }
+        }
+
+        let svc = RuntimeService::new(
+            Arc::new(NoCreatedMsMux { inner: fake }),
+            Some(store),
+            StatusShimMode::Auto,
+            PathBuf::from("tchelvis"),
+        );
+
+        let first = svc.get(&spawned.id).await.unwrap();
+        let created = first.created_ms.expect("created_ms should be populated");
+        let second = svc.list().await.unwrap();
+        let listed = second.into_iter().find(|p| p.id == spawned.id).unwrap();
+        assert_eq!(listed.created_ms, Some(created));
     }
 }

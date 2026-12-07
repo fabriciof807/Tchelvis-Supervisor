@@ -410,6 +410,34 @@ impl PaneStore {
             .with_context(|| format!("failed marking pane finished for {backend}:{pane_id}"))?;
         Ok(())
     }
+
+    /// Ensures a live pane has a persisted `created_ms` timestamp and returns it.
+    pub fn ensure_seen(&self, backend: &str, pane_id: &str, now_ms: i64) -> Result<i64> {
+        let mut conn = self.store.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "
+            INSERT INTO runtime_panes (
+                backend, pane_id, labels_json, created_ms, finished_ms
+            ) VALUES (?1, ?2, '{}', ?3, NULL)
+            ON CONFLICT(backend, pane_id) DO UPDATE SET
+                created_ms = COALESCE(runtime_panes.created_ms, excluded.created_ms),
+                finished_ms = NULL
+            ",
+            params![backend, pane_id, now_ms],
+        )
+        .with_context(|| format!("failed ensuring seen timestamp for {backend}:{pane_id}"))?;
+        let created_ms: Option<i64> = tx
+            .query_row(
+                "SELECT created_ms FROM runtime_panes WHERE backend = ?1 AND pane_id = ?2",
+                params![backend, pane_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        tx.commit()?;
+        Ok(created_ms.unwrap_or(now_ms))
+    }
 }
 
 fn pending_pane_id(spawn_token: &str) -> String {
@@ -634,5 +662,20 @@ mod tests {
         assert_eq!(deleted, 1);
         assert!(store.get_pane("tmux", "%2").unwrap().is_none());
         assert!(store.get_pane("tmux", "%1").unwrap().is_some());
+    }
+
+    #[test]
+    fn ensure_seen_persists_stable_created_ms_and_clears_finished() {
+        let store = open_store();
+        let t1 = store.ensure_seen("command", "25769803802", 10_000).unwrap();
+        assert_eq!(t1, 10_000);
+
+        store.mark_finished("command", "25769803802", 12_000).unwrap();
+        let t2 = store.ensure_seen("command", "25769803802", 15_000).unwrap();
+        assert_eq!(t2, 10_000);
+
+        let rec = store.get_pane("command", "25769803802").unwrap().unwrap();
+        assert_eq!(rec.created_ms, Some(10_000));
+        assert_eq!(rec.finished_ms, None);
     }
 }

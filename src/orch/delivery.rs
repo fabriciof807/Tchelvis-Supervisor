@@ -1,7 +1,7 @@
 use crate::herdr::{classify_terminal_for_send, FleetTracker, DEFAULT_HC_SEND_TIMEOUT};
 use crate::orch::store::OrchStore;
 use crate::orch::DeliveryOutcome;
-use crate::runtime::guarded::send_guarded;
+use crate::runtime::guarded::{classify_pane_for_send_with_caps, send_guarded};
 use crate::runtime::{GuardedSendOutcome, Multiplexer, Pane};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
@@ -57,9 +57,10 @@ fn tracker_status_label(
     term: Option<&Pane>,
     target_terminal: &str,
     now_ms: i64,
+    native_status: bool,
 ) -> String {
     let att = term.map(|_| tracker.effective_attention(target_terminal, now_ms));
-    classify_terminal_for_send(term, att).0
+    classify_pane_for_send_with_caps(term, att, native_status).0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,8 +187,14 @@ impl DeliveryScheduler {
             }
             let key = (target.target_terminal.clone(), target.run_id.clone());
             let term = tracker.terminals.get(&target.target_terminal);
-            let tracker_status =
-                tracker_status_label(tracker, term, &target.target_terminal, now_ms);
+            let native_status = self.runtime.capabilities().native_status;
+            let tracker_status = tracker_status_label(
+                tracker,
+                term,
+                &target.target_terminal,
+                now_ms,
+                native_status,
+            );
 
             if target.has_active_unexpired_pointer {
                 let state = self.target_states.entry(key).or_default();
@@ -218,7 +225,8 @@ impl DeliveryScheduler {
             }
 
             let att = term.map(|_| tracker.effective_attention(&target.target_terminal, now_ms));
-            let (classified_status, mode_res) = classify_terminal_for_send(term, att);
+            let (classified_status, mode_res) =
+                classify_pane_for_send_with_caps(term, att, native_status);
             let state = self.target_states.entry(key).or_default();
 
             if state.last_tracker_status.as_deref() != Some(classified_status.as_str()) {

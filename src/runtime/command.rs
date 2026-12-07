@@ -5,7 +5,7 @@ use crate::runtime::{BoxFuture, Multiplexer};
 use anyhow::{anyhow, Context, Result};
 use regex::Regex;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -144,9 +144,107 @@ fn non_empty_string(opt: Option<String>) -> Option<String> {
     opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+pub fn tail_lines(text: &str, max_lines: usize) -> String {
+    if max_lines == 0 || text.is_empty() {
+        return String::new();
+    }
+    let has_trailing_nl = text.ends_with('\n');
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= max_lines {
+        return text.to_string();
+    }
+    let start = lines.len() - max_lines;
+    let mut out = lines[start..].join("\n");
+    if has_trailing_nl {
+        out.push('\n');
+    }
+    out
+}
+
+fn collect_json_items<'a>(root: &'a Value, paths: &[&str]) -> Result<Vec<&'a Value>> {
+    if paths.is_empty() || (paths.len() == 1 && paths[0].is_empty()) {
+        let arr = root
+            .as_array()
+            .ok_or_else(|| anyhow!("expected JSON array for pane list"))?;
+        return Ok(arr.iter().collect());
+    }
+
+    if paths.len() == 1 && !paths[0].contains('*') {
+        let ptr = paths[0];
+        let items_val = json_pointer(root, ptr)
+            .ok_or_else(|| anyhow!("JSON pointer '{ptr}' not found in command output"))?;
+        let arr = items_val
+            .as_array()
+            .ok_or_else(|| anyhow!("expected JSON array for pane list"))?;
+        return Ok(arr.iter().collect());
+    }
+
+    let mut collected = Vec::new();
+    for raw_path in paths {
+        if raw_path.is_empty() {
+            if let Some(arr) = root.as_array() {
+                collected.extend(arr.iter());
+            }
+            continue;
+        }
+        let trimmed = raw_path.trim_start_matches('/');
+        if trimmed.is_empty() {
+            if let Some(arr) = root.as_array() {
+                collected.extend(arr.iter());
+            }
+            continue;
+        }
+
+        let mut current: Vec<&'a Value> = vec![root];
+        for seg in trimmed.split('/') {
+            let mut next = Vec::new();
+            if seg == "*" {
+                for node in current {
+                    if let Some(arr) = node.as_array() {
+                        next.extend(arr.iter());
+                    }
+                }
+            } else {
+                let key = seg.replace("~1", "/").replace("~0", "~");
+                for node in current {
+                    match node {
+                        Value::Object(map) => {
+                            if let Some(val) = map.get(&key) {
+                                next.push(val);
+                            }
+                        }
+                        Value::Array(arr) => {
+                            if let Ok(idx) = key.parse::<usize>() {
+                                if let Some(val) = arr.get(idx) {
+                                    next.push(val);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            current = next;
+            if current.is_empty() {
+                break;
+            }
+        }
+
+        for node in current {
+            match node {
+                Value::Array(arr) => collected.extend(arr.iter()),
+                Value::Object(_) => collected.push(node),
+                _ => {}
+            }
+        }
+    }
+
+    Ok(collected)
+}
+
 pub fn parse_json_panes(
     stdout: &str,
-    items_ptr: Option<&str>,
+    items_paths: &[&str],
     fields: &BTreeMap<String, String>,
 ) -> Result<Vec<Pane>> {
     let trimmed = stdout.trim();
@@ -155,17 +253,11 @@ pub fn parse_json_panes(
     }
     let root: Value =
         serde_json::from_str(trimmed).context("failed to parse command stdout as JSON")?;
-    let items_val = match items_ptr.filter(|p| !p.is_empty()) {
-        Some(ptr) => json_pointer(&root, ptr)
-            .ok_or_else(|| anyhow!("JSON pointer '{ptr}' not found in command output"))?,
-        None => &root,
-    };
-    let arr = items_val
-        .as_array()
-        .ok_or_else(|| anyhow!("expected JSON array for pane list"))?;
+    let items = collect_json_items(&root, items_paths)?;
 
-    let mut panes = Vec::with_capacity(arr.len());
-    for item in arr {
+    let mut panes = Vec::with_capacity(items.len());
+    let mut seen_ids = HashSet::with_capacity(items.len());
+    for item in items {
         let mut pane = Pane::default();
         let mut is_dead = false;
         for (field, ptr) in fields {
@@ -199,7 +291,7 @@ pub fn parse_json_panes(
                 reason: None,
             };
         }
-        if !pane.id.is_empty() {
+        if !pane.id.is_empty() && seen_ids.insert(pane.id.clone()) {
             panes.push(pane);
         }
     }
@@ -438,16 +530,27 @@ impl CommandRuntime {
     fn extract_spawn_id(&self, first_stdout: &str) -> Result<String, RuntimeError> {
         let id = match &self.profile.spawn.id_from {
             IdFrom::StdoutTrim => first_stdout.trim().to_string(),
-            IdFrom::Json(ptr) => {
+            IdFrom::Json(spec) => {
                 let val: Value = serde_json::from_str(first_stdout.trim()).map_err(|err| {
                     RuntimeError::Other(anyhow!("failed to parse spawn stdout as JSON: {err}"))
                 })?;
-                let target = json_pointer(&val, ptr).ok_or_else(|| {
+                let mut found = None;
+                for ptr in spec.split('|').map(str::trim).filter(|p| !p.is_empty()) {
+                    if let Some(target) = json_pointer(&val, ptr) {
+                        if let Some(candidate) = value_as_string(target)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                        {
+                            found = Some(candidate);
+                            break;
+                        }
+                    }
+                }
+                found.ok_or_else(|| {
                     RuntimeError::Other(anyhow!(
-                        "spawn id_from pointer '{ptr}' not found in stdout"
+                        "spawn id_from pointer '{spec}' not found in stdout"
                     ))
-                })?;
-                value_as_string(target).unwrap_or_default().trim().to_string()
+                })?
             }
         };
         if id.is_empty() {
@@ -513,12 +616,14 @@ impl Multiplexer for CommandRuntime {
             let stdout = outputs.last().map(String::as_str).unwrap_or("");
 
             match last_step.parse {
-                ParseMode::Json => parse_json_panes(
-                    stdout,
-                    last_step.items.as_deref(),
-                    &last_step.fields,
-                )
-                .map_err(RuntimeError::Other),
+                ParseMode::Json => {
+                    let paths = last_step
+                        .items
+                        .as_ref()
+                        .map(|p| p.as_paths())
+                        .unwrap_or_default();
+                    parse_json_panes(stdout, &paths, &last_step.fields).map_err(RuntimeError::Other)
+                }
                 ParseMode::Lines => parse_lines_panes(
                     stdout,
                     last_step.sep.as_deref().unwrap_or("\t"),
@@ -544,7 +649,16 @@ impl Multiplexer for CommandRuntime {
                 lines: Some(lines),
                 ..Default::default()
             };
-            self.run_operation(&self.profile.read, vars).await
+            let out = self.run_operation(&self.profile.read, vars).await?;
+            let uses_lines = self.profile.read.steps.iter().any(|step| {
+                step.cmd.iter().any(|a| a.contains("{lines}"))
+                    || step.stdin.as_deref().is_some_and(|s| s.contains("{lines}"))
+            });
+            if lines > 0 && !uses_lines {
+                Ok(tail_lines(&out, lines))
+            } else {
+                Ok(out)
+            }
         })
     }
 
@@ -730,7 +844,7 @@ mod tests {
         fields.insert("dead".to_string(), "/dead".to_string());
         fields.insert("exit_code".to_string(), "/exit_code".to_string());
 
-        let panes = parse_json_panes(stdout, Some("/panes"), &fields).expect("parse json");
+        let panes = parse_json_panes(stdout, &["/panes"], &fields).expect("parse json");
         assert_eq!(panes.len(), 2);
         assert_eq!(panes[0].id, "p1");
         assert_eq!(panes[0].name.as_deref(), Some("alpha"));
@@ -769,5 +883,95 @@ mod tests {
 
         let err_other = rt.classify_stderr("tmux", status, "some unexpected error\n");
         assert!(matches!(err_other, RuntimeError::Other(_)));
+    }
+
+    #[test]
+    fn parse_json_panes_supports_nested_tern_ls_schema_and_dedup() {
+        let stdout = r#"{
+            "sessions": [
+                {
+                    "id": 1,
+                    "name": "main",
+                    "tabs": [
+                        {
+                            "id": 10,
+                            "blocks": [
+                                {"id": 25769803802, "title": "coord", "cwd": "/repo", "program": "claude", "exited": false, "live": true, "focused": true},
+                                {"id": 25769803803, "title": "worker", "cwd": "/repo/wt", "program": "codex", "exited": true, "live": false, "focused": false}
+                            ]
+                        }
+                    ]
+                }
+            ],
+            "detached": [
+                {"id": 25769803803, "title": "dup-worker", "cwd": "/repo/wt", "program": "codex", "exited": true},
+                {"id": 25769803804, "title": "orphaned", "cwd": "/tmp", "program": "bash", "exited": false}
+            ]
+        }"#;
+
+        let mut fields = BTreeMap::new();
+        fields.insert("id".to_string(), "/id".to_string());
+        fields.insert("name".to_string(), "/title".to_string());
+        fields.insert("cwd".to_string(), "/cwd".to_string());
+        fields.insert("command".to_string(), "/program".to_string());
+        fields.insert("dead".to_string(), "/exited".to_string());
+
+        let panes = parse_json_panes(
+            stdout,
+            &["/sessions/*/tabs/*/blocks", "/detached"],
+            &fields,
+        )
+        .expect("parse nested tern ls");
+        assert_eq!(panes.len(), 3);
+        assert_eq!(panes[0].id, "25769803802");
+        assert_eq!(panes[0].name.as_deref(), Some("coord"));
+        assert_eq!(panes[0].foreground_name.as_deref(), Some("claude"));
+        assert_eq!(panes[0].lifecycle, AgentLifecycle::Live);
+
+        assert_eq!(panes[1].id, "25769803803");
+        assert_eq!(panes[1].name.as_deref(), Some("worker"));
+        assert!(panes[1].is_finished());
+
+        assert_eq!(panes[2].id, "25769803804");
+        assert_eq!(panes[2].name.as_deref(), Some("orphaned"));
+
+        // Missing detached array should still work cleanly.
+        let minimal = r#"{"sessions":[{"tabs":[{"blocks":[{"id":1,"title":"only","cwd":"/","program":"sh","exited":false}]}]}]}"#;
+        let panes2 = parse_json_panes(
+            minimal,
+            &["/sessions/*/tabs/*/blocks", "/detached"],
+            &fields,
+        )
+        .expect("parse without detached");
+        assert_eq!(panes2.len(), 1);
+        assert_eq!(panes2[0].id, "1");
+    }
+
+    #[test]
+    fn extract_spawn_id_supports_fallback_json_pointers() {
+        let mut profile = load_profile("tern", None).expect("tern profile");
+        profile.spawn.id_from = IdFrom::Json("/block_id|/block/id|/block|/id".to_string());
+        let rt = CommandRuntime::new(profile).expect("CommandRuntime");
+
+        assert_eq!(
+            rt.extract_spawn_id(r#"{"session_id":1,"block_id":25769803802}"#)
+                .unwrap(),
+            "25769803802"
+        );
+        assert_eq!(
+            rt.extract_spawn_id(r#"{"block":{"id":99}}"#).unwrap(),
+            "99"
+        );
+        assert_eq!(rt.extract_spawn_id(r#"{"block":42}"#).unwrap(), "42");
+        assert_eq!(rt.extract_spawn_id(r#"{"id":"b7"}"#).unwrap(), "b7");
+        assert!(rt.extract_spawn_id(r#"{"other":1}"#).is_err());
+    }
+
+    #[test]
+    fn tail_lines_trims_to_requested_count() {
+        assert_eq!(tail_lines("a\nb\nc\nd\n", 2), "c\nd\n");
+        assert_eq!(tail_lines("a\nb\nc\nd", 2), "c\nd");
+        assert_eq!(tail_lines("a\nb\n", 5), "a\nb\n");
+        assert_eq!(tail_lines("", 5), "");
     }
 }

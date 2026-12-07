@@ -188,3 +188,23 @@ async fn contract_tmux_real_server() {
 
     run_contract_suite(&mux, tmp.path()).await;
 }
+
+#[tokio::test]
+async fn contract_tern_profile_fake_cli() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("tern-state");
+    let workdir = tmp.path().join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tern.sh");
+    let profile = load_profile("tern", None).expect("load builtin tern profile");
+    let mux = CommandRuntime::new(profile)
+        .expect("create tern CommandRuntime")
+        .with_prefix(vec![
+            fixture.to_string_lossy().into_owned(),
+            "--state-dir".to_string(),
+            state_dir.to_string_lossy().into_owned(),
+        ]);
+
+    run_contract_suite(&mux, &workdir).await;
+}

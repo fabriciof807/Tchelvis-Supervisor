@@ -2587,10 +2587,7 @@ async fn cmd_auth(paths: &CockpitPaths, action: Option<AuthSubcommand>) -> Resul
                     Err(_) => std::sync::Arc::new(HerdrClient::default()),
                 };
             let mux: &dyn Multiplexer = mux_arc.as_ref();
-            let caller_id = ["TCHELVIS_PANE_ID", "HC_TERMINAL_ID", "TMUX_PANE", "ZELLIJ_PANE_ID"]
-                .iter()
-                .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
-                .unwrap_or_default();
+            let caller_id = crate::runtime::select::resolve_caller_pane_env().unwrap_or_default();
             if caller_id.trim().is_empty() {
                 return Err(LoopError::err(
                     "HC_TERMINAL_ID ausente: execute 'tchelvis loop auth login' a partir de um terminal Herdr",
@@ -3104,15 +3101,12 @@ fn cmd_check(
 }
 
 async fn resolve_caller_info(require_herdr: bool) -> Result<Option<CallerInfo>, LoopError> {
-    let raw_term = ["TCHELVIS_PANE_ID", "HC_TERMINAL_ID", "TMUX_PANE", "ZELLIJ_PANE_ID"]
-        .iter()
-        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
-        .unwrap_or_default();
+    let raw_term = crate::runtime::select::resolve_caller_pane_env().unwrap_or_default();
     let term_id = raw_term.trim();
     if term_id.is_empty() {
         if require_herdr {
             return Err(LoopError::usage(
-                "--detach requer execução dentro de um terminal de multiplexer (HC_TERMINAL_ID / TCHELVIS_PANE_ID ausente)",
+                "--detach requer execução dentro de um terminal de multiplexer (HC_TERMINAL_ID / TCHELVIS_PANE_ID / TERN_PANE ausente)",
             ));
         }
         return Ok(None);
@@ -4878,7 +4872,7 @@ fn ack_read_notice(
 /// Acknowledges the end notice when the run's result is read from the caller terminal.
 /// Never changes the command's output or exit code, and never creates the orch db.
 fn ack_notice_on_read(paths: &CockpitPaths, state: &RunState) {
-    let terminal = std::env::var("HC_TERMINAL_ID").unwrap_or_default();
+    let terminal = crate::runtime::select::resolve_caller_pane_env().unwrap_or_default();
     let terminal = terminal.trim();
     if terminal.is_empty() {
         return;

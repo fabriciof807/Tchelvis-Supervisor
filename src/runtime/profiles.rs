@@ -40,7 +40,7 @@ impl<'de> Deserialize<'de> for IdFrom {
         if raw == "stdout-trim" {
             Ok(Self::StdoutTrim)
         } else if let Some(ptr) = raw.strip_prefix("json:") {
-            if ptr.is_empty() {
+            if ptr.split('|').all(|p| p.trim().is_empty()) {
                 Err(de::Error::custom(
                     "invalid id_from 'json:': pointer must not be empty",
                 ))
@@ -64,6 +64,22 @@ pub enum ParseMode {
     Lines,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum ItemPaths {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl ItemPaths {
+    pub fn as_paths(&self) -> Vec<&str> {
+        match self {
+            Self::Single(s) => vec![s.as_str()],
+            Self::Multiple(v) => v.iter().map(String::as_str).collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 pub struct StepSpec {
     pub cmd: Vec<String>,
@@ -72,7 +88,7 @@ pub struct StepSpec {
     #[serde(default)]
     pub parse: ParseMode,
     #[serde(default)]
-    pub items: Option<String>,
+    pub items: Option<ItemPaths>,
     #[serde(default)]
     pub fields: BTreeMap<String, String>,
     #[serde(default)]
@@ -227,5 +243,50 @@ cmd = ["custom-tmux", "kill", "{id}"]
     fn unknown_profile_returns_error() {
         let err = load_profile("nonexistent", None).unwrap_err();
         assert!(err.to_string().contains("unknown runtime profile"));
+    }
+
+    #[test]
+    fn tern_builtin_profile_matches_0_9_44_cli() {
+        let profile = load_profile("tern", None).expect("tern profile");
+        assert!(profile.experimental);
+        assert_eq!(profile.list.steps[0].cmd, vec!["tern", "ls", "--json"]);
+        assert_eq!(
+            profile.list.steps[0].items,
+            Some(ItemPaths::Multiple(vec![
+                "/sessions/*/tabs/*/blocks".to_string(),
+                "/detached".to_string(),
+            ]))
+        );
+        assert_eq!(
+            profile.read.steps[0].cmd,
+            vec!["tern", "capture", "{id}", "--scrollback"]
+        );
+        assert_eq!(profile.send.steps.len(), 2);
+        assert_eq!(
+            profile.send.steps[0].cmd,
+            vec!["tern", "send", "{id}", "text", "{text}"]
+        );
+        assert_eq!(
+            profile.send.steps[1].cmd,
+            vec!["tern", "send", "{id}", "keys", "Enter"]
+        );
+        assert_eq!(
+            profile.spawn.steps[0].cmd,
+            vec![
+                "tern",
+                "new",
+                "tab",
+                "--json",
+                "--keep-open",
+                "--cwd",
+                "{cwd}",
+                "--",
+                "{argv...}",
+            ]
+        );
+        assert_eq!(
+            profile.spawn.id_from,
+            IdFrom::Json("/block_id|/block/id|/block|/id".to_string())
+        );
     }
 }
