@@ -3363,7 +3363,7 @@ async fn launch_detached_engine(
         Err(_) => std::sync::Arc::new(HerdrClient::default()),
     };
     let mux: &dyn Multiplexer = mux_arc.as_ref();
-    let argv = vec![exe, "loop".to_string(), "engine".to_string()];
+    let argv = detached_engine_argv(exe, run_id);
     let term_name = loop_terminal_name(run_id);
     if let Err(e) = mux
         .spawn(SpawnRequest {
@@ -3373,7 +3373,7 @@ async fn launch_detached_engine(
             env: Default::default(),
             parent: Some(caller_term.to_string()),
             labels: vec![("cockpit.loop_run".to_string(), run_id.to_string())],
-            first_message: run_id.to_string(),
+            first_message: String::new(),
         })
         .await
     {
@@ -3385,6 +3385,15 @@ async fn launch_detached_engine(
         )));
     }
     Ok(())
+}
+
+fn detached_engine_argv(exe: String, run_id: &str) -> Vec<String> {
+    vec![
+        exe,
+        "loop".to_string(),
+        "engine".to_string(),
+        run_id.to_string(),
+    ]
 }
 
 fn validate_domain_tag(tag: &str) -> Result<&str> {
@@ -5302,11 +5311,21 @@ fn removable_workspace(run_id: &str, paths: &CockpitPaths) -> Option<PathBuf> {
         .then_some(dir)
 }
 
+/// Whether a registered run is stuck before the engine ever started
+/// (no `engine.lock`, no `engine_pid`, and no `state.json`).
+fn is_stuck_without_state(rec: &LoopRunRecord) -> bool {
+    let dir = Path::new(&rec.dir);
+    rec.status == "RUNNING"
+        && rec.engine_pid.is_none()
+        && !FlockGuard::is_locked(&dir.join("engine.lock"))
+        && !dir.join("state.json").is_file()
+}
+
 fn cmd_clean(paths: &CockpitPaths, run_id: Option<&str>, yes: bool) -> Result<(), LoopError> {
     let records = match run_id {
         Some(id) => {
             let rec = registered_run(id, paths)?;
-            if is_active(&rec) {
+            if is_active(&rec) && !is_stuck_without_state(&rec) {
                 return Err(LoopError::err(format!(
                     "execução '{id}' está ativa e não pode ser removida (use 'tchelvis loop stop {id}' antes)"
                 )));
@@ -5321,20 +5340,21 @@ fn cmd_clean(paths: &CockpitPaths, run_id: Option<&str>, yes: bool) -> Result<()
                 .map_err(|e| LoopError::err(format!("{e:#}")))?
                 .into_iter()
                 .filter(|rec| Path::new(&rec.dir).parent() == Some(runs.as_path()))
-                .filter(|rec| !is_active(rec))
+                .filter(|rec| !is_active(rec) || is_stuck_without_state(rec))
                 .collect()
         }
     };
-    let targets: Vec<(String, Option<PathBuf>, Option<PathBuf>)> = records
+    let targets: Vec<(String, bool, Option<PathBuf>, Option<PathBuf>)> = records
         .iter()
         .map(|rec| {
             (
                 rec.run_id.clone(),
+                rec.status == "RUNNING",
                 removable_run_dir(rec),
                 removable_workspace(&rec.run_id, paths),
             )
         })
-        .filter(|(_, run, ws)| run.is_some() || ws.is_some())
+        .filter(|(_, _, run, ws)| run.is_some() || ws.is_some())
         .collect();
 
     if targets.is_empty() {
@@ -5343,7 +5363,7 @@ fn cmd_clean(paths: &CockpitPaths, run_id: Option<&str>, yes: bool) -> Result<()
     }
 
     println!("Diretórios que serão removidos (branches git serão mantidas):");
-    for (id, run_dir, ws_parent) in &targets {
+    for (id, _, run_dir, ws_parent) in &targets {
         println!("  [{id}]");
         for dir in [run_dir, ws_parent].into_iter().flatten() {
             println!("    - {}", dir.display());
@@ -5370,13 +5390,27 @@ fn cmd_clean(paths: &CockpitPaths, run_id: Option<&str>, yes: bool) -> Result<()
         }
     }
 
+    let cleaned_running_ids: Vec<String> = targets
+        .iter()
+        .filter(|(_, was_running, _, _)| *was_running)
+        .map(|(id, _, _, _)| id.clone())
+        .collect();
+
     for dir in targets
         .into_iter()
-        .flat_map(|(_, run, ws)| [run, ws])
+        .flat_map(|(_, _, run, ws)| [run, ws])
         .flatten()
     {
         fs::remove_dir_all(&dir)
             .map_err(|e| LoopError::err(format!("falha ao remover {}: {e:#}", dir.display())))?;
+    }
+    if !cleaned_running_ids.is_empty() {
+        if let Ok(store) = OrchStore::open(&paths.orch_db_file()) {
+            let now_ms = unix_now_ms();
+            for id in cleaned_running_ids {
+                let _ = store.mark_loop_launch_failed(&id, now_ms);
+            }
+        }
     }
     println!("Limpeza concluída.");
     Ok(())
@@ -6790,6 +6824,80 @@ mod tests {
         assert!(!run_dir.exists(), "run_dir should be removed by clean");
         assert!(md_path.is_file(), "loop-usage .md must be preserved");
         assert!(json_path.is_file(), "loop-usage .json must be preserved");
+    }
+
+    #[test]
+    fn detached_engine_argv_includes_run_id() {
+        let argv = detached_engine_argv("/usr/bin/tchelvis".to_string(), "20261207-220000-ab12");
+        assert_eq!(
+            argv,
+            vec!["/usr/bin/tchelvis", "loop", "engine", "20261207-220000-ab12"]
+        );
+    }
+
+    #[test]
+    fn cmd_clean_removes_stuck_running_run_without_state_json_and_marks_error() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let run_id = "20261207-220000-st01";
+        let run_dir = repo.join(".loops/runs").join(run_id);
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(run_dir.join("frozen.json"), "{}").unwrap();
+
+        let paths = CockpitPaths {
+            home_dir: tmp.path().to_path_buf(),
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            state_dir: tmp.path().join("state"),
+            runtime_dir: tmp.path().join("runtime"),
+        };
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        let store = OrchStore::open(&paths.orch_db_file()).unwrap();
+        let mut reg = sample_registered_loop(run_id);
+        reg.dir = run_dir.display().to_string();
+        reg.status = "RUNNING".to_string();
+        reg.engine_pid = None;
+        reg.created_at_ms = unix_now_ms();
+        store.register_loop(&reg).unwrap();
+
+        cmd_clean(&paths, Some(run_id), true)
+            .map_err(|e| e.message)
+            .expect("cmd_clean should remove stuck run without state.json");
+        assert!(!run_dir.exists(), "stuck run_dir should be removed");
+
+        let updated = store.get_loop(run_id).unwrap().unwrap();
+        assert_eq!(updated.status, "ERROR");
+    }
+
+    #[test]
+    fn cmd_clean_refuses_active_running_run_with_engine_lock() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let run_id = "20261207-220000-ac01";
+        let run_dir = repo.join(".loops/runs").join(run_id);
+        fs::create_dir_all(&run_dir).unwrap();
+        let _lock = FlockGuard::try_lock_exclusive(&run_dir.join("engine.lock"))
+            .expect("acquire lock");
+
+        let paths = CockpitPaths {
+            home_dir: tmp.path().to_path_buf(),
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            state_dir: tmp.path().join("state"),
+            runtime_dir: tmp.path().join("runtime"),
+        };
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        let store = OrchStore::open(&paths.orch_db_file()).unwrap();
+        let mut reg = sample_registered_loop(run_id);
+        reg.dir = run_dir.display().to_string();
+        reg.status = "RUNNING".to_string();
+        reg.engine_pid = None;
+        reg.created_at_ms = unix_now_ms();
+        store.register_loop(&reg).unwrap();
+
+        let err = cmd_clean(&paths, Some(run_id), true).unwrap_err();
+        assert!(err.message.contains("está ativa"), "got: {}", err.message);
+        assert!(run_dir.exists(), "locked active run_dir must remain");
     }
 
     #[test]
