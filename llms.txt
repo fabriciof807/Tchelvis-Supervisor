@@ -1,6 +1,6 @@
 # Tchelvis (TUI-First v2)
 
-> Lightweight, TUI-first multi-agent DAG orchestrator, sandboxed loop runner, unified ticket board, and on-demand LLM assistant for coding agents running through Herdr (`hc`). Ships as a single Rust binary (`tchelvis`) backed by SQLite WAL (`orch.db`) and an on-demand relay daemon. Linux only.
+> Lightweight, TUI-first multi-agent DAG orchestrator, sandboxed loop runner, unified ticket board, and on-demand LLM assistant for coding agents running through Herdr (`hc`, default), `tmux` (stable), or TOML-configured multiplexers (experimental `zellij`/`rex`/`tern` profiles, plus `tchelvis exec` OSC 7501 PTY shim). Ships as a single Rust binary (`tchelvis`) backed by SQLite WAL (`orch.db`) and an on-demand relay daemon. Linux only.
 
 AI agents asked to install, update, or configure this project should follow the agent install guide first.
 

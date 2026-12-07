@@ -1,5 +1,7 @@
 use crate::config::CockpitPaths;
+use crate::config::CockpitConfig;
 use crate::herdr::HerdrClient;
+use crate::runtime::{Multiplexer, SpawnRequest};
 use crate::loops::agy_notice::{agy_gate, is_yes, workflow_uses_agy, AgyGate, AGY_NOTICE};
 use crate::loops::artifacts::MAX_ARTIFACT_BYTES;
 use crate::loops::config::{
@@ -2578,8 +2580,17 @@ async fn cmd_auth(paths: &CockpitPaths, action: Option<AuthSubcommand>) -> Resul
         Some(AuthSubcommand::Login { cli, provider }) => {
             // Only `agy` depends on the sandbox kind; a broken `loops.toml` must not block the others.
             let mut agy_loop_login = false;
-            let herdr = HerdrClient::default();
-            let caller_id = std::env::var("HC_TERMINAL_ID").unwrap_or_default();
+            let cockpit_cfg = CockpitConfig::load_or_default(paths).unwrap_or_default();
+            let mux_arc: std::sync::Arc<dyn Multiplexer> =
+                match crate::runtime::select::select_runtime(&cockpit_cfg, paths).await {
+                    Ok(selected) => selected.mux,
+                    Err(_) => std::sync::Arc::new(HerdrClient::default()),
+                };
+            let mux: &dyn Multiplexer = mux_arc.as_ref();
+            let caller_id = ["TCHELVIS_PANE_ID", "HC_TERMINAL_ID", "TMUX_PANE", "ZELLIJ_PANE_ID"]
+                .iter()
+                .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+                .unwrap_or_default();
             if caller_id.trim().is_empty() {
                 return Err(LoopError::err(
                     "HC_TERMINAL_ID ausente: execute 'tchelvis loop auth login' a partir de um terminal Herdr",
@@ -2611,19 +2622,27 @@ async fn cmd_auth(paths: &CockpitPaths, action: Option<AuthSubcommand>) -> Resul
                 _ => login_argv(&cli, provider.as_deref())?,
             };
             let cwd = std::env::current_dir().unwrap_or_else(|_| paths.home_dir.clone());
-            let term = herdr
-                .run_worker(&caller_id, &cwd, &[], &argv, "")
+            let term = mux
+                .spawn(SpawnRequest {
+                    cwd,
+                    argv,
+                    name: None,
+                    env: Default::default(),
+                    parent: Some(caller_id),
+                    labels: Vec::new(),
+                    first_message: String::new(),
+                })
                 .await
                 .map_err(|e| {
-                    LoopError::err(format!("falha ao abrir terminal de login via Herdr: {e:#}"))
+                    LoopError::err(format!("falha ao abrir terminal de login: {e:#}"))
                 })?;
-            println!("Terminal de login aberto para '{cli}': {}", term.address);
+            println!("Terminal de login aberto para '{cli}': {}", term.id);
             if agy_loop_login {
                 println!(
                     "Esse login é só do loop (salvo em arquivo, sem chaveiro); se o navegador não abrir, copie a URL exibida no terminal."
                 );
             }
-            println!("Para abrir o terminal: hc attach {}", term.address);
+            println!("Para abrir o terminal: hc attach {}", term.id);
             Ok(())
         }
     }
@@ -3085,32 +3104,44 @@ fn cmd_check(
 }
 
 async fn resolve_caller_info(require_herdr: bool) -> Result<Option<CallerInfo>, LoopError> {
-    let raw_term = std::env::var("HC_TERMINAL_ID").unwrap_or_default();
+    let raw_term = ["TCHELVIS_PANE_ID", "HC_TERMINAL_ID", "TMUX_PANE", "ZELLIJ_PANE_ID"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+        .unwrap_or_default();
     let term_id = raw_term.trim();
     if term_id.is_empty() {
         if require_herdr {
             return Err(LoopError::usage(
-                "--detach requer execução dentro de um terminal Herdr (HC_TERMINAL_ID ausente)",
+                "--detach requer execução dentro de um terminal de multiplexer (HC_TERMINAL_ID / TCHELVIS_PANE_ID ausente)",
             ));
         }
         return Ok(None);
     }
 
-    let herdr = HerdrClient::default();
-    let mut rpc = None;
-    match herdr.get_terminal(&mut rpc, term_id).await {
+    let mux_arc: std::sync::Arc<dyn Multiplexer> = match CockpitPaths::resolve() {
+        Ok(paths) => {
+            let cfg = CockpitConfig::load_or_default(&paths).unwrap_or_default();
+            match crate::runtime::select::select_runtime(&cfg, &paths).await {
+                Ok(selected) => selected.mux,
+                Err(_) => std::sync::Arc::new(HerdrClient::default()),
+            }
+        }
+        Err(_) => std::sync::Arc::new(HerdrClient::default()),
+    };
+    let mux: &dyn Multiplexer = mux_arc.as_ref();
+    match mux.get(term_id).await {
         Ok(term) => match term.created_ms {
             Some(created_ms) => Ok(Some(CallerInfo {
-                terminal: term.address,
+                terminal: term.id,
                 created_ms,
             })),
             None if require_herdr => Err(LoopError::usage(
-                "--detach requer Herdr com 'created_ms' válido para o terminal atual",
+                "--detach requer multiplexer com 'created_ms' válido para o terminal atual",
             )),
             None => Ok(None),
         },
         Err(e) if require_herdr => Err(LoopError::err(format!(
-            "--detach requer Herdr ('hc') operacional: {e:#}"
+            "--detach requer multiplexer operacional: {e:#}"
         ))),
         Err(_) => Ok(None),
     }
@@ -3327,18 +3358,29 @@ async fn launch_detached_engine(
         .map_err(|e| LoopError::err(format!("falha ao localizar binário tchelvis: {e:#}")))?
         .to_string_lossy()
         .into_owned();
-    let herdr = HerdrClient::default();
+    let mux_arc: std::sync::Arc<dyn Multiplexer> = match CockpitPaths::resolve() {
+        Ok(paths) => {
+            let cfg = CockpitConfig::load_or_default(&paths).unwrap_or_default();
+            match crate::runtime::select::select_runtime(&cfg, &paths).await {
+                Ok(selected) => selected.mux,
+                Err(_) => std::sync::Arc::new(HerdrClient::default()),
+            }
+        }
+        Err(_) => std::sync::Arc::new(HerdrClient::default()),
+    };
+    let mux: &dyn Multiplexer = mux_arc.as_ref();
     let argv = vec![exe, "loop".to_string(), "engine".to_string()];
     let term_name = loop_terminal_name(run_id);
-    if let Err(e) = herdr
-        .run_worker_named(
-            caller_term,
-            repo,
-            &[("cockpit.loop_run", run_id)],
-            &argv,
-            run_id,
-            term_name.as_deref(),
-        )
+    if let Err(e) = mux
+        .spawn(SpawnRequest {
+            cwd: repo.to_path_buf(),
+            argv,
+            name: term_name,
+            env: Default::default(),
+            parent: Some(caller_term.to_string()),
+            labels: vec![("cockpit.loop_run".to_string(), run_id.to_string())],
+            first_message: run_id.to_string(),
+        })
         .await
     {
         let _ = store.mark_loop_launch_failed(run_id, unix_now_ms());

@@ -1,0 +1,50 @@
+name = "tmux"
+experimental = false
+timeout_ms = 5000
+not_found_patterns = ["can't find pane", "can't find window", "can't find session"]
+server_down_patterns = ["no server running", "error connecting to"]
+
+[probe]
+[[probe.steps]]
+cmd = ["tmux", "-V"]
+
+[list]
+[[list.steps]]
+cmd = [
+    "tmux",
+    "list-panes",
+    "-a",
+    "-F",
+    "#{pane_id}\t#{pane_title}\t#{pane_current_path}\t#{pane_pid}\t#{pane_dead}\t#{pane_dead_status}\t#{pane_current_command}",
+]
+parse = "lines"
+sep = "\t"
+columns = ["id", "name", "cwd", "pid", "dead", "dead_status", "command"]
+
+[read]
+[[read.steps]]
+cmd = ["tmux", "capture-pane", "-p", "-J", "-t", "{id}", "-S", "-{lines}"]
+
+[send]
+[[send.steps]]
+cmd = ["tmux", "load-buffer", "-b", "tchelvis-send", "-"]
+stdin = "{text}"
+
+[[send.steps]]
+cmd = ["tmux", "paste-buffer", "-p", "-d", "-b", "tchelvis-send", "-t", "{id}"]
+
+[[send.steps]]
+cmd = ["tmux", "send-keys", "-t", "{id}", "Enter"]
+
+[spawn]
+id_from = "stdout-trim"
+
+[[spawn.steps]]
+cmd = ["tmux", "new-window", "-d", "-P", "-F", "#{pane_id}", "-n", "{name}", "-c", "{cwd}", "--", "{argv...}"]
+
+[[spawn.steps]]
+cmd = ["tmux", "set-option", "-p", "-t", "{step0}", "remain-on-exit", "on"]
+
+[close]
+[[close.steps]]
+cmd = ["tmux", "kill-pane", "-t", "{id}"]

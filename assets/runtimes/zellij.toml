@@ -1,0 +1,38 @@
+# EXPERIMENTAL — commands/flags unverified against official docs/binaries; subject to change during beta.
+name = "zellij"
+experimental = true
+timeout_ms = 5000
+not_found_patterns = ["pane .* not found", "no such pane"]
+server_down_patterns = ["no active session", "connection refused"]
+
+[probe]
+[[probe.steps]]
+cmd = ["zellij", "--version"]
+
+[list]
+[[list.steps]]
+cmd = ["zellij", "action", "dump-layout"]
+parse = "lines"
+sep = "\t"
+columns = ["id", "name", "cwd"]
+
+[read]
+[[read.steps]]
+cmd = ["zellij", "action", "dump-screen", "--pane-id", "{id}"]
+
+[send]
+[[send.steps]]
+cmd = ["zellij", "action", "write-chars", "--pane-id", "{id}", "{text}"]
+
+[[send.steps]]
+cmd = ["zellij", "action", "write", "--pane-id", "{id}", "13"]
+
+[spawn]
+id_from = "stdout-trim"
+
+[[spawn.steps]]
+cmd = ["zellij", "action", "new-pane", "--cwd", "{cwd}", "--name", "{name}", "--", "{argv...}"]
+
+[close]
+[[close.steps]]
+cmd = ["zellij", "action", "close-pane", "--pane-id", "{id}"]

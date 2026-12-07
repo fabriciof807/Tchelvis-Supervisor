@@ -1,7 +1,7 @@
 use crate::assets::{asset_sha256, CLAUDE_HOOK_SH, SHELL_SH};
 use crate::config::{CockpitConfig, CockpitPaths};
-use crate::herdr::HerdrClient;
 use crate::logging::redact_secrets;
+use crate::runtime::select::select_runtime;
 use crate::orch::preamble::{
     orchestration_opencode_command_markdown, orchestration_skill_file_markdown, ORCH_SKILL_NAME,
 };
@@ -25,31 +25,68 @@ pub struct DoctorReport {
 }
 
 pub async fn run_doctor(
-    _cfg: &CockpitConfig,
+    cfg: &CockpitConfig,
     paths: &CockpitPaths,
     bundle_out: Option<&Path>,
 ) -> Result<DoctorReport> {
     let mut checks = Vec::new();
     let mut has_fail = false;
 
-    // 1. Check herdr-core (hc) runtime & RPC connectivity
-    let herdr = HerdrClient::default();
-    match herdr.probe_version().await {
-        Ok(ver) => {
-            let mut rpc = None;
-            let rpc_ok = herdr.list_terminals_full(&mut rpc).await.is_ok();
+    // 1. Check multiplexer runtime, profile, experimental flag, and capabilities matrix
+    match select_runtime(cfg, paths).await {
+        Ok(selected) => {
+            let caps = selected.capabilities;
+            let cap_mode = |native: bool| if native { "native" } else { "emulated" };
+            let profile_desc = selected.profile.as_deref().unwrap_or("-");
+            let caps_detail = format!(
+                "backend={}, profile={}, experimental={}, labels={}, status={}, events={}, guarded_send={}, parent={}",
+                selected.backend,
+                profile_desc,
+                selected.experimental,
+                cap_mode(caps.native_labels),
+                cap_mode(caps.native_status),
+                cap_mode(caps.native_events),
+                cap_mode(caps.native_guarded_send),
+                cap_mode(caps.native_parent),
+            );
             checks.push(DoctorCheck {
-                name: "hc_runtime".into(),
-                status: if rpc_ok { "ok".into() } else { "warn".into() },
-                detail: format!("{ver} (rpc_connected={rpc_ok})"),
+                name: "runtime_caps".into(),
+                status: if selected.experimental {
+                    "warn".into()
+                } else {
+                    "ok".into()
+                },
+                detail: caps_detail,
             });
+
+            match selected.mux.probe().await {
+                Ok(info) => {
+                    let list_ok = selected.mux.list().await.is_ok();
+                    checks.push(DoctorCheck {
+                        name: "runtime".into(),
+                        status: if list_ok { "ok".into() } else { "warn".into() },
+                        detail: format!(
+                            "{} {} (list_ok={list_ok}, experimental={})",
+                            info.backend, info.version, info.experimental
+                        ),
+                    });
+                }
+                Err(e) => {
+                    has_fail = true;
+                    checks.push(DoctorCheck {
+                        name: "runtime".into(),
+                        status: "fail".into(),
+                        detail: format!("{} not reachable: {e}", selected.mux.backend_name()),
+                    });
+                }
+            }
         }
         Err(e) => {
             has_fail = true;
             checks.push(DoctorCheck {
-                name: "hc_runtime".into(),
+                name: "runtime".into(),
                 status: "fail".into(),
-                detail: format!("hc not reachable: {e}"),
+                detail: format!("runtime selection failed: {e}"),
             });
         }
     }

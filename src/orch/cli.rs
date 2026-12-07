@@ -1,7 +1,9 @@
 use crate::config::{CockpitConfig, CockpitPaths};
 use crate::daemon::query_socket_once;
 use crate::git::resolve_git_workspace;
-use crate::herdr::{HcRunError, HcTerminal, HerdrClient};
+use crate::herdr::{HcRunError, HerdrClient, DEFAULT_HC_SEND_TIMEOUT};
+use crate::runtime::guarded::{classify_pane_for_send, send_guarded};
+use crate::runtime::{GuardedSendOutcome, Multiplexer, Pane, SpawnRequest};
 use crate::model::{IpcOp, IpcRequest};
 use crate::orch::preamble::{build_dispatch_preamble, orchestration_skill_markdown};
 use crate::orch::store::OrchStore;
@@ -476,48 +478,32 @@ pub fn parse_deps_arg(deps: Option<&str>) -> Result<Vec<String>> {
         .collect())
 }
 
-pub(crate) async fn fetch_hc_terminal(herdr: &HerdrClient, terminal: &str) -> Result<HcTerminal> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(5),
-        Command::new(herdr.hc_bin())
-            .args(["get", terminal, "--json"])
-            .stdin(Stdio::null())
-            .output(),
-    )
-    .await;
-
-    if let Ok(Ok(get_out)) = out {
-        if get_out.status.success() {
-            if let Ok(mut term) = serde_json::from_slice::<HcTerminal>(&get_out.stdout) {
-                if term.address.is_empty() {
-                    term.address = terminal.to_string();
-                }
-                return Ok(term);
-            }
-        }
-    }
-
-    let mut rpc = None;
-    herdr.get_terminal(&mut rpc, terminal).await
+pub(crate) async fn fetch_pane(mux: &dyn Multiplexer, terminal: &str) -> Result<Pane> {
+    mux.get(terminal).await.map_err(anyhow::Error::from)
 }
 
 #[derive(Debug, Clone)]
 struct ResolvedCallerTerminal {
     terminal: String,
     created_ms: i64,
-    term_info: Option<HcTerminal>,
+    term_info: Option<Pane>,
 }
 
 fn non_empty_trimmed(val: Option<String>) -> Option<String> {
     val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-fn env_hc_terminal_id() -> Option<String> {
-    non_empty_trimmed(std::env::var("HC_TERMINAL_ID").ok())
+pub(crate) fn resolve_caller_env_id() -> Option<String> {
+    for var in ["TCHELVIS_PANE_ID", "HC_TERMINAL_ID", "TMUX_PANE", "ZELLIJ_PANE_ID"] {
+        if let Some(val) = non_empty_trimmed(std::env::var(var).ok()) {
+            return Some(val);
+        }
+    }
+    None
 }
 
 async fn resolve_caller_terminal_with_env(
-    herdr: &HerdrClient,
+    mux: &dyn Multiplexer,
     explicit: Option<String>,
     env_val: Option<String>,
     fallback_terminal: Option<&str>,
@@ -536,15 +522,15 @@ async fn resolve_caller_terminal_with_env(
         None => bail!("{missing_msg}"),
     };
 
-    match fetch_hc_terminal(herdr, &terminal).await {
+    match fetch_pane(mux, &terminal).await {
         Ok(info) => {
             let created_ms = match info.created_ms {
                 Some(ms) => ms,
                 None if !strict_fencing => fallback_created_ms.with_context(|| {
-                    format!("hc lookup for terminal '{terminal}' omitted created_ms")
+                    format!("multiplexer lookup for terminal '{terminal}' omitted created_ms")
                 })?,
                 None => bail!(
-                    "attempt fencing identity check failed: hc lookup for terminal '{}' did not include created_ms",
+                    "attempt fencing identity check failed: lookup for terminal '{}' did not include created_ms",
                     terminal
                 ),
             };
@@ -557,13 +543,13 @@ async fn resolve_caller_terminal_with_env(
         Err(err) => {
             if strict_fencing {
                 bail!(
-                    "attempt fencing identity check failed: unable to resolve terminal '{}' via hc ({})",
+                    "attempt fencing identity check failed: unable to resolve terminal '{}' ({})",
                     terminal,
                     err
                 );
             }
             let created_ms = fallback_created_ms.with_context(|| {
-                format!("unable to resolve created_ms for terminal '{terminal}' via hc: {err}")
+                format!("unable to resolve created_ms for terminal '{terminal}': {err}")
             })?;
             Ok(ResolvedCallerTerminal {
                 terminal,
@@ -575,7 +561,7 @@ async fn resolve_caller_terminal_with_env(
 }
 
 async fn resolve_caller_terminal(
-    herdr: &HerdrClient,
+    mux: &dyn Multiplexer,
     explicit: Option<String>,
     fallback_terminal: Option<&str>,
     fallback_created_ms: Option<i64>,
@@ -583,9 +569,9 @@ async fn resolve_caller_terminal(
     missing_msg: &str,
 ) -> Result<ResolvedCallerTerminal> {
     resolve_caller_terminal_with_env(
-        herdr,
+        mux,
         explicit,
-        std::env::var("HC_TERMINAL_ID").ok(),
+        resolve_caller_env_id(),
         fallback_terminal,
         fallback_created_ms,
         strict_fencing,
@@ -594,49 +580,22 @@ async fn resolve_caller_terminal(
     .await
 }
 
-async fn close_worker_terminal(herdr: &HerdrClient, terminal: &str) {
-    let _ = tokio::time::timeout(
-        Duration::from_secs(5),
-        Command::new(herdr.hc_bin())
-            .args(["kill", terminal])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status(),
-    )
-    .await;
-    let _ = tokio::time::timeout(
-        Duration::from_secs(5),
-        Command::new(herdr.hc_bin())
-            .args(["rm", terminal])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status(),
-    )
-    .await;
+async fn close_worker_terminal(mux: &dyn Multiplexer, terminal: &str) {
+    let _ = mux.close(terminal).await;
 }
 
-async fn apply_hc_labels(
-    herdr: &HerdrClient,
+async fn apply_pane_labels(
+    mux: &dyn Multiplexer,
     terminal: &str,
     labels: &[(&str, &str)],
 ) -> Result<()> {
-    let mut cmd = Command::new(herdr.hc_bin());
-    cmd.arg("label").arg(terminal);
-    for (k, v) in labels {
-        cmd.arg(format!("{k}={v}"));
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let out = tokio::time::timeout(Duration::from_secs(5), cmd.status())
+    let owned: Vec<(String, String)> = labels
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+    mux.set_labels(terminal, &owned)
         .await
-        .context("hc label timed out")??;
-    if !out.success() {
-        bail!("hc label {} exited with {}", terminal, out);
-    }
-    Ok(())
+        .map_err(anyhow::Error::from)
 }
 
 async fn notify_daemon_orch_wake(paths: &CockpitPaths) {
@@ -809,7 +768,7 @@ pub async fn verify_and_remove_child_worktree_with_branch(
 
 pub async fn execute_orch_command(
     cmd: OrchCommands,
-    _cfg: &CockpitConfig,
+    cfg: &CockpitConfig,
     paths: &CockpitPaths,
 ) -> Result<()> {
     if matches!(cmd, OrchCommands::Skill) {
@@ -818,7 +777,11 @@ pub async fn execute_orch_command(
     }
 
     let store = OrchStore::open(&paths.orch_db_file())?;
-    let herdr = HerdrClient::default();
+    let mux: std::sync::Arc<dyn Multiplexer> =
+        match crate::runtime::select::select_runtime(cfg, paths).await {
+            Ok(selected) => selected.mux,
+            Err(_) => std::sync::Arc::new(HerdrClient::default()),
+        };
 
     match cmd {
         OrchCommands::Skill => unreachable!(),
@@ -836,7 +799,7 @@ pub async fn execute_orch_command(
             let sleeper = SystemOrchSleeper;
             match execute_launch(
                 &store,
-                &herdr,
+                mux.as_ref(),
                 &sleeper,
                 OrchLaunchArgs {
                     agent,
@@ -884,7 +847,7 @@ pub async fn execute_orch_command(
             let now_ms = chrono::Utc::now().timestamp_millis();
             let run = create_run_record(
                 &store,
-                &herdr,
+                mux.as_ref(),
                 title.as_deref(),
                 coordinator,
                 "coordinator terminal not specified; pass --coordinator <term> or run inside Herdr ($HC_TERMINAL_ID)",
@@ -960,7 +923,7 @@ pub async fn execute_orch_command(
             let sleeper = SystemOrchSleeper;
             let out = execute_dispatch(
                 &store,
-                &herdr,
+                mux.as_ref(),
                 &sleeper,
                 OrchDispatchArgs {
                     run,
@@ -997,7 +960,7 @@ pub async fn execute_orch_command(
                 }
                 let out = execute_send_to(
                     &store,
-                    &herdr,
+                    mux.as_ref(),
                     &sleeper,
                     OrchSendToArgs {
                         to: to_target,
@@ -1018,7 +981,7 @@ pub async fn execute_orch_command(
                 .context("--dispatch-id is required unless --to dispatch:<id> is specified")?;
             let msg = execute_send(
                 &store,
-                &herdr,
+                mux.as_ref(),
                 &sleeper,
                 OrchSendArgs {
                     msg_type,
@@ -1044,7 +1007,7 @@ pub async fn execute_orch_command(
             let sleeper = SystemOrchSleeper;
             let out = execute_retry(
                 &store,
-                &herdr,
+                mux.as_ref(),
                 &sleeper,
                 OrchRetryArgs {
                     dispatch_id,
@@ -1066,7 +1029,7 @@ pub async fn execute_orch_command(
             let sleeper = SystemOrchSleeper;
             let out = execute_stop(
                 &store,
-                &herdr,
+                mux.as_ref(),
                 &sleeper,
                 OrchStopArgs {
                     dispatch_id,
@@ -1089,7 +1052,7 @@ pub async fn execute_orch_command(
             let sleeper = SystemOrchSleeper;
             let (q_thread, msg) = execute_ask(
                 &store,
-                &herdr,
+                mux.as_ref(),
                 &sleeper,
                 OrchAskArgs {
                     dispatch_id,
@@ -1123,7 +1086,7 @@ pub async fn execute_orch_command(
                 .get_dispatch(&q_existing.dispatch_id)?
                 .with_context(|| format!("dispatch '{}' does not exist", q_existing.dispatch_id))?;
 
-            let child_current_turn = fetch_hc_terminal(&herdr, &disp.assignee_terminal)
+            let child_current_turn = fetch_pane(mux.as_ref(), &disp.assignee_terminal)
                 .await
                 .ok()
                 .map(|t| t.turn)
@@ -1148,7 +1111,7 @@ pub async fn execute_orch_command(
             peek,
             json,
         } => {
-            let env_term = env_hc_terminal_id();
+            let env_term = resolve_caller_env_id();
 
             let target_terminal = match (env_term, terminal) {
                 (Some(caller), Some(override_term)) => {
@@ -1235,7 +1198,7 @@ pub async fn execute_orch_command(
             json,
         } => {
             let out =
-                execute_release(&store, &herdr, OrchReleaseArgs { dispatch_id, force }).await?;
+                execute_release(&store, mux.as_ref(), OrchReleaseArgs { dispatch_id, force }).await?;
             notify_daemon_orch_wake(paths).await;
 
             if json {
@@ -1263,7 +1226,7 @@ pub fn format_release_output(out: &ReleaseOutput) -> String {
 
 pub async fn execute_release(
     store: &OrchStore,
-    herdr: &HerdrClient,
+    mux: &dyn Multiplexer,
     args: OrchReleaseArgs,
 ) -> Result<ReleaseOutput> {
     let disp = store
@@ -1286,7 +1249,7 @@ pub async fn execute_release(
         }
     }
 
-    close_worker_terminal(herdr, &disp.assignee_terminal).await;
+    close_worker_terminal(mux, &disp.assignee_terminal).await;
 
     let now_ms = chrono::Utc::now().timestamp_millis();
     let final_status = if matches!(
@@ -1313,9 +1276,20 @@ pub async fn execute_release(
     })
 }
 
+async fn send_guarded_pane(mux: &dyn Multiplexer, pane: &Pane, msg: &str) -> GuardedSendOutcome {
+    let (_status, mode_res) = classify_pane_for_send(Some(pane), None);
+    match mode_res {
+        Ok(mode) => send_guarded(mux, &pane.id, msg, mode, DEFAULT_HC_SEND_TIMEOUT).await,
+        Err(reason) => GuardedSendOutcome::Deferred {
+            reason: reason.to_string(),
+            detail: None,
+        },
+    }
+}
+
 pub async fn execute_dispatch(
     store: &OrchStore,
-    herdr: &HerdrClient,
+    mux: &dyn Multiplexer,
     sleeper: &dyn OrchSleeper,
     args: OrchDispatchArgs,
 ) -> Result<DispatchOutput> {
@@ -1339,7 +1313,7 @@ pub async fn execute_dispatch(
         .with_context(|| format!("run '{}' does not exist", args.run))?;
 
     let resolved_caller = resolve_caller_terminal(
-        herdr,
+        mux,
         args.caller_terminal,
         Some(&run_row.coordinator_terminal),
         Some(run_row.coordinator_created_ms),
@@ -1445,10 +1419,10 @@ pub async fn execute_dispatch(
     ];
 
     let is_attached = args.terminal.is_some();
-    let launch_res: Result<(String, HcTerminal)> = if let Some(ref existing_term) = args.terminal {
-        match fetch_hc_terminal(herdr, existing_term).await {
+    let launch_res: Result<(String, Pane)> = if let Some(ref existing_term) = args.terminal {
+        match fetch_pane(mux, existing_term).await {
             Ok(fetched) => {
-                let _ = apply_hc_labels(herdr, existing_term, &labels).await;
+                let _ = apply_pane_labels(mux, existing_term, &labels).await;
                 Ok(("attached".to_string(), fetched))
             }
             Err(err) => Err(err),
@@ -1457,18 +1431,24 @@ pub async fn execute_dispatch(
         let raw_agent = args.agent.unwrap_or_else(|| "claude".to_string());
         match map_agent_preset(&raw_agent) {
             Ok(agent_argv) => {
-                match herdr
-                    .run_worker(
-                        &caller_terminal,
-                        &dispatch_cwd,
-                        &labels,
-                        &agent_argv,
-                        &preamble,
-                    )
+                let owned_labels: Vec<(String, String)> = labels
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect();
+                match mux
+                    .spawn(SpawnRequest {
+                        cwd: dispatch_cwd.clone(),
+                        argv: agent_argv,
+                        name: None,
+                        env: Default::default(),
+                        parent: Some(caller_terminal.clone()),
+                        labels: owned_labels,
+                        first_message: preamble.clone(),
+                    })
                     .await
                 {
                     Ok(spawned) => Ok((raw_agent, spawned)),
-                    Err(err) => Err(err),
+                    Err(err) => Err(anyhow::Error::from(err)),
                 }
             }
             Err(err) => Err(anyhow::Error::new(OrchLaunchError {
@@ -1504,7 +1484,7 @@ pub async fn execute_dispatch(
         run_id: args.run.clone(),
         task_id: task_row.id.clone(),
         parent_terminal: caller_terminal,
-        assignee_terminal: worker_term.address.clone(),
+        assignee_terminal: worker_term.id.clone(),
         terminal_created_ms: worker_created_ms,
         turn_at_dispatch: worker_term.turn,
         agent_kind: agent_kind_str,
@@ -1520,7 +1500,7 @@ pub async fn execute_dispatch(
 
     if let Err(err) = store.create_dispatch(&disp) {
         if !is_attached {
-            close_worker_terminal(herdr, &worker_term.address).await;
+            close_worker_terminal(mux, &worker_term.id).await;
         }
         if let Some(ref wt_path) = worktree_path_opt {
             let note = match cleanup_failed_child_worktree(wt_path, &args.run, &task_row.id).await {
@@ -1532,34 +1512,29 @@ pub async fn execute_dispatch(
     }
 
     let attach_send_failure: Option<String> = if args.terminal.is_some() {
-        match herdr
-            .send_guarded(&worker_term, None, &preamble, None)
-            .await
-        {
-            crate::herdr::GuardedSendOutcome::Sent { .. } => None,
-            crate::herdr::GuardedSendOutcome::Deferred { reason, detail }
-            | crate::herdr::GuardedSendOutcome::Error { reason, detail } => Some(match detail {
+        match send_guarded_pane(mux, &worker_term, &preamble).await {
+            GuardedSendOutcome::Sent { .. } => None,
+            GuardedSendOutcome::Deferred { reason, detail }
+            | GuardedSendOutcome::Error { reason, detail } => Some(match detail {
                 Some(d) if !d.is_empty() => format!("{reason}: {d}"),
                 _ => reason,
             }),
         }
     } else {
-        if worker_term.first_message.is_none()
+        if worker_term.first_message_sent.is_none()
             && worker_term.turn == 0
-            && worker_term.state != "finished"
+            && !worker_term.is_finished()
         {
-            let _ = herdr
-                .send_guarded(&worker_term, None, &preamble, None)
-                .await;
+            let _ = send_guarded_pane(mux, &worker_term, &preamble).await;
         }
         None
     };
 
-    let first_message_failed = matches!(worker_term.first_message, Some(ref fm) if !fm.sent);
+    let first_message_failed = worker_term.first_message_sent == Some(false);
 
     if !is_attached
         && !first_message_failed
-        && worker_term.state != "finished"
+        && !worker_term.is_finished()
         && worker_term.status_name() != Some("error")
     {
         let recheck_start_ms = sleeper.now_ms();
@@ -1588,19 +1563,25 @@ pub async fn execute_dispatch(
                     break;
                 }
             }
-            if let Ok(fetched) = fetch_hc_terminal(herdr, &worker_term.address).await {
+            if let Ok(fetched) = fetch_pane(mux, &worker_term.id).await {
                 if let Some(current) = store.get_dispatch(&dispatch_id)? {
                     if current.status != DispatchStatus::Dispatched {
                         disp = current;
                         break;
                     }
                 }
-                let preserved_fm = worker_term.first_message.clone();
+                let preserved_fm_sent = worker_term.first_message_sent;
+                let preserved_fm_started = worker_term.first_message_started;
+                let preserved_fm_turn = worker_term.first_message_turn;
+                let preserved_fm_reason = worker_term.first_message_reason.clone();
                 worker_term = fetched;
-                if worker_term.first_message.is_none() {
-                    worker_term.first_message = preserved_fm;
+                if worker_term.first_message_sent.is_none() {
+                    worker_term.first_message_sent = preserved_fm_sent;
+                    worker_term.first_message_started = preserved_fm_started;
+                    worker_term.first_message_turn = preserved_fm_turn;
+                    worker_term.first_message_reason = preserved_fm_reason;
                 }
-                if worker_term.state == "finished" || worker_term.status_name() == Some("error") {
+                if worker_term.is_finished() || worker_term.status_name() == Some("error") {
                     break;
                 }
             }
@@ -1620,14 +1601,17 @@ pub async fn execute_dispatch(
             ))
         } else if disp.status != DispatchStatus::Dispatched {
             None
-        } else if let Some(fm) = worker_term.first_message.as_ref().filter(|fm| !fm.sent) {
+        } else if worker_term.first_message_sent == Some(false) {
             let base = format!(
                 "first_message not sent ({})",
-                fm.reason.as_deref().unwrap_or("blocked_or_trust_dialog")
+                worker_term
+                    .first_message_reason
+                    .as_deref()
+                    .unwrap_or("blocked_or_trust_dialog")
             );
-            if worker_term.state == "finished" || worker_term.status_name() == Some("error") {
-                let tail = herdr
-                    .read_tail_lines(&worker_term.address, WORKER_LAUNCH_TAIL_LINES)
+            if worker_term.is_finished() || worker_term.status_name() == Some("error") {
+                let tail = mux
+                    .read_tail(&worker_term.id, WORKER_LAUNCH_TAIL_LINES)
                     .await
                     .unwrap_or_default();
                 let tail_trimmed = tail.trim().to_string();
@@ -1642,9 +1626,9 @@ pub async fn execute_dispatch(
             } else {
                 Some((base, None, None))
             }
-        } else if worker_term.state == "finished" || worker_term.status_name() == Some("error") {
-            let tail = herdr
-                .read_tail_lines(&worker_term.address, WORKER_LAUNCH_TAIL_LINES)
+        } else if worker_term.is_finished() || worker_term.status_name() == Some("error") {
+            let tail = mux
+                .read_tail(&worker_term.id, WORKER_LAUNCH_TAIL_LINES)
                 .await
                 .unwrap_or_default();
             let tail_trimmed = tail.trim().to_string();
@@ -1663,7 +1647,7 @@ pub async fn execute_dispatch(
     let (failure_reason, exit_code, output_tail, worktree_cleanup) = match failure_info {
         Some((mut reason, code, tail)) => {
             if !is_attached {
-                close_worker_terminal(herdr, &worker_term.address).await;
+                close_worker_terminal(mux, &worker_term.id).await;
             }
             let wt_cleanup = if args.worktree == "new-child" {
                 if let Some(ref wt_path) = disp.worktree_path.clone() {
@@ -1781,7 +1765,7 @@ pub async fn wait_for_dispatch(
 
 pub async fn execute_send(
     store: &OrchStore,
-    herdr: &HerdrClient,
+    mux: &dyn Multiplexer,
     sleeper: &dyn OrchSleeper,
     args: OrchSendArgs,
 ) -> Result<OrchMessage> {
@@ -1813,7 +1797,7 @@ pub async fn execute_send(
     .await?;
 
     let resolved_caller = resolve_caller_terminal(
-        herdr,
+        mux,
         args.caller_terminal,
         None,
         None,
@@ -1858,7 +1842,7 @@ pub async fn execute_send(
 
 pub async fn execute_ask(
     store: &OrchStore,
-    herdr: &HerdrClient,
+    mux: &dyn Multiplexer,
     sleeper: &dyn OrchSleeper,
     args: OrchAskArgs,
 ) -> Result<(QuestionThread, OrchMessage)> {
@@ -1879,7 +1863,7 @@ pub async fn execute_ask(
     .await?;
 
     let resolved_caller = resolve_caller_terminal(
-        herdr,
+        mux,
         args.caller_terminal,
         None,
         None,
@@ -2001,7 +1985,7 @@ pub fn preflight_agent_with_path(
 
 async fn create_run_record_from_resolved(
     store: &OrchStore,
-    herdr: &HerdrClient,
+    mux: &dyn Multiplexer,
     resolved_coord: &ResolvedCallerTerminal,
     title: Option<&str>,
     now_ms: i64,
@@ -2031,35 +2015,35 @@ async fn create_run_record_from_resolved(
         ("cockpit.orch.role", "coordinator"),
         ("cockpit.orch.run", run_id.as_str()),
     ];
-    let _ = apply_hc_labels(herdr, coord_term, &labels).await;
+    let _ = apply_pane_labels(mux, coord_term, &labels).await;
     Ok(run)
 }
 
 async fn create_run_record(
     store: &OrchStore,
-    herdr: &HerdrClient,
+    mux: &dyn Multiplexer,
     title: Option<&str>,
     coordinator: Option<String>,
     missing_msg: &str,
     now_ms: i64,
 ) -> Result<OrchRun> {
     let resolved_coord =
-        resolve_caller_terminal(herdr, coordinator, None, Some(now_ms), false, missing_msg).await?;
-    create_run_record_from_resolved(store, herdr, &resolved_coord, title, now_ms).await
+        resolve_caller_terminal(mux, coordinator, None, Some(now_ms), false, missing_msg).await?;
+    create_run_record_from_resolved(store, mux, &resolved_coord, title, now_ms).await
 }
 
 pub async fn execute_launch(
     store: &OrchStore,
-    herdr: &HerdrClient,
+    mux: &dyn Multiplexer,
     sleeper: &dyn OrchSleeper,
     args: OrchLaunchArgs,
 ) -> Result<LaunchOutput> {
-    execute_launch_with_path(store, herdr, sleeper, args, None).await
+    execute_launch_with_path(store, mux, sleeper, args, None).await
 }
 
 pub async fn execute_launch_with_path(
     store: &OrchStore,
-    herdr: &HerdrClient,
+    mux: &dyn Multiplexer,
     sleeper: &dyn OrchSleeper,
     args: OrchLaunchArgs,
     path_override: Option<&OsStr>,
@@ -2089,7 +2073,7 @@ pub async fn execute_launch_with_path(
             .with_context(|| format!("run '{}' does not exist", run_id))?
     } else {
         let resolved_coord = resolve_caller_terminal(
-            herdr,
+            mux,
             args.caller_terminal.clone(),
             None,
             Some(now_ms),
@@ -2106,7 +2090,7 @@ pub async fn execute_launch_with_path(
         } else {
             create_run_record_from_resolved(
                 store,
-                herdr,
+                mux,
                 &resolved_coord,
                 args.title.as_deref(),
                 now_ms,
@@ -2124,7 +2108,7 @@ pub async fn execute_launch_with_path(
 
     let disp_out = match execute_dispatch(
         store,
-        herdr,
+        mux,
         sleeper,
         OrchDispatchArgs {
             run: run.id.clone(),
@@ -2198,7 +2182,7 @@ pub async fn execute_launch_with_path(
 
 pub async fn execute_send_to(
     store: &OrchStore,
-    herdr: &HerdrClient,
+    mux: &dyn Multiplexer,
     sleeper: &dyn OrchSleeper,
     args: OrchSendToArgs,
 ) -> Result<SendToOutput> {
@@ -2223,7 +2207,7 @@ pub async fn execute_send_to(
         })?;
 
     let resolved_caller = resolve_caller_terminal(
-        herdr,
+        mux,
         args.caller_terminal,
         None,
         None,
@@ -2248,7 +2232,7 @@ pub async fn execute_send_to(
         bail!("{}", crate::orch::send_to_status_error(&disp));
     }
 
-    let worker_term = match fetch_hc_terminal(herdr, &disp.assignee_terminal).await {
+    let worker_term = match fetch_pane(mux, &disp.assignee_terminal).await {
         Ok(term) => term,
         Err(err) => {
             bail!(
@@ -2275,12 +2259,12 @@ pub async fn execute_send_to(
         );
     }
 
-    if worker_term.state == "finished" || worker_term.status_name() == Some("error") {
+    if worker_term.is_finished() || worker_term.status_name() == Some("error") {
         bail!(
             "worker terminal '{}' for dispatch '{}' is '{}' and cannot receive messages; {}",
             disp.assignee_terminal,
             disp.id,
-            worker_term.state,
+            worker_term.state_raw,
             crate::orch::send_to_recovery_hint(&disp)
         );
     }
@@ -2289,10 +2273,13 @@ pub async fn execute_send_to(
         !args.body.contains('\n') && !args.body.contains('\r') && args.body.len() <= 500;
 
     let delivered_immediately = if can_try_immediate {
-        herdr
-            .send_guarded(&worker_term, None, &args.body, None)
-            .await
-            .is_sent()
+        let (_status, mode_res) = classify_pane_for_send(Some(&worker_term), None);
+        match mode_res {
+            Ok(mode) => send_guarded(mux, &worker_term.id, &args.body, mode, DEFAULT_HC_SEND_TIMEOUT)
+                .await
+                .is_sent(),
+            Err(_) => false,
+        }
     } else {
         false
     };
@@ -2325,7 +2312,7 @@ pub async fn execute_send_to(
 
 pub async fn execute_retry(
     store: &OrchStore,
-    herdr: &HerdrClient,
+    mux: &dyn Multiplexer,
     sleeper: &dyn OrchSleeper,
     args: OrchRetryArgs,
 ) -> Result<RetryOutput> {
@@ -2337,7 +2324,7 @@ pub async fn execute_retry(
     }
 
     let resolved_caller = resolve_caller_terminal(
-        herdr,
+        mux,
         args.caller_terminal,
         None,
         None,
@@ -2384,11 +2371,11 @@ pub async fn execute_retry(
         );
     }
 
-    close_worker_terminal(herdr, &old_disp.assignee_terminal).await;
+    close_worker_terminal(mux, &old_disp.assignee_terminal).await;
 
     let dispatch_output = execute_dispatch(
         store,
-        herdr,
+        mux,
         sleeper,
         OrchDispatchArgs {
             run: old_disp.run_id.clone(),
@@ -2422,7 +2409,7 @@ pub async fn execute_retry(
 
 pub async fn execute_stop(
     store: &OrchStore,
-    herdr: &HerdrClient,
+    mux: &dyn Multiplexer,
     sleeper: &dyn OrchSleeper,
     args: OrchStopArgs,
 ) -> Result<StopOutput> {
@@ -2434,7 +2421,7 @@ pub async fn execute_stop(
     }
 
     let resolved_caller = resolve_caller_terminal(
-        herdr,
+        mux,
         args.caller_terminal,
         None,
         None,
@@ -2460,7 +2447,7 @@ pub async fn execute_stop(
         );
     }
 
-    close_worker_terminal(herdr, &disp.assignee_terminal).await;
+    close_worker_terminal(mux, &disp.assignee_terminal).await;
 
     let now_ms = sleeper.now_ms();
     let (worktree_kept, worktree_note) = if disp.worktree_mode == "new-child" {

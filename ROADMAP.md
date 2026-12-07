@@ -15,7 +15,8 @@ M6 Multi-agent orchestration (`tchelvis orch`)
       ├─► M11 Declarative multi-agent loops (`tchelvis loop`)
       ├─► M13 Unified Tickets + DAG (`tchelvis ticket`)
       │    └─► M14 Interactive Ratatui TUI (`tchelvis tui`)
-      └─► M15 On-Demand LLM Assistant (`tchelvis assistant` + TUI tab)
+      ├─► M15 On-Demand LLM Assistant (`tchelvis assistant` + TUI tab)
+      └─► M16 Multiplexer-agnostic terminal runtime (`Multiplexer`, `command` backend)
 ```
 
 Tchelvis v2 centers on three local-first pillars backed by a single SQLite WAL store (`orch.db`)
@@ -34,6 +35,7 @@ and an on-demand relay daemon (`tchelvis daemon`): **Orchestrator & Loops** (`M6
 | M13 | Unified Tickets + DAG (`tchelvis ticket` in `orch.db`) | M12 | **Done** |
 | M14 | Interactive Ratatui TUI (`tchelvis tui`) | M13, M11 | **Done** |
 | M15 | On-Demand LLM Assistant (`tchelvis assistant` + `[3] Assistant` tab) | M13, M14 | **Phase A Done**; Phase B durable history done (single 1000-message SQLite history); sessions/compaction planned |
+| M16 | Multiplexer-agnostic terminal runtime ([design](docs/superpowers/specs/2026-12-07-multiplexer-agnostic-runtime-design.md)) | M6, M12 | **Phases 1–4 Implemented**; experimental profile verification & optional native `tmux` planned |
 
 ---
 
@@ -159,6 +161,14 @@ configured under `[assistant]` in `~/.config/tchelvis/config.toml` (`open_ai_com
   1000 messages (FIFO), resumed when the TUI opens; the model prompt stays windowed (40 messages /
   24,000 characters). Sessions, a session picker, age-based retention and a 0600 permission check
   are deferred (t-250541); background context compaction and multi-client use stay planned.
+
+### M16 — Multiplexer-agnostic terminal runtime (Phases 1–4 Implemented)
+Decouples `orch`, `loops`, `daemon`, `tui`, and `doctor` from Herdr (`hc`) so alternative multiplexers (`tmux`, `zellij`, `Rex`, `Tern`) can be used without regressions ([design](docs/superpowers/specs/2026-12-07-multiplexer-agnostic-runtime-design.md)):
+- **Phase 1 — Decouple:** neutral `Pane` + `ProgramStatus` (OSC 7501 shape) and `Multiplexer` trait; remove direct `&HerdrClient` and `hc_bin()` usage across CLI/daemon.
+- **Phase 2 — Core services:** `PaneStore` in `orch.db` (labels, parent, lifecycle) and `PollingEventSource` feeding `PaneEvent` into `FleetTracker`.
+- **Phase 3 — Generic `command` backend + `tmux` profile:** TOML-driven CLI backend with `tmux` as the stable acceptance profile and unified contract test suite.
+- **Phase 4 — `tchelvis exec` shim:** PTY wrapper parsing OSC 7501 status sequences for multiplexers without native status reporting.
+- **Phase 5–6 — Experimental profiles & optional native `tmux`:** experimental TOML profiles (`zellij`, `rex`, `tern`, etc.); native `tmux` only if metrics justify it.
 
 ---
 

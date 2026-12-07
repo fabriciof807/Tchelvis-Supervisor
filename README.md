@@ -1,6 +1,6 @@
 # Tchelvis (TUI-First v2)
 
-A lightweight, TUI-first multi-agent DAG orchestrator, sandboxed loop runner, unified ticket board, and on-demand LLM assistant—designed to run side-by-side with CLI coding agents in [Herdr](https://herdr.dev) (`hc 0.1.20+`) or any terminal. Ships as a single Rust binary named `tchelvis`.
+A lightweight, TUI-first multi-agent DAG orchestrator, sandboxed loop runner, unified ticket board, and on-demand LLM assistant—designed to run side-by-side with CLI coding agents in [Herdr](https://herdr.dev) (`hc 0.1.20+`, default), `tmux`, or other terminal multiplexers. Ships as a single Rust binary named `tchelvis`.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE-MIT)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE-APACHE)
@@ -15,7 +15,7 @@ A lightweight, TUI-first multi-agent DAG orchestrator, sandboxed loop runner, un
 ### Prerequisites
 
 - **Linux** (`x86_64` or `aarch64`)
-- **[Herdr](https://herdr.dev)**: `hc` CLI `0.1.20+` in `PATH` (for `tchelvis orch`, `tchelvis loop --detach`, and `tchelvis label`)
+- **[Herdr](https://herdr.dev)** (`hc` CLI `0.1.20+`, default) **or** `tmux` / another multiplexer via `[runtime]` or `TCHELVIS_RUNTIME` in `PATH` (for `tchelvis orch`, `tchelvis loop --detach`, and `tchelvis label`)
 - **Rust toolchain** (`cargo` 1.75+) — only if building from source
 
 ### Quick install & update
@@ -45,8 +45,8 @@ tchelvis doctor
 ### Setup, Doctor & Uninstall
 
 - `tchelvis setup` targets: `shell`, `claude`, `opencode`, `pi`, `skills`, `systemd`, `default-loops` (`--only`, `--skip`, `--dry-run`, `--verify`, `--undo`, `--systemd`, `--default-loops`, `--purge`).
-- `tchelvis doctor [--json] [--bundle <path>]` verifies `hc`, hook hashes, `orch.db`, and installed agent skills.
-- `tchelvis label <terminal> [k=v ...]` attaches or inspects `cockpit.*` provenance labels on a Herdr terminal.
+- `tchelvis doctor [--json] [--bundle <path>]` verifies the active multiplexer runtime (backend, profile, `experimental` flag, and native-vs-emulated capabilities matrix), hook hashes, `orch.db`, and installed agent skills.
+- `tchelvis label <terminal> [k=v ...]` attaches or inspects `cockpit.*` provenance labels on a pane (natively on Herdr, or persisted in `orch.db` `PaneStore` on other multiplexers).
 - `tchelvis logs [--agent <id>] [--provider <name>] [--lines 50]` views redacted structured JSONL logs.
 - `tchelvis uninstall [--dry-run] [--force] [--purge]` rolls back managed hooks, shell blocks, and manifest state (`--purge` also removes config/data/state dirs and the `tchelvis` binary).
 
@@ -57,7 +57,7 @@ tchelvis doctor
 Tchelvis v2 focuses on three local-first pillars backed by a single SQLite WAL store (`~/.local/share/tchelvis/orch.db`) and a slim on-demand relay daemon (`tchelvis daemon`):
 
 1. **Orchestrator & Sandboxed Loops (`tchelvis orch`, `tchelvis loop`)**
-   - Event-driven parent-child agent orchestration over Herdr (`hc`) terminals with zero polling and deterministic wakeups.
+   - Event-driven parent-child agent orchestration over Herdr (`hc`, default), `tmux`, or custom multiplexer terminals with zero polling and deterministic wakeups.
    - Declarative multi-agent loops (`worker-reviewer-critic`, `spec-feature`, `planner-worker-tester-critic`, `worker-gate-review`, or custom `.loops/loops/*.toml`) running headless in a `bwrap` (or `inherited` / opt-in `none`) sandbox.
    - Configurable working-tree cleanliness via `dirty_tree_policy` (`ignore_paths` by default, ignoring `.loops`, `.work`, `.tickets`, `AGENTS.md`), per-project overrides in `.loops/config.toml`, `--strict`, and `--from-head`.
    - Deterministic `gate_cmds` injection into loop gate stages via `--ticket <id>` or repeatable `--gate-cmd <cmd>`.
@@ -108,7 +108,7 @@ Press `?` on any screen to open a window with the key bindings of the current ta
 
 ### Multi-Agent Orchestration (`tchelvis orch`)
 
-Event-driven coordinator/worker orchestration over Herdr (`hc`) terminals, backed by `orch.db` and `tchelvis daemon`. See [`docs/TCHELVIS-ORCH.md`](docs/TCHELVIS-ORCH.md) for the full guide.
+Event-driven coordinator/worker orchestration over Herdr (`hc`, default) or another configured multiplexer (`tmux`, etc.), backed by `orch.db` and `tchelvis daemon`. See [`docs/TCHELVIS-ORCH.md`](docs/TCHELVIS-ORCH.md) for the full guide.
 
 | Subcommand | Purpose & Key Flags |
 | :--- | :--- |
@@ -178,7 +178,7 @@ Loops live in `.loops/loops/*.toml`, workflows in `.loops/workflows/*.toml` and 
 | `tchelvis loop list [--runs \| --active]` | List loops, recorded runs (`--runs`), or active runs (`--active`) |
 | `tchelvis loop check <name> [--live] [--use ...]` | Validate the loop, config, sandbox, and model plan (`--live` probes models) |
 | `tchelvis loop models <name>` | Show resolved CLI/model per stage (`models set`, `models confirm`) |
-| `tchelvis loop auth` / `auth login <cli>` | Run sandboxed CLI auth checks or open login in a Herdr terminal |
+| `tchelvis loop auth` / `auth login <cli>` | Run sandboxed CLI auth checks or open login in a multiplexer terminal |
 | `tchelvis loop run <name> [prompt \| --input-file <path>]` | Run preflight and stages (`[--ticket <id>] [--gate-cmd <cmd>] [--strict \| --from-head] [--max-cycles N] [--use ...] [--detach] [--verbose]`) |
 | `tchelvis loop status [run_id] [--json]` | Inspect current or final run state (`PASS`/`ERROR`/`ESCALATE`/`CANCELLED`) |
 | `tchelvis loop result [run_id] [--json \| --yaml]` | Print compact 5-line summary or structured receipt |
@@ -246,6 +246,35 @@ timeout_secs = 90
 tchelvis daemon                      # default --idle-secs 300
 tchelvis daemon --idle-secs 0        # disable idle auto-shutdown
 ```
+
+---
+
+## Multiplexer-Agnostic Runtime (`[runtime]` & `tchelvis exec`)
+
+`tchelvis` defaults to Herdr (`hc`) and also supports `tmux` (stable) and other multiplexers through the generic TOML-driven `command` backend.
+
+### Selection Precedence
+
+1. `TCHELVIS_RUNTIME` environment variable: `herdr` or `command:<profile>` (shorthands `tmux`, `zellij`, `rex`, `tern` are also accepted).
+2. `[runtime]` in `~/.config/tchelvis/config.toml`:
+   ```toml
+   [runtime]
+   backend = "command"          # "herdr" | "command"
+   profile = "tmux"             # built-in profile name or custom ~/.config/tchelvis/runtimes/<name>.toml
+   poll_interval_ms = 1000      # polling interval when backend has no native event stream
+   status_shim = "auto"         # "auto" | "always" | "never"
+   ```
+3. Autodetection: probes `hc` (`herdr`) first, then `$TMUX` (`command:tmux`), then `$ZELLIJ` (`command:zellij`).
+
+### Built-in & Custom Profiles
+
+- **Stable**: `herdr` (default) and `tmux` (`command:tmux`).
+- **Experimental (unverified)**: `zellij`, `rex`, and `tern` built-in TOML profiles (`experimental = true`; unverified against official binaries/docs).
+- **Custom / overrides**: place a TOML profile at `~/.config/tchelvis/runtimes/<name>.toml` to add a new multiplexer or override a built-in profile without recompiling.
+
+### Status Shim (`tchelvis exec -- <cmd>`)
+
+For multiplexers without native status reporting, `tchelvis exec -- <cmd>` wraps the child command in a PTY shim that parses incremental **OSC 7501** status sequences (`idle`, `working`, `blocked`, `done`, `error`), records them in `orch.db` (`PaneStore`), and re-emits the sequences to the outer terminal. With `status_shim = "auto"` (default), `tchelvis` enables the shim automatically whenever the active backend lacks `native_status`.
 
 ---
 

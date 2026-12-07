@@ -54,7 +54,7 @@ fn caller_is_alive_for_delivery(tracker: &FleetTracker, rec: &LoopRunRecord) -> 
     let Some(term) = tracker.terminals.get(terminal) else {
         return false;
     };
-    if term.state == "finished" {
+    if term.is_finished() {
         return false;
     }
     term.created_ms == Some(expected_ms)
@@ -216,7 +216,7 @@ fn watch_one(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::herdr::HcTerminal;
+    use crate::runtime::Pane;
     use crate::loops::state::{
         load_state, save_state, CallerInfo, RunState, RunStatus, LOOP_STATE_SCHEMA_VERSION,
     };
@@ -290,10 +290,10 @@ mod tests {
         }
     }
 
-    fn make_terminal(addr: &str, created_ms: i64, state: &str) -> HcTerminal {
-        HcTerminal {
-            address: addr.to_string(),
-            state: state.to_string(),
+    fn make_terminal(addr: &str, created_ms: i64, state: &str) -> Pane {
+        Pane {
+            id: addr.to_string(),
+            state_raw: state.to_string(),
             created_ms: Some(created_ms),
             ..Default::default()
         }

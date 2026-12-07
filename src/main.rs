@@ -5,10 +5,14 @@ use std::time::Duration;
 use tchelvis::config::{CockpitConfig, CockpitPaths};
 use tchelvis::daemon::{run_daemon_with_idle_timeout, DEFAULT_IDLE_SHUTDOWN_SECS};
 use tchelvis::doctor::run_doctor;
-use tchelvis::herdr::HerdrClient;
 use tchelvis::logging::{init_logging, read_filtered_logs};
+use tchelvis::orch::store::OrchStore;
+use tchelvis::runtime::exec_shim::run_exec_shim;
+use tchelvis::runtime::model::{ProgramState, ProgramStatus};
+use tchelvis::runtime::osc7501::Osc7501Event;
+use tchelvis::runtime::select::select_runtime;
+use tchelvis::runtime::store::PaneStore;
 use tchelvis::setup::{run_setup_with, run_uninstall, SetupOptions};
-use tokio::process::Command;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -144,6 +148,18 @@ enum Commands {
         #[command(subcommand)]
         action: tchelvis::assistant::cli::AssistantCommands,
     },
+    /// Execute a command inside an OSC 7501 status-capturing PTY shim
+    Exec {
+        /// Spawn token associating this process with a multiplexer pane
+        #[arg(long)]
+        token: Option<String>,
+        /// Multiplexer backend name
+        #[arg(long)]
+        backend: Option<String>,
+        /// Command and arguments to execute
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        argv: Vec<String>,
+    },
 }
 
 const VALID_LABEL_KEYS: [&str; 6] = [
@@ -169,10 +185,10 @@ async fn main() -> Result<()> {
             run_daemon_with_idle_timeout(cfg, paths, socket, idle).await
         }
         Commands::Label { terminal, pairs } => {
-            let herdr = HerdrClient::default();
+            let selected = select_runtime(&cfg, &paths).await?;
+            let mux = selected.mux.as_ref();
             if pairs.is_empty() {
-                let mut rpc = None;
-                let term = herdr.get_terminal(&mut rpc, &terminal).await?;
+                let term = mux.get(&terminal).await?;
                 for (k, v) in term
                     .labels
                     .iter()
@@ -182,7 +198,7 @@ async fn main() -> Result<()> {
                 }
                 return Ok(());
             }
-            let mut normalized_args = vec!["label".to_string(), terminal];
+            let mut label_pairs = Vec::with_capacity(pairs.len());
             for pair in pairs {
                 let Some((raw_k, v)) = pair.split_once('=') else {
                     bail!(
@@ -202,16 +218,9 @@ async fn main() -> Result<()> {
                         VALID_LABEL_KEYS.join(", ")
                     );
                 }
-                normalized_args.push(format!("{full_k}={v}"));
+                label_pairs.push((full_k, v.to_string()));
             }
-            let status = Command::new(herdr.hc_bin())
-                .args(&normalized_args)
-                .status()
-                .await
-                .context("failed invoking `hc label`")?;
-            if !status.success() {
-                bail!("`hc label` exited with {}", status);
-            }
+            mux.set_labels(&terminal, &label_pairs).await?;
             Ok(())
         }
         Commands::Doctor { json, bundle } => {
@@ -351,6 +360,50 @@ async fn main() -> Result<()> {
         }
         Commands::Assistant { action } => {
             tchelvis::assistant::cli::execute_assistant_command(action, &cfg, &paths)
+        }
+        Commands::Exec {
+            token,
+            backend,
+            argv,
+        } => {
+            let resolved_token = token.or_else(|| {
+                std::env::var("TCHELVIS_SPAWN_TOKEN")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+            let resolved_backend = backend.or_else(|| {
+                std::env::var("TCHELVIS_BACKEND")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+            let resolved_pane_id = std::env::var("TCHELVIS_PANE_ID")
+                .ok()
+                .filter(|v| !v.trim().is_empty());
+
+            let orch = OrchStore::open(&paths.orch_db_file())?;
+            let store = PaneStore::new(orch);
+            store.ensure_schema()?;
+
+            let code = run_exec_shim(&argv, move |event| {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let status = match event {
+                    Osc7501Event::Status(st) => st,
+                    Osc7501Event::Clear => ProgramStatus {
+                        state: ProgramState::Idle,
+                        since_ms: now_ms,
+                        ..Default::default()
+                    },
+                };
+                if let Some(tok) = &resolved_token {
+                    let _ = store.upsert_status_by_token(tok, &status, now_ms);
+                } else if let (Some(b), Some(pid)) = (&resolved_backend, &resolved_pane_id) {
+                    let _ = store.upsert_status(b, pid, &status, now_ms);
+                }
+            })?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
         }
     }
 }

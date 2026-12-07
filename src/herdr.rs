@@ -1,4 +1,9 @@
 use crate::model::{sanitize_terminal_text, AgentLifecycle, AttentionState, BlockedKind};
+pub use crate::runtime::{GuardedSendMode, GuardedSendOutcome};
+use crate::runtime::{
+    BoxFuture, Capabilities, Multiplexer, Pane, PaneEvent, ProgramState, ProgramStatus,
+    RuntimeError, RuntimeInfo, SpawnRequest,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -98,75 +103,11 @@ pub fn parse_hc_json_error(stdout: &[u8], stderr: &[u8]) -> Option<HcErrorInfo> 
     None
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GuardedSendMode {
-    IfIdle,
-    DoneRecheckThenPlain,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GuardedSendOutcome {
-    Sent {
-        used_plain_send: bool,
-    },
-    Deferred {
-        reason: String,
-        detail: Option<String>,
-    },
-    Error {
-        reason: String,
-        detail: Option<String>,
-    },
-}
-
-impl GuardedSendOutcome {
-    pub fn is_sent(&self) -> bool {
-        matches!(self, Self::Sent { .. })
-    }
-}
-
 pub fn classify_terminal_for_send(
-    term: Option<&HcTerminal>,
+    term: Option<&Pane>,
     attention_override: Option<AttentionState>,
 ) -> (String, std::result::Result<GuardedSendMode, &'static str>) {
-    let Some(term) = term else {
-        return ("missing".to_string(), Err("terminal_missing_from_tracker"));
-    };
-    if term.state == "finished" {
-        return ("finished".to_string(), Err("terminal_finished"));
-    }
-    let att = attention_override.unwrap_or_else(|| term.raw_attention_state(0));
-    match att {
-        AttentionState::Blocked { .. } => {
-            return ("blocked".to_string(), Err("terminal_blocked"));
-        }
-        AttentionState::Working { .. } => {
-            return ("working".to_string(), Err("terminal_working"));
-        }
-        AttentionState::Error { .. } => {
-            return ("error".to_string(), Err("terminal_error"));
-        }
-        AttentionState::Done { .. } => {
-            return (
-                "done".to_string(),
-                Ok(GuardedSendMode::DoneRecheckThenPlain),
-            );
-        }
-        AttentionState::Idle => {}
-    }
-
-    match term.status_name() {
-        Some("idle") => ("idle".to_string(), Ok(GuardedSendMode::IfIdle)),
-        Some("done") => (
-            "done".to_string(),
-            Ok(GuardedSendMode::DoneRecheckThenPlain),
-        ),
-        Some("working") => ("working".to_string(), Err("terminal_working")),
-        Some("blocked") => ("blocked".to_string(), Err("terminal_blocked")),
-        Some("error") | Some("failed") => ("error".to_string(), Err("terminal_error")),
-        None | Some("") => ("unknown".to_string(), Err("terminal_unknown")),
-        Some(other) => (other.to_string(), Err("terminal_unknown")),
-    }
+    crate::runtime::guarded::classify_pane_for_send(term, attention_override)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -447,6 +388,89 @@ impl HcTerminal {
     }
 }
 
+impl From<HcStatus> for ProgramStatus {
+    fn from(s: HcStatus) -> Self {
+        let state = ProgramState::from_str_lossy(&s.state).unwrap_or(ProgramState::Idle);
+        let kind = s.kind.as_deref().map(|k| match k.trim().to_ascii_lowercase().as_str() {
+            "auth" => BlockedKind::Auth,
+            "permission" => BlockedKind::Permission,
+            "question" => BlockedKind::Question,
+            _ => BlockedKind::Unknown,
+        });
+        ProgramStatus {
+            state,
+            kind,
+            msg: s.msg,
+            app: s.app,
+            since_ms: 0,
+        }
+    }
+}
+
+impl From<HcTerminal> for Pane {
+    fn from(term: HcTerminal) -> Self {
+        let lifecycle = term.lifecycle();
+        let pid = term.foreground.as_ref().and_then(|f| f.pid);
+        let foreground_name = term.foreground.as_ref().and_then(|f| f.name.clone());
+        let foreground_argv = term
+            .foreground
+            .as_ref()
+            .map(|f| f.argv.clone())
+            .unwrap_or_default();
+        let foreground_cwd = term.foreground.as_ref().and_then(|f| f.cwd.clone());
+        let status = term.status.and_then(|st| {
+            if st.state.trim().is_empty()
+                && st.msg.is_none()
+                && st.app.is_none()
+                && st.kind.is_none()
+            {
+                None
+            } else {
+                let mut ps = ProgramStatus::from(st);
+                ps.since_ms = term.status_ms.unwrap_or(0);
+                Some(ps)
+            }
+        });
+        let (
+            first_message_sent,
+            first_message_started,
+            first_message_turn,
+            first_message_reason,
+        ) = match term.first_message {
+            Some(fm) => (Some(fm.sent), fm.started, fm.turn, fm.reason),
+            None => (None, None, None, None),
+        };
+        Pane {
+            id: term.address,
+            name: term.name,
+            cwd: term.cwd.unwrap_or_default(),
+            argv: term.argv,
+            pid,
+            labels: term.labels,
+            parent: term.parent,
+            lifecycle,
+            status,
+            created_ms: term.created_ms,
+            foreground_name,
+            foreground_argv,
+            foreground_cwd,
+            state_raw: term.state,
+            reported: term.reported,
+            status_ms: term.status_ms,
+            turn: term.turn,
+            agent: term.agent,
+            where_field: term.r#where,
+            exit_code: term.exit_code,
+            finished_ms: term.finished_ms,
+            reason: term.reason,
+            first_message_sent,
+            first_message_started,
+            first_message_turn,
+            first_message_reason,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct SubscribeResult {
     #[serde(default)]
@@ -533,11 +557,11 @@ pub fn parse_hc_event_line(line: &str) -> Result<HcStreamItem> {
     bail!("unrecognized hc event line: {}", line)
 }
 
-/// Tracks terminals in memory and enforces asymmetric 1.5s clear-hysteresis for `blocked` state.
+/// Tracks panes in memory and enforces asymmetric 1.5s clear-hysteresis for `blocked` state.
 #[derive(Debug, Default, Clone)]
 pub struct FleetTracker {
-    pub terminals: BTreeMap<String, HcTerminal>,
-    /// Maps terminal address -> `(Blocked AttentionState, clear_requested_at_ms)`
+    pub terminals: BTreeMap<String, Pane>,
+    /// Maps pane id -> `(Blocked AttentionState, clear_requested_at_ms)`
     blocked_hold: BTreeMap<String, (AttentionState, Option<i64>)>,
 }
 
@@ -546,26 +570,54 @@ impl FleetTracker {
         Self::default()
     }
 
-    pub fn apply_snapshot(&mut self, terminals: Vec<HcTerminal>, now_ms: i64) {
+    pub fn apply_snapshot<T: Into<Pane>>(&mut self, terminals: Vec<T>, now_ms: i64) {
         let mut next_map = BTreeMap::new();
-        for t in terminals {
+        for item in terminals {
+            let t: Pane = item.into();
             let raw_att = t.raw_attention_state(now_ms);
             if matches!(raw_att, AttentionState::Blocked { .. }) {
-                self.blocked_hold.insert(t.address.clone(), (raw_att, None));
-            } else if t.state == "finished" {
-                self.blocked_hold.remove(&t.address);
-            } else if let Some((_, clear_ts)) = self.blocked_hold.get_mut(&t.address) {
+                self.blocked_hold.insert(t.id.clone(), (raw_att, None));
+            } else if t.is_finished() {
+                self.blocked_hold.remove(&t.id);
+            } else if let Some((_, clear_ts)) = self.blocked_hold.get_mut(&t.id) {
                 match clear_ts {
                     None => *clear_ts = Some(now_ms),
                     Some(since) if now_ms - *since >= BLOCKED_CLEAR_HYSTERESIS_MS => {
-                        self.blocked_hold.remove(&t.address);
+                        self.blocked_hold.remove(&t.id);
                     }
                     _ => {}
                 }
             }
-            next_map.insert(t.address.clone(), t);
+            next_map.insert(t.id.clone(), t);
         }
         self.terminals = next_map;
+    }
+
+    pub fn apply_pane_event(&mut self, event: PaneEvent, now_ms: i64) -> bool {
+        match event {
+            PaneEvent::Created(pane) | PaneEvent::Updated(pane) => {
+                let id = pane.id.clone();
+                if pane.is_finished() {
+                    self.blocked_hold.remove(&id);
+                } else {
+                    let raw_att = pane.raw_attention_state(now_ms);
+                    if matches!(raw_att, AttentionState::Blocked { .. }) {
+                        self.blocked_hold.insert(id.clone(), (raw_att, None));
+                    } else if let Some((_, clear_ts)) = self.blocked_hold.get_mut(&id) {
+                        if clear_ts.is_none() {
+                            *clear_ts = Some(now_ms);
+                        }
+                    }
+                }
+                self.terminals.insert(id, pane);
+                true
+            }
+            PaneEvent::Removed(id) => {
+                self.terminals.remove(&id);
+                self.blocked_hold.remove(&id);
+                true
+            }
+        }
     }
 
     pub fn apply_stream_item(&mut self, item: HcStreamItem, now_ms: i64) -> bool {
@@ -599,12 +651,8 @@ impl FleetTracker {
                             if term.address.is_empty() {
                                 term.address = addr.clone();
                             }
-                            let att = term.raw_attention_state(now_ms);
-                            if matches!(att, AttentionState::Blocked { .. }) {
-                                self.blocked_hold.insert(addr.clone(), (att, None));
-                            }
-                            self.terminals.insert(addr, term);
-                            return true;
+                            let pane: Pane = term.into();
+                            return self.apply_pane_event(PaneEvent::Created(pane), now_ms);
                         }
                         false
                     }
@@ -613,12 +661,15 @@ impl FleetTracker {
                             let entry =
                                 self.terminals
                                     .entry(addr.clone())
-                                    .or_insert_with(|| HcTerminal {
-                                        address: addr,
-                                        state: "live".into(),
+                                    .or_insert_with(|| Pane {
+                                        id: addr,
+                                        state_raw: "live".into(),
                                         ..Default::default()
                                     });
-                            entry.foreground = Some(fg);
+                            entry.foreground_name = fg.name;
+                            entry.foreground_argv = fg.argv;
+                            entry.foreground_cwd = fg.cwd;
+                            entry.pid = fg.pid;
                             return true;
                         }
                         false
@@ -627,15 +678,17 @@ impl FleetTracker {
                         let entry =
                             self.terminals
                                 .entry(addr.clone())
-                                .or_insert_with(|| HcTerminal {
-                                    address: addr.clone(),
-                                    state: "live".into(),
+                                .or_insert_with(|| Pane {
+                                    id: addr.clone(),
+                                    state_raw: "live".into(),
                                     ..Default::default()
                                 });
                         if data.is_null() {
                             entry.status = None;
                         } else if let Ok(st) = serde_json::from_value::<HcStatus>(data) {
-                            entry.status = Some(st);
+                            let mut ps = ProgramStatus::from(st);
+                            ps.since_ms = now_ms;
+                            entry.status = Some(ps);
                             entry.reported = true;
                             entry.status_ms = Some(now_ms);
                         }
@@ -678,9 +731,9 @@ impl FleetTracker {
                             let entry =
                                 self.terminals
                                     .entry(addr.clone())
-                                    .or_insert_with(|| HcTerminal {
-                                        address: addr,
-                                        state: "live".into(),
+                                    .or_insert_with(|| Pane {
+                                        id: addr,
+                                        state_raw: "live".into(),
                                         ..Default::default()
                                     });
                             entry.labels = labels;
@@ -690,7 +743,7 @@ impl FleetTracker {
                     }
                     "finished" => {
                         if let Some(entry) = self.terminals.get_mut(&addr) {
-                            entry.state = "finished".into();
+                            entry.state_raw = "finished".into();
                             entry.finished_ms = Some(now_ms);
                             if let Some(code) = data.get("exit_code").and_then(|c| c.as_i64()) {
                                 entry.exit_code = Some(code as i32);
@@ -698,31 +751,24 @@ impl FleetTracker {
                             if let Some(r) = data.get("reason").and_then(|r| r.as_str()) {
                                 entry.reason = Some(r.to_string());
                             }
+                            entry.lifecycle = AgentLifecycle::Finished {
+                                exit_code: entry.exit_code,
+                                finished_ms: entry.finished_ms,
+                                reason: entry.reason.as_deref().map(sanitize_terminal_text),
+                            };
                         }
                         self.blocked_hold.remove(&addr);
                         true
                     }
-                    "removed" => {
-                        self.terminals.remove(&addr);
-                        self.blocked_hold.remove(&addr);
-                        true
-                    }
+                    "removed" => self.apply_pane_event(PaneEvent::Removed(addr), now_ms),
                     _ => false,
                 }
             }
         }
     }
 
-    pub fn resolved_parent(term: &HcTerminal) -> Option<&str> {
-        term.parent
-            .as_deref()
-            .filter(|p| !p.is_empty())
-            .or_else(|| {
-                term.labels
-                    .get("cockpit.parent")
-                    .map(String::as_str)
-                    .filter(|p| !p.is_empty())
-            })
+    pub fn resolved_parent(term: &Pane) -> Option<&str> {
+        term.resolved_parent()
     }
 
     /// Evaluates effective attention state for `addr` at `now_ms` (Unix epoch milliseconds),
@@ -731,7 +777,7 @@ impl FleetTracker {
         let Some(term) = self.terminals.get(addr) else {
             return AttentionState::Idle;
         };
-        if term.state == "finished" {
+        if term.is_finished() {
             return term.raw_attention_state(now_ms);
         }
         let raw = term.raw_attention_state(now_ms);
@@ -787,7 +833,7 @@ impl FleetTracker {
                 if self
                     .terminals
                     .get(child_id)
-                    .is_some_and(|term| term.state != "finished")
+                    .is_some_and(|term| !term.is_finished())
                 {
                     map.entry(parent.clone())
                         .or_default()
@@ -797,7 +843,7 @@ impl FleetTracker {
         }
 
         for (addr, term) in &self.terminals {
-            if term.state == "finished" {
+            if term.is_finished() {
                 continue;
             }
             if term.labels.get("cockpit.orch.role").map(String::as_str) == Some("worker") {
@@ -1020,11 +1066,12 @@ impl HerdrClient {
         text: &str,
         timeout: Option<Duration>,
     ) -> GuardedSendOutcome {
-        let (_status, mode_res) = classify_terminal_for_send(Some(term), attention_override);
+        let pane: Pane = term.clone().into();
+        let (_status, mode_res) = classify_terminal_for_send(Some(&pane), attention_override);
         match mode_res {
             Ok(mode) => {
                 self.send_guarded_with_mode(
-                    &term.address,
+                    &pane.id,
                     text,
                     mode,
                     timeout.unwrap_or(DEFAULT_HC_SEND_TIMEOUT),
@@ -1439,6 +1486,215 @@ impl HerdrClient {
         }
         let raw = String::from_utf8_lossy(&out.stdout);
         extract_tail_lines(&raw, lines)
+    }
+}
+
+impl Multiplexer for HerdrClient {
+    fn backend_name(&self) -> &str {
+        "herdr"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            native_labels: true,
+            native_status: true,
+            native_events: true,
+            native_guarded_send: true,
+            native_parent: true,
+        }
+    }
+
+    fn probe(&self) -> BoxFuture<'_, Result<RuntimeInfo, RuntimeError>> {
+        Box::pin(async move {
+            let version = self
+                .probe_version()
+                .await
+                .map_err(|e| RuntimeError::ServerDown(e.to_string()))?;
+            Ok(RuntimeInfo {
+                backend: "herdr".to_string(),
+                version,
+                experimental: false,
+            })
+        })
+    }
+
+    fn list(&self) -> BoxFuture<'_, Result<Vec<Pane>, RuntimeError>> {
+        Box::pin(async move {
+            let mut rpc: Option<HcRpcSession> = None;
+            let terms = self
+                .list_terminals_full(&mut rpc)
+                .await
+                .map_err(RuntimeError::Other)?;
+            Ok(terms.into_iter().map(Pane::from).collect())
+        })
+    }
+
+    fn get<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Pane, RuntimeError>> {
+        Box::pin(async move {
+            let out = tokio::time::timeout(
+                Duration::from_secs(5),
+                Command::new(&self.hc_bin)
+                    .args(["get", id, "--json"])
+                    .stdin(Stdio::null())
+                    .output(),
+            )
+            .await;
+
+            if let Ok(Ok(get_out)) = out {
+                if get_out.status.success() {
+                    if let Ok(mut term) = serde_json::from_slice::<HcTerminal>(&get_out.stdout) {
+                        if term.address.is_empty() {
+                            term.address = id.to_string();
+                        }
+                        return Ok(Pane::from(term));
+                    }
+                } else if let Some(info) = parse_hc_json_error(&get_out.stdout, &get_out.stderr) {
+                    if info.kind.as_deref() == Some("not_found") {
+                        return Err(RuntimeError::NotFound(info.message));
+                    }
+                }
+            }
+
+            let mut rpc: Option<HcRpcSession> = None;
+            let term = self
+                .get_terminal(&mut rpc, id)
+                .await
+                .map_err(RuntimeError::Other)?;
+            Ok(Pane::from(term))
+        })
+    }
+
+    fn read_tail<'a>(
+        &'a self,
+        id: &'a str,
+        lines: usize,
+    ) -> BoxFuture<'a, Result<String, RuntimeError>> {
+        Box::pin(async move {
+            self.read_tail_lines(id, lines)
+                .await
+                .map_err(RuntimeError::Other)
+        })
+    }
+
+    fn send_text<'a>(
+        &'a self,
+        id: &'a str,
+        text: &'a str,
+    ) -> BoxFuture<'a, Result<(), RuntimeError>> {
+        Box::pin(async move {
+            let out = tokio::time::timeout(
+                Duration::from_secs(5),
+                Command::new(&self.hc_bin)
+                    .args(["send", id, text, "--json"])
+                    .stdin(Stdio::null())
+                    .output(),
+            )
+            .await
+            .map_err(|_| RuntimeError::Timeout(format!("hc send {id} timed out")))?
+            .map_err(|e| RuntimeError::Other(e.into()))?;
+
+            if !out.status.success() {
+                let info = parse_hc_json_error(&out.stdout, &out.stderr);
+                let msg = info
+                    .map(|i| i.message)
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| format!("hc send {} exited with {}", id, out.status));
+                return Err(RuntimeError::Other(anyhow!(msg)));
+            }
+            Ok(())
+        })
+    }
+
+    fn spawn(&self, req: SpawnRequest) -> BoxFuture<'_, Result<Pane, RuntimeError>> {
+        Box::pin(async move {
+            let borrowed: Vec<(&str, &str)> = req
+                .labels
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let term = self
+                .run_worker_named(
+                    req.parent.as_deref().unwrap_or(""),
+                    &req.cwd,
+                    &borrowed,
+                    &req.argv,
+                    &req.first_message,
+                    req.name.as_deref(),
+                )
+                .await
+                .map_err(RuntimeError::Other)?;
+            Ok(Pane::from(term))
+        })
+    }
+
+    fn set_labels<'a>(
+        &'a self,
+        id: &'a str,
+        labels: &'a [(String, String)],
+    ) -> BoxFuture<'a, Result<(), RuntimeError>> {
+        Box::pin(async move {
+            let mut cmd = Command::new(&self.hc_bin);
+            cmd.arg("label").arg(id);
+            for (k, v) in labels {
+                cmd.arg(format!("{k}={v}"));
+            }
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            let out = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+                .await
+                .map_err(|_| RuntimeError::Timeout(format!("hc label {id} timed out")))?
+                .map_err(|e| RuntimeError::Other(e.into()))?;
+            if !out.status.success() {
+                return Err(RuntimeError::Other(anyhow!(
+                    "hc label {} failed: {}",
+                    id,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    fn close<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), RuntimeError>> {
+        Box::pin(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                Command::new(&self.hc_bin)
+                    .args(["kill", id])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status(),
+            )
+            .await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                Command::new(&self.hc_bin)
+                    .args(["rm", id])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status(),
+            )
+            .await;
+            Ok(())
+        })
+    }
+
+    fn send_guarded_native<'a>(
+        &'a self,
+        id: &'a str,
+        text: &'a str,
+        mode: GuardedSendMode,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Option<GuardedSendOutcome>> {
+        Box::pin(async move {
+            Some(
+                self.send_guarded_with_mode(id, text, mode, timeout)
+                    .await,
+            )
+        })
     }
 }
 
@@ -1998,15 +2254,18 @@ mod tests {
 
     #[test]
     fn test_classify_terminal_for_send_matrix() {
-        let make = |state: &str, status_state: Option<&str>| HcTerminal {
-            address: "t1".into(),
-            state: state.into(),
-            reported: status_state.is_some(),
-            status: status_state.map(|s| HcStatus {
-                state: s.into(),
+        let make = |state: &str, status_state: Option<&str>| -> Pane {
+            HcTerminal {
+                address: "t1".into(),
+                state: state.into(),
+                reported: status_state.is_some(),
+                status: status_state.map(|s| HcStatus {
+                    state: s.into(),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
+            }
+            .into()
         };
 
         assert_eq!(

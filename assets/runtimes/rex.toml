@@ -1,0 +1,35 @@
+# EXPERIMENTAL — commands/flags unverified against official docs/binaries; subject to change during beta.
+name = "rex"
+experimental = true
+timeout_ms = 5000
+not_found_patterns = ["not found", "unknown pane"]
+server_down_patterns = ["server not running", "connection refused"]
+
+[probe]
+[[probe.steps]]
+cmd = ["rex", "--version"]
+
+[list]
+[[list.steps]]
+cmd = ["rex", "ls", "--json"]
+parse = "json"
+items = "/panes"
+fields = { id = "/id", name = "/name", cwd = "/cwd", pid = "/pid", command = "/command" }
+
+[read]
+[[read.steps]]
+cmd = ["rex", "read", "{id}", "-n", "{lines}"]
+
+[send]
+[[send.steps]]
+cmd = ["rex", "send", "{id}", "{text}"]
+
+[spawn]
+id_from = "json:/id"
+
+[[spawn.steps]]
+cmd = ["rex", "spawn", "--json", "--cwd", "{cwd}", "--name", "{name}", "--", "{argv...}"]
+
+[close]
+[[close.steps]]
+cmd = ["rex", "kill", "{id}"]

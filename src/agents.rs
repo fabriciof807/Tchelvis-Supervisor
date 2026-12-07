@@ -1,4 +1,4 @@
-use crate::herdr::HcTerminal;
+use crate::runtime::Pane;
 use crate::model::AgentKind;
 
 /// Canonical known coding agent executable/identifier tokens (all lowercase).
@@ -147,8 +147,8 @@ pub fn is_plain_shell_foreground_parts(
 }
 
 /// Classifies `AgentKind` from explicit `cockpit.agent` label or foreground/launch process names.
-pub fn classify_agent_kind(term: &HcTerminal) -> AgentKind {
-    if term.state != "finished" && term.is_plain_shell_foreground() {
+pub fn classify_agent_kind(term: &Pane) -> AgentKind {
+    if !term.is_finished() && term.is_plain_shell_foreground() {
         return AgentKind::PlainShell;
     }
 
@@ -164,13 +164,11 @@ pub fn classify_agent_kind(term: &HcTerminal) -> AgentKind {
     }
 
     let mut candidates: Vec<&str> = Vec::new();
-    if let Some(fg) = &term.foreground {
-        if let Some(name) = fg.name.as_deref() {
-            candidates.push(name);
-        }
-        for arg in &fg.argv {
-            candidates.push(arg.as_str());
-        }
+    if let Some(name) = term.foreground_name.as_deref() {
+        candidates.push(name);
+    }
+    for arg in &term.foreground_argv {
+        candidates.push(arg.as_str());
     }
     if let Some(agent) = term.agent.as_deref() {
         candidates.push(agent);
@@ -200,7 +198,7 @@ pub fn classify_agent_kind(term: &HcTerminal) -> AgentKind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::herdr::{HcForeground, HcStatus};
+    use crate::runtime::{ProgramState, ProgramStatus};
     use std::collections::BTreeMap;
 
     #[test]
@@ -314,40 +312,31 @@ mod tests {
 
     #[test]
     fn test_classify_agent_kind_cursor_gemini_and_pip() {
-        let cursor_term = HcTerminal {
-            address: "t1".into(),
-            state: "live".into(),
-            foreground: Some(HcForeground {
-                name: Some("cursor".into()),
-                argv: vec!["cursor".into()],
-                ..Default::default()
-            }),
+        let cursor_term = Pane {
+            id: "t1".into(),
+            state_raw: "live".into(),
+            foreground_name: Some("cursor".into()),
+            foreground_argv: vec!["cursor".into()],
             ..Default::default()
         };
         assert_eq!(classify_agent_kind(&cursor_term), AgentKind::CustomAgent);
 
-        let gemini_term = HcTerminal {
-            address: "t2".into(),
-            state: "live".into(),
-            foreground: Some(HcForeground {
-                name: Some("gemini".into()),
-                argv: vec!["gemini".into()],
-                ..Default::default()
-            }),
+        let gemini_term = Pane {
+            id: "t2".into(),
+            state_raw: "live".into(),
+            foreground_name: Some("gemini".into()),
+            foreground_argv: vec!["gemini".into()],
             ..Default::default()
         };
         assert_eq!(classify_agent_kind(&gemini_term), AgentKind::CustomAgent);
 
-        let pip_in_shell = HcTerminal {
-            address: "t3".into(),
-            state: "live".into(),
-            foreground: Some(HcForeground {
-                name: Some("-zsh".into()),
-                argv: vec!["-zsh".into(), "-c".into(), "pip".into()],
-                ..Default::default()
-            }),
-            status: Some(HcStatus {
-                state: "working".into(),
+        let pip_in_shell = Pane {
+            id: "t3".into(),
+            state_raw: "live".into(),
+            foreground_name: Some("-zsh".into()),
+            foreground_argv: vec!["-zsh".into(), "-c".into(), "pip".into()],
+            status: Some(ProgramStatus {
+                state: ProgramState::Working,
                 app: Some("zsh".into()),
                 ..Default::default()
             }),

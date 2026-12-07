@@ -1,11 +1,11 @@
-use crate::herdr::{FleetTracker, HcTerminal, HerdrClient};
+use crate::herdr::FleetTracker;
 use crate::model::AttentionState;
 use crate::orch::store::OrchStore;
 use crate::orch::{
     DispatchStatus, ReconcileOutcome, BLOCKED_SUPERVISOR_GRACE_MS, TERMINAL_APPEAR_GRACE_MS,
     WORKER_DONE_QUIET_MS,
 };
-use crate::runtime::TerminalRuntime;
+use crate::runtime::{Multiplexer, Pane};
 use anyhow::Result;
 
 pub struct OrchReconciler;
@@ -13,16 +13,16 @@ pub struct OrchReconciler;
 impl OrchReconciler {
     pub async fn reconcile_active_dispatches(
         store: &OrchStore,
-        herdr: &HerdrClient,
+        runtime: &dyn Multiplexer,
         tracker: &FleetTracker,
         now_ms: i64,
     ) -> Result<ReconcileOutcome> {
-        Self::reconcile_active_dispatches_with_runtime(store, herdr, tracker, now_ms).await
+        Self::reconcile_active_dispatches_with_runtime(store, runtime, tracker, now_ms).await
     }
 
     pub async fn reconcile_active_dispatches_with_runtime(
         store: &OrchStore,
-        runtime: &dyn TerminalRuntime,
+        runtime: &dyn Multiplexer,
         tracker: &FleetTracker,
         now_ms: i64,
     ) -> Result<ReconcileOutcome> {
@@ -35,14 +35,14 @@ impl OrchReconciler {
             }
 
             let tracked = tracker.terminals.get(&disp.assignee_terminal);
-            let mut probed: Option<HcTerminal> = None;
+            let mut probed: Option<Pane> = None;
             let term = match tracked {
                 Some(t) => Some(t),
                 None => {
                     if now_ms.saturating_sub(disp.created_at_ms) < TERMINAL_APPEAR_GRACE_MS {
                         continue;
                     }
-                    if let Ok(live) = runtime.get_terminal(&disp.assignee_terminal).await {
+                    if let Ok(live) = runtime.get(&disp.assignee_terminal).await {
                         probed = Some(live);
                     }
                     probed.as_ref()
@@ -53,7 +53,7 @@ impl OrchReconciler {
                 term.is_some_and(|t| t.created_ms.is_some_and(|c| c != disp.terminal_created_ms));
             let exited_or_errored = match term {
                 None => true,
-                Some(t) => recreated || t.state == "finished" || t.status_name() == Some("error"),
+                Some(t) => recreated || t.is_finished() || t.status_name() == Some("error"),
             };
 
             if exited_or_errored {
@@ -61,7 +61,7 @@ impl OrchReconciler {
                 let same_instance = !recreated && term.is_some();
                 let tail = if same_instance {
                     runtime
-                        .read_tail_lines(&disp.assignee_terminal, 20)
+                        .read_tail(&disp.assignee_terminal, 20)
                         .await
                         .unwrap_or_default()
                 } else {
@@ -132,7 +132,7 @@ impl OrchReconciler {
                     let msg_id = format!("msg_block_{}_{}", disp.id, term.turn);
                     if !store.has_message(&msg_id)? {
                         let tail = runtime
-                            .read_tail_lines(&disp.assignee_terminal, 25)
+                            .read_tail(&disp.assignee_terminal, 25)
                             .await
                             .unwrap_or_default();
                         if store
@@ -164,7 +164,7 @@ impl OrchReconciler {
                 let idle_since = disp.idle_since_ms.unwrap_or(now_ms);
                 if now_ms - idle_since >= WORKER_DONE_QUIET_MS {
                     let tail = runtime
-                        .read_tail_lines(&disp.assignee_terminal, 25)
+                        .read_tail(&disp.assignee_terminal, 25)
                         .await
                         .unwrap_or_default();
                     if store
@@ -191,7 +191,7 @@ impl OrchReconciler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::herdr::{HcStatus, HcTerminal};
+    use crate::herdr::{HcStatus, HcTerminal, HerdrClient};
     use crate::orch::{DispatchContext, OrchRun, OrchTask, RunStatus, TaskStatus};
     use std::fs;
 

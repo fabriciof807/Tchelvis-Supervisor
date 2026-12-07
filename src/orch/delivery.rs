@@ -1,10 +1,8 @@
-use crate::herdr::{
-    classify_terminal_for_send, FleetTracker, GuardedSendOutcome, HcTerminal, HerdrClient,
-    DEFAULT_HC_SEND_TIMEOUT,
-};
+use crate::herdr::{classify_terminal_for_send, FleetTracker, DEFAULT_HC_SEND_TIMEOUT};
 use crate::orch::store::OrchStore;
 use crate::orch::DeliveryOutcome;
-use crate::runtime::TerminalRuntime;
+use crate::runtime::guarded::send_guarded;
+use crate::runtime::{GuardedSendOutcome, Multiplexer, Pane};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -56,7 +54,7 @@ fn compute_backoff_ms(consecutive_failures: u32) -> i64 {
 
 fn tracker_status_label(
     tracker: &FleetTracker,
-    term: Option<&HcTerminal>,
+    term: Option<&Pane>,
     target_terminal: &str,
     now_ms: i64,
 ) -> String {
@@ -98,7 +96,7 @@ pub struct ScheduleOutcome {
 }
 
 pub struct DeliveryScheduler {
-    runtime: Arc<dyn TerminalRuntime>,
+    runtime: Arc<dyn Multiplexer>,
     send_timeout: Duration,
     in_flight: HashSet<String>,
     target_states: HashMap<(String, String), TargetDeliveryState>,
@@ -107,15 +105,15 @@ pub struct DeliveryScheduler {
 }
 
 impl DeliveryScheduler {
-    pub fn new(herdr: HerdrClient) -> Self {
-        Self::with_timeout(herdr, DEFAULT_HC_SEND_TIMEOUT)
+    pub fn new(runtime: Arc<dyn Multiplexer>) -> Self {
+        Self::with_runtime(runtime, DEFAULT_HC_SEND_TIMEOUT)
     }
 
-    pub fn with_timeout(herdr: HerdrClient, send_timeout: Duration) -> Self {
-        Self::with_runtime(Arc::new(herdr), send_timeout)
+    pub fn with_timeout(runtime: Arc<dyn Multiplexer>, send_timeout: Duration) -> Self {
+        Self::with_runtime(runtime, send_timeout)
     }
 
-    pub fn with_runtime(runtime: Arc<dyn TerminalRuntime>, send_timeout: Duration) -> Self {
+    pub fn with_runtime(runtime: Arc<dyn Multiplexer>, send_timeout: Duration) -> Self {
         let (done_tx, done_rx) = mpsc::unbounded_channel();
         Self {
             runtime,
@@ -277,9 +275,14 @@ impl DeliveryScheduler {
                     let run_id = target.run_id.clone();
                     let pending_count = target.pending_count;
                     tokio::spawn(async move {
-                        let result = runtime
-                            .send_guarded(&target_terminal, &pointer, mode, timeout)
-                            .await;
+                        let result = send_guarded(
+                            runtime.as_ref(),
+                            &target_terminal,
+                            &pointer,
+                            mode,
+                            timeout,
+                        )
+                        .await;
                         let _ = tx.send(CompletedSend {
                             target_terminal,
                             run_id,
@@ -439,13 +442,28 @@ impl OrchDeliveryCoordinator {
         format_pointer_line(run_id, count, age_ms)
     }
 
-    pub async fn deliver_pending_pointers(
+    pub async fn deliver_pending_pointers<M: Multiplexer + Clone + 'static>(
         store: &OrchStore,
-        herdr: &HerdrClient,
+        mux: &M,
         tracker: &FleetTracker,
         now_ms: i64,
     ) -> Result<DeliveryOutcome> {
-        let mut scheduler = DeliveryScheduler::new(herdr.clone());
+        Self::deliver_pending_pointers_with_runtime(
+            store,
+            Arc::new(mux.clone()),
+            tracker,
+            now_ms,
+        )
+        .await
+    }
+
+    pub async fn deliver_pending_pointers_with_runtime(
+        store: &OrchStore,
+        runtime: Arc<dyn Multiplexer>,
+        tracker: &FleetTracker,
+        now_ms: i64,
+    ) -> Result<DeliveryOutcome> {
+        let mut scheduler = DeliveryScheduler::new(runtime);
         let sched_out = scheduler.schedule_pending(store, tracker, now_ms)?;
         let mut outcome = DeliveryOutcome {
             delivered_count: 0,
@@ -468,14 +486,14 @@ impl OrchDeliveryCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::herdr::{parse_hc_event_line, HcStatus, HcTerminal};
+    use crate::herdr::{parse_hc_event_line, HcStatus, HcTerminal, HerdrClient};
     use crate::orch::{
         DispatchContext, DispatchStatus, OrchRun, OrchTask, PointerState, RunStatus, TaskStatus,
         POINTER_RETRY_BACKOFF_MS,
     };
     use std::fs;
 
-    fn make_terminal(address: &str, state: &str, status_state: &str) -> HcTerminal {
+    fn make_terminal(address: &str, state: &str, status_state: &str) -> Pane {
         HcTerminal {
             address: address.to_string(),
             state: state.to_string(),
@@ -487,6 +505,7 @@ mod tests {
             created_ms: Some(1_000),
             ..Default::default()
         }
+        .into()
     }
 
     #[test]
@@ -1064,7 +1083,7 @@ mod tests {
         tracker.apply_snapshot(vec![make_terminal("t1b3", "live", "idle")], 1_000);
 
         let (raw_logs, _log_guard) = capture_info_logs();
-        let mut scheduler = DeliveryScheduler::new(herdr);
+        let mut scheduler = DeliveryScheduler::new(Arc::new(herdr));
 
         // Simulate 1 minute (60,000 ms) of 500 ms daemon ticks with an injected clock, no real sleeps.
         let mut now_ms = 1_000_i64;
@@ -1149,7 +1168,7 @@ mod tests {
         tracker.apply_snapshot(vec![make_terminal("t1", "live", "idle")], 1_000);
 
         let (raw_logs, _log_guard) = capture_info_logs();
-        let mut scheduler = DeliveryScheduler::with_timeout(herdr, Duration::from_millis(50));
+        let mut scheduler = DeliveryScheduler::with_timeout(Arc::new(herdr), Duration::from_millis(50));
 
         // 1. Scheduling spawns background send and returns immediately without waiting on hc
         let start = std::time::Instant::now();

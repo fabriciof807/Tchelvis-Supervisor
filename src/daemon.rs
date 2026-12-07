@@ -1,5 +1,9 @@
 use crate::config::{CockpitConfig, CockpitPaths};
-use crate::herdr::{parse_hc_event_line, FleetTracker, HcRpcSession, HerdrClient};
+use crate::herdr::{parse_hc_event_line, FleetTracker, HerdrClient};
+use crate::runtime::polling::PollingEventSource;
+use crate::runtime::select::select_runtime;
+use crate::runtime::Multiplexer;
+use std::sync::Arc;
 use crate::model::{IpcOp, IpcRequest};
 use crate::orch::delivery::{DeliveryScheduler, ScheduleOutcome};
 use crate::orch::reconciler::OrchReconciler;
@@ -140,14 +144,14 @@ fn has_active_work(
 
 async fn run_orch_cycle(
     orch_store: &OrchStore,
-    herdr: &HerdrClient,
+    runtime: &dyn Multiplexer,
     delivery_scheduler: &mut DeliveryScheduler,
     tracker: &FleetTracker,
     ts_ms: i64,
     source: &str,
 ) -> (crate::orch::ReconcileOutcome, ScheduleOutcome) {
     let reconcile_outcome = match OrchReconciler::reconcile_active_dispatches(
-        orch_store, herdr, tracker, ts_ms,
+        orch_store, runtime, tracker, ts_ms,
     )
     .await
     {
@@ -263,21 +267,53 @@ pub async fn run_daemon_with_idle_timeout(
     custom_socket: Option<PathBuf>,
     idle_timeout: Duration,
 ) -> Result<()> {
-    run_daemon_with_herdr(
-        cfg,
-        paths,
-        custom_socket,
-        HerdrClient::default(),
-        idle_timeout,
-    )
-    .await
+    match select_runtime(&cfg, &paths).await {
+        Ok(selected) => {
+            let herdr_events = if selected.backend == "herdr" {
+                Some(HerdrClient::default())
+            } else {
+                None
+            };
+            run_daemon_with_runtime(
+                cfg,
+                paths,
+                custom_socket,
+                selected.mux,
+                herdr_events,
+                idle_timeout,
+            )
+            .await
+        }
+        Err(_) => {
+            run_daemon_with_herdr(
+                cfg,
+                paths,
+                custom_socket,
+                HerdrClient::default(),
+                idle_timeout,
+            )
+            .await
+        }
+    }
 }
 
 async fn run_daemon_with_herdr(
-    _cfg: CockpitConfig,
+    cfg: CockpitConfig,
     paths: CockpitPaths,
     custom_socket: Option<PathBuf>,
     herdr: HerdrClient,
+    idle_timeout: Duration,
+) -> Result<()> {
+    let runtime: Arc<dyn Multiplexer> = Arc::new(herdr.clone());
+    run_daemon_with_runtime(cfg, paths, custom_socket, runtime, Some(herdr), idle_timeout).await
+}
+
+pub async fn run_daemon_with_runtime(
+    cfg: CockpitConfig,
+    paths: CockpitPaths,
+    custom_socket: Option<PathBuf>,
+    runtime: Arc<dyn Multiplexer>,
+    herdr_events: Option<HerdrClient>,
     idle_timeout: Duration,
 ) -> Result<()> {
     paths.ensure_dirs()?;
@@ -297,25 +333,31 @@ async fn run_daemon_with_herdr(
     fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
 
     let orch_store = OrchStore::open(&paths.orch_db_file())?;
-    let mut rpc: Option<HcRpcSession> = None;
     let mut tracker = FleetTracker::new();
     let pid = std::process::id();
 
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let mut herdr_connected = match herdr.list_terminals_full(&mut rpc).await {
+    let mut herdr_connected = match runtime.list().await {
         Ok(terms) => {
             tracker.apply_snapshot(terms, now_ms);
             true
         }
-        Err(_) => {
-            rpc = None;
-            false
-        }
+        Err(_) => false,
     };
 
     let (orch_wake_tx, mut orch_wake_rx) = mpsc::channel::<()>(32);
-    let mut event_child_and_reader = herdr.spawn_events_stream().ok();
+    let mut event_child_and_reader = herdr_events
+        .as_ref()
+        .and_then(|h| h.spawn_events_stream().ok());
     let mut event_buf: Vec<u8> = Vec::new();
+    let (mut pane_event_rx, poll_handle) = if runtime.capabilities().native_events {
+        (runtime.events(), None)
+    } else {
+        let poll_ms = cfg.runtime.poll_interval_ms.max(100);
+        let (rx, handle) =
+            PollingEventSource::spawn(Arc::clone(&runtime), Duration::from_millis(poll_ms));
+        (Some(rx), Some(handle))
+    };
 
     let tick_ms = if !idle_timeout.is_zero() && idle_timeout < Duration::from_millis(500) {
         (idle_timeout.as_millis() as u64 / 3).max(10)
@@ -324,11 +366,12 @@ async fn run_daemon_with_herdr(
     };
     let mut orch_tick = tokio::time::interval(Duration::from_millis(tick_ms));
     let mut reconcile_tick = tokio::time::interval(Duration::from_secs(5));
-    let mut delivery_scheduler = DeliveryScheduler::new(herdr.clone());
+    let mut delivery_scheduler = DeliveryScheduler::new(Arc::clone(&runtime));
     let mut last_active = Instant::now();
 
     loop {
         let has_event_stream = event_child_and_reader.is_some();
+        let has_pane_event_rx = pane_event_rx.is_some();
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 break;
@@ -356,7 +399,7 @@ async fn run_daemon_with_herdr(
                 }
                 let _ = run_orch_cycle(
                     &orch_store,
-                    &herdr,
+                    runtime.as_ref(),
                     &mut delivery_scheduler,
                     &tracker,
                     ts_ms,
@@ -422,16 +465,46 @@ async fn run_daemon_with_herdr(
                 if stream_closed {
                     kill_and_reap_events_child(&mut event_child_and_reader).await;
                     event_buf.clear();
-                    if rpc.is_none() {
-                        herdr_connected = false;
-                    }
                 }
 
                 if any_changed && has_active_work(&orch_store, &delivery_scheduler, ts_ms) {
                     last_active = Instant::now();
                     let _ = run_orch_cycle(
                         &orch_store,
-                        &herdr,
+                        runtime.as_ref(),
+                        &mut delivery_scheduler,
+                        &tracker,
+                        ts_ms,
+                        "event",
+                    )
+                    .await;
+                }
+            }
+            Some(ev) = async {
+                if let Some(ref mut rx) = pane_event_rx {
+                    rx.recv().await
+                } else {
+                    std::future::pending().await
+                }
+            }, if has_pane_event_rx => {
+                let ts_ms = chrono::Utc::now().timestamp_millis();
+                herdr_connected = true;
+                let mut any_changed = tracker.apply_pane_event(ev, ts_ms);
+                if let Some(ref mut rx) = pane_event_rx {
+                    for _ in 0..MAX_DRAIN_EVENT_LINES {
+                        match rx.try_recv() {
+                            Ok(next_ev) => {
+                                any_changed |= tracker.apply_pane_event(next_ev, ts_ms);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                if any_changed && has_active_work(&orch_store, &delivery_scheduler, ts_ms) {
+                    last_active = Instant::now();
+                    let _ = run_orch_cycle(
+                        &orch_store,
+                        runtime.as_ref(),
                         &mut delivery_scheduler,
                         &tracker,
                         ts_ms,
@@ -446,7 +519,7 @@ async fn run_daemon_with_herdr(
                     last_active = Instant::now();
                     let _ = run_orch_cycle(
                         &orch_store,
-                        &herdr,
+                        runtime.as_ref(),
                         &mut delivery_scheduler,
                         &tracker,
                         ts_ms,
@@ -465,13 +538,15 @@ async fn run_daemon_with_herdr(
                 let ts_ms = chrono::Utc::now().timestamp_millis();
                 if event_child_and_reader.is_none() {
                     event_buf.clear();
-                    event_child_and_reader = herdr.spawn_events_stream().ok();
+                    event_child_and_reader = herdr_events
+                        .as_ref()
+                        .and_then(|h| h.spawn_events_stream().ok());
                 }
                 if !has_active_work(&orch_store, &delivery_scheduler, ts_ms) {
                     continue;
                 }
                 last_active = Instant::now();
-                match herdr.list_terminals_full(&mut rpc).await {
+                match runtime.list().await {
                     Ok(terms) => {
                         herdr_connected = true;
                         tracker.apply_snapshot(terms, ts_ms);
@@ -485,7 +560,7 @@ async fn run_daemon_with_herdr(
                         }
                         let _ = run_orch_cycle(
                             &orch_store,
-                            &herdr,
+                            runtime.as_ref(),
                             &mut delivery_scheduler,
                             &tracker,
                             ts_ms,
@@ -494,8 +569,7 @@ async fn run_daemon_with_herdr(
                         .await;
                     }
                     Err(err) => {
-                        tracing::warn!("herdr list_terminals_full failed during reconcile: {err:#}");
-                        rpc = None;
+                        tracing::warn!("runtime list failed during reconcile: {err:#}");
                         herdr_connected = false;
                     }
                 }
@@ -503,6 +577,9 @@ async fn run_daemon_with_herdr(
         }
     }
 
+    if let Some(handle) = poll_handle {
+        handle.abort();
+    }
     kill_and_reap_events_child(&mut event_child_and_reader).await;
     let _ = fs::remove_file(&sock_path);
     Ok(())

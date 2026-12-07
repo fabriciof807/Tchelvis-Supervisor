@@ -63,6 +63,42 @@ impl Default for AssistantConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusShimMode {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeConfig {
+    #[serde(default)]
+    pub backend: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default = "default_runtime_poll_interval_ms")]
+    pub poll_interval_ms: u64,
+    #[serde(default)]
+    pub status_shim: StatusShimMode,
+}
+
+fn default_runtime_poll_interval_ms() -> u64 {
+    1000
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            backend: None,
+            profile: None,
+            poll_interval_ms: default_runtime_poll_interval_ms(),
+            status_shim: StatusShimMode::default(),
+        }
+    }
+}
+
 /// A repository to always show as a board tab (`[[projects]]` in config.toml).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectConfig {
@@ -78,6 +114,8 @@ pub struct CockpitConfig {
     #[serde(default)]
     pub assistant: AssistantConfig,
     #[serde(default)]
+    pub runtime: RuntimeConfig,
+    #[serde(default)]
     pub projects: Vec<ProjectConfig>,
 }
 
@@ -91,6 +129,7 @@ impl Default for CockpitConfig {
             schema_version: CONFIG_SCHEMA_VERSION,
             theme: None,
             assistant: AssistantConfig::default(),
+            runtime: RuntimeConfig::default(),
             projects: Vec::new(),
         }
     }

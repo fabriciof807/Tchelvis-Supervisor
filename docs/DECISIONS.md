@@ -1,5 +1,13 @@
 # Decisions
 
+## 2026-12-07 - Multiplexer-agnostic terminal runtime
+
+- **Decision:** decouple the core from Herdr so `orch`, `loops`, `daemon`, `tui`, and `doctor` depend only on 5 universal multiplexer primitives (`list`, `read_tail`, `send_text`, `spawn`, `close`), plus `probe`.
+- **Decision:** move labels, parent-child tracking, event streaming, guarded send, and agent status detection into tchelvis services (`orch.db` `PaneStore`, `PollingEventSource` diffing snapshots, and a `tchelvis exec` PTY shim parsing OSC 7501).
+- **Decision:** adopt the OSC 7501 (Program Status Protocol) shape (`ProgramStatus`) as the neutral status model.
+- **Decision:** ship two Rust backends — `herdr` (default, native) and a generic `command` backend driven by TOML profiles. `tmux` ships as a stable `command` profile (a native `tmux` backend is deferred until measured need); `Rex`, `Tern`, and `zellij` are experimental TOML profiles only, with no tool-specific Rust code while Rex and Tern remain in beta.
+- **Rationale:** lets users choose alternative multiplexers without recompiling, absorbs Rex/Tern beta churn in declarative config, and leverages `tmux`'s stable CLI as the acceptance bar for the generic backend. Spec: `docs/superpowers/specs/2026-12-07-multiplexer-agnostic-runtime-design.md`.
+
 ## 2026-12-05 - TUI UX mockup adaptation and the Workflow's return
 
 - **Decision (reverts "Terminology: block, loop, workflow, pipeline"):** the `[2] Workflows & Loops` tab is back (the label `[2] Loops` is reverted) with three sub-tabs, `[1] Workflows`, `[2] Loops` and `[3] Blocks` (keys `1`/`2`/`3` inside the tab; the "`3` ignored" rule is reverted).

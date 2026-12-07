@@ -1,0 +1,35 @@
+# EXPERIMENTAL — commands/flags unverified against official docs/binaries; subject to change during beta.
+name = "tern"
+experimental = true
+timeout_ms = 5000
+not_found_patterns = ["session not found", "unknown session"]
+server_down_patterns = ["daemon not running", "connection refused"]
+
+[probe]
+[[probe.steps]]
+cmd = ["tern", "--version"]
+
+[list]
+[[list.steps]]
+cmd = ["tern", "status", "--json"]
+parse = "json"
+items = "/sessions"
+fields = { id = "/id", name = "/name", cwd = "/cwd", pid = "/pid", command = "/agent" }
+
+[read]
+[[read.steps]]
+cmd = ["tern", "read", "{id}", "-n", "{lines}"]
+
+[send]
+[[send.steps]]
+cmd = ["tern", "send", "{id}", "{text}"]
+
+[spawn]
+id_from = "stdout-trim"
+
+[[spawn.steps]]
+cmd = ["tern", "new", "--cwd", "{cwd}", "--name", "{name}", "--", "{argv...}"]
+
+[close]
+[[close.steps]]
+cmd = ["tern", "close", "{id}"]

@@ -19,8 +19,9 @@ arrives in the same mailbox. In both cases the coordinator
 
 ## Pieces
 
-- **Coordinator**: the agent that plans the work. It runs in a Herdr terminal
-  and is bound to a **run**.
+- **Coordinator**: the agent that plans the work. It runs in a multiplexer terminal
+  (Herdr by default, or `tmux` / another runtime via `[runtime]` or
+  `TCHELVIS_RUNTIME`) and is bound to a **run**.
 - **Worker**: a child agent (`claude`, `codex`, `gemini`, `opencode`, `pi`,
   `agy`, or any command) that runs one **dispatch** of one **task**.
 - **Run**: one orchestration session, identified by `run_id`. It holds the task
@@ -32,8 +33,9 @@ arrives in the same mailbox. In both cases the coordinator
   directives) stored in `~/.local/share/tchelvis/orch.db` (SQLite).
 - **Daemon**: `tchelvis daemon`. It reads the mailbox and wakes the right
   terminal with a one-line pointer. It makes no LLM decisions.
-- **Herdr terminals**: each worker, and each loop, lives in a Herdr terminal
-  (`hc` is the Herdr CLI). You can attach to any of them to watch.
+- **Multiplexer terminals**: each worker, and each loop, lives in a terminal
+  pane (Herdr `hc` by default, or `tmux` / another profile via `[runtime]` or
+  `TCHELVIS_RUNTIME`). You can attach to any of them to watch.
 
 ## Flow
 
@@ -51,12 +53,12 @@ recovery path described below, not by assuming it finished.
 ## First use, step by step
 
 1. **Install and set up.** Build or install `tchelvis`, then run
-   `tchelvis setup`. The on-demand daemon (`tchelvis daemon`, default idle shutdown 300s) starts by itself when needed. `tchelvis doctor` checks `hc`, `orch.db`, the daemon and the
+   `tchelvis setup`. The on-demand daemon (`tchelvis daemon`, default idle shutdown 300s) starts by itself when needed. `tchelvis doctor` checks the active runtime (`hc`, `tmux`, etc.) and its capabilities, `orch.db`, the daemon and the
    skill.
 2. **Install the skill.** `tchelvis setup` installs `/orchestration-tchelvis`
    for supported agents. Inside your coordinator agent, run
    `/orchestration-tchelvis`, or print the guide with `tchelvis orch skill`.
-3. **Run a one-shot launch.** From the coordinator's Herdr terminal:
+3. **Run a one-shot launch.** From the coordinator's terminal (Herdr by default, or `tmux` / another configured multiplexer):
 
    ```bash
    tchelvis orch launch --agent claude --title "Implement JWT" \
@@ -167,7 +169,7 @@ anything.
 | Command | Purpose |
 | :--- | :--- |
 | `loop check <workflow>` | Validate workflow, config, sandbox and model plan. Spends no tokens. `--live` also probes models. |
-| `loop run <workflow> [prompt] --detach` | Start the run in a background Herdr terminal and print `RUN_ID`. `--ticket <id>` binds a ticket from `orch.db` (loading its briefing and `gate_cmds`); `--gate-cmd <cmd>` injects extra gate commands; `--input-file <path>` reads the task from a file; `--from-head` ignores uncommitted changes; `--strict` requires a clean working tree (overrides `dirty_tree_policy`); `--use stage=cli[:model]` overrides a model. Exit codes without `--detach`: `0` PASS, `1` ERROR, `2` usage, `3` ESCALATE, `4` CANCELLED. |
+| `loop run <workflow> [prompt] --detach` | Start the run in a background terminal and print `RUN_ID`. `--ticket <id>` binds a ticket from `orch.db` (loading its briefing and `gate_cmds`); `--gate-cmd <cmd>` injects extra gate commands; `--input-file <path>` reads the task from a file; `--from-head` ignores uncommitted changes; `--strict` requires a clean working tree (overrides `dirty_tree_policy`); `--use stage=cli[:model]` overrides a model. Exit codes without `--detach`: `0` PASS, `1` ERROR, `2` usage, `3` ESCALATE, `4` CANCELLED. |
 | `loop list --active` | Show runs still in progress. `--runs` shows all recorded runs. |
 | `loop status [run_id] --json` | Current or final state (`PASS`, `ERROR`, `ESCALATE`, `CANCELLED`). |
 | `loop result [run_id]` | The five-line summary. |
@@ -195,7 +197,7 @@ anything.
   `~/.config/tchelvis/loops.toml` (and the usual `auto_approve_in_sandbox`).
   The agent then runs as your user with `HOME`, network, the main repository,
   the `tchelvis` state (`~/.config`, `~/.local/share`, `~/.local/state`) and
-  Herdr terminals in reach; `sudo`, `hc` and container sockets are anybody's.
+  multiplexer terminals in reach; `sudo`, `hc`/`tmux` and container sockets are anybody's.
   Line 1 of `loop result`/`loop status` and the report say `SEM SANDBOX`, and
   the ticket coordinator asks before merging such a run. Logins are the normal
   ones from `HOME` (`agy` gets the session bus, so no separate loop login).
@@ -245,14 +247,16 @@ Known limits:
   terminal no longer exists, `tchelvis loop list --runs` shows the run as not
   delivered.
 - **A worker stopped without reporting.** Run `tchelvis orch status --run <run_id>`,
-  then follow `send -> retry -> stop`. Attach to its terminal with `hc attach`
-  to see what it is doing.
+  then follow `send -> retry -> stop`. Attach to its terminal (`hc attach` on Herdr,
+  or your multiplexer's attach command) to see what it is doing.
 - **The loop terminal is not shown as a tab.** Loop terminals are background
-  `hc` terminals named `loop-<RUN_ID>`. They have no pane. Check active and
+  terminals named `loop-<RUN_ID>` (managed by Herdr `hc` or your configured
+  multiplexer). They have no pane. Check active and
   completed runs in `tchelvis tui` (`[1] Board & Runs`, press `o` for raw logs),
   or run `tchelvis loop status <run_id>` / `tchelvis loop list --runs`.
 - **`loop auth login agy` needs a browser.** If the browser does not open,
-  attach to the terminal with `hc attach <addr>` and copy the URL.
+  attach to the terminal (`hc attach <addr>` on Herdr, or your multiplexer's
+  attach command) and copy the URL.
 
 ## Related
 
