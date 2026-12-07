@@ -3365,13 +3365,23 @@ fn validate_domain_tag(tag: &str) -> Result<&str> {
     Ok(trimmed)
 }
 
-fn load_domain_skills(tags: &[String], home_dir: &Path) -> Result<BTreeMap<String, String>> {
+fn load_domain_skills(
+    tags: &[String],
+    repo_root: &Path,
+    home_dir: &Path,
+) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     if tags.is_empty() {
         return Ok(out);
     }
     let canon_home = fs::canonicalize(home_dir)
         .with_context(|| format!("falha ao resolver HOME '{}'", home_dir.display()))?;
+    let canon_repo = fs::canonicalize(repo_root).with_context(|| {
+        format!(
+            "falha ao resolver raiz do repositório '{}'",
+            repo_root.display()
+        )
+    })?;
     let forbidden_roots = [
         canon_home.join(".config/tchelvis"),
         canon_home.join(".local/share/tchelvis"),
@@ -3380,16 +3390,46 @@ fn load_domain_skills(tags: &[String], home_dir: &Path) -> Result<BTreeMap<Strin
 
     for raw_tag in tags {
         let tag = validate_domain_tag(raw_tag)?;
-        let skill_path = home_dir.join(".agents/skills").join(tag).join("SKILL.md");
-        let canon_skill = fs::canonicalize(&skill_path).with_context(|| {
-            format!(
-                "skill de domínio '{tag}' não encontrada em {}",
-                skill_path.display()
-            )
-        })?;
-        if !canon_skill.starts_with(&canon_home) {
+        let candidates = [
+            repo_root.join(".agents/skills").join(tag).join("SKILL.md"),
+            home_dir
+                .join(".agent-hub/skills")
+                .join(tag)
+                .join("SKILL.md"),
+            home_dir.join(".agents/skills").join(tag).join("SKILL.md"),
+        ];
+
+        let mut resolved = None;
+        for candidate in &candidates {
+            match fs::canonicalize(candidate) {
+                Ok(canon) => {
+                    resolved = Some(canon);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "falha ao resolver skill de domínio '{tag}' em {}",
+                            candidate.display()
+                        )
+                    });
+                }
+            }
+        }
+
+        let Some(canon_skill) = resolved else {
+            let searched = candidates
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!("skill de domínio '{tag}' não encontrada (caminhos consultados: {searched})");
+        };
+
+        if !canon_skill.starts_with(&canon_repo) && !canon_skill.starts_with(&canon_home) {
             bail!(
-                "skill de domínio '{tag}' aponta para fora de HOME ({})",
+                "skill de domínio '{tag}' aponta para fora de HOME e do repositório ({})",
                 canon_skill.display()
             );
         }
@@ -3581,9 +3621,6 @@ async fn cmd_run(
             effective_gate_cmds.push(cmd);
         }
     }
-    let domain_skills = load_domain_skills(&effective_domains, &paths.home_dir)
-        .map_err(|e| LoopError::usage(format!("{e:#}")))?;
-
     let use_overrides = parse_use_overrides(&use_overrides_raw)?;
 
     let cfg = load_loops_config_required(paths).map_err(|e| LoopError::usage(format!("{e:#}")))?;
@@ -3594,6 +3631,8 @@ async fn cmd_run(
     }
 
     let repo = find_git_repo_root().map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    let domain_skills = load_domain_skills(&effective_domains, &repo, &paths.home_dir)
+        .map_err(|e| LoopError::usage(format!("{e:#}")))?;
     let (unresolved, origin) =
         load_workflow_unresolved(&workflow_name, Some(&repo), paths, max_cycles)
             .map_err(|e| LoopError::usage(format!("{e:#}")))?;
@@ -7154,32 +7193,148 @@ mod tests {
     }
 
     #[test]
-    fn load_domain_skills_follows_home_symlinks_and_rejects_escapes() {
+    fn load_domain_skills_precedence_repo_over_hub_and_global() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
-        let outside = tmp.path().join("outside");
+        let repo = tmp.path().join("repo");
+
+        let repo_skill = repo.join(".agents/skills/rust-perf");
+        let hub_skill = home.join(".agent-hub/skills/rust-perf");
+        let global_skill = home.join(".agents/skills/rust-perf");
+        fs::create_dir_all(&repo_skill).unwrap();
+        fs::create_dir_all(&hub_skill).unwrap();
+        fs::create_dir_all(&global_skill).unwrap();
+
+        fs::write(repo_skill.join("SKILL.md"), "repo version").unwrap();
+        fs::write(hub_skill.join("SKILL.md"), "hub version").unwrap();
+        fs::write(global_skill.join("SKILL.md"), "global version").unwrap();
+
+        let loaded = load_domain_skills(&["rust-perf".to_string()], &repo, &home).unwrap();
+        assert_eq!(
+            loaded.get("domain-rust-perf.md").map(String::as_str),
+            Some("repo version")
+        );
+    }
+
+    #[test]
+    fn load_domain_skills_fallback_hub_then_global_and_missing_lists_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let hub_a = home.join(".agent-hub/skills/skill-a");
+        let global_a = home.join(".agents/skills/skill-a");
+        let global_b = home.join(".agents/skills/skill-b");
+        fs::create_dir_all(&hub_a).unwrap();
+        fs::create_dir_all(&global_a).unwrap();
+        fs::create_dir_all(&global_b).unwrap();
+
+        fs::write(hub_a.join("SKILL.md"), "hub skill-a").unwrap();
+        fs::write(global_a.join("SKILL.md"), "global skill-a").unwrap();
+        fs::write(global_b.join("SKILL.md"), "global skill-b").unwrap();
+
+        let loaded = load_domain_skills(
+            &["skill-a".to_string(), "skill-b".to_string()],
+            &repo,
+            &home,
+        )
+        .unwrap();
+        assert_eq!(
+            loaded.get("domain-skill-a.md").map(String::as_str),
+            Some("hub skill-a")
+        );
+        assert_eq!(
+            loaded.get("domain-skill-b.md").map(String::as_str),
+            Some("global skill-b")
+        );
+
+        let missing = load_domain_skills(&["missing-skill".to_string()], &repo, &home).unwrap_err();
+        let msg = missing.to_string();
+        assert!(
+            msg.contains(
+                &repo
+                    .join(".agents/skills/missing-skill/SKILL.md")
+                    .display()
+                    .to_string()
+            ),
+            "missing repo path in error: {msg}"
+        );
+        assert!(
+            msg.contains(
+                &home
+                    .join(".agent-hub/skills/missing-skill/SKILL.md")
+                    .display()
+                    .to_string()
+            ),
+            "missing agent-hub path in error: {msg}"
+        );
+        assert!(
+            msg.contains(
+                &home
+                    .join(".agents/skills/missing-skill/SKILL.md")
+                    .display()
+                    .to_string()
+            ),
+            "missing global path in error: {msg}"
+        );
+    }
+
+    #[test]
+    fn load_domain_skills_follows_repo_symlink_to_agent_hub() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
         let hub = home.join(".agent-hub/skills/godot-shaders");
-        let skills_dir = home.join(".agents/skills");
+        let repo_skills = repo.join(".agents/skills");
         fs::create_dir_all(&hub).unwrap();
-        fs::create_dir_all(&skills_dir).unwrap();
-        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&repo_skills).unwrap();
 
         fs::write(hub.join("SKILL.md"), "# Godot Shaders\nUse canvas_item.\n").unwrap();
-        fs::write(outside.join("SKILL.md"), "secret").unwrap();
+        std::os::unix::fs::symlink(&hub, repo_skills.join("godot-shaders")).unwrap();
 
-        std::os::unix::fs::symlink(&hub, skills_dir.join("godot-shaders")).unwrap();
-        std::os::unix::fs::symlink(&outside, skills_dir.join("escape")).unwrap();
-
-        let loaded = load_domain_skills(&["godot-shaders".to_string()], &home).unwrap();
+        let loaded = load_domain_skills(&["godot-shaders".to_string()], &repo, &home).unwrap();
         assert_eq!(
             loaded.get("domain-godot-shaders.md").map(String::as_str),
             Some("# Godot Shaders\nUse canvas_item.\n")
         );
+    }
 
-        let err = load_domain_skills(&["escape".to_string()], &home).unwrap_err();
-        assert!(err.to_string().contains("fora de HOME"), "got: {err}");
+    #[test]
+    fn load_domain_skills_rejects_escapes_and_invalid_tags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        let outside = tmp.path().join("outside");
+        let repo_skills = repo.join(".agents/skills");
+        let home_skills = home.join(".agents/skills");
+        fs::create_dir_all(&repo_skills).unwrap();
+        fs::create_dir_all(&home_skills).unwrap();
+        fs::create_dir_all(&outside).unwrap();
 
-        let bad_tag = load_domain_skills(&["../etc".to_string()], &home).unwrap_err();
-        assert!(bad_tag.to_string().contains("inválida"), "got: {bad_tag}");
+        fs::write(outside.join("SKILL.md"), "secret").unwrap();
+
+        std::os::unix::fs::symlink(&outside, repo_skills.join("escape-repo")).unwrap();
+        std::os::unix::fs::symlink(&outside, home_skills.join("escape-home")).unwrap();
+
+        let err_repo = load_domain_skills(&["escape-repo".to_string()], &repo, &home).unwrap_err();
+        assert!(
+            err_repo.to_string().contains("fora de HOME"),
+            "got: {err_repo}"
+        );
+
+        let err_home = load_domain_skills(&["escape-home".to_string()], &repo, &home).unwrap_err();
+        assert!(
+            err_home.to_string().contains("fora de HOME"),
+            "got: {err_home}"
+        );
+
+        for invalid in ["../etc", "foo/bar", "foo\\bar", ""] {
+            let bad_tag = load_domain_skills(&[invalid.to_string()], &repo, &home).unwrap_err();
+            assert!(
+                bad_tag.to_string().contains("inválida"),
+                "expected invalid tag error for '{invalid}', got: {bad_tag}"
+            );
+        }
     }
 }
