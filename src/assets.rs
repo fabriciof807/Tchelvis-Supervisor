@@ -349,6 +349,8 @@ mod tests {
             "blocked_by:",
             "files:",
             "workflow:",
+            "gate_cmds:",
+            "domain:",
             "run_id:",
             ".loops/tickets/<feature>/",
             ".tickets/<feature>/",

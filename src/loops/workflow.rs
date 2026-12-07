@@ -27,6 +27,10 @@ pub const PRESET_WORKFLOWS: &[(&str, &str)] = &[
         include_str!("../../assets/loops/workflows/worker-reviewer.toml"),
     ),
     (
+        "worker-reviewer-critic",
+        include_str!("../../assets/loops/workflows/worker-reviewer-critic.toml"),
+    ),
+    (
         "worker",
         include_str!("../../assets/loops/workflows/worker.toml"),
     ),
@@ -42,6 +46,7 @@ pub const DEFAULT_ROLES: &[(&str, &str)] = &[
         "reviewer",
         include_str!("../../assets/loops/roles/reviewer.md"),
     ),
+    ("critic", include_str!("../../assets/loops/roles/critic.md")),
 ];
 
 const WORKFLOW_KEYS: &[&str] = &[
@@ -2483,8 +2488,8 @@ next = "done"
     #[test]
     fn presets_validate_with_defaults() {
         let defaults = full_defaults();
-        assert_eq!(PRESET_WORKFLOWS.len(), 3);
-        assert_eq!(DEFAULT_ROLES.len(), 3);
+        assert_eq!(PRESET_WORKFLOWS.len(), 4);
+        assert_eq!(DEFAULT_ROLES.len(), 4);
         for (name, raw) in PRESET_WORKFLOWS {
             let wf = parse_workflow(raw, &defaults)
                 .unwrap_or_else(|e| panic!("preset '{name}' failed validation: {e:?}"));
@@ -3365,7 +3370,7 @@ on_retry = "implement"
     #[test]
     fn validate_loop_for_tui_allows_cycle_feedback_artifacts() {
         let mut roles = BTreeMap::new();
-        for r in ["planner", "worker", "reviewer"] {
+        for r in ["planner", "worker", "reviewer", "critic"] {
             roles.insert(r.to_string(), "VERDICT: PASS\nVERDICT: RETRY\n".to_string());
         }
 

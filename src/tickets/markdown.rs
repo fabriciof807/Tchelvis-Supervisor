@@ -16,6 +16,7 @@ pub struct ParsedTicketFrontmatter {
     pub files: Vec<String>,
     pub workflow: Option<String>,
     pub gate_cmds: Vec<String>,
+    pub domain: Vec<String>,
     pub run_id: Option<String>,
     pub priority: Option<String>,
 }
@@ -194,8 +195,9 @@ pub fn parse_ticket_markdown(raw: &str) -> Result<ParsedTicketMarkdown> {
                     if let Some(val) = unquote_yaml_scalar(item_raw.trim()) {
                         match key {
                             "blocked_by" | "depends_on" => fm.blocked_by.push(val),
-                            "files" => fm.files.push(val),
+                            "files" | "owns" => fm.files.push(val),
                             "gate_cmds" => fm.gate_cmds.push(val),
+                            "domain" => fm.domain.push(val),
                             _ => {}
                         }
                     }
@@ -212,7 +214,10 @@ pub fn parse_ticket_markdown(raw: &str) -> Result<ParsedTicketMarkdown> {
         let val_trimmed = strip_unquoted_comment(val_raw).trim();
 
         if val_trimmed.is_empty()
-            && matches!(key, "blocked_by" | "depends_on" | "files" | "gate_cmds")
+            && matches!(
+                key,
+                "blocked_by" | "depends_on" | "files" | "owns" | "gate_cmds" | "domain"
+            )
         {
             current_list_key = Some(key.to_string());
             continue;
@@ -226,7 +231,7 @@ pub fn parse_ticket_markdown(raw: &str) -> Result<ParsedTicketMarkdown> {
                     fm.status = Some(TicketStatus::from_str(&s)?);
                 }
             }
-            "workflow" => fm.workflow = unquote_yaml_scalar(val_raw),
+            "workflow" | "loop" | "loop_profile" => fm.workflow = unquote_yaml_scalar(val_raw),
             "run_id" => fm.run_id = unquote_yaml_scalar(val_raw),
             "priority" => fm.priority = unquote_yaml_scalar(val_raw),
             "blocked_by" | "depends_on" => {
@@ -236,9 +241,9 @@ pub fn parse_ticket_markdown(raw: &str) -> Result<ParsedTicketMarkdown> {
                     fm.blocked_by.push(single);
                 }
             }
-            "files" => {
+            "files" | "owns" => {
                 if val_trimmed.starts_with('[') {
-                    fm.files = parse_inline_yaml_list(val_raw)?;
+                    fm.files.extend(parse_inline_yaml_list(val_raw)?);
                 } else if let Some(single) = unquote_yaml_scalar(val_raw) {
                     fm.files.push(single);
                 }
@@ -248,6 +253,13 @@ pub fn parse_ticket_markdown(raw: &str) -> Result<ParsedTicketMarkdown> {
                     fm.gate_cmds = parse_inline_yaml_list(val_raw)?;
                 } else if let Some(single) = unquote_yaml_scalar(val_raw) {
                     fm.gate_cmds.push(single);
+                }
+            }
+            "domain" => {
+                if val_trimmed.starts_with('[') {
+                    fm.domain.extend(parse_inline_yaml_list(val_raw)?);
+                } else if let Some(single) = unquote_yaml_scalar(val_raw) {
+                    fm.domain.push(single);
                 }
             }
             _ => {}
@@ -431,6 +443,7 @@ pub fn sync_repo_tickets(
             files: parsed.frontmatter.files,
             workflow: parsed.frontmatter.workflow,
             gate_cmds: parsed.frontmatter.gate_cmds,
+            domain: parsed.frontmatter.domain,
             priority: parsed
                 .frontmatter
                 .priority
@@ -472,6 +485,7 @@ pub struct TicketFilePatch {
     pub files: Option<Vec<String>>,
     pub workflow: Option<Option<String>>,
     pub gate_cmds: Option<Vec<String>>,
+    pub domain: Option<Vec<String>>,
     pub priority: Option<String>,
     pub body: Option<String>,
 }
@@ -537,10 +551,10 @@ pub fn patch_ticket_file(path: &Path, patch: &TicketFilePatch) -> Result<()> {
             .blocked_by
             .as_ref()
             .map(|v| (&["blocked_by", "depends_on"][..], list(v))),
-        patch.files.as_ref().map(|v| (&["files"][..], list(v))),
+        patch.files.as_ref().map(|v| (&["files", "owns"][..], list(v))),
         patch.workflow.as_ref().map(|v| {
             (
-                &["workflow"][..],
+                &["workflow", "loop", "loop_profile"][..],
                 v.as_deref().map(format_yaml_scalar).unwrap_or_default(),
             )
         }),
@@ -548,6 +562,7 @@ pub fn patch_ticket_file(path: &Path, patch: &TicketFilePatch) -> Result<()> {
             .gate_cmds
             .as_ref()
             .map(|v| (&["gate_cmds"][..], list(v))),
+        patch.domain.as_ref().map(|v| (&["domain"][..], list(v))),
         patch
             .priority
             .as_ref()
@@ -704,6 +719,12 @@ pub fn render_loop_ticket_markdown(ticket: &TicketRecord) -> String {
         "gate_cmds: {}\n",
         format_yaml_inline_list(&ticket.gate_cmds)
     ));
+    if !ticket.domain.is_empty() {
+        out.push_str(&format!(
+            "domain: {}\n",
+            format_yaml_inline_list(&ticket.domain)
+        ));
+    }
     match &ticket.active_loop_run_id {
         Some(run_id) if !run_id.is_empty() => {
             out.push_str(&format!("run_id: {}\n", format_yaml_scalar(run_id)))
@@ -880,6 +901,7 @@ Body here.
             files: vec!["src/api.rs".to_string()],
             workflow: Some("implement-gate-review".to_string()),
             gate_cmds: vec!["cargo test --test api".to_string()],
+            domain: vec!["rust-api".to_string()],
             priority: "normal".to_string(),
             source_path: None,
             content_hash: None,
@@ -949,5 +971,35 @@ Body here.
         assert_eq!(t1_after.status, TicketStatus::Running);
         assert_eq!(t1_after.active_loop_run_id.as_deref(), Some("run_abc"));
         assert_eq!(t1_after.worktree_path.as_deref(), Some("/tmp/wt"));
+    }
+
+    #[test]
+    fn parses_owns_loop_profile_and_domain_aliases() {
+        let raw = r#"---
+id: "03"
+title: Shader pass
+status: ready
+depends_on: ["01"]
+owns: [shaders/glow.gdshader, scenes/fx.tscn]
+loop_profile: worker-reviewer-critic
+domain: [godot-shaders, gamedev-vfx]
+---
+## Goal
+Add glow shader.
+"#;
+        let parsed = parse_ticket_markdown(raw).unwrap();
+        assert_eq!(parsed.frontmatter.blocked_by, vec!["01"]);
+        assert_eq!(
+            parsed.frontmatter.files,
+            vec!["shaders/glow.gdshader", "scenes/fx.tscn"]
+        );
+        assert_eq!(
+            parsed.frontmatter.workflow.as_deref(),
+            Some("worker-reviewer-critic")
+        );
+        assert_eq!(
+            parsed.frontmatter.domain,
+            vec!["godot-shaders", "gamedev-vfx"]
+        );
     }
 }

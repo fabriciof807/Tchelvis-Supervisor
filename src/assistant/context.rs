@@ -236,6 +236,7 @@ pub fn apply_assistant_actions(
                     files: files.clone(),
                     workflow: workflow.clone(),
                     gate_cmds: gate_cmds.clone(),
+                    domain: Vec::new(),
                     priority: "normal".to_string(),
                     source_path: None,
                     content_hash: None,

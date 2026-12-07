@@ -9,6 +9,7 @@ pub const MAX_SUMMARY_CHARS: usize = 140;
 pub enum Verdict {
     Pass,
     Retry,
+    Escalate,
 }
 
 impl Verdict {
@@ -16,6 +17,7 @@ impl Verdict {
         match self {
             Self::Pass => "PASS",
             Self::Retry => "RETRY",
+            Self::Escalate => "ESCALATE",
         }
     }
 }
@@ -40,6 +42,7 @@ pub fn parse_verdict(text: &str) -> Option<Verdict> {
     match right.trim().to_ascii_uppercase().as_str() {
         "PASS" => Some(Verdict::Pass),
         "RETRY" => Some(Verdict::Retry),
+        "ESCALATE" => Some(Verdict::Escalate),
         _ => None,
     }
 }
@@ -69,7 +72,12 @@ mod tests {
     fn parse_verdict_cases() {
         assert_eq!(parse_verdict("VERDICT: PASS"), Some(Verdict::Pass));
         assert_eq!(parse_verdict(" **VERDICT: RETRY** "), Some(Verdict::Retry));
+        assert_eq!(
+            parse_verdict(" **VERDICT: ESCALATE** "),
+            Some(Verdict::Escalate)
+        );
         assert_eq!(parse_verdict("`verdict: pass`"), Some(Verdict::Pass));
+        assert_eq!(parse_verdict("`verdict: escalate`"), Some(Verdict::Escalate));
         assert_eq!(
             parse_verdict("Tudo conferido.\nVERDICT: PASS\n\n   \n"),
             Some(Verdict::Pass)
@@ -87,6 +95,9 @@ mod tests {
         let text = "Detalhes\n\x1b[32mResumo\tcom   controle\x1b[0m\n\nVERDICT: PASS\n\n";
         let line = summary_line(text);
         assert_eq!(line, "Resumo com   controle");
+
+        let esc = "Spec ambígua\nVERDICT: ESCALATE\n";
+        assert_eq!(summary_line(esc), "Spec ambígua");
 
         let long = format!("{}\nVERDICT: RETRY\n", "x".repeat(300));
         let truncated = summary_line(&long);

@@ -301,6 +301,7 @@ pub fn execute_ticket_command(cmd: TicketCommands, paths: &CockpitPaths) -> Resu
                 files,
                 workflow,
                 gate_cmds,
+                domain: Vec::new(),
                 priority: priority.unwrap_or_else(|| "normal".to_string()),
                 source_path: None,
                 content_hash: None,

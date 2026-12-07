@@ -215,6 +215,7 @@ mod tests {
             files: vec![],
             workflow: None,
             gate_cmds: vec![],
+            domain: vec![],
             priority: "normal".to_string(),
             source_path: None,
             content_hash: None,

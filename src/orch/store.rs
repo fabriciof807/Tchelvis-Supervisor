@@ -200,6 +200,7 @@ impl OrchStore {
                 files_json TEXT NOT NULL DEFAULT '[]',
                 workflow TEXT,
                 gate_cmds_json TEXT NOT NULL DEFAULT '[]',
+                domain_json TEXT NOT NULL DEFAULT '[]',
                 priority TEXT NOT NULL DEFAULT 'normal',
                 source_path TEXT,
                 content_hash TEXT,
@@ -219,6 +220,23 @@ impl OrchStore {
             CREATE INDEX IF NOT EXISTS idx_tickets_loop_run ON tickets(active_loop_run_id);
             ",
         )?;
+        let mut has_domain_json = false;
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(tickets)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for col in cols {
+                if col? == "domain_json" {
+                    has_domain_json = true;
+                    break;
+                }
+            }
+        }
+        if !has_domain_json {
+            conn.execute(
+                "ALTER TABLE tickets ADD COLUMN domain_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -2548,7 +2566,8 @@ impl OrchStore {
         let blocked_by_json: String = r.get(5)?;
         let files_json: String = r.get(6)?;
         let gate_cmds_json: String = r.get(8)?;
-        let last_cycle_i64: Option<i64> = r.get(14)?;
+        let domain_json: String = r.get(9)?;
+        let last_cycle_i64: Option<i64> = r.get(15)?;
         Ok(TicketRecord {
             id: r.get(0)?,
             repo_root: r.get(1)?,
@@ -2559,18 +2578,19 @@ impl OrchStore {
             files: serde_json::from_str(&files_json).unwrap_or_default(),
             workflow: r.get(7)?,
             gate_cmds: serde_json::from_str(&gate_cmds_json).unwrap_or_default(),
-            priority: r.get(9)?,
-            source_path: r.get(10)?,
-            content_hash: r.get(11)?,
-            briefing_md: r.get(12)?,
-            active_loop_run_id: r.get(13)?,
+            domain: serde_json::from_str(&domain_json).unwrap_or_default(),
+            priority: r.get(10)?,
+            source_path: r.get(11)?,
+            content_hash: r.get(12)?,
+            briefing_md: r.get(13)?,
+            active_loop_run_id: r.get(14)?,
             last_cycle: last_cycle_i64.map(|c| c.max(0) as u32),
-            last_stage: r.get(15)?,
-            last_verdict: r.get(16)?,
-            summary_md: r.get(17)?,
-            worktree_path: r.get(18)?,
-            created_at_ms: r.get(19)?,
-            updated_at_ms: r.get(20)?,
+            last_stage: r.get(16)?,
+            last_verdict: r.get(17)?,
+            summary_md: r.get(18)?,
+            worktree_path: r.get(19)?,
+            created_at_ms: r.get(20)?,
+            updated_at_ms: r.get(21)?,
         })
     }
 
@@ -2579,17 +2599,18 @@ impl OrchStore {
         let blocked_by_json = serde_json::to_string(&ticket.blocked_by)?;
         let files_json = serde_json::to_string(&ticket.files)?;
         let gate_cmds_json = serde_json::to_string(&ticket.gate_cmds)?;
+        let domain_json = serde_json::to_string(&ticket.domain)?;
         conn.execute(
             "INSERT INTO tickets (
                 id, repo_root, feature, title, status, blocked_by_json, files_json,
-                workflow, gate_cmds_json, priority, source_path, content_hash, briefing_md,
+                workflow, gate_cmds_json, domain_json, priority, source_path, content_hash, briefing_md,
                 active_loop_run_id, last_cycle, last_stage, last_verdict, summary_md,
                 worktree_path, created_at_ms, updated_at_ms
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                ?8, ?9, ?10, ?11, ?12, ?13,
-                ?14, ?15, ?16, ?17, ?18,
-                ?19, ?20, ?21
+                ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17, ?18, ?19,
+                ?20, ?21, ?22
              )",
             params![
                 ticket.id,
@@ -2601,6 +2622,7 @@ impl OrchStore {
                 files_json,
                 ticket.workflow,
                 gate_cmds_json,
+                domain_json,
                 ticket.priority,
                 ticket.source_path,
                 ticket.content_hash,
@@ -2624,7 +2646,7 @@ impl OrchStore {
         let row = conn
             .query_row(
                 "SELECT id, repo_root, feature, title, status, blocked_by_json, files_json,
-                        workflow, gate_cmds_json, priority, source_path, content_hash, briefing_md,
+                        workflow, gate_cmds_json, domain_json, priority, source_path, content_hash, briefing_md,
                         active_loop_run_id, last_cycle, last_stage, last_verdict, summary_md,
                         worktree_path, created_at_ms, updated_at_ms
                  FROM tickets WHERE id = ?1",
@@ -2640,7 +2662,7 @@ impl OrchStore {
         let row = conn
             .query_row(
                 "SELECT id, repo_root, feature, title, status, blocked_by_json, files_json,
-                        workflow, gate_cmds_json, priority, source_path, content_hash, briefing_md,
+                        workflow, gate_cmds_json, domain_json, priority, source_path, content_hash, briefing_md,
                         active_loop_run_id, last_cycle, last_stage, last_verdict, summary_md,
                         worktree_path, created_at_ms, updated_at_ms
                  FROM tickets WHERE source_path = ?1",
@@ -2660,7 +2682,7 @@ impl OrchStore {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, repo_root, feature, title, status, blocked_by_json, files_json,
-                    workflow, gate_cmds_json, priority, source_path, content_hash, briefing_md,
+                    workflow, gate_cmds_json, domain_json, priority, source_path, content_hash, briefing_md,
                     active_loop_run_id, last_cycle, last_stage, last_verdict, summary_md,
                     worktree_path, created_at_ms, updated_at_ms
              FROM tickets
@@ -2685,7 +2707,7 @@ impl OrchStore {
         let existing = tx
             .query_row(
                 "SELECT id, repo_root, feature, title, status, blocked_by_json, files_json,
-                        workflow, gate_cmds_json, priority, source_path, content_hash, briefing_md,
+                        workflow, gate_cmds_json, domain_json, priority, source_path, content_hash, briefing_md,
                         active_loop_run_id, last_cycle, last_stage, last_verdict, summary_md,
                         worktree_path, created_at_ms, updated_at_ms
                  FROM tickets WHERE id = ?1",
@@ -2697,19 +2719,20 @@ impl OrchStore {
         let blocked_by_json = serde_json::to_string(&ticket.blocked_by)?;
         let files_json = serde_json::to_string(&ticket.files)?;
         let gate_cmds_json = serde_json::to_string(&ticket.gate_cmds)?;
+        let domain_json = serde_json::to_string(&ticket.domain)?;
 
         let Some(prev) = existing else {
             tx.execute(
                 "INSERT INTO tickets (
                     id, repo_root, feature, title, status, blocked_by_json, files_json,
-                    workflow, gate_cmds_json, priority, source_path, content_hash, briefing_md,
+                    workflow, gate_cmds_json, domain_json, priority, source_path, content_hash, briefing_md,
                     active_loop_run_id, last_cycle, last_stage, last_verdict, summary_md,
                     worktree_path, created_at_ms, updated_at_ms
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                    ?8, ?9, ?10, ?11, ?12, ?13,
-                    ?14, ?15, ?16, ?17, ?18,
-                    ?19, ?20, ?21
+                    ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                    ?15, ?16, ?17, ?18, ?19,
+                    ?20, ?21, ?22
                  )",
                 params![
                     ticket.id,
@@ -2721,6 +2744,7 @@ impl OrchStore {
                     files_json,
                     ticket.workflow,
                     gate_cmds_json,
+                    domain_json,
                     ticket.priority,
                     ticket.source_path,
                     ticket.content_hash,
@@ -2756,6 +2780,7 @@ impl OrchStore {
             && prev.files == ticket.files
             && prev.workflow == ticket.workflow
             && prev.gate_cmds == ticket.gate_cmds
+            && prev.domain == ticket.domain
             && prev.source_path == ticket.source_path
             && prev.content_hash == ticket.content_hash
             && prev.briefing_md == ticket.briefing_md;
@@ -2771,8 +2796,8 @@ impl OrchStore {
             "UPDATE tickets
              SET repo_root = ?2, feature = ?3, title = ?4, status = ?5,
                  blocked_by_json = ?6, files_json = ?7, workflow = ?8,
-                 gate_cmds_json = ?9, source_path = ?10, content_hash = ?11,
-                 briefing_md = ?12, updated_at_ms = ?13
+                 gate_cmds_json = ?9, domain_json = ?10, source_path = ?11, content_hash = ?12,
+                 briefing_md = ?13, updated_at_ms = ?14
              WHERE id = ?1",
             params![
                 ticket.id,
@@ -2784,6 +2809,7 @@ impl OrchStore {
                 files_json,
                 ticket.workflow,
                 gate_cmds_json,
+                domain_json,
                 ticket.source_path,
                 ticket.content_hash,
                 ticket.briefing_md,
@@ -2805,7 +2831,7 @@ impl OrchStore {
         let mut current = tx
             .query_row(
                 "SELECT id, repo_root, feature, title, status, blocked_by_json, files_json,
-                        workflow, gate_cmds_json, priority, source_path, content_hash, briefing_md,
+                        workflow, gate_cmds_json, domain_json, priority, source_path, content_hash, briefing_md,
                         active_loop_run_id, last_cycle, last_stage, last_verdict, summary_md,
                         worktree_path, created_at_ms, updated_at_ms
                  FROM tickets WHERE id = ?1",
@@ -2833,6 +2859,9 @@ impl OrchStore {
         if let Some(ref gate_cmds) = patch.gate_cmds {
             current.gate_cmds = gate_cmds.clone();
         }
+        if let Some(ref domain) = patch.domain {
+            current.domain = domain.clone();
+        }
         if let Some(ref priority) = patch.priority {
             current.priority = priority.clone();
         }
@@ -2859,9 +2888,9 @@ impl OrchStore {
         tx.execute(
             "UPDATE tickets
              SET title = ?2, status = ?3, blocked_by_json = ?4, files_json = ?5,
-                 workflow = ?6, gate_cmds_json = ?7, priority = ?8, source_path = ?9,
-                 content_hash = ?10, briefing_md = ?11, active_loop_run_id = ?12,
-                 summary_md = ?13, worktree_path = ?14, updated_at_ms = ?15
+                 workflow = ?6, gate_cmds_json = ?7, domain_json = ?8, priority = ?9, source_path = ?10,
+                 content_hash = ?11, briefing_md = ?12, active_loop_run_id = ?13,
+                 summary_md = ?14, worktree_path = ?15, updated_at_ms = ?16
              WHERE id = ?1",
             params![
                 current.id,
@@ -2871,6 +2900,7 @@ impl OrchStore {
                 serde_json::to_string(&current.files)?,
                 current.workflow,
                 serde_json::to_string(&current.gate_cmds)?,
+                serde_json::to_string(&current.domain)?,
                 current.priority,
                 current.source_path,
                 current.content_hash,
@@ -2965,7 +2995,7 @@ impl OrchStore {
         )?;
         let updated = tx.query_row(
             "SELECT id, repo_root, feature, title, status, blocked_by_json, files_json,
-                    workflow, gate_cmds_json, priority, source_path, content_hash, briefing_md,
+                    workflow, gate_cmds_json, domain_json, priority, source_path, content_hash, briefing_md,
                     active_loop_run_id, last_cycle, last_stage, last_verdict, summary_md,
                     worktree_path, created_at_ms, updated_at_ms
              FROM tickets WHERE id = ?1",
@@ -3475,6 +3505,7 @@ mod tests {
             files: vec!["src/a.rs".to_string()],
             workflow: Some("implement-gate-review".to_string()),
             gate_cmds: vec!["cargo test a".to_string()],
+            domain: vec![],
             priority: "high".to_string(),
             source_path: Some("/repo/.loops/tickets/feat/01.md".to_string()),
             content_hash: Some("abc".to_string()),

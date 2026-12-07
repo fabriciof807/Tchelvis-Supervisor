@@ -133,8 +133,8 @@ pub enum LoopCommands {
     },
     /// Run a multi-agent loop in a sandbox
     Run {
-        /// Loop name
-        workflow: String,
+        /// Loop name (optional when --ticket or --input-file defines workflow/loop_profile)
+        workflow: Option<String>,
         /// Task/prompt (mutually exclusive with --input-file)
         prompt: Option<String>,
         /// Read the task/prompt from a file (mutually exclusive with prompt)
@@ -358,6 +358,10 @@ struct FrozenRunConfig {
     resumed_from: Option<String>,
     #[serde(default)]
     parent_branch: Option<String>,
+    #[serde(default)]
+    allowed_files: Vec<String>,
+    #[serde(default)]
+    domain_skills: BTreeMap<String, String>,
 }
 
 struct TempDirGuard(PathBuf);
@@ -3347,10 +3351,86 @@ async fn launch_detached_engine(
     Ok(())
 }
 
+fn validate_domain_tag(tag: &str) -> Result<&str> {
+    let trimmed = tag.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed.starts_with('.')
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        bail!("tag de domínio inválida: '{tag}' (use apenas [a-zA-Z0-9_-])");
+    }
+    Ok(trimmed)
+}
+
+fn load_domain_skills(tags: &[String], home_dir: &Path) -> Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    if tags.is_empty() {
+        return Ok(out);
+    }
+    let canon_home = fs::canonicalize(home_dir)
+        .with_context(|| format!("falha ao resolver HOME '{}'", home_dir.display()))?;
+    let forbidden_roots = [
+        canon_home.join(".config/tchelvis"),
+        canon_home.join(".local/share/tchelvis"),
+        canon_home.join(".local/state/tchelvis"),
+    ];
+
+    for raw_tag in tags {
+        let tag = validate_domain_tag(raw_tag)?;
+        let skill_path = home_dir.join(".agents/skills").join(tag).join("SKILL.md");
+        let canon_skill = fs::canonicalize(&skill_path).with_context(|| {
+            format!(
+                "skill de domínio '{tag}' não encontrada em {}",
+                skill_path.display()
+            )
+        })?;
+        if !canon_skill.starts_with(&canon_home) {
+            bail!(
+                "skill de domínio '{tag}' aponta para fora de HOME ({})",
+                canon_skill.display()
+            );
+        }
+        if forbidden_roots.iter().any(|r| canon_skill.starts_with(r)) {
+            bail!(
+                "skill de domínio '{tag}' aponta para diretório interno do tchelvis ({})",
+                canon_skill.display()
+            );
+        }
+        let meta = fs::metadata(&canon_skill).with_context(|| {
+            format!(
+                "falha ao inspecionar skill de domínio '{tag}' em {}",
+                canon_skill.display()
+            )
+        })?;
+        if !meta.is_file() {
+            bail!(
+                "skill de domínio '{tag}' não é um arquivo regular: {}",
+                canon_skill.display()
+            );
+        }
+        if meta.len() > MAX_ROLE_MD_BYTES as u64 {
+            bail!(
+                "skill de domínio '{tag}' excede o tamanho máximo permitido ({MAX_ROLE_MD_BYTES} bytes)"
+            );
+        }
+        let content = fs::read_to_string(&canon_skill).with_context(|| {
+            format!(
+                "falha ao ler skill de domínio '{tag}' em {}",
+                canon_skill.display()
+            )
+        })?;
+        out.insert(format!("domain-{tag}.md"), content);
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_run(
     paths: &CockpitPaths,
-    workflow_name: String,
+    workflow_arg: Option<String>,
     prompt_arg: Option<String>,
     input_file: Option<PathBuf>,
     from_head: bool,
@@ -3429,20 +3509,70 @@ async fn cmd_run(
         return Err(LoopError::usage("a tarefa (prompt) não pode estar vazia"));
     }
 
+    let parsed_input_fm = if input_file.is_some() {
+        crate::tickets::markdown::parse_ticket_markdown(&input_prompt)
+            .ok()
+            .map(|p| p.frontmatter)
+    } else {
+        None
+    };
+
+    let workflow_name = workflow_arg
+        .filter(|w| !w.trim().is_empty())
+        .or_else(|| {
+            bound_ticket
+                .as_ref()
+                .and_then(|t| t.workflow.clone())
+                .filter(|w| !w.trim().is_empty())
+        })
+        .or_else(|| {
+            parsed_input_fm
+                .as_ref()
+                .and_then(|fm| fm.workflow.clone())
+                .filter(|w| !w.trim().is_empty())
+        })
+        .ok_or_else(|| {
+            LoopError::usage(
+                "informe <workflow> ou defina 'workflow:' / 'loop_profile:' no ticket",
+            )
+        })?;
+
     let mut effective_gate_cmds: Vec<String> = Vec::new();
+    let mut allowed_files: Vec<String> = Vec::new();
+    let mut effective_domains: Vec<String> = Vec::new();
     if let Some(ref t) = bound_ticket {
         for cmd in &t.gate_cmds {
             if !effective_gate_cmds.contains(cmd) {
                 effective_gate_cmds.push(cmd.clone());
             }
         }
+        for f in &t.files {
+            if !allowed_files.contains(f) {
+                allowed_files.push(f.clone());
+            }
+        }
+        for d in &t.domain {
+            if !effective_domains.contains(d) {
+                effective_domains.push(d.clone());
+            }
+        }
     }
-    if input_file.is_some() {
-        if let Ok(parsed) = crate::tickets::markdown::parse_ticket_markdown(&input_prompt) {
-            for cmd in parsed.frontmatter.gate_cmds {
-                if !effective_gate_cmds.contains(&cmd) {
-                    effective_gate_cmds.push(cmd);
+    if let Some(ref fm) = parsed_input_fm {
+        for cmd in &fm.gate_cmds {
+            if !effective_gate_cmds.contains(cmd) {
+                effective_gate_cmds.push(cmd.clone());
+            }
+        }
+        if allowed_files.is_empty() {
+            for f in &fm.files {
+                if !allowed_files.contains(f) {
+                    allowed_files.push(f.clone());
                 }
+            }
+        }
+        for d in &fm.domain {
+            if !effective_domains.contains(d) {
+                effective_domains.push(d.clone());
             }
         }
     }
@@ -3451,6 +3581,8 @@ async fn cmd_run(
             effective_gate_cmds.push(cmd);
         }
     }
+    let domain_skills = load_domain_skills(&effective_domains, &paths.home_dir)
+        .map_err(|e| LoopError::usage(format!("{e:#}")))?;
 
     let use_overrides = parse_use_overrides(&use_overrides_raw)?;
 
@@ -3724,6 +3856,8 @@ async fn cmd_run(
         start_stage: None,
         resumed_from: None,
         parent_branch: None,
+        allowed_files,
+        domain_skills,
     };
     let frozen_bytes = serde_json::to_vec_pretty(&frozen)
         .map_err(|e| LoopError::err(format!("falha ao serializar frozen.json: {e:#}")))?;
@@ -4323,6 +4457,8 @@ async fn cmd_resume(
         start_stage: Some(resume_pt.start_stage),
         resumed_from: Some(parent_run_id),
         parent_branch,
+        allowed_files: parent_frozen.allowed_files.clone(),
+        domain_skills: parent_frozen.domain_skills.clone(),
     };
     let frozen_bytes = serde_json::to_vec_pretty(&frozen)
         .map_err(|e| LoopError::err(format!("falha ao serializar frozen.json: {e:#}")))?;
@@ -4555,6 +4691,8 @@ async fn run_frozen_engine_with_cancel(
             base_commit: frozen.base_commit,
             caller: frozen.caller,
             cancel: cancel_for_thread,
+            allowed_files: frozen.allowed_files,
+            domain_skills: frozen.domain_skills,
         };
         let recorder = StoreEvidenceRecorder {
             path: ev_path,
@@ -6506,6 +6644,8 @@ mod tests {
             start_stage: None,
             resumed_from: None,
             parent_branch: None,
+            allowed_files: Vec::new(),
+            domain_skills: BTreeMap::new(),
         };
 
         let json = serde_json::to_string(&frozen).unwrap();
@@ -6633,7 +6773,7 @@ mod tests {
         assert!(run_help.contains("Run a multi-agent loop"), "{run_help}");
         assert!(run_help.contains("Loop name"), "{run_help}");
         // The positional argument keeps its name (only help text changes).
-        assert!(run_help.contains("<WORKFLOW>"), "{run_help}");
+        assert!(run_help.contains("[WORKFLOW]"), "{run_help}");
         assert!(help_of("list").contains("List available loops"));
     }
 
@@ -6879,10 +7019,22 @@ mod tests {
         assert!(matches!(
             run_ref.cmd,
             LoopCommands::Run {
+                workflow: Some(ref w),
                 from_ref: Some(ref r),
                 from_head: false,
                 ..
-            } if r == "feature/x"
+            } if w == "wf" && r == "feature/x"
+        ));
+        let run_ticket_only =
+            TestLoopCli::try_parse_from(["loop", "run", "--ticket", "ui/01", "--detach"]).unwrap();
+        assert!(matches!(
+            run_ticket_only.cmd,
+            LoopCommands::Run {
+                workflow: None,
+                ticket: Some(ref t),
+                detach: true,
+                ..
+            } if t == "ui/01"
         ));
         assert!(TestLoopCli::try_parse_from([
             "loop",
@@ -6999,5 +7151,35 @@ mod tests {
             fs::read_to_string(&cfg_path).unwrap(),
             default_loops_toml_template()
         );
+    }
+
+    #[test]
+    fn load_domain_skills_follows_home_symlinks_and_rejects_escapes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let outside = tmp.path().join("outside");
+        let hub = home.join(".agent-hub/skills/godot-shaders");
+        let skills_dir = home.join(".agents/skills");
+        fs::create_dir_all(&hub).unwrap();
+        fs::create_dir_all(&skills_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        fs::write(hub.join("SKILL.md"), "# Godot Shaders\nUse canvas_item.\n").unwrap();
+        fs::write(outside.join("SKILL.md"), "secret").unwrap();
+
+        std::os::unix::fs::symlink(&hub, skills_dir.join("godot-shaders")).unwrap();
+        std::os::unix::fs::symlink(&outside, skills_dir.join("escape")).unwrap();
+
+        let loaded = load_domain_skills(&["godot-shaders".to_string()], &home).unwrap();
+        assert_eq!(
+            loaded.get("domain-godot-shaders.md").map(String::as_str),
+            Some("# Godot Shaders\nUse canvas_item.\n")
+        );
+
+        let err = load_domain_skills(&["escape".to_string()], &home).unwrap_err();
+        assert!(err.to_string().contains("fora de HOME"), "got: {err}");
+
+        let bad_tag = load_domain_skills(&["../etc".to_string()], &home).unwrap_err();
+        assert!(bad_tag.to_string().contains("inválida"), "got: {bad_tag}");
     }
 }
