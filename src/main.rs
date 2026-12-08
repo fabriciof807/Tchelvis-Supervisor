@@ -181,6 +181,10 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Daemon { socket, idle_secs } => {
+            // SAFETY: ignore SIGHUP so even directly invoked daemons survive controlling-TTY hangup.
+            unsafe {
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            }
             let idle = Duration::from_secs(idle_secs.unwrap_or(DEFAULT_IDLE_SHUTDOWN_SECS));
             run_daemon_with_idle_timeout(cfg, paths, socket, idle).await
         }

@@ -195,12 +195,14 @@ pub fn restart(procs: &[OurProc], exe: &Path, log_dir: &Path) -> Result<Vec<Stri
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // SAFETY: setsid() is async-signal-safe and detaches the restarted daemon into its own session.
+        // SAFETY: setsid() and signal(SIGHUP, SIG_IGN) are async-signal-safe and detach
+        // the restarted daemon into its own session.
         unsafe {
             cmd.pre_exec(|| {
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
                 Ok(())
             });
         }

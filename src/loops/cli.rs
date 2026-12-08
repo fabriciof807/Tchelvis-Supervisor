@@ -4748,6 +4748,7 @@ async fn run_frozen_engine_with_cancel(
     let orch_db_path = paths.orch_db_file();
     let ev_path = evidence_store_path(paths);
     let sandbox_paths = paths.clone();
+    let has_caller = frozen.caller.is_some();
     let final_state = tokio::task::spawn_blocking(move || -> RunState {
         let sandbox: Box<dyn Sandbox + Sync> =
             sandbox_from_config(&frozen.sandbox, &frozen.env_pass, &sandbox_paths);
@@ -4815,10 +4816,14 @@ async fn run_frozen_engine_with_cancel(
         );
         record_ticket_final(&store, &final_state);
     }
-    let req = IpcRequest {
-        op: IpcOp::OrchWake,
-    };
-    let _ = crate::daemon::query_socket_once::<Value>(&paths.socket_file(), &req).await;
+    if has_caller {
+        crate::daemon::wake_or_ensure_daemon(paths).await;
+    } else {
+        let req = IpcRequest {
+            op: IpcOp::OrchWake,
+        };
+        let _ = crate::daemon::query_socket_once::<Value>(&paths.socket_file(), &req).await;
+    }
 
     println!("{}", format_result(&final_state));
     Ok(final_state.status.exit_code())

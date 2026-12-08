@@ -46,11 +46,23 @@ async fn ensure_daemon_running_with_exe(
     if UnixStream::connect(&sock_path).await.is_ok() {
         return Ok(());
     }
-    let mut child = Command::new(exe)
-        .arg("daemon")
+    let mut cmd = Command::new(exe);
+    cmd.arg("daemon")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: setsid() and signal(SIGHUP, SIG_IGN) are async-signal-safe and detach the
+    // auto-spawned daemon from any ephemeral caller PTY before exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("failed spawning daemon process `{}`", exe.display()))?;
 
@@ -82,6 +94,60 @@ async fn ensure_daemon_running_with_exe(
         exe.display(),
         err_detail
     )
+}
+
+/// Wakes a running daemon via `OrchWake`, or spawns one if the socket is absent/unresponsive
+/// and then delivers `OrchWake`.
+pub async fn wake_or_ensure_daemon(paths: &CockpitPaths) {
+    let req = IpcRequest {
+        op: IpcOp::OrchWake,
+    };
+    if query_socket_once::<serde_json::Value>(&paths.socket_file(), &req)
+        .await
+        .is_ok()
+    {
+        return;
+    }
+
+    #[cfg(debug_assertions)]
+    if std::env::var_os("TCHELVIS_TEST_NO_DAEMON").is_some() {
+        return;
+    }
+
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    wake_or_ensure_daemon_with_exe(
+        paths,
+        &exe,
+        DAEMON_START_POLL_INTERVAL,
+        DAEMON_START_MAX_ATTEMPTS,
+    )
+    .await;
+}
+
+async fn wake_or_ensure_daemon_with_exe(
+    paths: &CockpitPaths,
+    exe: &Path,
+    poll_interval: Duration,
+    max_attempts: usize,
+) {
+    let sock_path = paths.socket_file();
+    let req = IpcRequest {
+        op: IpcOp::OrchWake,
+    };
+    if query_socket_once::<serde_json::Value>(&sock_path, &req)
+        .await
+        .is_ok()
+    {
+        return;
+    }
+    if ensure_daemon_running_with_exe(paths, exe, poll_interval, max_attempts)
+        .await
+        .is_ok()
+    {
+        let _ = query_socket_once::<serde_json::Value>(&sock_path, &req).await;
+    }
 }
 
 pub struct DaemonLock {
@@ -715,5 +781,180 @@ mod tests {
         .expect("daemon should exit promptly on idle timeout");
         assert!(res.is_ok());
         assert!(!sock_path.exists());
+    }
+
+    struct KillOnDrop(Option<libc::pid_t>);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take() {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_daemon_running_detaches_from_controlling_tty_and_survives_sighup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = make_test_paths(tmp.path());
+        let sock_path = paths.socket_file();
+        let info_path = tmp.path().join("daemon-info.json");
+        let fake_exe = tmp.path().join("fake-daemon");
+
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, socket, sys
+
+sock_path = {sock:?}
+info_path = {info:?}
+
+stat = open("/proc/self/stat").read()
+after_comm = stat.rsplit(")", 1)[1].split()
+tty_nr = int(after_comm[4])
+
+info = {{
+    "pid": os.getpid(),
+    "sid": os.getsid(0),
+    "pgid": os.getpgrp(),
+    "tty_nr": tty_nr,
+    "fds": [os.path.realpath(f"/proc/self/fd/{{fd}}") for fd in (0, 1, 2)],
+}}
+
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(16)
+
+tmp_info = info_path + ".tmp"
+with open(tmp_info, "w") as f:
+    json.dump(info, f)
+os.replace(tmp_info, info_path)
+
+while True:
+    conn, _ = srv.accept()
+    try:
+        data = conn.recv(4096)
+        if data:
+            conn.sendall(b'{{"ok":true}}\n')
+    finally:
+        conn.close()
+"#,
+            sock = sock_path.to_string_lossy(),
+            info = info_path.to_string_lossy(),
+        );
+
+        fs::write(&fake_exe, script).unwrap();
+        fs::set_permissions(&fake_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        ensure_daemon_running_with_exe(&paths, &fake_exe, Duration::from_millis(20), 50)
+            .await
+            .expect("fake daemon should start and accept connections");
+
+        let raw = fs::read_to_string(&info_path).expect("daemon info should be written");
+        let info: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let pid = info["pid"].as_i64().unwrap() as libc::pid_t;
+        let _guard = KillOnDrop(Some(pid));
+
+        let sid = info["sid"].as_i64().unwrap() as libc::pid_t;
+        let pgid = info["pgid"].as_i64().unwrap() as libc::pid_t;
+        let tty_nr = info["tty_nr"].as_i64().unwrap();
+        let fds = info["fds"].as_array().unwrap();
+
+        assert_eq!(sid, pid, "daemon should run in its own session (setsid)");
+        assert_eq!(pgid, pid, "daemon should lead its own process group");
+        assert_eq!(tty_nr, 0, "daemon should have no controlling terminal");
+        assert_eq!(fds[0], "/dev/null");
+        assert_eq!(fds[1], "/dev/null");
+        assert_eq!(fds[2], "/dev/null");
+
+        // Send SIGHUP and verify the daemon ignores it and remains reachable.
+        let rc = unsafe { libc::kill(pid, libc::SIGHUP) };
+        assert_eq!(rc, 0, "kill(SIGHUP) should succeed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let alive_rc = unsafe { libc::kill(pid, 0) };
+        assert_eq!(alive_rc, 0, "daemon should survive SIGHUP");
+
+        let resp: serde_json::Value =
+            query_socket_once(&sock_path, &IpcRequest { op: IpcOp::Ping })
+                .await
+                .expect("daemon should still respond to ping after SIGHUP");
+        assert_eq!(resp["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn wake_or_ensure_daemon_respawns_when_socket_absent_and_delivers_wake() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = make_test_paths(tmp.path());
+        let sock_path = paths.socket_file();
+
+        // Case A: socket is already listening -> wakes without spawning.
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (rh, mut wh) = stream.into_split();
+            let mut reader = BufReader::new(rh);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            wh.write_all(b"{\"ok\":true}\n").await.unwrap();
+            line
+        });
+
+        wake_or_ensure_daemon_with_exe(
+            &paths,
+            Path::new("/nonexistent-tchelvis-exe"),
+            Duration::from_millis(20),
+            10,
+        )
+        .await;
+
+        let received = server_task.await.unwrap();
+        let req: IpcRequest = serde_json::from_str(received.trim()).unwrap();
+        assert_eq!(req.op, IpcOp::OrchWake);
+
+        // Case B: socket absent -> spawns daemon and delivers OrchWake.
+        let _ = fs::remove_file(&sock_path);
+        let marker_path = tmp.path().join("wake-marker.txt");
+        let fake_exe = tmp.path().join("fake-wake-daemon");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import socket
+
+sock_path = {sock:?}
+marker_path = {marker:?}
+
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(16)
+
+while True:
+    conn, _ = srv.accept()
+    try:
+        data = conn.recv(4096)
+        if data:
+            text = data.decode("utf-8", errors="replace").strip()
+            with open(marker_path, "a") as f:
+                f.write(text + "\n")
+            conn.sendall(b'{{"ok":true}}\n')
+            if "orch_wake" in text:
+                break
+    finally:
+        conn.close()
+"#,
+            sock = sock_path.to_string_lossy(),
+            marker = marker_path.to_string_lossy(),
+        );
+        fs::write(&fake_exe, script).unwrap();
+        fs::set_permissions(&fake_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        wake_or_ensure_daemon_with_exe(&paths, &fake_exe, Duration::from_millis(20), 50).await;
+
+        let marker = fs::read_to_string(&marker_path)
+            .expect("respawned fake daemon should have recorded the wake request");
+        assert!(
+            marker.contains("orch_wake"),
+            "expected orch_wake in marker, got: {marker:?}"
+        );
     }
 }

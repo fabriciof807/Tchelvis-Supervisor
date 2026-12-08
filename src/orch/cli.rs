@@ -1,10 +1,8 @@
 use crate::config::{CockpitConfig, CockpitPaths};
-use crate::daemon::query_socket_once;
 use crate::git::resolve_git_workspace;
 use crate::herdr::{HcRunError, HerdrClient, DEFAULT_HC_SEND_TIMEOUT};
 use crate::runtime::guarded::{classify_pane_for_send_with_caps, send_guarded};
 use crate::runtime::{GuardedSendOutcome, Multiplexer, Pane, SpawnRequest};
-use crate::model::{IpcOp, IpcRequest};
 use crate::orch::preamble::{build_dispatch_preamble, orchestration_skill_markdown};
 use crate::orch::store::OrchStore;
 use crate::orch::{
@@ -15,7 +13,7 @@ use crate::orch::{
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::ffi::OsStr;
 use std::fmt;
 use std::future::Future;
@@ -594,10 +592,7 @@ async fn apply_pane_labels(
 }
 
 async fn notify_daemon_orch_wake(paths: &CockpitPaths) {
-    let req = IpcRequest {
-        op: IpcOp::OrchWake,
-    };
-    let _ = query_socket_once::<Value>(&paths.socket_file(), &req).await;
+    crate::daemon::wake_or_ensure_daemon(paths).await;
 }
 
 pub async fn create_child_worktree(
