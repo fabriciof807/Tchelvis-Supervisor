@@ -160,6 +160,9 @@ pub enum LoopCommands {
         /// Start the engine in a Herdr terminal and return only the RUN_ID
         #[arg(long)]
         detach: bool,
+        /// Terminal/pane to notify when the loop finishes (or set TCHELVIS_CALLER)
+        #[arg(long)]
+        caller: Option<String>,
         /// Show extra progress details during execution
         #[arg(long)]
         verbose: bool,
@@ -201,6 +204,9 @@ pub enum LoopCommands {
         /// Start the engine in a Herdr terminal and return only the new RUN_ID
         #[arg(long)]
         detach: bool,
+        /// Terminal/pane to notify when the loop finishes (or set TCHELVIS_CALLER)
+        #[arg(long)]
+        caller: Option<String>,
         /// Show extra progress details during execution
         #[arg(long)]
         verbose: bool,
@@ -441,6 +447,7 @@ impl Drop for FlockGuard {
     }
 }
 
+#[derive(Debug)]
 struct LoopError {
     code: i32,
     message: String,
@@ -3100,44 +3107,95 @@ fn cmd_check(
     Ok(())
 }
 
-async fn resolve_caller_info(require_herdr: bool) -> Result<Option<CallerInfo>, LoopError> {
-    let raw_term = crate::runtime::select::resolve_caller_pane_env().unwrap_or_default();
-    let term_id = raw_term.trim();
-    if term_id.is_empty() {
-        if require_herdr {
-            return Err(LoopError::usage(
-                "--detach requer execução dentro de um terminal de multiplexer (HC_TERMINAL_ID / TCHELVIS_PANE_ID / TERN_PANE ausente)",
-            ));
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LoopCallerSource {
+    ExplicitFlag(String),
+    ExplicitEnv(String),
+    AmbientEnv(String),
+}
+
+impl LoopCallerSource {
+    fn term_id(&self) -> &str {
+        match self {
+            Self::ExplicitFlag(s) | Self::ExplicitEnv(s) | Self::AmbientEnv(s) => s,
         }
-        return Ok(None);
     }
 
-    let mux_arc: std::sync::Arc<dyn Multiplexer> = match CockpitPaths::resolve() {
-        Ok(paths) => {
-            let cfg = CockpitConfig::load_or_default(&paths).unwrap_or_default();
-            match crate::runtime::select::select_runtime(&cfg, &paths).await {
-                Ok(selected) => selected.mux,
-                Err(_) => std::sync::Arc::new(HerdrClient::default()),
-            }
+    fn label(&self) -> &'static str {
+        match self {
+            Self::ExplicitFlag(_) => "--caller",
+            Self::ExplicitEnv(_) => "TCHELVIS_CALLER",
+            Self::AmbientEnv(_) => "--detach",
         }
-        Err(_) => std::sync::Arc::new(HerdrClient::default()),
+    }
+}
+
+fn resolve_loop_caller_source(
+    flag: Option<&str>,
+    tchelvis_caller_env: Option<&str>,
+    ambient_env: Option<&str>,
+    detach: bool,
+) -> Result<Option<LoopCallerSource>, LoopError> {
+    if let Some(raw) = flag {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(LoopError::usage("--caller não pode ser vazio"));
+        }
+        return Ok(Some(LoopCallerSource::ExplicitFlag(trimmed.to_string())));
+    }
+    if let Some(trimmed) = tchelvis_caller_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Some(LoopCallerSource::ExplicitEnv(trimmed.to_string())));
+    }
+    if detach {
+        if let Some(trimmed) = ambient_env.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(Some(LoopCallerSource::AmbientEnv(trimmed.to_string())));
+        }
+        return Err(LoopError::usage(
+            "--detach requer caller (passe --caller <terminal>, defina TCHELVIS_CALLER ou execute dentro de um terminal de multiplexer com HC_TERMINAL_ID / TCHELVIS_PANE_ID / TERN_PANE)",
+        ));
+    }
+    Ok(None)
+}
+
+async fn resolve_caller_info(
+    paths: &CockpitPaths,
+    explicit_caller: Option<&str>,
+    detach: bool,
+) -> Result<Option<CallerInfo>, LoopError> {
+    let tchelvis_caller_env = std::env::var("TCHELVIS_CALLER").ok();
+    let ambient_env = crate::runtime::select::resolve_caller_pane_env();
+    let Some(source) = resolve_loop_caller_source(
+        explicit_caller,
+        tchelvis_caller_env.as_deref(),
+        ambient_env.as_deref(),
+        detach,
+    )?
+    else {
+        return Ok(None);
     };
+
+    let cfg = CockpitConfig::load_or_default(paths).unwrap_or_default();
+    let mux_arc: std::sync::Arc<dyn Multiplexer> =
+        match crate::runtime::select::select_runtime(&cfg, paths).await {
+            Ok(selected) => selected.mux,
+            Err(_) => std::sync::Arc::new(HerdrClient::default()),
+        };
     let mux: &dyn Multiplexer = mux_arc.as_ref();
+    let term_id = source.term_id();
+    let label = source.label();
     match mux.get(term_id).await {
         Ok(term) => match term.created_ms {
             Some(created_ms) => Ok(Some(CallerInfo {
                 terminal: term.id,
                 created_ms,
             })),
-            None if require_herdr => Err(LoopError::usage(
-                "--detach requer multiplexer com 'created_ms' válido para o terminal atual",
-            )),
-            None => Ok(None),
+            None => Err(LoopError::usage(format!(
+                "{label} requer multiplexer com 'created_ms' válido para o terminal '{term_id}'"
+            ))),
         },
-        Err(e) if require_herdr => Err(LoopError::err(format!(
-            "--detach requer multiplexer operacional: {e:#}"
+        Err(e) => Err(LoopError::err(format!(
+            "{label} '{term_id}' inválido ou multiplexer indisponível: {e:#}"
         ))),
-        Err(_) => Ok(None),
     }
 }
 
@@ -3524,6 +3582,7 @@ async fn cmd_run(
     max_cycles: Option<u32>,
     use_overrides_raw: Vec<String>,
     detach: bool,
+    caller_flag: Option<String>,
     verbose: bool,
     ticket_id: Option<String>,
     cli_gate_cmds: Vec<String>,
@@ -3742,12 +3801,8 @@ async fn cmd_run(
         .map_err(|e| LoopError::usage(format!("{e:#}")))?;
     }
 
-    // A foreground run prints its result: there is nobody to wake.
-    let caller = if detach {
-        resolve_caller_info(true).await?
-    } else {
-        None
-    };
+    // A foreground run without --caller / TCHELVIS_CALLER prints its result: there is nobody to wake.
+    let caller = resolve_caller_info(paths, caller_flag.as_deref(), detach).await?;
 
     // Check max_concurrent in orch.db
     let store =
@@ -3905,7 +3960,7 @@ async fn cmd_run(
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
     let _ = init_usage_dir(&repo)?;
 
-    if detach {
+    if detach || caller.is_some() {
         // Without the daemon the caller would never be woken.
         ensure_daemon(paths).await?;
     }
@@ -4004,6 +4059,11 @@ async fn cmd_run(
     }
 
     eprintln!("RUN_ID: {run_id}");
+    if caller.is_none() {
+        eprintln!(
+            "aviso: sem caller definido — este run não vai notificar ninguém ao terminar (use --caller <terminal>, TCHELVIS_CALLER ou --detach)"
+        );
+    }
     run_frozen_engine_with_cancel(&run_dir, paths, cancel, verbose).await
 }
 
@@ -4203,6 +4263,7 @@ async fn cmd_resume(
     note_file: Option<PathBuf>,
     from_stage: Option<String>,
     detach: bool,
+    caller_flag: Option<String>,
     verbose: bool,
 ) -> Result<i32, LoopError> {
     let parent_rec = registered_run(&parent_run_id, paths)?;
@@ -4333,11 +4394,7 @@ async fn cmd_resume(
         .map_err(|e| LoopError::usage(format!("{e:#}")))?;
     }
 
-    let caller = if detach {
-        resolve_caller_info(true).await?
-    } else {
-        None
-    };
+    let caller = resolve_caller_info(paths, caller_flag.as_deref(), detach).await?;
 
     let store =
         OrchStore::open(&paths.orch_db_file()).map_err(|e| LoopError::err(format!("{e:#}")))?;
@@ -4464,7 +4521,7 @@ async fn cmd_resume(
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
     let _ = init_usage_dir(&repo)?;
 
-    if detach {
+    if detach || caller.is_some() {
         ensure_daemon(paths).await?;
     }
     let mut created = CreatedRun {
@@ -4586,6 +4643,11 @@ async fn cmd_resume(
     }
 
     eprintln!("RUN_ID: {new_run_id}");
+    if caller.is_none() {
+        eprintln!(
+            "aviso: sem caller definido — este run não vai notificar ninguém ao terminar (use --caller <terminal>, TCHELVIS_CALLER ou --detach)"
+        );
+    }
     run_frozen_engine_with_cancel(&new_run_dir, paths, cancel, verbose).await
 }
 
@@ -5102,10 +5164,14 @@ fn cmd_inspect(paths: &CockpitPaths, run_id: Option<&str>, json: bool) -> Result
         )));
     }
     let state = load_state(&run_dir).map_err(|e| LoopError::err(format!("{e:#}")))?;
-    let is_running = OrchStore::open(&paths.orch_db_file())
+    let loop_rec = OrchStore::open(&paths.orch_db_file())
         .ok()
-        .and_then(|s| s.get_loop(&id).ok().flatten())
-        .is_some_and(|rec| is_active(&rec));
+        .and_then(|s| s.get_loop(&id).ok().flatten());
+    let is_running = loop_rec.as_ref().is_some_and(is_active);
+    let caller_terminal = loop_rec
+        .as_ref()
+        .and_then(|rec| rec.caller_terminal.as_deref());
+    let notify_state = loop_rec.as_ref().map(|rec| rec.notify_state.as_str());
     let extra = secrets_of_run(&run_dir);
     let extra_refs: Vec<&str> = extra.iter().map(|s| s.as_str()).collect();
     let inspect = build_run_inspect(
@@ -5113,6 +5179,8 @@ fn cmd_inspect(paths: &CockpitPaths, run_id: Option<&str>, json: bool) -> Result
         state.resumed_from.as_deref(),
         &run_dir,
         is_running,
+        caller_terminal,
+        notify_state,
         &extra_refs,
     );
     if json {
@@ -5446,6 +5514,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
             max_cycles,
             use_overrides,
             detach,
+            caller,
             verbose,
             ticket,
             gate_cmds,
@@ -5463,6 +5532,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
                 max_cycles,
                 use_overrides,
                 detach,
+                caller,
                 verbose,
                 ticket,
                 gate_cmds,
@@ -5480,6 +5550,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
             note_file,
             from_stage,
             detach,
+            caller,
             verbose,
         } => {
             cmd_resume(
@@ -5492,6 +5563,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
                 note_file,
                 from_stage,
                 detach,
+                caller,
                 verbose,
             )
             .await
@@ -7485,5 +7557,88 @@ mod tests {
                 "expected invalid tag error for '{invalid}', got: {bad_tag}"
             );
         }
+    }
+
+    #[test]
+    fn loop_run_and_resume_parse_caller_flag() {
+        use clap::Parser;
+
+        let run_caller = TestLoopCli::try_parse_from([
+            "loop",
+            "run",
+            "wf",
+            "task",
+            "--caller",
+            "25769803802",
+        ])
+        .unwrap();
+        assert!(matches!(
+            run_caller.cmd,
+            LoopCommands::Run {
+                caller: Some(ref c),
+                detach: false,
+                ..
+            } if c == "25769803802"
+        ));
+
+        let resume_caller = TestLoopCli::try_parse_from([
+            "loop",
+            "resume",
+            "r-123",
+            "--caller",
+            "t1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            resume_caller.cmd,
+            LoopCommands::Resume {
+                ref run_id,
+                caller: Some(ref c),
+                detach: false,
+                ..
+            } if run_id == "r-123" && c == "t1"
+        ));
+    }
+
+    #[test]
+    fn resolve_loop_caller_source_precedence_and_validation() {
+        // Explicit --caller wins over TCHELVIS_CALLER and ambient env.
+        assert_eq!(
+            resolve_loop_caller_source(
+                Some(" pane-flag "),
+                Some("pane-env"),
+                Some("t1"),
+                false
+            )
+            .unwrap(),
+            Some(LoopCallerSource::ExplicitFlag("pane-flag".to_string()))
+        );
+
+        // TCHELVIS_CALLER works on foreground runs and overrides ambient env.
+        assert_eq!(
+            resolve_loop_caller_source(None, Some(" 25769803802 "), Some("t1"), false).unwrap(),
+            Some(LoopCallerSource::ExplicitEnv("25769803802".to_string()))
+        );
+
+        // Foreground without --caller / TCHELVIS_CALLER ignores ambient env (e.g., HC_TERMINAL_ID).
+        assert_eq!(
+            resolve_loop_caller_source(None, Some("   "), Some("t1"), false).unwrap(),
+            None
+        );
+
+        // Detached falls back to ambient env when --caller and TCHELVIS_CALLER are absent.
+        assert_eq!(
+            resolve_loop_caller_source(None, None, Some("t1"), true).unwrap(),
+            Some(LoopCallerSource::AmbientEnv("t1".to_string()))
+        );
+
+        // Empty --caller is rejected.
+        let empty_err =
+            resolve_loop_caller_source(Some("   "), None, None, false).unwrap_err();
+        assert!(empty_err.message.contains("--caller"));
+
+        // Detached without any caller source is rejected.
+        let detach_err = resolve_loop_caller_source(None, None, None, true).unwrap_err();
+        assert!(detach_err.message.contains("--detach"));
     }
 }

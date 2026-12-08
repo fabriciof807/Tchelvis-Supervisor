@@ -39,6 +39,10 @@ pub struct RunInspect {
     pub base_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_state: Option<String>,
     pub run_dir: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -248,6 +252,8 @@ pub fn build_run_inspect(
     resumed_from: Option<&str>,
     run_dir: &Path,
     is_running: bool,
+    caller: Option<&str>,
+    notify_state: Option<&str>,
     extra_secrets: &[&str],
 ) -> RunInspect {
     let last_exec = state.executions.last();
@@ -279,6 +285,13 @@ pub fn build_run_inspect(
         resumed_from: resumed_from
             .or(state.resumed_from.as_deref())
             .map(|r| sanitize_line(r, None, extra_secrets))
+            .filter(|s| !s.is_empty()),
+        caller: caller
+            .or_else(|| state.caller.as_ref().map(|c| c.terminal.as_str()))
+            .map(|c| sanitize_line(c, None, extra_secrets))
+            .filter(|s| !s.is_empty()),
+        notify_state: notify_state
+            .map(|n| sanitize_line(n, None, extra_secrets))
             .filter(|s| !s.is_empty()),
         run_dir: sanitize_line(&run_dir.display().to_string(), None, extra_secrets),
         reason: state
@@ -357,6 +370,11 @@ pub fn render_run_inspect_human(inspect: &RunInspect) -> String {
     }
     if let Some(resumed_from) = &inspect.resumed_from {
         let _ = writeln!(out, "Resumed from: {resumed_from}");
+    }
+    let caller_display = inspect.caller.as_deref().unwrap_or("none");
+    let _ = writeln!(out, "Caller: {caller_display}");
+    if let Some(notify_state) = &inspect.notify_state {
+        let _ = writeln!(out, "Notify: {notify_state}");
     }
     if let Some(stage) = &inspect.last_stage {
         match &inspect.last_outcome {
@@ -563,11 +581,15 @@ mod tests {
             Some("parent-001"),
             run_dir,
             false,
+            Some("25769803802"),
+            Some("pending"),
             &["TOKEN_SECRETO_123"],
         );
 
         assert_eq!(inspect.status, "ESCALATE");
         assert_eq!(inspect.resumed_from.as_deref(), Some("parent-001"));
+        assert_eq!(inspect.caller.as_deref(), Some("25769803802"));
+        assert_eq!(inspect.notify_state.as_deref(), Some("pending"));
         assert_eq!(inspect.last_stage.as_deref(), Some("implement"));
         assert_eq!(inspect.last_outcome.as_deref(), Some("STALLED"));
         assert_eq!(inspect.executions_count, 2);
@@ -591,9 +613,18 @@ mod tests {
         assert!(!hint.contains("TOKEN_SECRETO_123"));
 
         let human = render_run_inspect_human(&inspect);
+        assert!(human.contains("Caller: 25769803802"));
+        assert!(human.contains("Notify: pending"));
         assert!(human.contains("Reason: falhou com [REDACTED] linha2"));
         assert!(human.contains("Stop hint:"));
         assert!(human.contains("Artifacts: 1 | Logs: 0 | Executions: 2"));
+
+        let no_caller = build_run_inspect(&state, None, run_dir, false, None, Some("none"), &[]);
+        assert_eq!(no_caller.caller, None);
+        assert_eq!(no_caller.notify_state.as_deref(), Some("none"));
+        let human_no_caller = render_run_inspect_human(&no_caller);
+        assert!(human_no_caller.contains("Caller: none"));
+        assert!(human_no_caller.contains("Notify: none"));
     }
 
     #[test]

@@ -137,6 +137,7 @@ impl LoopHarness {
             .env("TCHELVIS_TEST_NO_DAEMON", "1")
             .env("LOOP_TEST_TRACE_DIR", &self.trace_dir)
             .env_remove("HC_TERMINAL_ID")
+            .env_remove("TCHELVIS_CALLER")
             .env_remove("OPENCODE_API_KEY")
             .env_remove("SHELL");
         cmd
@@ -496,6 +497,10 @@ if [ "${1:-}" = "connect" ]; then
     term="${line#*\"terminal\":\"}"
     term="${term%%\"*}"
     [ -n "$term" ] || term="t1"
+    if [ "$term" = "nonexistent" ]; then
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32001,"message":"terminal not found"}}\n' "$id"
+      continue
+    fi
     printf '{"jsonrpc":"2.0","id":%s,"result":{"address":"%s","created_ms":1000,"state":"idle"}}\n' "$id" "$term"
   done
   exit 0
@@ -2012,9 +2017,12 @@ fn confirmation_covers_the_repository_choices_whatever_use_overrides() {
     assert_eq!(ok.status.code(), Some(0));
     let (code, stderr) = run(&["--use", &first]);
     assert_eq!(code, Some(0));
+    let stderr_lines: Vec<&str> = stderr.lines().collect();
     assert!(
-        stderr.starts_with("RUN_ID: ") && stderr.lines().count() == 1,
-        "expected only RUN_ID line on stderr, got: {stderr:?}"
+        stderr_lines.first().is_some_and(|l| l.starts_with("RUN_ID: "))
+            && stderr_lines.len() == 2
+            && stderr_lines[1].contains("sem caller"),
+        "expected only RUN_ID and no-caller warning on stderr (no model confirmation prompt), got: {stderr:?}"
     );
     assert_eq!(run(&["--use", &second]).0, Some(0));
     assert_eq!(run(&[]).0, Some(0));
@@ -4701,4 +4709,241 @@ fn loop_resume_continues_after_escalate_with_extra_cycles_and_note() {
         !logs_json["logs"].as_array().unwrap().is_empty(),
         "expected non-empty logs array"
     );
+}
+
+#[test]
+fn foreground_no_caller_warns_and_inspect_reports_caller_and_notify_state() {
+    let h = LoopHarness::new();
+    h.write_default_inherited_config(2, true);
+    h.write_accounts();
+
+    let out = h
+        .cmd()
+        .args(["loop", "run", "worker-reviewer", "no caller task"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("aviso: sem caller definido"),
+        "expected no-caller warning on stderr, got: {stderr}"
+    );
+    let run_id = stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("RUN_ID: "))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let store = OrchStore::open(&h.data_dir.join("orch.db")).unwrap();
+    let rec = store.get_loop(&run_id).unwrap().unwrap();
+    assert_eq!(rec.caller_terminal, None);
+    assert_eq!(rec.notify_state, "none");
+
+    let inspect_human = h
+        .cmd()
+        .args(["loop", "inspect", &run_id])
+        .output()
+        .unwrap();
+    assert_eq!(inspect_human.status.code(), Some(0));
+    let human_str = String::from_utf8_lossy(&inspect_human.stdout);
+    assert!(
+        human_str.contains("Caller: none"),
+        "expected 'Caller: none' in:\n{human_str}"
+    );
+    assert!(
+        human_str.contains("Notify: none"),
+        "expected 'Notify: none' in:\n{human_str}"
+    );
+
+    let inspect_json_out = h
+        .cmd()
+        .args(["loop", "inspect", &run_id, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(inspect_json_out.status.code(), Some(0));
+    let inspect_json: serde_json::Value =
+        serde_json::from_slice(&inspect_json_out.stdout).unwrap();
+    assert!(inspect_json.get("caller").is_none());
+    assert_eq!(inspect_json["notify_state"], "none");
+}
+
+#[test]
+fn foreground_caller_flag_and_env_record_caller_notify_and_show_in_inspect() {
+    let h = LoopHarness::new();
+    h.write_default_inherited_config(2, true);
+    h.write_accounts();
+
+    // 1. Explicit --caller t1 on foreground `loop run` (e.g., launched from inside `hc run` wrapper)
+    let out = h
+        .cmd()
+        .env("HC_TERMINAL_ID", "t-wrapper")
+        .args([
+            "loop",
+            "run",
+            "worker-reviewer",
+            "with caller flag",
+            "--caller",
+            "t1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("sem caller"),
+        "did not expect no-caller warning when --caller is passed, got: {stderr}"
+    );
+    let run_id = stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("RUN_ID: "))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let state = load_state(&h.repo.join(".loops/runs").join(&run_id)).unwrap();
+    assert_eq!(
+        state.caller.as_ref().map(|c| c.terminal.as_str()),
+        Some("t1")
+    );
+
+    let store = OrchStore::open(&h.data_dir.join("orch.db")).unwrap();
+    let rec = store.get_loop(&run_id).unwrap().unwrap();
+    assert_eq!(rec.caller_terminal.as_deref(), Some("t1"));
+    assert_eq!(rec.notify_state, "pending");
+
+    let inspect_human = h
+        .cmd()
+        .args(["loop", "inspect", &run_id])
+        .output()
+        .unwrap();
+    assert_eq!(inspect_human.status.code(), Some(0));
+    let human_str = String::from_utf8_lossy(&inspect_human.stdout);
+    assert!(human_str.contains("Caller: t1"), "got:\n{human_str}");
+    assert!(human_str.contains("Notify: pending"), "got:\n{human_str}");
+
+    let inspect_json_out = h
+        .cmd()
+        .env("HC_TERMINAL_ID", "t1")
+        .args(["loop", "inspect", &run_id, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(inspect_json_out.status.code(), Some(0));
+    let inspect_json: serde_json::Value =
+        serde_json::from_slice(&inspect_json_out.stdout).unwrap();
+    assert_eq!(inspect_json["caller"], "t1");
+    assert_eq!(inspect_json["notify_state"], "pending");
+
+    // Reading inspect from caller terminal t1 acknowledged the notice.
+    let rec_after = store.get_loop(&run_id).unwrap().unwrap();
+    assert_eq!(rec_after.notify_state, "acknowledged");
+
+    // 2. TCHELVIS_CALLER=t2 on foreground `loop run`
+    let env_out = h
+        .cmd()
+        .env("TCHELVIS_CALLER", "t2")
+        .args(["loop", "run", "worker-reviewer", "with env caller"])
+        .output()
+        .unwrap();
+    assert_eq!(env_out.status.code(), Some(0));
+    let env_stderr = String::from_utf8_lossy(&env_out.stderr);
+    assert!(!env_stderr.contains("sem caller"));
+    let env_run_id = env_stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("RUN_ID: "))
+        .unwrap()
+        .trim()
+        .to_string();
+    let env_rec = store.get_loop(&env_run_id).unwrap().unwrap();
+    assert_eq!(env_rec.caller_terminal.as_deref(), Some("t2"));
+    assert_eq!(env_rec.notify_state, "pending");
+
+    // 3. Invalid --caller fails before creating a run
+    let bad = h
+        .cmd()
+        .args([
+            "loop",
+            "run",
+            "worker-reviewer",
+            "bad caller",
+            "--caller",
+            "nonexistent",
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(bad.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("nonexistent"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+}
+
+#[test]
+fn resume_with_caller_flag_records_caller_and_skips_warning() {
+    let h = LoopHarness::new();
+    h.write_default_inherited_config(1, true);
+    h.write_accounts();
+
+    let first = h
+        .cmd()
+        .env("LOOP_TEST_GATE_VERDICT", "RETRY")
+        .args([
+            "loop",
+            "run",
+            "worker-reviewer",
+            "needs resume",
+            "--max-cycles",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(first.status.code(), Some(3));
+    let parent_id = String::from_utf8_lossy(&first.stderr)
+        .lines()
+        .find_map(|l| l.strip_prefix("RUN_ID: "))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let resumed = h
+        .cmd()
+        .args([
+            "loop",
+            "resume",
+            &parent_id,
+            "--extra-cycles",
+            "1",
+            "--caller",
+            "t1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        resumed.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let resumed_stderr = String::from_utf8_lossy(&resumed.stderr);
+    assert!(
+        !resumed_stderr.contains("sem caller"),
+        "did not expect no-caller warning on resume with --caller, got: {resumed_stderr}"
+    );
+    let new_id = resumed_stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("RUN_ID: "))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let store = OrchStore::open(&h.data_dir.join("orch.db")).unwrap();
+    let rec = store.get_loop(&new_id).unwrap().unwrap();
+    assert_eq!(rec.caller_terminal.as_deref(), Some("t1"));
+    assert_eq!(rec.notify_state, "pending");
 }
