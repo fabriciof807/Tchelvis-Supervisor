@@ -1,8 +1,9 @@
 # Tchelvis orchestration: a guide for newcomers
 
-This guide explains `tchelvis orch` (coordinator and worker agents) and
-`tchelvis loop` (multi-agent loops). It assumes you know what a
-coding agent is, but nothing about Tchelvis. The reference for every flag is
+This guide explains `tchelvis orch` (coordinator and worker agents),
+`tchelvis loop` (sandboxed multi-agent loops), and `tchelvis workflow`
+(chained-loop workflows). It assumes you know what a coding agent is, but
+nothing about Tchelvis. The reference for every flag is
 `tchelvis <command> --help`; this page tells you which command to use and why.
 
 ## What it is, and when to use each part
@@ -10,7 +11,8 @@ coding agent is, but nothing about Tchelvis. The reference for every flag is
 | You want to... | Use | Why |
 | :--- | :--- | :--- |
 | Hand parts of a task to other agents in their own terminals, and talk to them while they work | `tchelvis orch` | Interactive workers you can inspect, nudge, answer and retry. |
-| Run a fixed sequence such as worker, reviewer, critic, in clean headless sessions, with no supervision | `tchelvis loop` | Repeatable pipeline in a sandbox; you get one wake-up at the end. |
+| Run a fixed cycle such as worker, gate, reviewer, critic, in clean headless sessions, with no supervision | `tchelvis loop` | Repeatable loop in a sandbox (`.loops/loops/<name>.toml`); you get one wake-up at the end. |
+| Chain multiple loops sequentially into a multi-step run | `tchelvis workflow` | Sequential workflow (`.loops/workflows/<name>.toml`), one active per repository, with pause/resume/skip controls. |
 
 They relate like this: a coordinator agent can launch workers with `orch` and
 start loops with `loop`. A loop is not a task of an `orch` run, but its result
@@ -150,7 +152,7 @@ with the last 25 sanitized lines. If a worker stays blocked on a prompt for
 
 ## `tchelvis loop` for coordinators
 
-A coordinator can start a fixed pipeline with one terminal and one wake-up:
+A coordinator can start a fixed loop (`.loops/loops/<name>.toml`) with one terminal and one wake-up:
 
 ```bash
 tchelvis loop check worker-reviewer-critic
@@ -168,30 +170,37 @@ anything.
 
 | Command | Purpose |
 | :--- | :--- |
-| `loop check <workflow>` | Validate workflow, config, sandbox and model plan. Spends no tokens. `--live` also probes models. |
-| `loop run <workflow> [prompt] --detach` | Start the run in a background terminal and print `RUN_ID`. `--ticket <id>` binds a ticket from `orch.db` (loading its briefing and `gate_cmds`); `--gate-cmd <cmd>` injects extra gate commands; `--input-file <path>` reads the task from a file; `--from-head` ignores uncommitted changes; `--strict` requires a clean working tree (overrides `dirty_tree_policy`); `--use stage=cli[:model]` overrides a model. Exit codes without `--detach`: `0` PASS, `1` ERROR, `2` usage, `3` ESCALATE, `4` CANCELLED. |
+| `loop check <loop>` | Validate loop, config, sandbox and model plan. Spends no tokens. `--live` also probes models; `--use stage=cli[:model]` tests overrides. |
+| `loop run [loop] [prompt] --detach` | Start the run in a background terminal and print `RUN_ID` (`<loop>` is optional when `--ticket` or `--input-file` defines `workflow:`). `--ticket <id>` binds a ticket from `orch.db` (loading its briefing and `gate_cmds`); `--gate-cmd <cmd>` injects extra gate commands; `--input-file <path>` reads the task from a file; `--caller <term>` / `TCHELVIS_CALLER` sets who to notify; `--from-head` ignores uncommitted changes; `--from-ref <ref>` starts from a specific branch/commit; `--strict` requires a clean working tree (overrides `dirty_tree_policy`); `--max-cycles <N>` sets the cycle cap; `--use stage=cli[:model]` overrides a model; `--commit-on-pass` commits the loop branch only on `PASS`. Exit codes without `--detach`: `0` PASS, `1` ERROR, `2` usage, `3` ESCALATE, `4` CANCELLED. |
+| `loop resume <run_id>` | Create a new immutable run from a non-`PASS` run (`ESCALATE`, `ERROR`, `STALLED`, `CANCELLED`), reusing its saved branch and artifacts. Supports `--extra-cycles <N>` / `--max-cycles <M>`, `--from-stage <stage>`, `--use ...`, `--note "..."` / `--note-file <path>`, `--caller <term>`, and `--detach`. Refuses `PASS` (use `loop run --from-ref <branch>` instead). |
 | `loop list --active` | Show runs still in progress. `--runs` shows all recorded runs. |
 | `loop status [run_id] --json` | Current or final state (`PASS`, `ERROR`, `ESCALATE`, `CANCELLED`). |
-| `loop result [run_id]` | The five-line summary. |
+| `loop inspect [run_id] [--json]` | Detailed diagnostics: reason, `stop_hint`, preserved artifacts, logs, and whether the run is resumable. |
+| `loop logs [run_id] [--stage <id>] [--json]` | Sanitized per-stage logs (plain text or structured JSON). |
+| `loop result [run_id] [--json \| --yaml]` | The five-line summary or compact structured receipt. |
 | `loop report [run_id]` | The full sanitized `report.md`. |
+| `loop stats [--since <date>] [--by workflow\|provider\|model] [--json]` | Aggregate usage, cost, cache hits, and stalls from `.loops/loop-usage/`. |
 | `loop stop [run_id]` | Cancel an active run. Without an ID, the only active one in the current repository. |
 | `loop clean [run_id] --yes` | Delete finished run directories and clones. Keeps `loop/*` branches. |
 
 ### Safety limits
 
 - **The loop never merges or pushes.** Each run works in its own clone and
-  commits only to a new local branch `loop/<workflow>-<run_id>`. Your checkout
+  commits only to a new local branch `loop/<loop>-<run_id>`. Your checkout
   and `.gitignore` are not touched.
 - **`auto_approve_in_sandbox` is for you to set.** `~/.config/tchelvis/loops.toml`
   ships with it `false`, and `loop run` refuses to start until you review the
   sandbox and set it to `true`. An agent must not change this setting for you.
-- **Workflows with `agy` ask first.** `tchelvis loop run` asks `[y/N]` before
+- **Loops with `agy` ask first.** `tchelvis loop run` asks `[y/N]` before
   any stage that can run `agy`, because Google's consumer terms do not support
   wrapping `agy` in third-party tools. It refuses under `--detach`; only the
   user may turn the notice off with `agy_warning = false` in `loops.toml`.
 - **`bwrap` shares the network.** `bwrap` is the default sandbox. It makes `/`
   read-only and leaves only the run workspace writable. But network access,
   `localhost` services and abstract sockets stay reachable.
+- **`kind = "inherited"` trusts an outer sandbox.** Use it only when `tchelvis`
+  already runs inside an isolated container or jail where nested `bwrap` is not
+  needed or unavailable.
 - **`kind = "none"` runs with no sandbox at all.** Two gates are needed:
   `kind = "none"` plus `allow_unsandboxed = true` in
   `~/.config/tchelvis/loops.toml` (and the usual `auto_approve_in_sandbox`).
@@ -202,7 +211,23 @@ anything.
   the ticket coordinator asks before merging such a run. Logins are the normal
   ones from `HOME` (`agy` gets the session bus, so no separate loop login).
 - **Models from the repository need confirmation.** Use
-  `tchelvis loop models confirm <workflow>` when running with `--detach`.
+  `tchelvis loop models confirm <loop>` when running with `--detach`.
+
+## Chained workflows (`tchelvis workflow`)
+
+A **workflow** chains multiple loops sequentially in `.loops/workflows/<name>.toml`. Only one workflow runs at a time per repository, on its own `workflow/<name>-<run_id>` branch, with state in `.loops/workflow-runs/<id>/`:
+
+```bash
+tchelvis workflow list
+tchelvis workflow run <name> [--background]
+tchelvis workflow status <run_id> [--json]
+tchelvis workflow resume <run_id> [--prompt "..." | --prompt-file <path>]
+tchelvis workflow skip <run_id>
+tchelvis workflow abort <run_id>
+tchelvis workflow stop <run_id>
+```
+
+Repositories created before the 2026-12 layout change (where loops lived in `.loops/workflows/` instead of `.loops/loops/`) will report `old .loops layout detected`; migrate once using [`docs/migrations/2026-12-loops-layout.md`](migrations/2026-12-loops-layout.md).
 
 ## From a spec to merged branches
 
@@ -218,18 +243,16 @@ with `/orchestration-tchelvis`:
    Loops**: the coordinator asks once to create `integration/<feature>` in its
    own git worktree, checks `tchelvis loop list` and `tchelvis loop check` from
    inside that worktree, launches independent ready tickets with
-   `tchelvis loop run <workflow> --ticket <id> --detach` (or `--input-file <path>` / `--gate-cmd <cmd>`, up to
+   `tchelvis loop run <loop> --ticket <id> --detach` (or `--input-file <path>` / `--gate-cmd <cmd>`, up to
    `max_concurrent`), and ends its turn. You can also inspect the DAG, cycle statuses, launch (`l`) or stop (`x`) loops, and view logs (`o`) interactively in `tchelvis tui`.
 3. **Merge and review.** On each wake-up, it checks `tchelvis orch check` and
    `tchelvis loop result`, merges `PASS` branches whose changed files stay
    inside the ticket's `files` via `git -c core.hooksPath=/dev/null -c core.fsmonitor=false merge --no-ff <branch>`, stops
-   on out-of-scope edits or failures, and finishes with an independent
+   on out-of-scope edits or failures (where `tchelvis loop inspect` / `tchelvis loop resume` can diagnose or continue non-`PASS` runs), and finishes with an optional independent
    `tchelvis orch launch` review. Merging into `main` is always your call.
 
 Known limits:
 
-- `PASS` reflects the reviewer's verdict; running the verification command
-  deterministically requires Phase B `checks`.
 - `tchelvis loop` supports `claude`, `agy`, `opencode`, and `pi` stages only (`pi` must be the managed install at `~/.pi/agent`).
 - `.loops/runs` inside the integration worktree is removed if you delete that
   worktree.
@@ -260,6 +283,7 @@ Known limits:
 
 ## Related
 
-- Reference: `tchelvis orch --help`, `tchelvis loop --help`.
+- Reference: `tchelvis orch --help`, `tchelvis loop --help`, `tchelvis workflow --help`.
+- Terminology: [`GLOSSARY.md`](../GLOSSARY.md) and [`docs/migrations/2026-12-loops-layout.md`](migrations/2026-12-loops-layout.md).
 - Design of the loop engine: `docs/superpowers/specs/2026-11-23-loop-engine-design.md`.
 - Main README: [`README.md`](../README.md).
