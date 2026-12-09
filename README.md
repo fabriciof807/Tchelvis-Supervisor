@@ -104,6 +104,26 @@ Press `?` on any screen to open a window with the key bindings of the current ta
 
 ---
 
+## Interactive Web UI (`tchelvis web`)
+
+Launch the local React web dashboard in any repository:
+
+```bash
+tchelvis web
+```
+
+- **Default bind**: `http://127.0.0.1:3000`
+- **Auto-open**: Automatically opens the default browser on launch.
+- **Embedded assets**: The React UI is embedded directly into the `tchelvis` binary at compile time — no Node.js runtime is required.
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--host <HOST>` | `127.0.0.1` | Bind address for the local HTTP server |
+| `--port <PORT>` | `3000` | Port for the local HTTP server |
+| `--no-open` | `false` | Do not automatically open the web UI in the default browser |
+
+---
+
 ## Pillar 1: Orchestrator & Sandboxed Loops
 
 ### Multi-Agent Orchestration (`tchelvis orch`)

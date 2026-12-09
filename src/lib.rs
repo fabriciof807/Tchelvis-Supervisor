@@ -18,6 +18,7 @@ pub mod tickets;
 pub mod tui;
 pub mod update;
 pub mod version;
+pub mod web;
 
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]

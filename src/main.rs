@@ -123,6 +123,18 @@ enum Commands {
     },
     /// Launch the interactive Ratatui TUI dashboard
     Tui,
+    /// Launch the interactive React web UI and local HTTP server
+    Web {
+        /// Bind address for the HTTP server
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Port for the HTTP server
+        #[arg(long, default_value_t = 3000)]
+        port: u16,
+        /// Do not automatically open the web UI in the default browser
+        #[arg(long)]
+        no_open: bool,
+    },
     /// Multi-agent parent-child orchestration and mailbox commands
     Orch {
         #[command(subcommand)]
@@ -338,6 +350,11 @@ async fn main() -> Result<()> {
                 .context("TUI task panicked")??;
             Ok(())
         }
+        Commands::Web {
+            host,
+            port,
+            no_open,
+        } => tchelvis::web::run_web_server(cfg, paths, host, port, no_open).await,
         Commands::Orch { action } => {
             tchelvis::orch::cli::execute_orch_command(action, &cfg, &paths).await
         }
