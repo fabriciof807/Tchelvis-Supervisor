@@ -131,6 +131,7 @@ fn promoted_cache_reuses_real_cargo_registry_deps_across_different_workspaces_an
         .args(["build", "--offline"])
         .current_dir(&ws1)
         .env("CARGO_TARGET_DIR", &fixed_target)
+        .env("CARGO_TERM_COLOR", "never")
         .output()
         .expect("cargo build ws1");
     let stderr1 = String::from_utf8_lossy(&out1.stderr);
@@ -197,6 +198,7 @@ fn promoted_cache_reuses_real_cargo_registry_deps_across_different_workspaces_an
         .args(["build", "--offline"])
         .current_dir(&ws2)
         .env("CARGO_TARGET_DIR", &fixed_target)
+        .env("CARGO_TERM_COLOR", "never")
         .output()
         .expect("cargo build ws2");
     let stderr2 = String::from_utf8_lossy(&out2.stderr);
