@@ -3,6 +3,8 @@ use crate::loops::adapters::{
     PassedGate,
 };
 use crate::loops::artifacts::{collect_output, prepare_exchange};
+use crate::loops::disk::{check_min_free_disk, DiskSpaceProbe};
+use crate::loops::heavy_queue::{AcquireOutcome, HeavyQueue};
 use crate::loops::models::ModelSource;
 use crate::loops::preflight::ProbeRecord;
 use crate::loops::process::{
@@ -147,7 +149,7 @@ impl<'a> ProcessStageRunner<'a> {
         };
 
         let mut sampler = WorkspaceSampler::new(req.workspace, self.clock)
-            .with_extra_dir(self.sandbox.build_cache_upper());
+            .with_extra_dirs(self.sandbox.extra_activity_dirs());
         let pulse = req.pulse;
         let limits = Limits {
             timeout: req.limits.timeout,
@@ -306,7 +308,7 @@ impl<'a> StageRunner for ProcessStageRunner<'a> {
         // shared through a `RefCell` rather than moved into one closure.
         let parser = RefCell::new(EventParser::new(provider));
         let mut sampler = WorkspaceSampler::new(req.workspace, self.clock)
-            .with_extra_dir(self.sandbox.build_cache_upper());
+            .with_extra_dirs(self.sandbox.extra_activity_dirs());
         let pulse = req.pulse;
         let mut tool_watch = ToolWatch {
             limit: req.tool_stall,
@@ -532,11 +534,11 @@ fn compute_workspace_fingerprint(root: &Path) -> WorkspaceFingerprint {
 
 pub struct WorkspaceSampler<'a> {
     workspace: PathBuf,
-    extra_dir: Option<PathBuf>,
+    extra_dirs: Vec<PathBuf>,
     clock: &'a dyn Clock,
     last_sample_mono_ms: u64,
     last_fingerprint: WorkspaceFingerprint,
-    last_extra_fingerprint: Option<WorkspaceFingerprint>,
+    last_extra_fingerprints: Vec<WorkspaceFingerprint>,
 }
 
 impl<'a> WorkspaceSampler<'a> {
@@ -545,19 +547,24 @@ impl<'a> WorkspaceSampler<'a> {
         let fp = compute_workspace_fingerprint(workspace);
         Self {
             workspace: workspace.to_path_buf(),
-            extra_dir: None,
+            extra_dirs: Vec::new(),
             clock,
             last_sample_mono_ms: now,
             last_fingerprint: fp,
-            last_extra_fingerprint: None,
+            last_extra_fingerprints: Vec::new(),
         }
     }
 
-    pub fn with_extra_dir(mut self, extra_dir: Option<PathBuf>) -> Self {
-        if let Some(ref dir) = extra_dir {
-            self.last_extra_fingerprint = Some(compute_workspace_fingerprint(dir));
-        }
-        self.extra_dir = extra_dir;
+    pub fn with_extra_dir(self, extra_dir: Option<PathBuf>) -> Self {
+        self.with_extra_dirs(extra_dir.into_iter().collect())
+    }
+
+    pub fn with_extra_dirs(mut self, extra_dirs: Vec<PathBuf>) -> Self {
+        self.last_extra_fingerprints = extra_dirs
+            .iter()
+            .map(|d| compute_workspace_fingerprint(d))
+            .collect();
+        self.extra_dirs = extra_dirs;
         self
     }
 
@@ -573,10 +580,14 @@ impl<'a> WorkspaceSampler<'a> {
             self.last_fingerprint = fp;
             changed = true;
         }
-        if let Some(ref dir) = self.extra_dir {
+        for (dir, last_fp) in self
+            .extra_dirs
+            .iter()
+            .zip(self.last_extra_fingerprints.iter_mut())
+        {
             let efp = compute_workspace_fingerprint(dir);
-            if self.last_extra_fingerprint.as_ref() != Some(&efp) {
-                self.last_extra_fingerprint = Some(efp);
+            if *last_fp != efp {
+                *last_fp = efp;
                 changed = true;
             }
         }
@@ -669,6 +680,9 @@ pub struct Engine<W: Workspace, R: StageRunner, C: Clock> {
     start_stage: Option<String>,
     resumed_from: Option<String>,
     parent_branch: Option<String>,
+    disk_guard: Option<(u64, PathBuf, Arc<dyn DiskSpaceProbe>)>,
+    heavy_queue: Option<Arc<dyn HeavyQueue>>,
+    cold_cache: bool,
 }
 
 fn sanitize_text(raw: &str, max_chars: Option<usize>, extra_secrets: &[&str]) -> String {
@@ -928,7 +942,26 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             start_stage: None,
             resumed_from: None,
             parent_branch: None,
+            disk_guard: None,
+            heavy_queue: None,
+            cold_cache: false,
         }
+    }
+
+    pub fn with_disk_guard(
+        mut self,
+        min_free_bytes: u64,
+        check_path: PathBuf,
+        probe: Arc<dyn DiskSpaceProbe>,
+    ) -> Self {
+        self.disk_guard = Some((min_free_bytes, check_path, probe));
+        self
+    }
+
+    pub fn with_heavy_queue(mut self, queue: Arc<dyn HeavyQueue>, cold_cache: bool) -> Self {
+        self.heavy_queue = Some(queue);
+        self.cold_cache = cold_cache;
+        self
     }
 
     pub fn with_model_sources(mut self, model_sources: BTreeMap<String, ModelSource>) -> Self {
@@ -1176,6 +1209,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             let mut last_gate_failure: BTreeMap<String, String> = BTreeMap::new();
             let max_dur_ms = self.config.workflow.max_duration_secs.saturating_mul(1000);
             let stall_ms = self.config.workflow.stall_secs.saturating_mul(1000);
+            let mut total_queued_ms: u64 = 0;
 
             loop {
                 if let Some(err) = write_error() {
@@ -1192,7 +1226,11 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     break;
                 }
 
-                let elapsed_ms = self.clock.monotonic_ms().saturating_sub(start_mono_ms);
+                let elapsed_ms = self
+                    .clock
+                    .monotonic_ms()
+                    .saturating_sub(start_mono_ms)
+                    .saturating_sub(total_queued_ms);
                 if elapsed_ms >= max_dur_ms {
                     end_run(
                         RunStatus::Escalate,
@@ -1209,6 +1247,50 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         None,
                     );
                     break;
+                };
+
+                if let Some((min_bytes, ref check_path, ref probe)) = self.disk_guard {
+                    if let Err(err) = check_min_free_disk(probe.as_ref(), check_path, min_bytes) {
+                        end_run(RunStatus::DiskLow, Some(err.to_string()), None);
+                        break;
+                    }
+                }
+
+                let is_heavy = stage.heavy || (self.cold_cache && stage.is_command());
+                let _heavy_guard = if is_heavy {
+                    if let Some(ref queue) = self.heavy_queue {
+                        let queue_start_mono = self.clock.monotonic_ms();
+                        match queue.acquire(&self.config.cancel, &|| pulse(false)) {
+                            Ok(AcquireOutcome::Acquired(guard)) => {
+                                let waited =
+                                    self.clock.monotonic_ms().saturating_sub(queue_start_mono);
+                                total_queued_ms = total_queued_ms.saturating_add(waited);
+                                Some(guard)
+                            }
+                            Ok(AcquireOutcome::Cancelled) => {
+                                end_run(
+                                    RunStatus::Cancelled,
+                                    Some(
+                                        "execução cancelada na fila de etapas pesadas".to_string(),
+                                    ),
+                                    None,
+                                );
+                                break;
+                            }
+                            Err(err) => {
+                                end_run(
+                                    RunStatus::Error,
+                                    Some(format!("falha na fila de etapas pesadas: {err:#}")),
+                                    None,
+                                );
+                                break;
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 };
 
                 let stage_timeout_ms = stage
@@ -1248,7 +1330,11 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     let is_legacy_single = stage.command.is_some() && checks_to_run.len() == 1;
 
                     for (chk_idx, cmd_str) in checks_to_run.iter().enumerate() {
-                        let loop_elapsed = self.clock.monotonic_ms().saturating_sub(start_mono_ms);
+                        let loop_elapsed = self
+                            .clock
+                            .monotonic_ms()
+                            .saturating_sub(start_mono_ms)
+                            .saturating_sub(total_queued_ms);
                         let loop_remaining = max_dur_ms.saturating_sub(loop_elapsed);
                         let stage_elapsed =
                             self.clock.monotonic_ms().saturating_sub(gate_started_mono);
@@ -1902,7 +1988,11 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         break;
                     }
 
-                    let attempt_elapsed = self.clock.monotonic_ms().saturating_sub(start_mono_ms);
+                    let attempt_elapsed = self
+                        .clock
+                        .monotonic_ms()
+                        .saturating_sub(start_mono_ms)
+                        .saturating_sub(total_queued_ms);
                     let attempt_remaining = max_dur_ms.saturating_sub(attempt_elapsed);
                     let attempt_timeout_ms = stage_timeout_ms.min(attempt_remaining);
                     let stage_started_now = self.clock.now_ms();
@@ -5651,7 +5741,7 @@ on_fail = "gate"
                 RunStatus::Escalate => StageOutcome::NonZeroExit(1),
                 RunStatus::Error => StageOutcome::Error,
                 RunStatus::Cancelled => StageOutcome::Cancelled,
-                RunStatus::Running => unreachable!(),
+                RunStatus::Running | RunStatus::DiskLow => unreachable!(),
             };
             runner.push(move |_| StageResult {
                 outcome,

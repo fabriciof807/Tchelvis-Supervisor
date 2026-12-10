@@ -14,13 +14,14 @@ pub const LOOP_STATE_SCHEMA_VERSION: u32 = 1;
 pub const MAX_RESULT_FILES: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum RunStatus {
     Running,
     Pass,
     Error,
     Escalate,
     Cancelled,
+    DiskLow,
 }
 
 impl RunStatus {
@@ -31,6 +32,7 @@ impl RunStatus {
             Self::Error => "ERROR",
             Self::Escalate => "ESCALATE",
             Self::Cancelled => "CANCELLED",
+            Self::DiskLow => "DISK_LOW",
         }
     }
 
@@ -40,6 +42,7 @@ impl RunStatus {
             Self::Error | Self::Running => 1,
             Self::Escalate => 3,
             Self::Cancelled => 4,
+            Self::DiskLow => 5,
         }
     }
 
@@ -804,6 +807,7 @@ mod tests {
             (RunStatus::Error, 1, true),
             (RunStatus::Escalate, 3, true),
             (RunStatus::Cancelled, 4, true),
+            (RunStatus::DiskLow, 5, true),
         ];
 
         for (status, code, is_final) in expected_codes {
@@ -1048,6 +1052,7 @@ mod tests {
             RunStatus::Error,
             RunStatus::Escalate,
             RunStatus::Cancelled,
+            RunStatus::DiskLow,
         ] {
             let mut s = sample_state(status);
             s.sandbox = "none".to_string();

@@ -404,6 +404,7 @@ pub fn resolve_workflow(
                 on_fail: st.on_fail,
                 fallback: Vec::new(),
                 escalate: Vec::new(),
+                heavy: st.heavy,
             });
             continue;
         }
@@ -541,6 +542,7 @@ pub fn resolve_workflow(
             on_fail: None,
             fallback,
             escalate,
+            heavy: st.heavy,
         });
     }
 

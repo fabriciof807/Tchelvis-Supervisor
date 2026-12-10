@@ -2202,7 +2202,7 @@ fn verdict_color(status: RunStatus, theme: &Theme) -> ratatui::style::Color {
         RunStatus::Pass => theme.success,
         RunStatus::Running => theme.info,
         RunStatus::Escalate => theme.warning,
-        RunStatus::Error | RunStatus::Cancelled => theme.danger,
+        RunStatus::Error | RunStatus::Cancelled | RunStatus::DiskLow => theme.danger,
     }
 }
 

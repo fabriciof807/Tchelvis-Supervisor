@@ -1412,6 +1412,7 @@ mod tests {
             on_fail: None,
             fallback: Vec::new(),
             escalate: Vec::new(),
+            heavy: false,
         };
         let prompt = build_prompt(
             "Voce e o critic.",
@@ -1456,6 +1457,7 @@ mod tests {
             on_fail: None,
             fallback: Vec::new(),
             escalate: Vec::new(),
+            heavy: false,
         };
         let long_tail = "x".repeat(300);
         let gates = vec![
@@ -1562,6 +1564,7 @@ mod tests {
             on_fail: None,
             fallback: Vec::new(),
             escalate: Vec::new(),
+            heavy: false,
         };
         let gates: Vec<PassedGate> = (0..18)
             .map(|i| PassedGate {

@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
 pub const DEFAULT_MAX_CONCURRENT: u32 = 2;
+pub const DEFAULT_MAX_HEAVY: u32 = 1;
+pub const DEFAULT_KEEP_ESCALATED_SECS: u64 = 48 * 3600;
 pub const UNSANDBOXED_GATE_ERROR: &str = "sandbox 'none' exige allow_unsandboxed = true em ~/.config/tchelvis/loops.toml: o agente roda sem isolamento, com seu HOME, sua rede e seus terminais";
 
 /// Where tchelvis keeps its own configuration and state: never visible to a stage.
@@ -24,6 +26,8 @@ pub enum SandboxConfig {
         home_ro: Vec<String>,
         #[serde(default)]
         home_overlay: Vec<String>,
+        #[serde(default)]
+        home_promote: Vec<String>,
         #[serde(default = "default_true")]
         command_network: bool,
     },
@@ -163,6 +167,128 @@ pub struct ProjectBuildCacheConfig {
     pub warm_cmds: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectCachesConfig {
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub warm_cmds: Vec<String>,
+    #[serde(default)]
+    pub promote: BuildCachePromote,
+    #[serde(default)]
+    pub cache_key_cmd: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetentionOnFinish {
+    #[default]
+    None,
+    Caches,
+    All,
+}
+
+impl RetentionOnFinish {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Caches => "caches",
+            Self::All => "all",
+        }
+    }
+}
+
+fn default_keep_escalated_secs() -> u64 {
+    DEFAULT_KEEP_ESCALATED_SECS
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionConfig {
+    #[serde(default)]
+    pub on_finish: RetentionOnFinish,
+    #[serde(default = "default_keep_escalated_secs")]
+    pub keep_escalated_for_secs: u64,
+    #[serde(default)]
+    pub max_total_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub min_free_disk_bytes: Option<u64>,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            on_finish: RetentionOnFinish::None,
+            keep_escalated_for_secs: DEFAULT_KEEP_ESCALATED_SECS,
+            max_total_size_bytes: None,
+            min_free_disk_bytes: None,
+        }
+    }
+}
+
+/// Parses human-readable byte sizes such as `"60G"`, `"20GiB"`, `"512M"`, `"100MB"`, `"1024"`.
+pub fn parse_size_bytes(raw: &str) -> Result<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        bail!("tamanho vazio");
+    }
+    let split = s
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(s.len());
+    let (num_str, unit_raw) = s.split_at(split);
+    if num_str.is_empty() {
+        bail!("tamanho inválido '{raw}'");
+    }
+    let num: u64 = num_str
+        .parse()
+        .map_err(|_| anyhow::anyhow!("tamanho inválido '{raw}'"))?;
+    let unit = unit_raw.trim().to_ascii_lowercase();
+    let mult: u64 = match unit.as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+        "t" | "tb" | "tib" => 1024 * 1024 * 1024 * 1024,
+        _ => bail!("unidade de tamanho desconhecida em '{raw}' (use B, K, M, G ou T)"),
+    };
+    let bytes = num
+        .checked_mul(mult)
+        .ok_or_else(|| anyhow::anyhow!("tamanho excede o limite em '{raw}'"))?;
+    if bytes == 0 {
+        bail!("tamanho deve ser maior que zero: '{raw}'");
+    }
+    Ok(bytes)
+}
+
+/// Parses human-readable durations such as `"48h"`, `"2d"`, `"30m"`, `"3600s"`, `"0s"`, `"0"`.
+pub fn parse_duration_secs(raw: &str) -> Result<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        bail!("duração vazia");
+    }
+    let split = s
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(s.len());
+    let (num_str, unit_raw) = s.split_at(split);
+    if num_str.is_empty() {
+        bail!("duração inválida '{raw}'");
+    }
+    let num: u64 = num_str
+        .parse()
+        .map_err(|_| anyhow::anyhow!("duração inválida '{raw}'"))?;
+    let unit = unit_raw.trim().to_ascii_lowercase();
+    let mult: u64 = match unit.as_str() {
+        "" | "s" | "sec" | "secs" => 1,
+        "m" | "min" | "mins" => 60,
+        "h" | "hr" | "hrs" => 3600,
+        "d" | "day" | "days" => 86_400,
+        "w" | "wk" | "wks" => 7 * 86_400,
+        _ => bail!("unidade de duração desconhecida em '{raw}' (use s, m, h, d ou w)"),
+    };
+    num.checked_mul(mult)
+        .ok_or_else(|| anyhow::anyhow!("duração excede o limite em '{raw}'"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DirtyTreePolicy {
@@ -188,17 +314,23 @@ pub struct ProjectLoopsConfig {
     pub dirty_tree_ignore: Option<Vec<String>>,
     #[serde(default)]
     pub build_cache: Option<ProjectBuildCacheConfig>,
+    #[serde(default)]
+    pub caches: Option<ProjectCachesConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoopsConfig {
     pub max_concurrent: u32,
+    #[serde(default = "default_max_heavy")]
+    pub max_heavy: u32,
     pub auto_approve_in_sandbox: bool,
     pub allow_unsandboxed: bool,
     pub env_pass: Vec<String>,
     pub sandbox: SandboxConfig,
     #[serde(default)]
     pub build_cache: BuildCacheConfig,
+    #[serde(default)]
+    pub retention: RetentionConfig,
     pub defaults: RoleDefaults,
     pub preflight: PreflightConfig,
     /// Ask before a run drives `agy` (see `loops::agy_notice`); `false` skips the question.
@@ -226,6 +358,8 @@ fn default_dirty_tree_ignore() -> Vec<String> {
 struct RawLoopsConfig {
     #[serde(default = "default_max_concurrent")]
     max_concurrent: u32,
+    #[serde(default = "default_max_heavy")]
+    max_heavy: u32,
     #[serde(default)]
     auto_approve_in_sandbox: bool,
     #[serde(default)]
@@ -234,6 +368,8 @@ struct RawLoopsConfig {
     env_pass: Vec<String>,
     #[serde(default)]
     sandbox: RawSandbox,
+    #[serde(default)]
+    retention: Option<RawRetentionConfig>,
     #[serde(default)]
     defaults: RoleDefaults,
     #[serde(default)]
@@ -244,6 +380,19 @@ struct RawLoopsConfig {
     dirty_tree_policy: DirtyTreePolicy,
     #[serde(default = "default_dirty_tree_ignore")]
     dirty_tree_ignore: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRetentionConfig {
+    #[serde(default)]
+    on_finish: Option<String>,
+    #[serde(default)]
+    keep_escalated_for: Option<String>,
+    #[serde(default)]
+    max_total_size: Option<String>,
+    #[serde(default)]
+    min_free_disk: Option<String>,
 }
 
 fn default_preflight_valid_hours() -> u32 {
@@ -270,6 +419,10 @@ impl Default for RawPreflightConfig {
 
 fn default_max_concurrent() -> u32 {
     DEFAULT_MAX_CONCURRENT
+}
+
+fn default_max_heavy() -> u32 {
+    DEFAULT_MAX_HEAVY
 }
 
 /// The strongest sandbox available today. It is only what an absent `kind` means: a sandbox whose
@@ -318,6 +471,8 @@ struct RawBwrap {
     home_ro: Vec<String>,
     #[serde(default)]
     home_overlay: Vec<String>,
+    #[serde(default)]
+    home_promote: Vec<String>,
     #[serde(default)]
     command_network: Option<bool>,
 }
@@ -386,6 +541,9 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
     if parsed.max_concurrent == 0 {
         bail!("'max_concurrent' deve ser maior que zero");
     }
+    if parsed.max_heavy == 0 {
+        bail!("'max_heavy' deve ser maior que zero");
+    }
 
     for var in &parsed.env_pass {
         if var.is_empty() || var.contains('=') || var.contains('\0') {
@@ -443,6 +601,23 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
             }
             overlay_cleans.push((p.as_str(), clean));
         }
+        let mut promote_cleans: Vec<(&str, PathBuf)> = Vec::with_capacity(bwrap.home_promote.len());
+        for p in &bwrap.home_promote {
+            validate_home_relative_path(p, "sandbox.bwrap.home_promote")?;
+            let clean = clean_home_rel_path(p);
+            validate_home_promote_safety(p, &clean)?;
+            if !overlay_cleans.iter().any(|(_, ov)| clean.starts_with(ov)) {
+                bail!(
+                    "entrada '{p}' em home_promote deve estar contida em um diretório listado em home_overlay"
+                );
+            }
+            for (prev_raw, prev_clean) in &promote_cleans {
+                if clean.starts_with(prev_clean) || prev_clean.starts_with(&clean) {
+                    bail!("entradas '{prev_raw}' e '{p}' em home_promote se sobrepõem");
+                }
+            }
+            promote_cleans.push((p.as_str(), clean));
+        }
     }
 
     let sandbox = match parsed.sandbox.kind.as_str() {
@@ -452,6 +627,7 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
             SandboxConfig::Bwrap {
                 home_ro: b.home_ro,
                 home_overlay: b.home_overlay,
+                home_promote: b.home_promote,
                 command_network: b.command_network.unwrap_or(true),
             }
         }
@@ -506,6 +682,44 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
         bail!("'valid_hours' em [preflight] deve ficar entre 1 e {MAX_PREFLIGHT_VALID_HOURS}");
     }
 
+    let retention = if let Some(raw_ret) = parsed.retention {
+        let on_finish = match raw_ret.on_finish.as_deref() {
+            None | Some("none") => RetentionOnFinish::None,
+            Some("caches") => RetentionOnFinish::Caches,
+            Some("all") => RetentionOnFinish::All,
+            Some(other) => bail!(
+                "valor desconhecido em [retention].on_finish: '{other}' (use 'none', 'caches' ou 'all')"
+            ),
+        };
+        let keep_escalated_for_secs = match raw_ret.keep_escalated_for.as_deref() {
+            None => DEFAULT_KEEP_ESCALATED_SECS,
+            Some(s) => parse_duration_secs(s)
+                .with_context(|| format!("valor inválido em [retention].keep_escalated_for: '{s}'"))?,
+        };
+        let max_total_size_bytes = match raw_ret.max_total_size.as_deref() {
+            None => None,
+            Some(s) => Some(
+                parse_size_bytes(s)
+                    .with_context(|| format!("valor inválido em [retention].max_total_size: '{s}'"))?,
+            ),
+        };
+        let min_free_disk_bytes = match raw_ret.min_free_disk.as_deref() {
+            None => None,
+            Some(s) => Some(
+                parse_size_bytes(s)
+                    .with_context(|| format!("valor inválido em [retention].min_free_disk: '{s}'"))?,
+            ),
+        };
+        RetentionConfig {
+            on_finish,
+            keep_escalated_for_secs,
+            max_total_size_bytes,
+            min_free_disk_bytes,
+        }
+    } else {
+        RetentionConfig::default()
+    };
+
     let dirty_tree_ignore = parsed
         .dirty_tree_ignore
         .iter()
@@ -514,11 +728,13 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
 
     Ok(LoopsConfig {
         max_concurrent: parsed.max_concurrent,
+        max_heavy: parsed.max_heavy,
         auto_approve_in_sandbox: parsed.auto_approve_in_sandbox,
         allow_unsandboxed: parsed.allow_unsandboxed,
         env_pass: parsed.env_pass,
         sandbox,
         build_cache,
+        retention,
         defaults: parsed.defaults,
         preflight: PreflightConfig {
             mode: preflight_mode,
@@ -528,6 +744,76 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
         dirty_tree_policy: parsed.dirty_tree_policy,
         dirty_tree_ignore,
     })
+}
+
+fn validate_home_promote_safety(raw: &str, clean: &Path) -> Result<()> {
+    const FORBIDDEN_EXACT_OR_PREFIX: &[&str] = &[
+        ".cargo/bin",
+        ".cargo/config",
+        ".cargo/config.toml",
+        ".cargo/credentials",
+        ".cargo/credentials.toml",
+        ".cargo/registry/src",
+        ".npmrc",
+        ".pypirc",
+        ".gitconfig",
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".kube",
+    ];
+    for forbidden in FORBIDDEN_EXACT_OR_PREFIX {
+        let fpath = Path::new(forbidden);
+        if clean.starts_with(fpath) || fpath.starts_with(clean) {
+            bail!(
+                "entrada '{raw}' em sandbox.bwrap.home_promote não é permitida (nunca promover config, credenciais, binários ou diretórios extraídos como '{forbidden}')"
+            );
+        }
+    }
+    // Reject bare top-level tool roots like ".cargo" or ".npm" — must point to a specific cache subdir.
+    if clean.components().count() < 2 {
+        bail!(
+            "entrada '{raw}' em sandbox.bwrap.home_promote deve apontar para um subdiretório de cache específico (ex.: '.cargo/registry/cache', '.npm/_cacache')"
+        );
+    }
+    Ok(())
+}
+
+pub fn validate_cache_rel_path(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "." {
+        bail!("[caches].paths não aceita caminho vazio ou '.'");
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('~') || trimmed.starts_with(':') {
+        bail!("[caches].paths deve usar caminho relativo à raiz do repo: '{raw}'");
+    }
+    if trimmed.contains('\0') {
+        bail!("[caches].paths contém byte nulo: '{raw}'");
+    }
+    let mut normalized = PathBuf::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(seg) => normalized.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("[caches].paths deve usar caminho normalizado sem '..': '{raw}'");
+            }
+        }
+    }
+    let norm_str = normalized
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("[caches].paths inválido: '{raw}'"))?
+        .to_string();
+    if norm_str.is_empty() {
+        bail!("[caches].paths não aceita caminho vazio ou '.'");
+    }
+    for reserved in [".git", ".loops", ".tchelvis-loop"] {
+        let r = Path::new(reserved);
+        if normalized.starts_with(r) || r.starts_with(&normalized) {
+            bail!("[caches].paths não pode incluir diretório reservado '{reserved}': '{raw}'");
+        }
+    }
+    Ok(norm_str)
 }
 
 fn validate_build_cache_env(name: &str) -> Result<()> {
@@ -601,6 +887,38 @@ pub fn load_project_loops_config(repo_root: &Path) -> Result<Option<ProjectLoops
                 bail!("comando inválido ou vazio em [build_cache].warm_cmds");
             }
             *cmd = cmd.trim().to_string();
+        }
+    }
+    if let Some(caches) = &mut parsed.caches {
+        let mut normalized_paths: Vec<String> = Vec::with_capacity(caches.paths.len());
+        let mut clean_paths: Vec<PathBuf> = Vec::with_capacity(caches.paths.len());
+        for p in &caches.paths {
+            let norm = validate_cache_rel_path(p)?;
+            let pb = PathBuf::from(&norm);
+            for prev in &clean_paths {
+                if pb.starts_with(prev) || prev.starts_with(&pb) {
+                    bail!(
+                        "caminhos '{}' e '{}' em [caches].paths se sobrepõem",
+                        prev.display(),
+                        pb.display()
+                    );
+                }
+            }
+            clean_paths.push(pb);
+            normalized_paths.push(norm);
+        }
+        caches.paths = normalized_paths;
+        for cmd in &mut caches.warm_cmds {
+            if cmd.contains('\0') || cmd.trim().is_empty() {
+                bail!("comando inválido ou vazio em [caches].warm_cmds");
+            }
+            *cmd = cmd.trim().to_string();
+        }
+        if let Some(ref mut key_cmd) = caches.cache_key_cmd {
+            if key_cmd.contains('\0') || key_cmd.trim().is_empty() {
+                bail!("comando inválido ou vazio em [caches].cache_key_cmd");
+            }
+            *key_cmd = key_cmd.trim().to_string();
         }
     }
     Ok(Some(parsed))
@@ -716,6 +1034,7 @@ home_ro = [".cargo", ".rustup"]
             SandboxConfig::Bwrap {
                 home_ro: vec![".cargo".into(), ".rustup".into()],
                 home_overlay: vec![],
+                home_promote: vec![],
                 command_network: true,
             }
         );
@@ -825,6 +1144,7 @@ home_ro = ["{bad_path}"]
                 SandboxConfig::Bwrap {
                     home_ro: vec![],
                     home_overlay: vec![],
+                    home_promote: vec![],
                     command_network: true,
                 },
                 "{raw:?}"
@@ -838,6 +1158,7 @@ home_ro = ["{bad_path}"]
             SandboxConfig::Bwrap {
                 home_ro: vec![".cargo".into()],
                 home_overlay: vec![],
+                home_promote: vec![],
                 command_network: true,
             }
         );
@@ -935,6 +1256,7 @@ model = "claude-sonnet-4"
             SandboxConfig::Bwrap {
                 home_ro: vec![],
                 home_overlay: vec![],
+                home_promote: vec![],
                 command_network: true,
             }
         );
@@ -989,6 +1311,7 @@ model = "claude-sonnet-4"
             SandboxConfig::Bwrap {
                 home_ro: vec![".cargo".into()],
                 home_overlay: vec![],
+                home_promote: vec![],
                 command_network: true,
             }
         );
@@ -1115,6 +1438,7 @@ command_network = false
             SandboxConfig::Bwrap {
                 home_ro: vec![".rustup".into()],
                 home_overlay: vec![".cargo".into()],
+                home_promote: vec![],
                 command_network: false,
             }
         );

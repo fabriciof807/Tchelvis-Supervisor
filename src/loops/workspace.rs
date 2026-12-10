@@ -54,6 +54,8 @@ pub struct FrozenWorkspaceMeta {
     pub disabled_filters: Vec<String>,
     #[serde(default)]
     pub lfs_enabled: bool,
+    #[serde(default)]
+    pub cache_paths: Vec<String>,
 }
 
 pub struct GitWorkspace {
@@ -66,6 +68,7 @@ pub struct GitWorkspace {
     base_gitlinks: BTreeMap<String, String>,
     disabled_filters: Vec<String>,
     lfs_enabled: bool,
+    cache_paths: Vec<String>,
 }
 
 pub const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
@@ -811,7 +814,7 @@ impl GitWorkspace {
             }
         }
 
-        let mut check_branch = git();
+        let mut check_branch = repo_git_cmd(repo);
         check_branch.args(["check-ref-format", "--branch", branch]);
         run_git_checked(check_branch, &format!("nome de branch inválido '{branch}'"))?;
 
@@ -1023,6 +1026,7 @@ impl GitWorkspace {
             base_gitlinks,
             disabled_filters: info.disabled_filters,
             lfs_enabled,
+            cache_paths: Vec::new(),
         };
 
         let mut init_idx = ws.engine_git();
@@ -1048,7 +1052,13 @@ impl GitWorkspace {
             base_gitlinks: self.base_gitlinks.clone(),
             disabled_filters: self.disabled_filters.clone(),
             lfs_enabled: self.lfs_enabled,
+            cache_paths: self.cache_paths.clone(),
         }
+    }
+
+    pub fn with_cache_paths(mut self, cache_paths: Vec<String>) -> Self {
+        self.cache_paths = cache_paths;
+        self
     }
 
     pub fn from_frozen(meta: FrozenWorkspaceMeta) -> Self {
@@ -1062,6 +1072,7 @@ impl GitWorkspace {
             base_gitlinks: meta.base_gitlinks,
             disabled_filters: meta.disabled_filters,
             lfs_enabled: meta.lfs_enabled,
+            cache_paths: meta.cache_paths,
         }
     }
 
@@ -1138,6 +1149,28 @@ impl Workspace for GitWorkspace {
         run_git_checked(reset_cmd, "falha ao reiniciar o índice da run")?;
 
         let mut add_cmd = self.engine_git();
+        if !self.cache_paths.is_empty() {
+            let excludes_path = self.index_file.with_extension("cache-excludes");
+            let mut body = String::new();
+            for cp in &self.cache_paths {
+                body.push('/');
+                body.push_str(cp);
+                body.push('\n');
+            }
+            if let Some(parent) = excludes_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            fs::write(&excludes_path, &body).with_context(|| {
+                format!(
+                    "falha ao gravar arquivo de exclusão de caches {}",
+                    excludes_path.display()
+                )
+            })?;
+            add_cmd.arg("-c").arg(format!(
+                "core.excludesFile={}",
+                excludes_path.display()
+            ));
+        }
         add_cmd.args(["add", "-A", "--", ".", ":!.tchelvis-loop"]);
         run_git_checked(add_cmd, "falha no snapshot (git add)")?;
 
@@ -1172,6 +1205,9 @@ impl Workspace for GitWorkspace {
 
         let mut clean_cmd = self.engine_git();
         clean_cmd.args(["clean", "-ffd", "-e", ".git", "-e", ".tchelvis-loop"]);
+        for cp in &self.cache_paths {
+            clean_cmd.args(["-e", cp]);
+        }
         run_git_checked(
             clean_cmd,
             "falha ao limpar arquivos adicionados no workspace",

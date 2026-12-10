@@ -69,6 +69,9 @@ pub trait Sandbox {
     fn build_cache_upper(&self) -> Option<PathBuf> {
         None
     }
+    fn extra_activity_dirs(&self) -> Vec<PathBuf> {
+        self.build_cache_upper().into_iter().collect()
+    }
     fn check(&self, workspace: &Path) -> Result<Vec<String>>;
     fn wrap(&self, argv: &[OsString], workspace: &Path) -> Result<SandboxedCommand>;
     fn wrap_command(&self, argv: &[OsString], workspace: &Path) -> Result<SandboxedCommand> {
@@ -617,6 +620,7 @@ pub struct BwrapSandbox {
     pub state_dir: PathBuf,
     overlay_root: Option<PathBuf>,
     build_cache: Option<BuildCacheMount>,
+    workspace_cache_overlays: Vec<crate::loops::caches::WorkspaceCacheOverlay>,
     /// tchelvis' own directories, hidden from every stage wherever they are.
     private_dirs: Vec<PathBuf>,
 }
@@ -632,6 +636,7 @@ impl BwrapSandbox {
             state_dir,
             overlay_root: None,
             build_cache: None,
+            workspace_cache_overlays: Vec::new(),
         }
     }
 
@@ -652,6 +657,14 @@ impl BwrapSandbox {
 
     pub fn with_build_cache(mut self, mount: BuildCacheMount) -> Self {
         self.build_cache = Some(mount);
+        self
+    }
+
+    pub fn with_workspace_cache_overlays(
+        mut self,
+        overlays: Vec<crate::loops::caches::WorkspaceCacheOverlay>,
+    ) -> Self {
+        self.workspace_cache_overlays = overlays;
         self
     }
 
@@ -1047,6 +1060,50 @@ impl BwrapSandbox {
         wrapped.push(workspace.as_os_str().to_os_string());
         wrapped.push(workspace.as_os_str().to_os_string());
 
+        for ov in &self.workspace_cache_overlays {
+            let lower_real = fs::canonicalize(&ov.lower_dir).with_context(|| {
+                format!(
+                    "falha ao inspecionar camada inferior do cache '{}'",
+                    ov.lower_dir.display()
+                )
+            })?;
+            if !lower_real.is_dir() {
+                bail!(
+                    "camada inferior do cache precisa ser diretório: {}",
+                    ov.lower_dir.display()
+                );
+            }
+            let dest = workspace.join(&ov.rel_path);
+            fs::create_dir_all(&dest).with_context(|| {
+                format!(
+                    "falha ao criar ponto de montagem de cache em {}",
+                    dest.display()
+                )
+            })?;
+            let upper = ov.overlay_root.join("upper");
+            let work = ov.overlay_root.join("work");
+            fs::create_dir_all(&upper).with_context(|| {
+                format!(
+                    "falha ao criar diretório upper do cache em {}",
+                    upper.display()
+                )
+            })?;
+            fs::set_permissions(&upper, fs::Permissions::from_mode(0o700))?;
+            fs::create_dir_all(&work).with_context(|| {
+                format!(
+                    "falha ao criar diretório work do cache em {}",
+                    work.display()
+                )
+            })?;
+            fs::set_permissions(&work, fs::Permissions::from_mode(0o700))?;
+            wrapped.push(OsString::from("--overlay-src"));
+            wrapped.push(lower_real.into_os_string());
+            wrapped.push(OsString::from("--overlay"));
+            wrapped.push(upper.into_os_string());
+            wrapped.push(work.into_os_string());
+            wrapped.push(dest.into_os_string());
+        }
+
         // The environment is already clean (`run_process` starts from an empty one) and is inherited:
         // `--setenv` would show its values to every process that can read the command line.
         wrapped.push(OsString::from("--chdir"));
@@ -1264,6 +1321,14 @@ impl Sandbox for BwrapSandbox {
             .as_ref()
             .and_then(|bc| bc.overlay_root.as_ref())
             .map(|root| root.join("upper"))
+    }
+
+    fn extra_activity_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = self.build_cache_upper().into_iter().collect();
+        for ov in &self.workspace_cache_overlays {
+            dirs.push(ov.overlay_root.join("upper"));
+        }
+        dirs
     }
 
     fn check(&self, workspace: &Path) -> Result<Vec<String>> {

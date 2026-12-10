@@ -83,6 +83,7 @@ const STAGE_KEYS: &[&str] = &[
     "on_fail",
     "fallback",
     "escalate",
+    "heavy",
 ];
 
 const RESERVED_READ_AND_WRITE: &[&str] = &["state.json", "report.md", "report.html", "logs"];
@@ -322,6 +323,8 @@ pub struct Stage {
     pub fallback: Vec<ModelChoice>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub escalate: Vec<CycleEscalation>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub heavy: bool,
 }
 
 impl Stage {
@@ -431,6 +434,7 @@ pub struct UnresolvedStage {
     pub on_fail: Option<String>,
     pub fallback: Vec<ModelChoice>,
     pub escalate: Vec<CycleEscalation>,
+    pub heavy: bool,
 }
 
 impl UnresolvedStage {
@@ -726,6 +730,7 @@ pub fn parse_workflow(raw: &str, defaults: &RoleDefaults) -> Result<Workflow, Ve
                 on_fail: s.on_fail,
                 fallback: s.fallback,
                 escalate: s.escalate,
+                heavy: s.heavy,
             })
             .collect(),
     })
@@ -1109,6 +1114,17 @@ fn parse_workflow_inner(
             }
         };
 
+        let heavy = match st.get("heavy") {
+            None => false,
+            Some(toml::Value::Boolean(b)) => *b,
+            Some(_) => {
+                errors.push(format!(
+                    "etapa '{label}': campo 'heavy' deve ser booleano"
+                ));
+                false
+            }
+        };
+
         let writes = match st.get("writes") {
             None => None,
             Some(toml::Value::String(s)) => {
@@ -1448,6 +1464,7 @@ fn parse_workflow_inner(
                 on_fail,
                 fallback,
                 escalate,
+                heavy,
             },
             valid_id: id_valid,
             valid_reads,

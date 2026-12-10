@@ -507,6 +507,7 @@ mod tests {
             on_fail: None,
             fallback: Vec::new(),
             escalate: Vec::new(),
+            heavy: false,
         }
     }
 
@@ -1182,6 +1183,7 @@ echo $$ > "{}"
             on_fail: Some("repair".to_string()),
             fallback: Vec::new(),
             escalate: Vec::new(),
+            heavy: false,
         };
 
         let mut s3 = make_stage("repair", Provider::Agy, Some("gemini-test"));

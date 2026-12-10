@@ -86,6 +86,7 @@ mod tests {
             on_fail: None,
             fallback: Vec::new(),
             escalate: Vec::new(),
+            heavy: false,
         }
     }
 
