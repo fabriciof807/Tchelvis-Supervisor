@@ -1,5 +1,13 @@
 # Decisions
 
+## 2026-12-10 - Per-run `bwrap` `home_overlay` and `command_network` instead of host-side prefetch
+
+- **Decision:** add `[sandbox.bwrap] home_overlay = [...]` (per-run overlayfs upper/work under `~/.local/state/tchelvis/loops/<run-id>/home-overlay`, never mutating the host `$HOME` cache) and opt-in `command_network = false` (passing `--unshare-net` only to deterministic `command` stages) instead of adding a host-side dependency prefetch step and a `tchelvis fetch` sandbox-to-host IPC command.
+- **Rationale:**
+  - The `bwrap` sandbox already shares the network namespace because agent CLIs require network access; the real blocker for adding crates inside a loop was mounting `~/.cargo` read-only via `home_ro`.
+  - Running package-manager commands (`cargo`, `npm`, etc.) directly on the host over a worker-controlled workspace risks host code execution via repository config files such as `rust-toolchain.toml` (`path`), `.cargo/config.toml` (`build.rustc`, credential providers), or `.npmrc`.
+  - Mounting the host cache as an overlayfs lower layer with a per-run writable upper layer lets the worker resolve and download dependencies inside the sandbox, lets the gate compile offline when `command_network = false` is enabled, keeps the host cache untouched, and requires no sandbox-to-host IPC surface.
+
 ## 2026-12-07 - Multiplexer-agnostic terminal runtime
 
 - **Decision:** decouple the core from Herdr so `orch`, `loops`, `daemon`, `tui`, and `doctor` depend only on 5 universal multiplexer primitives (`list`, `read_tail`, `send_text`, `spawn`, `close`), plus `probe`.

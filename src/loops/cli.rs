@@ -908,17 +908,29 @@ fn load_roles_for_workflow(
 }
 
 fn build_sandbox(cfg: &LoopsConfig, paths: &CockpitPaths) -> Box<dyn Sandbox + Sync> {
-    sandbox_from_config(&cfg.sandbox, &cfg.env_pass, paths)
+    sandbox_from_config(&cfg.sandbox, &cfg.env_pass, paths, None)
 }
 
 fn sandbox_from_config(
     sandbox: &SandboxConfig,
     env_pass: &[String],
     paths: &CockpitPaths,
+    overlay_root: Option<PathBuf>,
 ) -> Box<dyn Sandbox + Sync> {
     match sandbox {
         SandboxConfig::Inherited => Box::new(InheritedSandbox::new(env_pass.to_vec())),
-        SandboxConfig::Bwrap { home_ro } => Box::new(bwrap_sandbox(home_ro, env_pass, paths)),
+        SandboxConfig::Bwrap {
+            home_ro,
+            home_overlay,
+            command_network,
+        } => Box::new(bwrap_sandbox(
+            home_ro,
+            home_overlay,
+            *command_network,
+            env_pass,
+            paths,
+            overlay_root,
+        )),
         SandboxConfig::Unsandboxed => Box::new(NoSandbox::new(
             env_pass.to_vec(),
             unsandboxed_agy_env(
@@ -930,9 +942,22 @@ fn sandbox_from_config(
     }
 }
 
-fn bwrap_sandbox(home_ro: &[String], env_pass: &[String], paths: &CockpitPaths) -> BwrapSandbox {
-    BwrapSandbox::new(home_ro.to_vec(), env_pass.to_vec(), paths.state_dir.clone())
-        .with_private_dirs(vec![paths.config_dir.clone(), paths.data_dir.clone()])
+fn bwrap_sandbox(
+    home_ro: &[String],
+    home_overlay: &[String],
+    command_network: bool,
+    env_pass: &[String],
+    paths: &CockpitPaths,
+    overlay_root: Option<PathBuf>,
+) -> BwrapSandbox {
+    let sb = BwrapSandbox::new(home_ro.to_vec(), env_pass.to_vec(), paths.state_dir.clone())
+        .with_home_overlay(home_overlay.to_vec())
+        .with_command_network(command_network)
+        .with_private_dirs(vec![paths.config_dir.clone(), paths.data_dir.clone()]);
+    match overlay_root {
+        Some(root) => sb.with_overlay_root(root),
+        None => sb,
+    }
 }
 
 fn ensure_sandbox_prereqs(cfg: &LoopsConfig) -> Result<(), LoopError> {
@@ -1860,6 +1885,8 @@ pub(crate) fn default_loops_toml_template() -> &'static str {
      \n\
      [sandbox.bwrap]\n\
      home_ro = [\".cargo\", \".rustup\"]\n\
+     # home_overlay = [\".cargo\"]   # cópia gravável por run (downloads de crates); remova \".cargo\" de home_ro\n\
+     # command_network = true      # false: etapas de comando (gate) rodam sem rede\n\
      \n\
      # [preflight]\n\
      # mode = \"auto\"      # \"auto\" | \"always\" | \"free\"\n\
@@ -2431,6 +2458,8 @@ fn auth_loops_config(paths: &CockpitPaths) -> Result<LoopsConfig, LoopError> {
             env_pass: Vec::new(),
             sandbox: SandboxConfig::Bwrap {
                 home_ro: Vec::new(),
+                home_overlay: Vec::new(),
+                command_network: true,
             },
             defaults: RoleDefaults::default(),
             preflight: PreflightConfig::default(),
@@ -2867,10 +2896,21 @@ fn cmd_check(
             .map_err(|e| LoopError::usage(format!("{e:#}")))?;
         let dummy_run = r.join(".loops/runs");
         let dummy_ws = paths.state_dir.join("loops");
-        if let SandboxConfig::Bwrap { ref home_ro } = cfg.sandbox {
+        if let SandboxConfig::Bwrap {
+            ref home_ro,
+            ref home_overlay,
+            ..
+        } = cfg.sandbox
+        {
             check_home_ro_does_not_reach(
                 &paths.home_dir,
                 home_ro,
+                &[&dummy_run, &dummy_ws, &ev_path],
+            )
+            .map_err(|e| LoopError::usage(format!("{e:#}")))?;
+            check_home_ro_does_not_reach(
+                &paths.home_dir,
+                home_overlay,
                 &[&dummy_run, &dummy_ws, &ev_path],
             )
             .map_err(|e| LoopError::usage(format!("{e:#}")))?;
@@ -2882,8 +2922,15 @@ fn cmd_check(
         let _roles = load_roles_for_workflow(&resolution.workflow, None, paths)
             .map_err(|e| LoopError::usage(format!("{e:#}")))?;
         let dummy_ws = paths.state_dir.join("loops");
-        if let SandboxConfig::Bwrap { ref home_ro } = cfg.sandbox {
+        if let SandboxConfig::Bwrap {
+            ref home_ro,
+            ref home_overlay,
+            ..
+        } = cfg.sandbox
+        {
             check_home_ro_does_not_reach(&paths.home_dir, home_ro, &[&dummy_ws, &ev_path])
+                .map_err(|e| LoopError::usage(format!("{e:#}")))?;
+            check_home_ro_does_not_reach(&paths.home_dir, home_overlay, &[&dummy_ws, &ev_path])
                 .map_err(|e| LoopError::usage(format!("{e:#}")))?;
         }
     }
@@ -3792,10 +3839,21 @@ async fn cmd_run(
         .join("workspace");
     let ev_path = evidence_store_path(paths);
 
-    if let SandboxConfig::Bwrap { ref home_ro } = cfg.sandbox {
+    if let SandboxConfig::Bwrap {
+        ref home_ro,
+        ref home_overlay,
+        ..
+    } = cfg.sandbox
+    {
         check_home_ro_does_not_reach(
             &paths.home_dir,
             home_ro,
+            &[&run_dir, &workspace_path, &ev_path],
+        )
+        .map_err(|e| LoopError::usage(format!("{e:#}")))?;
+        check_home_ro_does_not_reach(
+            &paths.home_dir,
+            home_overlay,
             &[&run_dir, &workspace_path, &ev_path],
         )
         .map_err(|e| LoopError::usage(format!("{e:#}")))?;
@@ -4385,10 +4443,21 @@ async fn cmd_resume(
         .join("workspace");
     let ev_path = evidence_store_path(paths);
 
-    if let SandboxConfig::Bwrap { ref home_ro } = cfg.sandbox {
+    if let SandboxConfig::Bwrap {
+        ref home_ro,
+        ref home_overlay,
+        ..
+    } = cfg.sandbox
+    {
         check_home_ro_does_not_reach(
             &paths.home_dir,
             home_ro,
+            &[&new_run_dir, &new_workspace_path, &ev_path],
+        )
+        .map_err(|e| LoopError::usage(format!("{e:#}")))?;
+        check_home_ro_does_not_reach(
+            &paths.home_dir,
+            home_overlay,
             &[&new_run_dir, &new_workspace_path, &ev_path],
         )
         .map_err(|e| LoopError::usage(format!("{e:#}")))?;
@@ -4686,6 +4755,50 @@ fn find_run_dir(
         .ok_or_else(|| LoopError::err("nenhuma execução encontrada"))
 }
 
+/// Removes a directory tree even if subdirectories (such as overlayfs `work/work`) have mode `000`.
+/// Never follows symlinks and ignores missing paths (`NotFound`).
+fn remove_tree_forcing_perms(path: &Path) -> std::io::Result<()> {
+    fn chmod_dirs_no_follow(dir: &Path) -> std::io::Result<()> {
+        let meta = match fs::symlink_metadata(dir) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if !meta.file_type().is_dir() {
+            return Ok(());
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let child = entry.path();
+            if entry.file_type()?.is_dir() {
+                chmod_dirs_no_follow(&child)?;
+            }
+        }
+        Ok(())
+    }
+
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_dir() {
+        chmod_dirs_no_follow(path)?;
+        match fs::remove_dir_all(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    } else {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 /// Removes what a run created when it cannot start after all.
 struct CreatedRun {
     paths: Vec<PathBuf>,
@@ -4696,6 +4809,7 @@ impl Drop for CreatedRun {
     fn drop(&mut self) {
         if !self.keep {
             for path in &self.paths {
+                let _ = remove_tree_forcing_perms(&path.join("home-overlay"));
                 let _ = fs::remove_dir_all(path);
             }
         }
@@ -4812,8 +4926,17 @@ async fn run_frozen_engine_with_cancel(
     let sandbox_paths = paths.clone();
     let has_caller = frozen.caller.is_some();
     let final_state = tokio::task::spawn_blocking(move || -> RunState {
-        let sandbox: Box<dyn Sandbox + Sync> =
-            sandbox_from_config(&frozen.sandbox, &frozen.env_pass, &sandbox_paths);
+        let overlay_root = sandbox_paths
+            .state_dir
+            .join("loops")
+            .join(&frozen.run_id)
+            .join("home-overlay");
+        let sandbox: Box<dyn Sandbox + Sync> = sandbox_from_config(
+            &frozen.sandbox,
+            &frozen.env_pass,
+            &sandbox_paths,
+            Some(overlay_root),
+        );
         let clock = SystemClock::new();
         let runner = ProcessStageRunner::new(sandbox.as_ref(), &clock)
             .with_opencode_api_key(opencode_key)
@@ -5474,6 +5597,10 @@ fn cmd_clean(paths: &CockpitPaths, run_id: Option<&str>, yes: bool) -> Result<()
         .flat_map(|(_, _, run, ws)| [run, ws])
         .flatten()
     {
+        let overlay = dir.join("home-overlay");
+        remove_tree_forcing_perms(&overlay).map_err(|e| {
+            LoopError::err(format!("falha ao remover {}: {e:#}", overlay.display()))
+        })?;
         fs::remove_dir_all(&dir)
             .map_err(|e| LoopError::err(format!("falha ao remover {}: {e:#}", dir.display())))?;
     }
@@ -6225,19 +6352,22 @@ mod tests {
             state_dir: tmp.path().join("state"),
             runtime_dir: tmp.path().join("state/run"),
         };
-        let none = sandbox_from_config(&SandboxConfig::Unsandboxed, &[], &paths);
+        let none = sandbox_from_config(&SandboxConfig::Unsandboxed, &[], &paths, None);
         assert_eq!(none.kind(), "none");
         assert!(none.agy_state_dir().is_none());
 
-        let inherited = sandbox_from_config(&SandboxConfig::Inherited, &[], &paths);
+        let inherited = sandbox_from_config(&SandboxConfig::Inherited, &[], &paths, None);
         assert_eq!(inherited.kind(), "inherited");
 
         let bwrap = sandbox_from_config(
             &SandboxConfig::Bwrap {
                 home_ro: Vec::new(),
+                home_overlay: Vec::new(),
+                command_network: true,
             },
             &[],
             &paths,
+            None,
         );
         assert_eq!(bwrap.kind(), "bwrap");
     }
@@ -6460,7 +6590,11 @@ mod tests {
             vec!["agy"]
         );
         for sandbox in [
-            SandboxConfig::Bwrap { home_ro: vec![] },
+            SandboxConfig::Bwrap {
+                home_ro: vec![],
+                home_overlay: vec![],
+                command_network: true,
+            },
             SandboxConfig::Inherited,
         ] {
             assert_eq!(
@@ -7640,5 +7774,23 @@ mod tests {
         // Detached without any caller source is rejected.
         let detach_err = resolve_loop_caller_source(None, None, None, true).unwrap_err();
         assert!(detach_err.message.contains("--detach"));
+    }
+
+    #[test]
+    fn remove_tree_forcing_perms_deletes_mode_000_subdirs_and_ignores_missing() {
+        let tmp = TempDir::new().unwrap();
+        let overlay = tmp.path().join("home-overlay");
+        let work_inner = overlay.join("00/work/work");
+        fs::create_dir_all(&work_inner).unwrap();
+        fs::create_dir_all(overlay.join("00/upper")).unwrap();
+        fs::write(overlay.join("00/upper/crate.crate"), "bytes").unwrap();
+        // Overlayfs leaves work/work with mode 000.
+        fs::set_permissions(&work_inner, fs::Permissions::from_mode(0o000)).unwrap();
+
+        remove_tree_forcing_perms(&overlay).expect("should remove tree with mode-000 dir");
+        assert!(!overlay.exists());
+
+        // Missing paths are ignored.
+        remove_tree_forcing_perms(&overlay).expect("missing path should return Ok");
     }
 }

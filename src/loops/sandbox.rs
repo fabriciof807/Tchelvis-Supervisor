@@ -68,6 +68,9 @@ pub trait Sandbox {
     }
     fn check(&self, workspace: &Path) -> Result<Vec<String>>;
     fn wrap(&self, argv: &[OsString], workspace: &Path) -> Result<SandboxedCommand>;
+    fn wrap_command(&self, argv: &[OsString], workspace: &Path) -> Result<SandboxedCommand> {
+        self.wrap(argv, workspace)
+    }
     fn wrap_with_extra_env(
         &self,
         argv: &[OsString],
@@ -590,15 +593,18 @@ pub fn wrap_for_command(
         OsString::from("-c"),
         OsString::from(command),
     ];
-    let mut cmd = sandbox.wrap(&argv, workspace)?;
+    let mut cmd = sandbox.wrap_command(&argv, workspace)?;
     cmd.env.retain(|(k, _)| k != "OPENCODE_API_KEY");
     Ok(cmd)
 }
 
 pub struct BwrapSandbox {
     pub home_ro: Vec<String>,
+    pub home_overlay: Vec<String>,
+    pub command_network: bool,
     pub env_pass: Vec<String>,
     pub state_dir: PathBuf,
+    overlay_root: Option<PathBuf>,
     /// tchelvis' own directories, hidden from every stage wherever they are.
     private_dirs: Vec<PathBuf>,
 }
@@ -607,10 +613,28 @@ impl BwrapSandbox {
     pub fn new(home_ro: Vec<String>, env_pass: Vec<String>, state_dir: PathBuf) -> Self {
         Self {
             home_ro,
+            home_overlay: Vec::new(),
+            command_network: true,
             env_pass,
             private_dirs: vec![state_dir.clone()],
             state_dir,
+            overlay_root: None,
         }
+    }
+
+    pub fn with_home_overlay(mut self, home_overlay: Vec<String>) -> Self {
+        self.home_overlay = home_overlay;
+        self
+    }
+
+    pub fn with_command_network(mut self, command_network: bool) -> Self {
+        self.command_network = command_network;
+        self
+    }
+
+    pub fn with_overlay_root(mut self, overlay_root: PathBuf) -> Self {
+        self.overlay_root = Some(overlay_root);
+        self
     }
 
     pub fn with_private_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
@@ -733,6 +757,16 @@ impl BwrapSandbox {
         workspace: &Path,
         clean_env: Vec<(OsString, OsString)>,
     ) -> Result<SandboxedCommand> {
+        self.wrap_clean_opts(argv, workspace, clean_env, true)
+    }
+
+    fn wrap_clean_opts(
+        &self,
+        argv: &[OsString],
+        workspace: &Path,
+        clean_env: Vec<(OsString, OsString)>,
+        share_net: bool,
+    ) -> Result<SandboxedCommand> {
         if argv.is_empty() {
             bail!("comando vazio");
         }
@@ -766,6 +800,11 @@ impl BwrapSandbox {
             OsString::from("--unshare-pid"),
             OsString::from("--unshare-ipc"),
             OsString::from("--unshare-uts"),
+        ];
+        if !share_net {
+            wrapped.push(OsString::from("--unshare-net"));
+        }
+        wrapped.extend([
             OsString::from("--new-session"),
             OsString::from("--ro-bind"),
             OsString::from("/"),
@@ -783,7 +822,7 @@ impl BwrapSandbox {
             OsString::from("/run/systemd/resolve"),
             OsString::from("--tmpfs"),
             home.as_os_str().to_os_string(),
-        ];
+        ]);
 
         for dir in self.exposed_private_dirs(&home) {
             wrapped.push(OsString::from("--tmpfs"));
@@ -800,6 +839,93 @@ impl BwrapSandbox {
             wrapped.push(OsString::from("--symlink"));
             wrapped.push(target.into_os_string());
             wrapped.push(link.into_os_string());
+        }
+
+        for (i, rel) in self.home_overlay.iter().enumerate() {
+            let dest = home.join(rel);
+            match fs::canonicalize(&dest) {
+                Ok(lower_real) => {
+                    if self.reaches_tchelvis(&home, &lower_real) {
+                        bail!("'{rel}' em home_overlay aponta para os arquivos do tchelvis");
+                    }
+                    if !lower_real.is_dir() {
+                        bail!("'{rel}' em home_overlay precisa ser um diretório");
+                    }
+                    if let Some(root) = &self.overlay_root {
+                        let slot = root.join(format!("{i:02}"));
+                        let upper = slot.join("upper");
+                        let work = slot.join("work");
+                        fs::create_dir_all(&upper).with_context(|| {
+                            format!(
+                                "falha ao criar diretório upper do overlay em {}",
+                                upper.display()
+                            )
+                        })?;
+                        fs::set_permissions(&upper, fs::Permissions::from_mode(0o700))
+                            .with_context(|| {
+                                format!(
+                                    "falha ao ajustar permissões do overlay em {}",
+                                    upper.display()
+                                )
+                            })?;
+                        fs::create_dir_all(&work).with_context(|| {
+                            format!(
+                                "falha ao criar diretório work do overlay em {}",
+                                work.display()
+                            )
+                        })?;
+                        fs::set_permissions(&work, fs::Permissions::from_mode(0o700))
+                            .with_context(|| {
+                                format!(
+                                    "falha ao ajustar permissões do overlay em {}",
+                                    work.display()
+                                )
+                            })?;
+                        wrapped.push(OsString::from("--overlay-src"));
+                        wrapped.push(lower_real.into_os_string());
+                        wrapped.push(OsString::from("--overlay"));
+                        wrapped.push(upper.into_os_string());
+                        wrapped.push(work.into_os_string());
+                        wrapped.push(dest.into_os_string());
+                    } else {
+                        wrapped.push(OsString::from("--overlay-src"));
+                        wrapped.push(lower_real.into_os_string());
+                        wrapped.push(OsString::from("--tmp-overlay"));
+                        wrapped.push(dest.into_os_string());
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if self.reaches_tchelvis(&home, &dest) {
+                        bail!("'{rel}' em home_overlay aponta para os arquivos do tchelvis");
+                    }
+                    if let Some(root) = &self.overlay_root {
+                        let upper = root.join(format!("{i:02}")).join("upper");
+                        fs::create_dir_all(&upper).with_context(|| {
+                            format!(
+                                "falha ao criar diretório upper do overlay em {}",
+                                upper.display()
+                            )
+                        })?;
+                        fs::set_permissions(&upper, fs::Permissions::from_mode(0o700))
+                            .with_context(|| {
+                                format!(
+                                    "falha ao ajustar permissões do overlay em {}",
+                                    upper.display()
+                                )
+                            })?;
+                        wrapped.push(OsString::from("--bind"));
+                        wrapped.push(upper.into_os_string());
+                        wrapped.push(dest.into_os_string());
+                    } else {
+                        wrapped.push(OsString::from("--tmpfs"));
+                        wrapped.push(dest.into_os_string());
+                    }
+                }
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("falha ao inspecionar '{rel}' em home_overlay"));
+                }
+            }
         }
 
         wrapped.push(OsString::from("--bind"));
@@ -832,6 +958,20 @@ impl BwrapSandbox {
             .collect();
         let clean_env = build_clean_env(&self.env_pass, &source);
         self.wrap_clean(argv, workspace, clean_env)
+    }
+
+    pub fn wrap_command_with_env<K: AsRef<str>, V: AsRef<str>>(
+        &self,
+        argv: &[OsString],
+        workspace: &Path,
+        env_source: &[(K, V)],
+    ) -> Result<SandboxedCommand> {
+        let source: Vec<(&str, &str)> = env_source
+            .iter()
+            .map(|(k, v)| (k.as_ref(), v.as_ref()))
+            .collect();
+        let clean_env = build_clean_env(&self.env_pass, &source);
+        self.wrap_clean_opts(argv, workspace, clean_env, self.command_network)
     }
 
     fn check_clean(
@@ -940,8 +1080,13 @@ impl BwrapSandbox {
 
         if outcome != Outcome::Exited(0) {
             let log_tail = fs::read_to_string(&probe_log).unwrap_or_default();
+            let overlay_hint = if self.home_overlay.is_empty() {
+                ""
+            } else {
+                " (dica: home_overlay usa overlayfs em user namespace, que exige kernel >= 5.11 e bwrap >= 0.9; ou remova home_overlay da configuração)"
+            };
             bail!(
-                "sonda do sandbox bwrap falhou ({outcome:?}): {}",
+                "sonda do sandbox bwrap falhou ({outcome:?}): {}{overlay_hint}",
                 log_tail.trim()
             );
         }
@@ -964,8 +1109,14 @@ impl BwrapSandbox {
             bail!("sonda bwrap alterou arquivo sentinela fora do workspace");
         }
 
+        let net_exposure = if self.command_network {
+            "rede compartilhada com o host/container".to_string()
+        } else {
+            "rede compartilhada com o host/container nas etapas de agente; etapas de comando sem rede"
+                .to_string()
+        };
         Ok(vec![
-            "rede compartilhada com o host/container".to_string(),
+            net_exposure,
             "serviços em localhost e sockets abstratos compartilhados".to_string(),
         ])
     }
@@ -1003,6 +1154,12 @@ impl Sandbox for BwrapSandbox {
         let env_pairs = current_env_pairs();
         let clean_env = build_clean_env(&self.env_pass, &env_pairs);
         self.wrap_clean(argv, workspace, clean_env)
+    }
+
+    fn wrap_command(&self, argv: &[OsString], workspace: &Path) -> Result<SandboxedCommand> {
+        let env_pairs = current_env_pairs();
+        let clean_env = build_clean_env(&self.env_pass, &env_pairs);
+        self.wrap_clean_opts(argv, workspace, clean_env, self.command_network)
     }
 
     fn wrap_with_extra_env(
@@ -2495,5 +2652,304 @@ mod tests {
                 OsString::from("echo ok"),
             ]
         );
+    }
+
+    #[test]
+    fn bwrap_home_overlay_argv_variants_and_file_rejection() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().canonicalize().unwrap().join("home");
+        let lower = home.join(".cargo");
+        let ws = tmp.path().canonicalize().unwrap().join("ws");
+        let state = tmp.path().canonicalize().unwrap().join("state");
+        let overlay_root = state.join("loops/run-1/home-overlay");
+        fs::create_dir_all(&lower).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let env = [("HOME", home.to_str().unwrap()), ("PATH", "/usr/bin")];
+        let argv = [OsString::from("/bin/true")];
+
+        // 1. With overlay_root and existing lower dir: --overlay-src / --overlay before workspace --bind.
+        let sb_persisted = BwrapSandbox::new(vec![], vec![], state.clone())
+            .with_home_overlay(vec![".cargo".into()])
+            .with_overlay_root(overlay_root.clone());
+        let cmd = sb_persisted.wrap_with_env(&argv, &ws, &env).unwrap();
+        let upper = overlay_root.join("00/upper");
+        let work = overlay_root.join("00/work");
+        assert!(upper.is_dir(), "upper dir should be created");
+        assert!(work.is_dir(), "work dir should be created");
+        let overlay_seq = [
+            OsString::from("--overlay-src"),
+            lower.clone().into_os_string(),
+            OsString::from("--overlay"),
+            upper.clone().into_os_string(),
+            work.clone().into_os_string(),
+            lower.clone().into_os_string(),
+        ];
+        let ov_pos = cmd
+            .argv
+            .windows(overlay_seq.len())
+            .position(|w| w == overlay_seq)
+            .unwrap_or_else(|| panic!("missing overlay args in {:?}", cmd.argv));
+        let ws_bind = [
+            OsString::from("--bind"),
+            ws.clone().into_os_string(),
+            ws.clone().into_os_string(),
+        ];
+        let ws_pos = cmd
+            .argv
+            .windows(ws_bind.len())
+            .position(|w| w == ws_bind)
+            .expect("workspace bind");
+        assert!(
+            ov_pos < ws_pos,
+            "overlay must appear before workspace --bind"
+        );
+
+        // 2. Without overlay_root: --overlay-src / --tmp-overlay before workspace --bind.
+        let sb_tmp = BwrapSandbox::new(vec![], vec![], state.clone())
+            .with_home_overlay(vec![".cargo".into()]);
+        let cmd_tmp = sb_tmp.wrap_with_env(&argv, &ws, &env).unwrap();
+        let tmp_seq = [
+            OsString::from("--overlay-src"),
+            lower.clone().into_os_string(),
+            OsString::from("--tmp-overlay"),
+            lower.clone().into_os_string(),
+        ];
+        let tmp_pos = cmd_tmp
+            .argv
+            .windows(tmp_seq.len())
+            .position(|w| w == tmp_seq)
+            .unwrap_or_else(|| panic!("missing --tmp-overlay args in {:?}", cmd_tmp.argv));
+        let ws_pos_tmp = cmd_tmp
+            .argv
+            .windows(ws_bind.len())
+            .position(|w| w == ws_bind)
+            .expect("workspace bind");
+        assert!(tmp_pos < ws_pos_tmp);
+
+        // 3. Missing lower dir: --bind upper dest with overlay_root, --tmpfs dest without.
+        let missing_dest = home.join(".npm");
+        let overlay_root_missing = state.join("loops/run-2/home-overlay");
+        let sb_missing_persisted = BwrapSandbox::new(vec![], vec![], state.clone())
+            .with_home_overlay(vec![".npm".into()])
+            .with_overlay_root(overlay_root_missing.clone());
+        let cmd_mp = sb_missing_persisted
+            .wrap_with_env(&argv, &ws, &env)
+            .unwrap();
+        let missing_upper = overlay_root_missing.join("00/upper");
+        assert!(missing_upper.is_dir());
+        assert!(
+            cmd_mp.argv.windows(3).any(|w| w
+                == [
+                    OsString::from("--bind"),
+                    missing_upper.clone().into_os_string(),
+                    missing_dest.clone().into_os_string()
+                ]),
+            "expected --bind upper dest for missing lower: {:?}",
+            cmd_mp.argv
+        );
+
+        let sb_missing_tmp =
+            BwrapSandbox::new(vec![], vec![], state.clone()).with_home_overlay(vec![".npm".into()]);
+        let cmd_mt = sb_missing_tmp.wrap_with_env(&argv, &ws, &env).unwrap();
+        assert!(
+            cmd_mt.argv.windows(2).any(|w| w
+                == [
+                    OsString::from("--tmpfs"),
+                    missing_dest.clone().into_os_string()
+                ]),
+            "expected --tmpfs dest for missing lower without root: {:?}",
+            cmd_mt.argv
+        );
+
+        // 4. Lower that is a regular file is rejected.
+        fs::write(home.join(".notadir"), "file").unwrap();
+        let sb_file =
+            BwrapSandbox::new(vec![], vec![], state).with_home_overlay(vec![".notadir".into()]);
+        let err = sb_file.wrap_with_env(&argv, &ws, &env).unwrap_err();
+        assert!(
+            err.to_string().contains("precisa ser um diretório"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn bwrap_command_network_controls_unshare_net_and_wrap_for_command_uses_it() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().canonicalize().unwrap().join("home");
+        let ws = tmp.path().canonicalize().unwrap().join("ws");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let env = [("HOME", home.to_str().unwrap()), ("PATH", "/usr/bin")];
+        let argv = [OsString::from("/bin/true")];
+
+        // Default command_network = true: neither wrap nor wrap_command has --unshare-net.
+        let sb_default = BwrapSandbox::new(vec![], vec![], tmp.path().join("state"));
+        assert!(!sb_default
+            .wrap_with_env(&argv, &ws, &env)
+            .unwrap()
+            .argv
+            .iter()
+            .any(|a| a == "--unshare-net"));
+        assert!(!sb_default
+            .wrap_command_with_env(&argv, &ws, &env)
+            .unwrap()
+            .argv
+            .iter()
+            .any(|a| a == "--unshare-net"));
+
+        // command_network = false: wrap still shares net, wrap_command adds --unshare-net after --unshare-uts.
+        let sb_offline =
+            BwrapSandbox::new(vec![], vec![], tmp.path().join("state")).with_command_network(false);
+        assert!(!sb_offline
+            .wrap_with_env(&argv, &ws, &env)
+            .unwrap()
+            .argv
+            .iter()
+            .any(|a| a == "--unshare-net"));
+        let cmd_offline = sb_offline.wrap_command_with_env(&argv, &ws, &env).unwrap();
+        assert!(
+            cmd_offline.argv.windows(2).any(|w| w
+                == [
+                    OsString::from("--unshare-uts"),
+                    OsString::from("--unshare-net")
+                ]),
+            "expected --unshare-net right after --unshare-uts: {:?}",
+            cmd_offline.argv
+        );
+
+        // wrap_for_command delegates to Sandbox::wrap_command.
+        struct RecordingSandbox;
+        impl Sandbox for RecordingSandbox {
+            fn kind(&self) -> &'static str {
+                "recording"
+            }
+            fn check(&self, _workspace: &Path) -> Result<Vec<String>> {
+                Ok(vec![])
+            }
+            fn wrap(&self, _argv: &[OsString], _workspace: &Path) -> Result<SandboxedCommand> {
+                panic!("wrap_for_command must call wrap_command, not wrap");
+            }
+            fn wrap_command(
+                &self,
+                argv: &[OsString],
+                workspace: &Path,
+            ) -> Result<SandboxedCommand> {
+                let mut full = vec![OsString::from("VIA_WRAP_COMMAND")];
+                full.extend_from_slice(argv);
+                Ok(SandboxedCommand {
+                    argv: full,
+                    env: vec![],
+                    cwd: workspace.to_path_buf(),
+                })
+            }
+        }
+        let rec = wrap_for_command(&RecordingSandbox, "cargo test", &ws).unwrap();
+        assert_eq!(rec.argv[0], OsString::from("VIA_WRAP_COMMAND"));
+    }
+
+    #[test]
+    fn bwrap_real_overlay_keeps_host_lower_unchanged() {
+        if !bwrap_available() {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().canonicalize().unwrap().join("home");
+        let lower = home.join(".cargo");
+        let ws = tmp.path().canonicalize().unwrap().join("ws");
+        let state = tmp.path().canonicalize().unwrap().join("state");
+        let overlay_root = state.join("loops/run-ov/home-overlay");
+        fs::create_dir_all(&lower).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(lower.join("host.txt"), "from-host\n").unwrap();
+
+        let sb = BwrapSandbox::new(vec![], vec![], state)
+            .with_home_overlay(vec![".cargo".into()])
+            .with_overlay_root(overlay_root.clone());
+        let env = [("HOME", home.to_str().unwrap()), ("PATH", "/usr/bin:/bin")];
+        let cmd = sb
+            .wrap_with_env(
+                &[
+                    OsString::from("/bin/sh"),
+                    OsString::from("-c"),
+                    OsString::from(
+                        "grep -qx 'from-host' \"$HOME/.cargo/host.txt\" && printf 'from-sandbox\\n' > \"$HOME/.cargo/written.txt\"",
+                    ),
+                ],
+                &ws,
+                &env,
+            )
+            .unwrap();
+        let out = Command::new(&cmd.argv[0])
+            .args(&cmd.argv[1..])
+            .env_clear()
+            .envs(cmd.env.iter().map(|(k, v)| (k, v)))
+            .current_dir(&cmd.cwd)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "overlay command failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !lower.join("written.txt").exists(),
+            "host lower must remain untouched"
+        );
+        assert_eq!(
+            fs::read_to_string(lower.join("host.txt")).unwrap(),
+            "from-host\n"
+        );
+        assert_eq!(
+            fs::read_to_string(overlay_root.join("00/upper/written.txt")).unwrap(),
+            "from-sandbox\n"
+        );
+    }
+
+    #[test]
+    fn bwrap_real_command_network_false_exposes_only_loopback() {
+        if !bwrap_available() {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().canonicalize().unwrap().join("home");
+        let ws = tmp.path().canonicalize().unwrap().join("ws");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+
+        let sb =
+            BwrapSandbox::new(vec![], vec![], tmp.path().join("state")).with_command_network(false);
+        let env = [("HOME", home.to_str().unwrap()), ("PATH", "/usr/bin:/bin")];
+        let cmd = sb
+            .wrap_command_with_env(
+                &[
+                    OsString::from("/bin/sh"),
+                    OsString::from("-c"),
+                    OsString::from("cat /proc/self/net/dev"),
+                ],
+                &ws,
+                &env,
+            )
+            .unwrap();
+        let out = Command::new(&cmd.argv[0])
+            .args(&cmd.argv[1..])
+            .env_clear()
+            .envs(cmd.env.iter().map(|(k, v)| (k, v)))
+            .current_dir(&cmd.cwd)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "command failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let ifaces: Vec<&str> = stdout
+            .lines()
+            .skip(2)
+            .filter_map(|line| line.split(':').next())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .collect();
+        assert_eq!(ifaces, vec!["lo"], "unexpected net interfaces: {stdout}");
     }
 }

@@ -13,10 +13,20 @@ const TCHELVIS_HOME_DIRS: &[&str] = &[
     ".local/state/tchelvis",
 ];
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SandboxConfig {
     Inherited,
-    Bwrap { home_ro: Vec<String> },
+    Bwrap {
+        home_ro: Vec<String>,
+        #[serde(default)]
+        home_overlay: Vec<String>,
+        #[serde(default = "default_true")]
+        command_network: bool,
+    },
     Unsandboxed,
 }
 
@@ -213,6 +223,10 @@ impl Default for RawSandbox {
 struct RawBwrap {
     #[serde(default)]
     home_ro: Vec<String>,
+    #[serde(default)]
+    home_overlay: Vec<String>,
+    #[serde(default)]
+    command_network: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -224,6 +238,13 @@ struct RawIncus {
     #[allow(dead_code)]
     #[serde(default)]
     user: Option<String>,
+}
+
+fn clean_home_rel_path(entry: &str) -> PathBuf {
+    Path::new(entry)
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .collect()
 }
 
 fn validate_home_relative_path(entry: &str, field: &str) -> Result<()> {
@@ -251,10 +272,7 @@ fn validate_home_relative_path(entry: &str, field: &str) -> Result<()> {
         bail!("entrada '{entry}' em '{field}' deve apontar para um subcaminho válido");
     }
     // `components()` already drops `.` and trailing slashes, so this compares real paths.
-    let clean: PathBuf = path
-        .components()
-        .filter(|c| matches!(c, Component::Normal(_)))
-        .collect();
+    let clean = clean_home_rel_path(entry);
     for own in TCHELVIS_HOME_DIRS {
         let own = Path::new(own);
         if own.starts_with(&clean) || clean.starts_with(own) {
@@ -304,8 +322,33 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
     }
 
     if let Some(bwrap) = &parsed.sandbox.bwrap {
+        let mut ro_cleans: Vec<(&str, PathBuf)> = Vec::with_capacity(bwrap.home_ro.len());
         for p in &bwrap.home_ro {
             validate_home_relative_path(p, "sandbox.bwrap.home_ro")?;
+            ro_cleans.push((p.as_str(), clean_home_rel_path(p)));
+        }
+        let mut overlay_cleans: Vec<(&str, PathBuf)> = Vec::with_capacity(bwrap.home_overlay.len());
+        for p in &bwrap.home_overlay {
+            validate_home_relative_path(p, "sandbox.bwrap.home_overlay")?;
+            let clean = clean_home_rel_path(p);
+            for (ro_raw, ro_clean) in &ro_cleans {
+                if clean == *ro_clean {
+                    bail!(
+                        "entrada '{p}' aparece em home_ro e home_overlay; remova-a de home_ro para usar o overlay gravável"
+                    );
+                }
+                if clean.starts_with(ro_clean) || ro_clean.starts_with(&clean) {
+                    bail!(
+                        "entrada '{p}' em home_overlay sobrepõe '{ro_raw}' em home_ro; remova-a de home_ro para usar o overlay gravável"
+                    );
+                }
+            }
+            for (prev_raw, prev_clean) in &overlay_cleans {
+                if clean.starts_with(prev_clean) || prev_clean.starts_with(&clean) {
+                    bail!("entradas '{prev_raw}' e '{p}' em home_overlay se sobrepõem");
+                }
+            }
+            overlay_cleans.push((p.as_str(), clean));
         }
     }
 
@@ -313,7 +356,11 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
         "inherited" => SandboxConfig::Inherited,
         "bwrap" => {
             let b = parsed.sandbox.bwrap.unwrap_or_default();
-            SandboxConfig::Bwrap { home_ro: b.home_ro }
+            SandboxConfig::Bwrap {
+                home_ro: b.home_ro,
+                home_overlay: b.home_overlay,
+                command_network: b.command_network.unwrap_or(true),
+            }
         }
         "none" => {
             if !parsed.allow_unsandboxed {
@@ -467,13 +514,13 @@ pub fn check_home_ro_does_not_reach(
         let cand_norm =
             std::fs::canonicalize(&candidate).unwrap_or_else(|_| normalize_lexical(&candidate));
         if cand_norm == home_norm || !cand_norm.starts_with(&home_norm) {
-            bail!("entrada '{rel}' em home_ro não pode apontar para fora ou raiz do HOME");
+            bail!("entrada '{rel}' em home_ro/home_overlay não pode apontar para fora ou raiz do HOME");
         }
         for &prot in protected_paths {
             let prot_norm = std::fs::canonicalize(prot).unwrap_or_else(|_| normalize_lexical(prot));
             if prot_norm.starts_with(&cand_norm) || cand_norm.starts_with(&prot_norm) {
                 bail!(
-                    "entrada '{rel}' em home_ro alcançaria arquivo protegido do tchelvis ({})",
+                    "entrada '{rel}' em home_ro/home_overlay alcançaria arquivo protegido do tchelvis ({})",
                     prot.display()
                 );
             }
@@ -524,6 +571,8 @@ home_ro = [".cargo", ".rustup"]
             cfg.sandbox,
             SandboxConfig::Bwrap {
                 home_ro: vec![".cargo".into(), ".rustup".into()],
+                home_overlay: vec![],
+                command_network: true,
             }
         );
 
@@ -629,7 +678,11 @@ home_ro = ["{bad_path}"]
             let config = parse_loops_config(raw).unwrap();
             assert_eq!(
                 config.sandbox,
-                SandboxConfig::Bwrap { home_ro: vec![] },
+                SandboxConfig::Bwrap {
+                    home_ro: vec![],
+                    home_overlay: vec![],
+                    command_network: true,
+                },
                 "{raw:?}"
             );
             // The default never turns automatic approval on.
@@ -639,7 +692,9 @@ home_ro = ["{bad_path}"]
         assert_eq!(
             config.sandbox,
             SandboxConfig::Bwrap {
-                home_ro: vec![".cargo".into()]
+                home_ro: vec![".cargo".into()],
+                home_overlay: vec![],
+                command_network: true,
             }
         );
         // A wrong value is an error, never the default.
@@ -731,7 +786,14 @@ model = "claude-sonnet-4"
         let cfg =
             parse_loops_config("allow_unsandboxed = true\n[sandbox]\nkind = \"bwrap\"\n").unwrap();
         assert!(cfg.allow_unsandboxed);
-        assert_eq!(cfg.sandbox, SandboxConfig::Bwrap { home_ro: vec![] });
+        assert_eq!(
+            cfg.sandbox,
+            SandboxConfig::Bwrap {
+                home_ro: vec![],
+                home_overlay: vec![],
+                command_network: true,
+            }
+        );
         assert_eq!(
             allow_unsandboxed_warning(&cfg).as_deref(),
             Some("aviso: allow_unsandboxed = true não tem efeito com sandbox 'bwrap'")
@@ -781,7 +843,9 @@ model = "claude-sonnet-4"
             serde_json::from_str::<SandboxConfig>("{\"Bwrap\":{\"home_ro\":[\".cargo\"]}}")
                 .unwrap(),
             SandboxConfig::Bwrap {
-                home_ro: vec![".cargo".into()]
+                home_ro: vec![".cargo".into()],
+                home_overlay: vec![],
+                command_network: true,
             }
         );
     }
@@ -886,5 +950,79 @@ escalate = [{ from_cycle = 2, use = "pi:bare" }]
 
         assert!(parse_loops_config("dirty_tree_ignore = [\"../escape\"]").is_err());
         assert!(parse_loops_config("dirty_tree_ignore = [\"/etc/passwd\"]").is_err());
+    }
+
+    #[test]
+    fn bwrap_home_overlay_and_command_network_parse_and_validate() {
+        let cfg = parse_loops_config(
+            r#"
+[sandbox]
+kind = "bwrap"
+
+[sandbox.bwrap]
+home_ro = [".rustup"]
+home_overlay = [".cargo"]
+command_network = false
+"#,
+        )
+        .expect("valid bwrap overlay config");
+        assert_eq!(
+            cfg.sandbox,
+            SandboxConfig::Bwrap {
+                home_ro: vec![".rustup".into()],
+                home_overlay: vec![".cargo".into()],
+                command_network: false,
+            }
+        );
+
+        let json = serde_json::to_string(&cfg.sandbox).unwrap();
+        let back: SandboxConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, cfg.sandbox);
+
+        // Overlap between home_ro and home_overlay (exact and nested).
+        for (ro, ov) in [
+            (".cargo", ".cargo"),
+            ("./.cargo/", ".cargo"),
+            (".cargo", ".cargo/registry"),
+            (".cargo/registry", ".cargo"),
+        ] {
+            let raw = format!(
+                "[sandbox]\nkind = \"bwrap\"\n[sandbox.bwrap]\nhome_ro = [{ro:?}]\nhome_overlay = [{ov:?}]\n"
+            );
+            let err = parse_loops_config(&raw).unwrap_err().to_string();
+            assert!(
+                err.contains("home_ro") && err.contains("home_overlay"),
+                "expected overlap error for ro={ro:?}, ov={ov:?}, got: {err}"
+            );
+        }
+
+        // Overlap between two home_overlay entries.
+        for (a, b) in [(".cargo", ".cargo"), (".cargo", ".cargo/registry")] {
+            let raw = format!(
+                "[sandbox]\nkind = \"bwrap\"\n[sandbox.bwrap]\nhome_overlay = [{a:?}, {b:?}]\n"
+            );
+            assert!(
+                parse_loops_config(&raw).is_err(),
+                "expected duplicate/nested overlay error for ({a:?}, {b:?})"
+            );
+        }
+
+        // Reject tchelvis dirs, absolute paths, ~, and '..' in home_overlay.
+        for bad in [
+            ".local/state/tchelvis",
+            ".config/tchelvis",
+            "/etc/passwd",
+            "../secret",
+            "~/.cargo",
+            "",
+            ".",
+        ] {
+            let raw =
+                format!("[sandbox]\nkind = \"bwrap\"\n[sandbox.bwrap]\nhome_overlay = [{bad:?}]\n");
+            assert!(
+                parse_loops_config(&raw).is_err(),
+                "expected home_overlay={bad:?} to be rejected"
+            );
+        }
     }
 }

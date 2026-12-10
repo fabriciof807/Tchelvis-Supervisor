@@ -173,6 +173,23 @@ tchelvis loop run worker-gate-review --ticket ui/01 --detach
 tchelvis loop run worker-gate-review "Implement header" --gate-cmd "cargo test --test header_test" --gate-cmd "cargo clippy --tests"
 ```
 
+#### Caches graváveis (`home_overlay`) e gate sem rede (`command_network`)
+
+No sandbox `bwrap`, diretórios em `home_ro` (como `.cargo`) ficam somente leitura, impedindo que `cargo` baixe crates novos durante um ticket. Para permitir downloads isolados por execução sem alterar o `$HOME` do host, mova o diretório para `home_overlay` em `~/.config/tchelvis/loops.toml` (e opcionalmente desative a rede nas etapas de comando/gate com `command_network = false`):
+
+```toml
+# ~/.config/tchelvis/loops.toml
+[sandbox]
+kind = "bwrap"
+
+[sandbox.bwrap]
+home_ro = [".rustup"]
+home_overlay = [".cargo"]
+command_network = false
+```
+
+Com isso, o worker lê o cache existente do host como camada inferior e grava novos crates apenas no overlay da execução (`~/.local/state/tchelvis/loops/<run-id>/home-overlay`, removido pelo `tchelvis loop clean`). Com `command_network = false`, as etapas `command` (gate) rodam com `--unshare-net` usando o mesmo overlay preenchido pelo worker — então `build.rs` ou testes que tentarem acessar a rede falham no gate. O `~/.cargo` do host nunca é modificado (novos crates são baixados novamente em outra execução até existirem no cache do host).
+
 #### Workflows (`tchelvis workflow`)
 
 A workflow chains loops in steps (`.loops/workflows/<name>.toml`); one workflow runs at a time per repository, on its own `workflow/<name>-<run-id>` branch, with state in `.loops/workflow-runs/<id>/`.
