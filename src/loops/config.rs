@@ -88,6 +88,80 @@ pub fn allow_unsandboxed_warning(cfg: &LoopsConfig) -> Option<String> {
 }
 
 pub const DEFAULT_DIRTY_TREE_IGNORE: &[&str] = &[".loops", ".work", ".tickets", "AGENTS.md"];
+pub const DEFAULT_BUILD_CACHE_ENV: &str = "CARGO_TARGET_DIR";
+pub const DEFAULT_BUILD_CACHE_MAX_SIZE_GB: u64 = 30;
+pub const MAX_BUILD_CACHE_MAX_SIZE_GB: u64 = 10_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildCachePromote {
+    #[default]
+    OnPass,
+    Manual,
+}
+
+impl BuildCachePromote {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OnPass => "on_pass",
+            Self::Manual => "manual",
+        }
+    }
+}
+
+fn default_build_cache_env() -> String {
+    DEFAULT_BUILD_CACHE_ENV.to_string()
+}
+
+fn default_build_cache_max_size_gb() -> u64 {
+    DEFAULT_BUILD_CACHE_MAX_SIZE_GB
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildCacheConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_build_cache_env")]
+    pub env: String,
+    #[serde(default)]
+    pub promote: BuildCachePromote,
+    #[serde(default = "default_build_cache_max_size_gb")]
+    pub max_size_gb: u64,
+}
+
+impl Default for BuildCacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            env: default_build_cache_env(),
+            promote: BuildCachePromote::OnPass,
+            max_size_gb: DEFAULT_BUILD_CACHE_MAX_SIZE_GB,
+        }
+    }
+}
+
+impl BuildCacheConfig {
+    pub fn max_size_bytes(&self) -> u64 {
+        self.max_size_gb.saturating_mul(1024 * 1024 * 1024)
+    }
+}
+
+pub fn build_cache_warning(cfg: &LoopsConfig) -> Option<String> {
+    if !cfg.build_cache.enabled || matches!(cfg.sandbox, SandboxConfig::Bwrap { .. }) {
+        return None;
+    }
+    Some(format!(
+        "aviso: sandbox.build_cache.enabled = true não tem efeito com sandbox '{}' (requer sandbox 'bwrap')",
+        cfg.sandbox.kind_str()
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectBuildCacheConfig {
+    #[serde(default)]
+    pub warm_cmds: Vec<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -112,6 +186,8 @@ pub struct ProjectLoopsConfig {
     pub dirty_tree_policy: Option<DirtyTreePolicy>,
     #[serde(default)]
     pub dirty_tree_ignore: Option<Vec<String>>,
+    #[serde(default)]
+    pub build_cache: Option<ProjectBuildCacheConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +197,8 @@ pub struct LoopsConfig {
     pub allow_unsandboxed: bool,
     pub env_pass: Vec<String>,
     pub sandbox: SandboxConfig,
+    #[serde(default)]
+    pub build_cache: BuildCacheConfig,
     pub defaults: RoleDefaults,
     pub preflight: PreflightConfig,
     /// Ask before a run drives `agy` (see `loops::agy_notice`); `false` skips the question.
@@ -205,6 +283,7 @@ fn default_sandbox_kind() -> String {
 struct RawSandbox {
     kind: String,
     bwrap: Option<RawBwrap>,
+    build_cache: Option<RawBuildCache>,
     incus: Option<RawIncus>,
 }
 
@@ -213,9 +292,23 @@ impl Default for RawSandbox {
         Self {
             kind: default_sandbox_kind(),
             bwrap: None,
+            build_cache: None,
             incus: None,
         }
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBuildCache {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    env: Option<String>,
+    #[serde(default)]
+    promote: Option<String>,
+    #[serde(default)]
+    max_size_gb: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -375,6 +468,32 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
         other => bail!("tipo de sandbox desconhecido em [sandbox]: '{other}'"),
     };
 
+    let build_cache = if let Some(raw_bc) = parsed.sandbox.build_cache {
+        let env = raw_bc.env.unwrap_or_else(default_build_cache_env);
+        validate_build_cache_env(&env)?;
+        let promote = match raw_bc.promote.as_deref() {
+            None | Some("on_pass") => BuildCachePromote::OnPass,
+            Some("manual") => BuildCachePromote::Manual,
+            Some(other) => {
+                bail!("valor desconhecido em [sandbox.build_cache].promote: '{other}' (use 'on_pass' ou 'manual')")
+            }
+        };
+        let max_size_gb = raw_bc.max_size_gb.unwrap_or(DEFAULT_BUILD_CACHE_MAX_SIZE_GB);
+        if !(1..=MAX_BUILD_CACHE_MAX_SIZE_GB).contains(&max_size_gb) {
+            bail!(
+                "'max_size_gb' em [sandbox.build_cache] deve ficar entre 1 e {MAX_BUILD_CACHE_MAX_SIZE_GB}"
+            );
+        }
+        BuildCacheConfig {
+            enabled: raw_bc.enabled,
+            env,
+            promote,
+            max_size_gb,
+        }
+    } else {
+        BuildCacheConfig::default()
+    };
+
     let preflight_mode = match parsed.preflight.mode.as_deref() {
         None | Some("auto") => PreflightMode::Auto,
         Some("always") => PreflightMode::Always,
@@ -399,6 +518,7 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
         allow_unsandboxed: parsed.allow_unsandboxed,
         env_pass: parsed.env_pass,
         sandbox,
+        build_cache,
         defaults: parsed.defaults,
         preflight: PreflightConfig {
             mode: preflight_mode,
@@ -408,6 +528,22 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
         dirty_tree_policy: parsed.dirty_tree_policy,
         dirty_tree_ignore,
     })
+}
+
+fn validate_build_cache_env(name: &str) -> Result<()> {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        bail!("'env' em [sandbox.build_cache] não pode ser vazio");
+    };
+    let valid_first = first.is_ascii_alphabetic() || first == b'_';
+    let valid_rest = bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid_first || !valid_rest {
+        bail!("nome de variável inválido em [sandbox.build_cache].env: '{name}'");
+    }
+    if matches!(name, "PATH" | "HOME" | "LANG" | "TERM") {
+        bail!("variável '{name}' não pode ser usada em [sandbox.build_cache].env");
+    }
+    Ok(())
 }
 
 pub fn validate_dirty_tree_ignore_path(raw: &str) -> Result<String> {
@@ -458,6 +594,14 @@ pub fn load_project_loops_config(repo_root: &Path) -> Result<Option<ProjectLoops
             .map(|p| validate_dirty_tree_ignore_path(p))
             .collect::<Result<Vec<_>>>()?;
         parsed.dirty_tree_ignore = Some(normalized);
+    }
+    if let Some(bc) = &mut parsed.build_cache {
+        for cmd in &mut bc.warm_cmds {
+            if cmd.contains('\0') || cmd.trim().is_empty() {
+                bail!("comando inválido ou vazio em [build_cache].warm_cmds");
+            }
+            *cmd = cmd.trim().to_string();
+        }
     }
     Ok(Some(parsed))
 }
@@ -1024,5 +1168,93 @@ command_network = false
                 "expected home_overlay={bad:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn build_cache_config_parses_defaults_and_validates() {
+        let def = parse_loops_config("").unwrap();
+        assert_eq!(def.build_cache, BuildCacheConfig::default());
+        assert!(!def.build_cache.enabled);
+        assert_eq!(def.build_cache.env, "CARGO_TARGET_DIR");
+        assert_eq!(def.build_cache.promote, BuildCachePromote::OnPass);
+        assert_eq!(def.build_cache.max_size_gb, 30);
+        assert_eq!(build_cache_warning(&def), None);
+
+        let raw = r#"
+[sandbox]
+kind = "bwrap"
+
+[sandbox.bwrap]
+home_ro = [".rustup"]
+home_overlay = [".cargo"]
+command_network = false
+
+[sandbox.build_cache]
+enabled = true
+env = "CARGO_TARGET_DIR"
+promote = "manual"
+max_size_gb = 15
+"#;
+        let cfg = parse_loops_config(raw).unwrap();
+        assert!(cfg.build_cache.enabled);
+        assert_eq!(cfg.build_cache.env, "CARGO_TARGET_DIR");
+        assert_eq!(cfg.build_cache.promote, BuildCachePromote::Manual);
+        assert_eq!(cfg.build_cache.max_size_gb, 15);
+        assert_eq!(cfg.build_cache.max_size_bytes(), 15 * 1024 * 1024 * 1024);
+        assert_eq!(build_cache_warning(&cfg), None);
+
+        let inherited_warn = parse_loops_config(
+            "[sandbox]\nkind = \"inherited\"\n[sandbox.build_cache]\nenabled = true\n",
+        )
+        .unwrap();
+        assert!(build_cache_warning(&inherited_warn)
+            .unwrap()
+            .contains("inherited"));
+
+        for bad in [
+            "[sandbox.build_cache]\npromote = \"always\"\n",
+            "[sandbox.build_cache]\nmax_size_gb = 0\n",
+            "[sandbox.build_cache]\nenv = \"\"\n",
+            "[sandbox.build_cache]\nenv = \"1BAD\"\n",
+            "[sandbox.build_cache]\nenv = \"FOO=BAR\"\n",
+            "[sandbox.build_cache]\nenv = \"PATH\"\n",
+            "[sandbox.build_cache]\nenv = \"HOME\"\n",
+            "[sandbox.build_cache]\nunknown = true\n",
+        ] {
+            assert!(
+                parse_loops_config(bad).is_err(),
+                "expected error for:\n{bad}"
+            );
+        }
+
+        // Project .loops/config.toml [build_cache].warm_cmds
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".loops")).unwrap();
+        std::fs::write(
+            dir.path().join(".loops/config.toml"),
+            r#"
+[build_cache]
+warm_cmds = [
+  "cargo build --workspace --all-targets",
+  "cargo check --workspace --target wasm32-unknown-unknown",
+]
+"#,
+        )
+        .unwrap();
+        let proj = load_project_loops_config(dir.path()).unwrap().unwrap();
+        assert_eq!(
+            proj.build_cache.unwrap().warm_cmds,
+            vec![
+                "cargo build --workspace --all-targets",
+                "cargo check --workspace --target wasm32-unknown-unknown",
+            ]
+        );
+
+        std::fs::write(
+            dir.path().join(".loops/config.toml"),
+            "[build_cache]\nwarm_cmds = [\"   \"]\n",
+        )
+        .unwrap();
+        assert!(load_project_loops_config(dir.path()).is_err());
     }
 }

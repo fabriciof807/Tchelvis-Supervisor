@@ -66,6 +66,9 @@ pub trait Sandbox {
     fn agy_session_env(&self) -> &[(String, String)] {
         &[]
     }
+    fn build_cache_upper(&self) -> Option<PathBuf> {
+        None
+    }
     fn check(&self, workspace: &Path) -> Result<Vec<String>>;
     fn wrap(&self, argv: &[OsString], workspace: &Path) -> Result<SandboxedCommand>;
     fn wrap_command(&self, argv: &[OsString], workspace: &Path) -> Result<SandboxedCommand> {
@@ -598,6 +601,14 @@ pub fn wrap_for_command(
     Ok(cmd)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildCacheMount {
+    pub env_var: String,
+    pub mount_point: PathBuf,
+    pub lower_dir: Option<PathBuf>,
+    pub overlay_root: Option<PathBuf>,
+}
+
 pub struct BwrapSandbox {
     pub home_ro: Vec<String>,
     pub home_overlay: Vec<String>,
@@ -605,6 +616,7 @@ pub struct BwrapSandbox {
     pub env_pass: Vec<String>,
     pub state_dir: PathBuf,
     overlay_root: Option<PathBuf>,
+    build_cache: Option<BuildCacheMount>,
     /// tchelvis' own directories, hidden from every stage wherever they are.
     private_dirs: Vec<PathBuf>,
 }
@@ -619,6 +631,7 @@ impl BwrapSandbox {
             private_dirs: vec![state_dir.clone()],
             state_dir,
             overlay_root: None,
+            build_cache: None,
         }
     }
 
@@ -634,6 +647,11 @@ impl BwrapSandbox {
 
     pub fn with_overlay_root(mut self, overlay_root: PathBuf) -> Self {
         self.overlay_root = Some(overlay_root);
+        self
+    }
+
+    pub fn with_build_cache(mut self, mount: BuildCacheMount) -> Self {
+        self.build_cache = Some(mount);
         self
     }
 
@@ -764,7 +782,7 @@ impl BwrapSandbox {
         &self,
         argv: &[OsString],
         workspace: &Path,
-        clean_env: Vec<(OsString, OsString)>,
+        mut clean_env: Vec<(OsString, OsString)>,
         share_net: bool,
     ) -> Result<SandboxedCommand> {
         if argv.is_empty() {
@@ -928,6 +946,103 @@ impl BwrapSandbox {
             }
         }
 
+        if let Some(bc) = &self.build_cache {
+            let lower_real = match &bc.lower_dir {
+                Some(lower) => match fs::canonicalize(lower) {
+                    Ok(real) => {
+                        if !real.is_dir() {
+                            bail!(
+                                "camada inferior do build_cache precisa ser um diretório: {}",
+                                lower.display()
+                            );
+                        }
+                        Some(real)
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "falha ao inspecionar camada inferior do build_cache em {}",
+                                lower.display()
+                            )
+                        });
+                    }
+                },
+                None => None,
+            };
+
+            match (lower_real, &bc.overlay_root) {
+                (Some(lower), Some(root)) => {
+                    let upper = root.join("upper");
+                    let work = root.join("work");
+                    fs::create_dir_all(&upper).with_context(|| {
+                        format!(
+                            "falha ao criar diretório upper do build_cache em {}",
+                            upper.display()
+                        )
+                    })?;
+                    fs::set_permissions(&upper, fs::Permissions::from_mode(0o700))
+                        .with_context(|| {
+                            format!(
+                                "falha ao ajustar permissões do build_cache em {}",
+                                upper.display()
+                            )
+                        })?;
+                    fs::create_dir_all(&work).with_context(|| {
+                        format!(
+                            "falha ao criar diretório work do build_cache em {}",
+                            work.display()
+                        )
+                    })?;
+                    fs::set_permissions(&work, fs::Permissions::from_mode(0o700))
+                        .with_context(|| {
+                            format!(
+                                "falha ao ajustar permissões do build_cache em {}",
+                                work.display()
+                            )
+                        })?;
+                    wrapped.push(OsString::from("--overlay-src"));
+                    wrapped.push(lower.into_os_string());
+                    wrapped.push(OsString::from("--overlay"));
+                    wrapped.push(upper.into_os_string());
+                    wrapped.push(work.into_os_string());
+                    wrapped.push(bc.mount_point.as_os_str().to_os_string());
+                }
+                (None, Some(root)) => {
+                    let upper = root.join("upper");
+                    fs::create_dir_all(&upper).with_context(|| {
+                        format!(
+                            "falha ao criar diretório upper do build_cache em {}",
+                            upper.display()
+                        )
+                    })?;
+                    fs::set_permissions(&upper, fs::Permissions::from_mode(0o700))
+                        .with_context(|| {
+                            format!(
+                                "falha ao ajustar permissões do build_cache em {}",
+                                upper.display()
+                            )
+                        })?;
+                    wrapped.push(OsString::from("--bind"));
+                    wrapped.push(upper.into_os_string());
+                    wrapped.push(bc.mount_point.as_os_str().to_os_string());
+                }
+                (Some(lower), None) => {
+                    wrapped.push(OsString::from("--overlay-src"));
+                    wrapped.push(lower.into_os_string());
+                    wrapped.push(OsString::from("--tmp-overlay"));
+                    wrapped.push(bc.mount_point.as_os_str().to_os_string());
+                }
+                (None, None) => {
+                    wrapped.push(OsString::from("--tmpfs"));
+                    wrapped.push(bc.mount_point.as_os_str().to_os_string());
+                }
+            }
+
+            let mount_str = bc.mount_point.to_string_lossy().into_owned();
+            apply_extra_env(&mut clean_env, &[(&bc.env_var, mount_str.as_str())]);
+        }
+
         wrapped.push(OsString::from("--bind"));
         wrapped.push(workspace.as_os_str().to_os_string());
         wrapped.push(workspace.as_os_str().to_os_string());
@@ -1080,10 +1195,10 @@ impl BwrapSandbox {
 
         if outcome != Outcome::Exited(0) {
             let log_tail = fs::read_to_string(&probe_log).unwrap_or_default();
-            let overlay_hint = if self.home_overlay.is_empty() {
+            let overlay_hint = if self.home_overlay.is_empty() && self.build_cache.is_none() {
                 ""
             } else {
-                " (dica: home_overlay usa overlayfs em user namespace, que exige kernel >= 5.11 e bwrap >= 0.9; ou remova home_overlay da configuração)"
+                " (dica: home_overlay/build_cache usa overlayfs em user namespace, que exige kernel >= 5.11 e bwrap >= 0.9)"
             };
             bail!(
                 "sonda do sandbox bwrap falhou ({outcome:?}): {}{overlay_hint}",
@@ -1142,6 +1257,13 @@ impl Sandbox for BwrapSandbox {
 
     fn agy_state_dir(&self) -> Option<&Path> {
         Some(&self.state_dir)
+    }
+
+    fn build_cache_upper(&self) -> Option<PathBuf> {
+        self.build_cache
+            .as_ref()
+            .and_then(|bc| bc.overlay_root.as_ref())
+            .map(|root| root.join("upper"))
     }
 
     fn check(&self, workspace: &Path) -> Result<Vec<String>> {
@@ -2951,5 +3073,219 @@ mod tests {
             .filter(|name| !name.is_empty())
             .collect();
         assert_eq!(ifaces, vec!["lo"], "unexpected net interfaces: {stdout}");
+    }
+
+    #[test]
+    fn bwrap_build_cache_argv_and_env_variants() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().canonicalize().unwrap().join("home");
+        let ws = tmp.path().canonicalize().unwrap().join("ws");
+        let state = tmp.path().canonicalize().unwrap().join("state");
+        let lower = state.join("build-cache/proj/generations/g1/target");
+        let overlay_root = state.join("loops/run-1/target-overlay");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&lower).unwrap();
+
+        let mount_point = PathBuf::from(crate::loops::build_cache::BUILD_CACHE_MOUNT_POINT);
+        let env = [
+            ("HOME", home.to_str().unwrap()),
+            ("PATH", "/usr/bin"),
+            ("CARGO_TARGET_DIR", "/host/should-be-overridden"),
+        ];
+        let argv = [OsString::from("/bin/true")];
+
+        // 1. Lower + overlay_root -> --overlay-src / --overlay before workspace --bind, exports env.
+        let sb = BwrapSandbox::new(vec![], vec!["CARGO_TARGET_DIR".into()], state.clone())
+            .with_build_cache(BuildCacheMount {
+                env_var: "CARGO_TARGET_DIR".into(),
+                mount_point: mount_point.clone(),
+                lower_dir: Some(lower.clone()),
+                overlay_root: Some(overlay_root.clone()),
+            });
+        for cmd in [
+            sb.wrap_with_env(&argv, &ws, &env).unwrap(),
+            sb.wrap_command_with_env(&argv, &ws, &env).unwrap(),
+        ] {
+            let seq = [
+                OsString::from("--overlay-src"),
+                lower.clone().into_os_string(),
+                OsString::from("--overlay"),
+                overlay_root.join("upper").into_os_string(),
+                overlay_root.join("work").into_os_string(),
+                mount_point.clone().into_os_string(),
+            ];
+            let pos = cmd
+                .argv
+                .windows(seq.len())
+                .position(|w| w == seq)
+                .unwrap_or_else(|| panic!("missing build_cache overlay args in {:?}", cmd.argv));
+            let ws_pos = cmd
+                .argv
+                .windows(3)
+                .position(|w| {
+                    w == [
+                        OsString::from("--bind"),
+                        ws.clone().into_os_string(),
+                        ws.clone().into_os_string(),
+                    ]
+                })
+                .expect("workspace bind");
+            assert!(pos < ws_pos);
+            let target_env = cmd
+                .env
+                .iter()
+                .find(|(k, _)| k == "CARGO_TARGET_DIR")
+                .map(|(_, v)| v.clone());
+            assert_eq!(target_env, Some(mount_point.clone().into_os_string()));
+        }
+        assert_eq!(sb.build_cache_upper(), Some(overlay_root.join("upper")));
+
+        // 2. No lower + overlay_root -> --bind upper mount_point.
+        let cold_root = state.join("loops/run-cold/target-overlay");
+        let sb_cold = BwrapSandbox::new(vec![], vec![], state.clone()).with_build_cache(
+            BuildCacheMount {
+                env_var: "CUSTOM_TARGET_DIR".into(),
+                mount_point: mount_point.clone(),
+                lower_dir: None,
+                overlay_root: Some(cold_root.clone()),
+            },
+        );
+        let cmd_cold = sb_cold.wrap_with_env(&argv, &ws, &env).unwrap();
+        assert!(cmd_cold.argv.windows(3).any(|w| w
+            == [
+                OsString::from("--bind"),
+                cold_root.join("upper").into_os_string(),
+                mount_point.clone().into_os_string(),
+            ]));
+        assert_eq!(
+            cmd_cold
+                .env
+                .iter()
+                .find(|(k, _)| k == "CUSTOM_TARGET_DIR")
+                .map(|(_, v)| v.clone()),
+            Some(mount_point.clone().into_os_string())
+        );
+
+        // 3. Lower + no overlay_root -> --overlay-src / --tmp-overlay.
+        let sb_tmp = BwrapSandbox::new(vec![], vec![], state.clone()).with_build_cache(
+            BuildCacheMount {
+                env_var: "CARGO_TARGET_DIR".into(),
+                mount_point: mount_point.clone(),
+                lower_dir: Some(lower.clone()),
+                overlay_root: None,
+            },
+        );
+        let cmd_tmp = sb_tmp.wrap_with_env(&argv, &ws, &env).unwrap();
+        assert!(cmd_tmp.argv.windows(4).any(|w| w
+            == [
+                OsString::from("--overlay-src"),
+                lower.clone().into_os_string(),
+                OsString::from("--tmp-overlay"),
+                mount_point.clone().into_os_string(),
+            ]));
+
+        // 4. No lower + no overlay_root -> --tmpfs.
+        let sb_empty = BwrapSandbox::new(vec![], vec![], state).with_build_cache(BuildCacheMount {
+            env_var: "CARGO_TARGET_DIR".into(),
+            mount_point: mount_point.clone(),
+            lower_dir: None,
+            overlay_root: None,
+        });
+        let cmd_empty = sb_empty.wrap_with_env(&argv, &ws, &env).unwrap();
+        assert!(cmd_empty.argv.windows(2).any(|w| w
+            == [
+                OsString::from("--tmpfs"),
+                mount_point.clone().into_os_string(),
+            ]));
+    }
+
+    #[test]
+    fn bwrap_real_build_cache_isolates_parallel_runs_and_protects_lower() {
+        if !bwrap_available() {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().canonicalize().unwrap().join("home");
+        let ws_a = tmp.path().canonicalize().unwrap().join("ws-a");
+        let ws_b = tmp.path().canonicalize().unwrap().join("ws-b");
+        let state = tmp.path().canonicalize().unwrap().join("state");
+        let lower = state.join("build-cache/proj/generations/g1/target");
+        let ov_a = state.join("loops/run-a/target-overlay");
+        let ov_b = state.join("loops/run-b/target-overlay");
+        for d in [&home, &ws_a, &ws_b, &lower] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(lower.join("cached.txt"), "warm-lower\n").unwrap();
+
+        let mount = PathBuf::from(crate::loops::build_cache::BUILD_CACHE_MOUNT_POINT);
+        let env = [("HOME", home.to_str().unwrap()), ("PATH", "/usr/bin:/bin")];
+
+        let sb_a = BwrapSandbox::new(vec![], vec![], state.clone()).with_build_cache(
+            BuildCacheMount {
+                env_var: "CARGO_TARGET_DIR".into(),
+                mount_point: mount.clone(),
+                lower_dir: Some(lower.clone()),
+                overlay_root: Some(ov_a.clone()),
+            },
+        );
+        let sb_b = BwrapSandbox::new(vec![], vec![], state).with_build_cache(BuildCacheMount {
+            env_var: "CARGO_TARGET_DIR".into(),
+            mount_point: mount,
+            lower_dir: Some(lower.clone()),
+            overlay_root: Some(ov_b.clone()),
+        });
+
+        // Both runs write to $CARGO_TARGET_DIR concurrently and acquire an exclusive non-blocking flock
+        // on $CARGO_TARGET_DIR/.cargo-lock at the same time — proving zero lock contention and full isolation.
+        let script_a = "grep -qx 'warm-lower' \"$CARGO_TARGET_DIR/cached.txt\" && \
+            flock -n \"$CARGO_TARGET_DIR/.cargo-lock\" sh -c 'printf from-a > \"$CARGO_TARGET_DIR/only-a.txt\"; sleep 0.2; test ! -e \"$CARGO_TARGET_DIR/only-b.txt\"'";
+        let script_b = "grep -qx 'warm-lower' \"$CARGO_TARGET_DIR/cached.txt\" && \
+            flock -n \"$CARGO_TARGET_DIR/.cargo-lock\" sh -c 'printf from-b > \"$CARGO_TARGET_DIR/only-b.txt\"; sleep 0.2; test ! -e \"$CARGO_TARGET_DIR/only-a.txt\"'";
+
+        let cmd_a = sb_a
+            .wrap_command_with_env(
+                &[OsString::from("/bin/sh"), OsString::from("-c"), OsString::from(script_a)],
+                &ws_a,
+                &env,
+            )
+            .unwrap();
+        let cmd_b = sb_b
+            .wrap_command_with_env(
+                &[OsString::from("/bin/sh"), OsString::from("-c"), OsString::from(script_b)],
+                &ws_b,
+                &env,
+            )
+            .unwrap();
+
+        let h_a = std::thread::spawn(move || {
+            Command::new(&cmd_a.argv[0])
+                .args(&cmd_a.argv[1..])
+                .env_clear()
+                .envs(cmd_a.env.iter().map(|(k, v)| (k, v)))
+                .current_dir(&cmd_a.cwd)
+                .output()
+                .unwrap()
+        });
+        let h_b = std::thread::spawn(move || {
+            Command::new(&cmd_b.argv[0])
+                .args(&cmd_b.argv[1..])
+                .env_clear()
+                .envs(cmd_b.env.iter().map(|(k, v)| (k, v)))
+                .current_dir(&cmd_b.cwd)
+                .output()
+                .unwrap()
+        });
+
+        let out_a = h_a.join().unwrap();
+        let out_b = h_b.join().unwrap();
+        assert!(out_a.status.success(), "run A failed: {}", String::from_utf8_lossy(&out_a.stderr));
+        assert!(out_b.status.success(), "run B failed: {}", String::from_utf8_lossy(&out_b.stderr));
+        assert!(!lower.join("only-a.txt").exists());
+        assert!(!lower.join("only-b.txt").exists());
+        assert_eq!(fs::read_to_string(ov_a.join("upper/only-a.txt")).unwrap(), "from-a");
+        assert_eq!(fs::read_to_string(ov_b.join("upper/only-b.txt")).unwrap(), "from-b");
+        assert!(!ov_a.join("upper/only-b.txt").exists());
+        assert!(!ov_b.join("upper/only-a.txt").exists());
     }
 }

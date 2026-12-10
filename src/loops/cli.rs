@@ -4,9 +4,16 @@ use crate::herdr::HerdrClient;
 use crate::runtime::{Multiplexer, SpawnRequest};
 use crate::loops::agy_notice::{agy_gate, is_yes, workflow_uses_agy, AgyGate, AGY_NOTICE};
 use crate::loops::artifacts::MAX_ARTIFACT_BYTES;
+use crate::loops::build_cache::{
+    acquire_cache_lease, cargo_registry_src_dirs, clean_all_caches, clean_project_cache,
+    detect_rustc_version, inspect_cache_status, project_id_for_git_dir, promote_from_overlay,
+    BuildCacheLease, BUILD_CACHE_MOUNT_POINT,
+};
 use crate::loops::config::{
-    allow_unsandboxed_warning, check_home_ro_does_not_reach, parse_loops_config, DirtyTreeCheck,
-    LoopsConfig, PreflightConfig, PreflightMode, SandboxConfig, DEFAULT_MAX_CONCURRENT,
+    allow_unsandboxed_warning, build_cache_warning, check_home_ro_does_not_reach,
+    load_project_loops_config, parse_loops_config, BuildCacheConfig, BuildCachePromote,
+    DirtyTreeCheck, LoopsConfig, PreflightConfig, PreflightMode, SandboxConfig,
+    DEFAULT_MAX_CONCURRENT,
 };
 use crate::loops::engine::{Engine, EngineConfig, EvidenceRecorder, ProcessStageRunner};
 use crate::loops::evidence::{
@@ -31,8 +38,9 @@ use crate::loops::preflight::{
 use crate::loops::process::SystemClock;
 use crate::loops::report::render_report_with_secrets;
 use crate::loops::sandbox::{
-    pi_managed_install, resolve_agy_credential, unsandboxed_agy_env, AgyCredentialSource,
-    BwrapSandbox, InheritedSandbox, NoSandbox, PiInstall, Sandbox, AGY_TOKEN_FILE,
+    pi_managed_install, resolve_agy_credential, unsandboxed_agy_env, wrap_for_command,
+    AgyCredentialSource, BuildCacheMount, BwrapSandbox, InheritedSandbox, NoSandbox, PiInstall,
+    Sandbox, AGY_TOKEN_FILE,
 };
 use crate::loops::state::{
     build_result_receipt, format_result, format_result_json, format_result_yaml, load_state,
@@ -51,7 +59,7 @@ use crate::loops::workflow::{
     DEFAULT_ROLES, DEFAULT_STAGE_TIMEOUT_SECS, DEFAULT_STALL_SECS, DEFAULT_TOOL_STALL_SECS,
     PRESET_WORKFLOWS,
 };
-use crate::loops::workspace::{FrozenWorkspaceMeta, GitWorkspace};
+use crate::loops::workspace::{FrozenWorkspaceMeta, GitWorkspace, Workspace};
 use crate::model::{IpcOp, IpcRequest};
 use crate::orch::store::{LoopRunRecord, OrchStore};
 use anyhow::{bail, Context, Result};
@@ -271,7 +279,7 @@ pub enum LoopCommands {
         /// Run ID (optional; if omitted, uses the single active run in the current repository)
         run_id: Option<String>,
     },
-    /// Remove disk artifacts and workspaces of finished runs (keeps branches)
+    /// Remove disk artifacts and workspaces of finished runs (keeps branches and build cache)
     Clean {
         /// Specific run ID to clean (optional; cleans all finished runs if omitted)
         run_id: Option<String>,
@@ -279,11 +287,37 @@ pub enum LoopCommands {
         #[arg(long)]
         yes: bool,
     },
+    /// Warm the build cache for the current project by running configured warm_cmds
+    Warm {
+        /// Git reference (branch, tag, or commit) to build from (defaults to HEAD)
+        #[arg(long = "ref")]
+        git_ref: Option<String>,
+    },
+    /// Inspect or explicitly clear the build cache
+    Cache {
+        #[command(subcommand)]
+        action: CacheSubcommand,
+    },
     /// Internal entry point for detached execution via Herdr
     #[command(hide = true)]
     Engine {
         /// Previously prepared run ID
         run_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CacheSubcommand {
+    /// Show build cache status for the current project
+    Status,
+    /// Explicitly remove the build cache for the current project (or --all projects)
+    Clean {
+        /// Remove build caches for all projects
+        #[arg(long)]
+        all: bool,
+        /// Confirm without interactive prompt
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -370,6 +404,10 @@ struct FrozenRunConfig {
     allowed_files: Vec<String>,
     #[serde(default)]
     domain_skills: BTreeMap<String, String>,
+    #[serde(default)]
+    build_cache: Option<BuildCacheConfig>,
+    #[serde(default)]
+    build_cache_project_id: Option<String>,
 }
 
 struct TempDirGuard(PathBuf);
@@ -394,7 +432,7 @@ impl TempDirGuard {
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = remove_tree_forcing_perms(&self.0);
     }
 }
 
@@ -908,7 +946,14 @@ fn load_roles_for_workflow(
 }
 
 fn build_sandbox(cfg: &LoopsConfig, paths: &CockpitPaths) -> Box<dyn Sandbox + Sync> {
-    sandbox_from_config(&cfg.sandbox, &cfg.env_pass, paths, None)
+    let build_cache = (cfg.build_cache.enabled && matches!(cfg.sandbox, SandboxConfig::Bwrap { .. }))
+        .then(|| BuildCacheMount {
+            env_var: cfg.build_cache.env.clone(),
+            mount_point: PathBuf::from(BUILD_CACHE_MOUNT_POINT),
+            lower_dir: None,
+            overlay_root: None,
+        });
+    sandbox_from_config_with_build_cache(&cfg.sandbox, &cfg.env_pass, paths, None, build_cache)
 }
 
 fn sandbox_from_config(
@@ -916,6 +961,16 @@ fn sandbox_from_config(
     env_pass: &[String],
     paths: &CockpitPaths,
     overlay_root: Option<PathBuf>,
+) -> Box<dyn Sandbox + Sync> {
+    sandbox_from_config_with_build_cache(sandbox, env_pass, paths, overlay_root, None)
+}
+
+fn sandbox_from_config_with_build_cache(
+    sandbox: &SandboxConfig,
+    env_pass: &[String],
+    paths: &CockpitPaths,
+    overlay_root: Option<PathBuf>,
+    build_cache: Option<BuildCacheMount>,
 ) -> Box<dyn Sandbox + Sync> {
     match sandbox {
         SandboxConfig::Inherited => Box::new(InheritedSandbox::new(env_pass.to_vec())),
@@ -930,6 +985,7 @@ fn sandbox_from_config(
             env_pass,
             paths,
             overlay_root,
+            build_cache,
         )),
         SandboxConfig::Unsandboxed => Box::new(NoSandbox::new(
             env_pass.to_vec(),
@@ -949,15 +1005,19 @@ fn bwrap_sandbox(
     env_pass: &[String],
     paths: &CockpitPaths,
     overlay_root: Option<PathBuf>,
+    build_cache: Option<BuildCacheMount>,
 ) -> BwrapSandbox {
-    let sb = BwrapSandbox::new(home_ro.to_vec(), env_pass.to_vec(), paths.state_dir.clone())
+    let mut sb = BwrapSandbox::new(home_ro.to_vec(), env_pass.to_vec(), paths.state_dir.clone())
         .with_home_overlay(home_overlay.to_vec())
         .with_command_network(command_network)
         .with_private_dirs(vec![paths.config_dir.clone(), paths.data_dir.clone()]);
-    match overlay_root {
-        Some(root) => sb.with_overlay_root(root),
-        None => sb,
+    if let Some(root) = overlay_root {
+        sb = sb.with_overlay_root(root);
     }
+    if let Some(bc) = build_cache {
+        sb = sb.with_build_cache(bc);
+    }
+    sb
 }
 
 fn ensure_sandbox_prereqs(cfg: &LoopsConfig) -> Result<(), LoopError> {
@@ -1888,6 +1948,12 @@ pub(crate) fn default_loops_toml_template() -> &'static str {
      # home_overlay = [\".cargo\"]   # cópia gravável por run (downloads de crates); remova \".cargo\" de home_ro\n\
      # command_network = true      # false: etapas de comando (gate) rodam sem rede\n\
      \n\
+     # [sandbox.build_cache]\n\
+     # enabled = true\n\
+     # env = \"CARGO_TARGET_DIR\"   # variável apontada para o overlay do cache de build\n\
+     # promote = \"on_pass\"        # \"on_pass\" | \"manual\"\n\
+     # max_size_gb = 30\n\
+     \n\
      # [preflight]\n\
      # mode = \"auto\"      # \"auto\" | \"always\" | \"free\"\n\
      # valid_hours = 12   # 1..=168\n\
@@ -2461,6 +2527,7 @@ fn auth_loops_config(paths: &CockpitPaths) -> Result<LoopsConfig, LoopError> {
                 home_overlay: Vec::new(),
                 command_network: true,
             },
+            build_cache: crate::loops::config::BuildCacheConfig::default(),
             defaults: RoleDefaults::default(),
             preflight: PreflightConfig::default(),
             agy_warning: true,
@@ -2859,6 +2926,9 @@ fn cmd_check(
 
     let cfg = load_loops_config_required(paths).map_err(|e| LoopError::usage(format!("{e:#}")))?;
     if let Some(warn) = allow_unsandboxed_warning(&cfg) {
+        eprintln!("{warn}");
+    }
+    if let Some(warn) = build_cache_warning(&cfg) {
         eprintln!("{warn}");
     }
     let use_overrides = parse_use_overrides(use_overrides_raw)?;
@@ -3775,6 +3845,9 @@ async fn cmd_run(
     let use_overrides = parse_use_overrides(&use_overrides_raw)?;
 
     let cfg = load_loops_config_required(paths).map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    if let Some(warn) = build_cache_warning(&cfg) {
+        eprintln!("{warn}");
+    }
     if !cfg.auto_approve_in_sandbox {
         return Err(LoopError::usage(
             "auto_approve_in_sandbox = true é obrigatório em ~/.config/tchelvis/loops.toml (revise os limites do sandbox antes de ativar)",
@@ -4030,6 +4103,14 @@ async fn cmd_run(
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
     let ws_meta = ws.to_frozen();
     let base_commit = ws.base_commit().to_string();
+    let (frozen_build_cache, frozen_build_cache_project_id) =
+        if cfg.build_cache.enabled && matches!(cfg.sandbox, SandboxConfig::Bwrap { .. }) {
+            let pid = project_id_for_git_dir(&ws_meta.main_git_dir)
+                .map_err(|e| LoopError::err(format!("{e:#}")))?;
+            (Some(cfg.build_cache.clone()), Some(pid))
+        } else {
+            (None, None)
+        };
 
     let frozen = FrozenRunConfig {
         run_id: run_id.clone(),
@@ -4055,6 +4136,8 @@ async fn cmd_run(
         parent_branch: None,
         allowed_files,
         domain_skills,
+        build_cache: frozen_build_cache,
+        build_cache_project_id: frozen_build_cache_project_id,
     };
     let frozen_bytes = serde_json::to_vec_pretty(&frozen)
         .map_err(|e| LoopError::err(format!("falha ao serializar frozen.json: {e:#}")))?;
@@ -4365,6 +4448,9 @@ async fn cmd_resume(
 
     let use_overrides = parse_use_overrides(&use_overrides_raw)?;
     let cfg = load_loops_config_required(paths).map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    if let Some(warn) = build_cache_warning(&cfg) {
+        eprintln!("{warn}");
+    }
     if !cfg.auto_approve_in_sandbox {
         return Err(LoopError::usage(
             "auto_approve_in_sandbox = true é obrigatório em ~/.config/tchelvis/loops.toml (revise os limites do sandbox antes de ativar)",
@@ -4645,6 +4731,15 @@ async fn cmd_resume(
     write_private_atomic(&new_run_dir.join("resume.md"), resume_md.as_bytes())
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
 
+    let (frozen_build_cache, frozen_build_cache_project_id) =
+        if cfg.build_cache.enabled && matches!(cfg.sandbox, SandboxConfig::Bwrap { .. }) {
+            let pid = project_id_for_git_dir(&ws_meta.main_git_dir)
+                .map_err(|e| LoopError::err(format!("{e:#}")))?;
+            (Some(cfg.build_cache.clone()), Some(pid))
+        } else {
+            (None, None)
+        };
+
     let frozen = FrozenRunConfig {
         run_id: new_run_id.clone(),
         workflow,
@@ -4669,6 +4764,8 @@ async fn cmd_resume(
         parent_branch,
         allowed_files: parent_frozen.allowed_files.clone(),
         domain_skills: parent_frozen.domain_skills.clone(),
+        build_cache: frozen_build_cache,
+        build_cache_project_id: frozen_build_cache_project_id,
     };
     let frozen_bytes = serde_json::to_vec_pretty(&frozen)
         .map_err(|e| LoopError::err(format!("falha ao serializar frozen.json: {e:#}")))?;
@@ -4810,6 +4907,7 @@ impl Drop for CreatedRun {
         if !self.keep {
             for path in &self.paths {
                 let _ = remove_tree_forcing_perms(&path.join("home-overlay"));
+                let _ = remove_tree_forcing_perms(&path.join("target-overlay"));
                 let _ = fs::remove_dir_all(path);
             }
         }
@@ -4926,17 +5024,65 @@ async fn run_frozen_engine_with_cancel(
     let sandbox_paths = paths.clone();
     let has_caller = frozen.caller.is_some();
     let final_state = tokio::task::spawn_blocking(move || -> RunState {
-        let overlay_root = sandbox_paths
-            .state_dir
-            .join("loops")
-            .join(&frozen.run_id)
-            .join("home-overlay");
-        let sandbox: Box<dyn Sandbox + Sync> = sandbox_from_config(
+        let run_state_dir = sandbox_paths.state_dir.join("loops").join(&frozen.run_id);
+        let overlay_root = run_state_dir.join("home-overlay");
+        let target_overlay_root = run_state_dir.join("target-overlay");
+
+        let mut active_cache_lease: Option<BuildCacheLease> = None;
+        let mut active_cache_project_id: Option<String> = None;
+        let mut detected_rustc: Option<String> = None;
+        let active_build_cache_cfg = frozen
+            .build_cache
+            .clone()
+            .filter(|bc| bc.enabled && matches!(frozen.sandbox, SandboxConfig::Bwrap { .. }));
+
+        let build_cache_mount = if let Some(ref bc_cfg) = active_build_cache_cfg {
+            let pid = frozen
+                .build_cache_project_id
+                .clone()
+                .or_else(|| project_id_for_git_dir(&frozen.workspace.main_git_dir).ok());
+            if let Some(pid) = pid {
+                let probe_sb = sandbox_from_config(
+                    &frozen.sandbox,
+                    &frozen.env_pass,
+                    &sandbox_paths,
+                    None,
+                );
+                detected_rustc =
+                    detect_rustc_version(probe_sb.as_ref(), &frozen.workspace.workspace_path);
+                let lease = acquire_cache_lease(
+                    &sandbox_paths.state_dir,
+                    &pid,
+                    detected_rustc.as_deref(),
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("aviso: falha ao consultar cache de build: {e:#}");
+                    BuildCacheLease::empty()
+                });
+                let mount = BuildCacheMount {
+                    env_var: bc_cfg.env.clone(),
+                    mount_point: PathBuf::from(BUILD_CACHE_MOUNT_POINT),
+                    lower_dir: lease.lower_target.clone(),
+                    overlay_root: Some(target_overlay_root.clone()),
+                };
+                active_cache_lease = Some(lease);
+                active_cache_project_id = Some(pid);
+                Some(mount)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let sandbox: Box<dyn Sandbox + Sync> = sandbox_from_config_with_build_cache(
             &frozen.sandbox,
             &frozen.env_pass,
             &sandbox_paths,
             Some(overlay_root),
+            build_cache_mount,
         );
+        let env_pass_for_promote = frozen.env_pass.clone();
         let clock = SystemClock::new();
         let runner = ProcessStageRunner::new(sandbox.as_ref(), &clock)
             .with_opencode_api_key(opencode_key)
@@ -4988,7 +5134,51 @@ async fn run_frozen_engine_with_cancel(
                 parent_branch,
             );
         }
-        engine.run()
+        let state = engine.run();
+
+        // Drop the read lease before promotion so GC can immediately clean up the previous generation.
+        drop(active_cache_lease);
+
+        if state.status == RunStatus::Pass {
+            if let (Some(bc_cfg), Some(project_id)) =
+                (active_build_cache_cfg, active_cache_project_id)
+            {
+                if bc_cfg.promote == BuildCachePromote::OnPass {
+                    let upper_target = target_overlay_root.join("upper");
+                    if upper_target.is_dir() {
+                        let cargo_home = resolve_cargo_home_override(&env_pass_for_promote);
+                        let reg_dirs = cargo_registry_src_dirs(
+                            &sandbox_paths.home_dir,
+                            cargo_home.as_deref(),
+                        );
+                        match promote_from_overlay(
+                            &sandbox_paths.state_dir,
+                            &project_id,
+                            &upper_target,
+                            &reg_dirs,
+                            &[PathBuf::from(BUILD_CACHE_MOUNT_POINT)],
+                            detected_rustc.as_deref(),
+                            bc_cfg.max_size_bytes(),
+                            "on_pass",
+                        ) {
+                            Ok(report) if report.promoted && verbose => {
+                                eprintln!(
+                                    "Cache de build promovido ({} novas unidades, {} total, {}).",
+                                    report.copied_units,
+                                    report.total_units,
+                                    format_bytes_human(report.total_bytes)
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                eprintln!("aviso: falha ao promover cache de build: {err:#}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        state
     })
     .await
     .map_err(|e| LoopError::err(format!("falha interna no motor do loop: {e}")))?;
@@ -5597,10 +5787,12 @@ fn cmd_clean(paths: &CockpitPaths, run_id: Option<&str>, yes: bool) -> Result<()
         .flat_map(|(_, _, run, ws)| [run, ws])
         .flatten()
     {
-        let overlay = dir.join("home-overlay");
-        remove_tree_forcing_perms(&overlay).map_err(|e| {
-            LoopError::err(format!("falha ao remover {}: {e:#}", overlay.display()))
-        })?;
+        for overlay_name in ["home-overlay", "target-overlay"] {
+            let overlay = dir.join(overlay_name);
+            remove_tree_forcing_perms(&overlay).map_err(|e| {
+                LoopError::err(format!("falha ao remover {}: {e:#}", overlay.display()))
+            })?;
+        }
         fs::remove_dir_all(&dir)
             .map_err(|e| LoopError::err(format!("falha ao remover {}: {e:#}", dir.display())))?;
     }
@@ -5613,6 +5805,341 @@ fn cmd_clean(paths: &CockpitPaths, run_id: Option<&str>, yes: bool) -> Result<()
         }
     }
     println!("Limpeza concluída.");
+    Ok(())
+}
+
+fn resolve_cargo_home_override(env_pass: &[String]) -> Option<PathBuf> {
+    if !env_pass.iter().any(|k| k == "CARGO_HOME") {
+        return None;
+    }
+    std::env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn cmd_warm(paths: &CockpitPaths, git_ref: Option<&str>) -> Result<(), LoopError> {
+    let cfg = load_loops_config_required(paths).map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    if !matches!(cfg.sandbox, SandboxConfig::Bwrap { .. }) {
+        return Err(LoopError::usage(format!(
+            "aquecimento de cache de build exige sandbox 'bwrap' (atual: '{}')",
+            cfg.sandbox.kind_str()
+        )));
+    }
+    if !cfg.build_cache.enabled {
+        return Err(LoopError::usage(
+            "cache de build está desativado; habilite [sandbox.build_cache] enabled = true em ~/.config/tchelvis/loops.toml",
+        ));
+    }
+    ensure_sandbox_prereqs(&cfg)?;
+
+    let repo = find_git_repo_root().map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    let project_cfg =
+        load_project_loops_config(&repo).map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    let warm_cmds = project_cfg
+        .and_then(|p| p.build_cache)
+        .map(|bc| bc.warm_cmds)
+        .unwrap_or_default();
+    if warm_cmds.is_empty() {
+        return Err(LoopError::usage(
+            "nenhum comando configurado em [build_cache].warm_cmds no arquivo .loops/config.toml",
+        ));
+    }
+
+    let warm_id = generate_run_id();
+    let temp_branch = format!("warm/{warm_id}");
+    let repo_info = GitWorkspace::preflight_check_repo_from_ref(
+        &repo,
+        &temp_branch,
+        git_ref,
+        &DirtyTreeCheck::FromHead,
+    )
+    .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let project_id = project_id_for_git_dir(&repo_info.main_git_dir)
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+
+    let warm_root = TempDirGuard::create(
+        paths
+            .state_dir
+            .join("build-cache")
+            .join(&project_id)
+            .join(format!(".warm-{warm_id}")),
+    )
+    .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let warm_run_dir = warm_root.path().join("meta");
+    let warm_ws_dir = warm_root.path().join("workspace");
+    let home_overlay_root = warm_root.path().join("home-overlay");
+    let target_overlay_root = warm_root.path().join("target-overlay");
+
+    let ev_path = evidence_store_path(paths);
+    if let SandboxConfig::Bwrap {
+        ref home_ro,
+        ref home_overlay,
+        ..
+    } = cfg.sandbox
+    {
+        check_home_ro_does_not_reach(
+            &paths.home_dir,
+            home_ro,
+            &[&warm_run_dir, &warm_ws_dir, &ev_path],
+        )
+        .map_err(|e| LoopError::usage(format!("{e:#}")))?;
+        check_home_ro_does_not_reach(
+            &paths.home_dir,
+            home_overlay,
+            &[&warm_run_dir, &warm_ws_dir, &ev_path],
+        )
+        .map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    }
+
+    let ws = GitWorkspace::create_in(repo_info, &warm_run_dir, &warm_ws_dir)
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+
+    let probe_sb = sandbox_from_config(&cfg.sandbox, &cfg.env_pass, paths, None);
+    let rustc_version = detect_rustc_version(probe_sb.as_ref(), ws.path());
+    let lease = acquire_cache_lease(&paths.state_dir, &project_id, rustc_version.as_deref())
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+
+    let sandbox = sandbox_from_config_with_build_cache(
+        &cfg.sandbox,
+        &cfg.env_pass,
+        paths,
+        Some(home_overlay_root),
+        Some(BuildCacheMount {
+            env_var: cfg.build_cache.env.clone(),
+            mount_point: PathBuf::from(BUILD_CACHE_MOUNT_POINT),
+            lower_dir: lease.lower_target.clone(),
+            overlay_root: Some(target_overlay_root.clone()),
+        }),
+    );
+
+    let cancel = install_cancel_signal_flag();
+    let clock = SystemClock::new();
+    let total_cmds = warm_cmds.len();
+    for (idx, cmd_str) in warm_cmds.iter().enumerate() {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(LoopError::cancelled("aquecimento cancelado"));
+        }
+        eprintln!(
+            "Aquecendo cache [{}/{}]: {cmd_str}",
+            idx + 1,
+            total_cmds
+        );
+        let sandboxed = wrap_for_command(sandbox.as_ref(), cmd_str, ws.path())
+            .map_err(|e| LoopError::err(format!("falha ao preparar comando de aquecimento: {e:#}")))?;
+        let log_path = warm_root.path().join(format!("warm-{idx:02}.log"));
+        let outcome = crate::loops::process::run_process(
+            sandboxed,
+            b"",
+            &log_path,
+            crate::loops::process::Limits {
+                timeout: Duration::from_secs(2 * 60 * 60),
+                stall: Duration::from_secs(2 * 60 * 60),
+            },
+            &clock,
+            &cancel,
+            &mut |line| eprintln!("  {line}"),
+            &mut || false,
+        )
+        .map_err(|e| LoopError::err(format!("falha ao executar '{cmd_str}': {e:#}")))?;
+
+        match outcome {
+            crate::loops::process::Outcome::Exited(0) => {}
+            crate::loops::process::Outcome::Cancelled => {
+                return Err(LoopError::cancelled("aquecimento cancelado"));
+            }
+            other => {
+                return Err(LoopError::err(format!(
+                    "comando de aquecimento '{cmd_str}' falhou ({other:?}); cache anterior preservado"
+                )));
+            }
+        }
+    }
+
+    drop(lease);
+
+    let upper_target = target_overlay_root.join("upper");
+    let cargo_home = resolve_cargo_home_override(&cfg.env_pass);
+    let reg_dirs = cargo_registry_src_dirs(&paths.home_dir, cargo_home.as_deref());
+    let report = promote_from_overlay(
+        &paths.state_dir,
+        &project_id,
+        &upper_target,
+        &reg_dirs,
+        &[PathBuf::from(BUILD_CACHE_MOUNT_POINT)],
+        rustc_version.as_deref(),
+        cfg.build_cache.max_size_bytes(),
+        "warm",
+    )
+    .map_err(|e| LoopError::err(format!("falha ao gravar cache de build: {e:#}")))?;
+
+    if report.promoted {
+        println!(
+            "Cache de build aquecido para '{project_id}': {} unidades de registry ({}) [geração: {}]",
+            report.total_units,
+            format_bytes_human(report.total_bytes),
+            report.generation_id.as_deref().unwrap_or("-"),
+        );
+        if let Some(ref v) = rustc_version {
+            println!("  rustc: {v}");
+        }
+        if let Some(reason) = report.reset_reason {
+            if reason != crate::loops::build_cache::ResetReason::Fresh {
+                println!("  cache recriado: {}", reason.as_str());
+            }
+        }
+    } else {
+        println!(
+            "Cache de build para '{project_id}' já está atualizado ({} unidades, {}).",
+            report.total_units,
+            format_bytes_human(report.total_bytes),
+        );
+    }
+    Ok(())
+}
+
+fn cmd_cache_status(paths: &CockpitPaths) -> Result<(), LoopError> {
+    let repo = find_git_repo_root().map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    let git_dir = {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "--absolute-git-dir"])
+            .output()
+            .map_err(|e| LoopError::err(format!("falha ao localizar .git: {e:#}")))?;
+        if !out.status.success() {
+            return Err(LoopError::usage("diretório atual não é um repositório git válido"));
+        }
+        PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
+    };
+    let project_id =
+        project_id_for_git_dir(&git_dir).map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let status =
+        inspect_cache_status(&paths.state_dir, &project_id).map_err(|e| LoopError::err(format!("{e:#}")))?;
+
+    println!("Projeto: {}", status.project_id);
+    println!("Diretório: {}", status.cache_dir.display());
+    match (&status.active_generation, &status.meta) {
+        (Some(gen_id), Some(meta)) => {
+            println!("Geração ativa: {gen_id}");
+            println!(
+                "rustc: {}",
+                meta.rustc_version.as_deref().unwrap_or("(desconhecido)")
+            );
+            println!("Origem: {}", meta.source);
+            println!("Unidades de registry: {}", meta.registry_units);
+            println!(
+                "Tamanho em disco: {} ({} geração(ões))",
+                format_bytes_human(status.total_disk_bytes),
+                status.generation_count
+            );
+        }
+        _ => {
+            println!("Status: vazio (rode 'tchelvis loop warm' ou finalize uma run em PASS)");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_cache_clean(paths: &CockpitPaths, all: bool, yes: bool) -> Result<(), LoopError> {
+    if all {
+        if !yes {
+            if !std::io::stdin().is_terminal() {
+                return Err(LoopError::err(
+                    "recusando limpeza do cache sem --yes fora de terminal interativo",
+                ));
+            }
+            eprint!("Confirmar remoção de todos os caches de build? [y/N]: ");
+            let _ = std::io::stderr().flush();
+            let mut answer = String::new();
+            if std::io::stdin().read_line(&mut answer).is_err()
+                || !matches!(
+                    answer.trim().to_ascii_lowercase().as_str(),
+                    "y" | "yes" | "s" | "sim"
+                )
+            {
+                println!("Limpeza cancelada.");
+                return Ok(());
+            }
+        }
+        let (removed, skipped) =
+            clean_all_caches(&paths.state_dir).map_err(|e| LoopError::err(format!("{e:#}")))?;
+        if removed.is_empty() && skipped.is_empty() {
+            println!("Nenhum cache de build encontrado.");
+        } else {
+            for id in &removed {
+                println!("Cache removido: {id}");
+            }
+            for id in &skipped {
+                eprintln!("Cache em uso (ignorado): {id}");
+            }
+        }
+        return Ok(());
+    }
+
+    let repo = find_git_repo_root().map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    let git_dir = {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "--absolute-git-dir"])
+            .output()
+            .map_err(|e| LoopError::err(format!("falha ao localizar .git: {e:#}")))?;
+        if !out.status.success() {
+            return Err(LoopError::usage("diretório atual não é um repositório git válido"));
+        }
+        PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
+    };
+    let project_id =
+        project_id_for_git_dir(&git_dir).map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let status =
+        inspect_cache_status(&paths.state_dir, &project_id).map_err(|e| LoopError::err(format!("{e:#}")))?;
+    if !status.cache_dir.exists() {
+        println!("Nenhum cache de build encontrado para '{project_id}'.");
+        return Ok(());
+    }
+    if !yes {
+        if !std::io::stdin().is_terminal() {
+            return Err(LoopError::err(
+                "recusando limpeza do cache sem --yes fora de terminal interativo",
+            ));
+        }
+        eprint!(
+            "Confirmar remoção do cache de build de '{project_id}' ({})? [y/N]: ",
+            format_bytes_human(status.total_disk_bytes)
+        );
+        let _ = std::io::stderr().flush();
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer).is_err()
+            || !matches!(
+                answer.trim().to_ascii_lowercase().as_str(),
+                "y" | "yes" | "s" | "sim"
+            )
+        {
+            println!("Limpeza cancelada.");
+            return Ok(());
+        }
+    }
+    let removed = clean_project_cache(&paths.state_dir, &project_id)
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    if removed {
+        println!("Cache de build removido para '{project_id}'.");
+    }
     Ok(())
 }
 
@@ -5717,6 +6244,13 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
         LoopCommands::Clean { run_id, yes } => {
             cmd_clean(paths, run_id.as_deref(), yes).map(|()| EXIT_PASS)
         }
+        LoopCommands::Warm { git_ref } => cmd_warm(paths, git_ref.as_deref()).map(|()| EXIT_PASS),
+        LoopCommands::Cache { action } => match action {
+            CacheSubcommand::Status => cmd_cache_status(paths).map(|()| EXIT_PASS),
+            CacheSubcommand::Clean { all, yes } => {
+                cmd_cache_clean(paths, all, yes).map(|()| EXIT_PASS)
+            }
+        },
         LoopCommands::Engine { run_id } => cmd_engine(paths, run_id).await,
     };
 
@@ -6966,6 +7500,8 @@ mod tests {
             parent_branch: None,
             allowed_files: Vec::new(),
             domain_skills: BTreeMap::new(),
+            build_cache: None,
+            build_cache_project_id: None,
         };
 
         let json = serde_json::to_string(&frozen).unwrap();
@@ -7792,5 +8328,85 @@ mod tests {
 
         // Missing paths are ignored.
         remove_tree_forcing_perms(&overlay).expect("missing path should return Ok");
+    }
+
+    #[test]
+    fn cmd_clean_removes_target_overlay_and_preserves_build_cache() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let run_id = "20261210-150000-bc01";
+        let run_dir = repo.join(".loops/runs").join(run_id);
+        fs::create_dir_all(&run_dir).unwrap();
+
+        let paths = CockpitPaths {
+            home_dir: tmp.path().to_path_buf(),
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            state_dir: tmp.path().join("state"),
+            runtime_dir: tmp.path().join("runtime"),
+        };
+        let ws_parent = paths.state_dir.join("loops").join(run_id);
+        let work_inner = ws_parent.join("target-overlay/work/work");
+        fs::create_dir_all(&work_inner).unwrap();
+        fs::create_dir_all(ws_parent.join("target-overlay/upper")).unwrap();
+        fs::write(ws_parent.join("target-overlay/upper/artifact.rlib"), "bin").unwrap();
+        fs::set_permissions(&work_inner, fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Populate a build cache under state_dir/build-cache/<project-id>
+        let cache_marker = paths
+            .state_dir
+            .join("build-cache/my-proj-1234567890ab/generations/g1/target/marker");
+        fs::create_dir_all(cache_marker.parent().unwrap()).unwrap();
+        fs::write(&cache_marker, "cached").unwrap();
+
+        let store = OrchStore::open(&paths.orch_db_file()).unwrap();
+        let mut reg = sample_registered_loop(run_id);
+        reg.dir = run_dir.display().to_string();
+        reg.status = "PASS".to_string();
+        store.register_loop(&reg).unwrap();
+
+        cmd_clean(&paths, Some(run_id), true).expect("clean should succeed");
+        assert!(!run_dir.exists(), "run_dir should be removed");
+        assert!(
+            !ws_parent.exists(),
+            "run workspace + target-overlay should be removed"
+        );
+        assert!(
+            cache_marker.is_file(),
+            "build cache must NOT be removed by loop clean"
+        );
+    }
+
+    #[test]
+    fn cli_parses_warm_and_cache_subcommands() {
+        use clap::Parser;
+        let parsed = TestLoopCli::try_parse_from(["loop", "warm", "--ref", "main"]).unwrap();
+        assert!(matches!(
+            parsed.cmd,
+            LoopCommands::Warm { git_ref: Some(ref r) } if r == "main"
+        ));
+
+        let parsed_default = TestLoopCli::try_parse_from(["loop", "warm"]).unwrap();
+        assert!(matches!(
+            parsed_default.cmd,
+            LoopCommands::Warm { git_ref: None }
+        ));
+
+        let parsed_status = TestLoopCli::try_parse_from(["loop", "cache", "status"]).unwrap();
+        assert!(matches!(
+            parsed_status.cmd,
+            LoopCommands::Cache {
+                action: CacheSubcommand::Status
+            }
+        ));
+
+        let parsed_clean =
+            TestLoopCli::try_parse_from(["loop", "cache", "clean", "--all", "--yes"]).unwrap();
+        assert!(matches!(
+            parsed_clean.cmd,
+            LoopCommands::Cache {
+                action: CacheSubcommand::Clean { all: true, yes: true }
+            }
+        ));
     }
 }

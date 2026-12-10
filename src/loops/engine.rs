@@ -146,7 +146,8 @@ impl<'a> ProcessStageRunner<'a> {
             }
         };
 
-        let mut sampler = WorkspaceSampler::new(req.workspace, self.clock);
+        let mut sampler = WorkspaceSampler::new(req.workspace, self.clock)
+            .with_extra_dir(self.sandbox.build_cache_upper());
         let pulse = req.pulse;
         let limits = Limits {
             timeout: req.limits.timeout,
@@ -304,7 +305,8 @@ impl<'a> StageRunner for ProcessStageRunner<'a> {
         // The monitor asks the parser what is open while `on_line` feeds it, so the parser is
         // shared through a `RefCell` rather than moved into one closure.
         let parser = RefCell::new(EventParser::new(provider));
-        let mut sampler = WorkspaceSampler::new(req.workspace, self.clock);
+        let mut sampler = WorkspaceSampler::new(req.workspace, self.clock)
+            .with_extra_dir(self.sandbox.build_cache_upper());
         let pulse = req.pulse;
         let mut tool_watch = ToolWatch {
             limit: req.tool_stall,
@@ -530,9 +532,11 @@ fn compute_workspace_fingerprint(root: &Path) -> WorkspaceFingerprint {
 
 pub struct WorkspaceSampler<'a> {
     workspace: PathBuf,
+    extra_dir: Option<PathBuf>,
     clock: &'a dyn Clock,
     last_sample_mono_ms: u64,
     last_fingerprint: WorkspaceFingerprint,
+    last_extra_fingerprint: Option<WorkspaceFingerprint>,
 }
 
 impl<'a> WorkspaceSampler<'a> {
@@ -541,10 +545,20 @@ impl<'a> WorkspaceSampler<'a> {
         let fp = compute_workspace_fingerprint(workspace);
         Self {
             workspace: workspace.to_path_buf(),
+            extra_dir: None,
             clock,
             last_sample_mono_ms: now,
             last_fingerprint: fp,
+            last_extra_fingerprint: None,
         }
+    }
+
+    pub fn with_extra_dir(mut self, extra_dir: Option<PathBuf>) -> Self {
+        if let Some(ref dir) = extra_dir {
+            self.last_extra_fingerprint = Some(compute_workspace_fingerprint(dir));
+        }
+        self.extra_dir = extra_dir;
+        self
     }
 
     pub fn sample_throttled(&mut self) -> bool {
@@ -553,13 +567,20 @@ impl<'a> WorkspaceSampler<'a> {
             return false;
         }
         self.last_sample_mono_ms = now;
+        let mut changed = false;
         let fp = compute_workspace_fingerprint(&self.workspace);
         if fp != self.last_fingerprint {
             self.last_fingerprint = fp;
-            true
-        } else {
-            false
+            changed = true;
         }
+        if let Some(ref dir) = self.extra_dir {
+            let efp = compute_workspace_fingerprint(dir);
+            if self.last_extra_fingerprint.as_ref() != Some(&efp) {
+                self.last_extra_fingerprint = Some(efp);
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
