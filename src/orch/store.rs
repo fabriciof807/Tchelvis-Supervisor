@@ -43,6 +43,87 @@ pub struct LoopRunRecord {
     pub updated_at_ms: i64,
 }
 
+/// Structured, durable summary of a finished loop run. Kept separate from
+/// [`LoopRunRecord`] so existing callers that build that literal keep compiling.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LoopRunHistoryRecord {
+    pub run_id: String,
+    pub project_root: Option<String>,
+    pub campaign_id: Option<String>,
+    pub ticket_id: Option<String>,
+    pub workflow: String,
+    pub status: String,
+    pub failure_kind: Option<String>,
+    pub reason: Option<String>,
+    pub summary: Option<String>,
+    pub branch: Option<String>,
+    pub commit_sha: Option<String>,
+    pub current_cycle: u32,
+    pub max_cycles: u32,
+    pub files: Vec<String>,
+    pub resumed_from: Option<String>,
+    pub execution_mode: Option<String>,
+    pub started_at_ms: Option<i64>,
+    pub finished_at_ms: Option<i64>,
+    pub duration_ms: u64,
+    pub rework_json: Option<String>,
+    pub cleaned_at_ms: Option<i64>,
+}
+
+impl LoopRunHistoryRecord {
+    pub fn empty(run_id: impl Into<String>) -> Self {
+        Self {
+            run_id: run_id.into(),
+            project_root: None,
+            campaign_id: None,
+            ticket_id: None,
+            workflow: String::new(),
+            status: "RUNNING".to_string(),
+            failure_kind: None,
+            reason: None,
+            summary: None,
+            branch: None,
+            commit_sha: None,
+            current_cycle: 0,
+            max_cycles: 0,
+            files: Vec::new(),
+            resumed_from: None,
+            execution_mode: None,
+            started_at_ms: None,
+            finished_at_ms: None,
+            duration_ms: 0,
+            rework_json: None,
+            cleaned_at_ms: None,
+        }
+    }
+}
+
+/// One stage execution persisted alongside a loop run's structured history.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LoopStageExecutionRecord {
+    pub run_id: String,
+    pub seq: i64,
+    pub cycle: u32,
+    pub gate_retry: Option<u32>,
+    pub stage_id: String,
+    pub role: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub outcome: String,
+    pub verdict: Option<String>,
+    pub stop_kind: Option<String>,
+    pub fallback_from: Option<String>,
+    pub escalated_from_cycle: Option<u32>,
+    pub turns: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
+    pub duration_ms: u64,
+    pub started_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+}
+
 #[derive(Clone)]
 pub struct OrchStore {
     conn: Arc<Mutex<Connection>>,
@@ -178,7 +259,49 @@ impl OrchStore {
                 orch_run_id TEXT,
                 notify_state TEXT NOT NULL,
                 created_at_ms INTEGER NOT NULL,
-                updated_at_ms INTEGER NOT NULL
+                updated_at_ms INTEGER NOT NULL,
+                project_root TEXT,
+                campaign_id TEXT,
+                ticket_id TEXT,
+                failure_kind TEXT,
+                reason TEXT,
+                summary TEXT,
+                branch TEXT,
+                commit_sha TEXT,
+                current_cycle INTEGER,
+                max_cycles INTEGER,
+                files_json TEXT NOT NULL DEFAULT '[]',
+                resumed_from TEXT,
+                execution_mode TEXT,
+                started_at_ms INTEGER,
+                finished_at_ms INTEGER,
+                duration_ms INTEGER,
+                rework_json TEXT,
+                cleaned_at_ms INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS loop_stage_executions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                cycle INTEGER NOT NULL,
+                gate_retry INTEGER,
+                stage_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                provider TEXT,
+                model TEXT,
+                outcome TEXT NOT NULL,
+                verdict TEXT,
+                stop_kind TEXT,
+                fallback_from TEXT,
+                escalated_from_cycle INTEGER,
+                turns INTEGER,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                cache_read_tokens INTEGER,
+                cost_usd REAL,
+                duration_ms INTEGER NOT NULL,
+                started_at_ms INTEGER NOT NULL,
+                finished_at_ms INTEGER
             );
             CREATE INDEX IF NOT EXISTS idx_tasks_run_status ON tasks(run_id, status);
             CREATE INDEX IF NOT EXISTS idx_dispatches_status ON dispatch_contexts(status);
@@ -186,6 +309,7 @@ impl OrchStore {
             CREATE INDEX IF NOT EXISTS idx_messages_target_pointer ON messages(target_terminal, pointer_state, run_id);
             CREATE INDEX IF NOT EXISTS idx_loop_runs_status ON loop_runs(status);
             CREATE INDEX IF NOT EXISTS idx_loop_runs_notify ON loop_runs(notify_state);
+            CREATE INDEX IF NOT EXISTS idx_loop_stage_exec_run ON loop_stage_executions(run_id, seq);
             CREATE TABLE IF NOT EXISTS kv_meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -236,6 +360,50 @@ impl OrchStore {
                 "ALTER TABLE tickets ADD COLUMN domain_json TEXT NOT NULL DEFAULT '[]'",
                 [],
             )?;
+        }
+        Self::ensure_loop_history_schema(conn)?;
+        Ok(())
+    }
+
+    /// Additive, idempotent migration for databases created before the structured
+    /// loop history landed. Existing rows keep their values and the new columns
+    /// default to `NULL` (or an empty file list).
+    fn ensure_loop_history_schema(conn: &Connection) -> Result<()> {
+        let mut existing: BTreeSet<String> = BTreeSet::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(loop_runs)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for col in cols {
+                existing.insert(col?);
+            }
+        }
+        let additions: &[(&str, &str)] = &[
+            ("project_root", "TEXT"),
+            ("campaign_id", "TEXT"),
+            ("ticket_id", "TEXT"),
+            ("failure_kind", "TEXT"),
+            ("reason", "TEXT"),
+            ("summary", "TEXT"),
+            ("branch", "TEXT"),
+            ("commit_sha", "TEXT"),
+            ("current_cycle", "INTEGER"),
+            ("max_cycles", "INTEGER"),
+            ("files_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("resumed_from", "TEXT"),
+            ("execution_mode", "TEXT"),
+            ("started_at_ms", "INTEGER"),
+            ("finished_at_ms", "INTEGER"),
+            ("duration_ms", "INTEGER"),
+            ("rework_json", "TEXT"),
+            ("cleaned_at_ms", "INTEGER"),
+        ];
+        for (name, decl) in additions {
+            if !existing.contains(*name) {
+                conn.execute(
+                    &format!("ALTER TABLE loop_runs ADD COLUMN {name} {decl}"),
+                    [],
+                )?;
+            }
         }
         Ok(())
     }
@@ -2351,6 +2519,264 @@ impl OrchStore {
         Ok(rows)
     }
 
+    fn map_loop_history_row(r: &Row<'_>) -> rusqlite::Result<LoopRunHistoryRecord> {
+        let current_cycle: Option<i64> = r.get(11)?;
+        let max_cycles: Option<i64> = r.get(12)?;
+        let files_json: String = r.get(13)?;
+        let duration_ms: Option<i64> = r.get(18)?;
+        Ok(LoopRunHistoryRecord {
+            run_id: r.get(0)?,
+            project_root: r.get(1)?,
+            campaign_id: r.get(2)?,
+            ticket_id: r.get(3)?,
+            workflow: r.get(4)?,
+            status: r.get(5)?,
+            failure_kind: r.get(6)?,
+            reason: r.get(7)?,
+            summary: r.get(8)?,
+            branch: r.get(9)?,
+            commit_sha: r.get(10)?,
+            current_cycle: current_cycle.unwrap_or(0).max(0) as u32,
+            max_cycles: max_cycles.unwrap_or(0).max(0) as u32,
+            files: serde_json::from_str(&files_json).unwrap_or_default(),
+            resumed_from: r.get(14)?,
+            execution_mode: r.get(15)?,
+            started_at_ms: r.get(16)?,
+            finished_at_ms: r.get(17)?,
+            duration_ms: duration_ms.unwrap_or(0).max(0) as u64,
+            rework_json: r.get(19)?,
+            cleaned_at_ms: r.get(20)?,
+        })
+    }
+
+    const LOOP_HISTORY_COLUMNS: &'static str =
+        "run_id, project_root, campaign_id, ticket_id, workflow, status, failure_kind, reason, \
+         summary, branch, commit_sha, current_cycle, max_cycles, files_json, resumed_from, \
+         execution_mode, started_at_ms, finished_at_ms, duration_ms, rework_json, cleaned_at_ms";
+
+    /// Writes (or updates) the structured history of a run. The row already exists
+    /// from `register_loop` in the normal flow; the insert path exists for tests and
+    /// for best-effort backfills.
+    pub fn record_loop_run_history(&self, rec: &LoopRunHistoryRecord) -> Result<()> {
+        let conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        let files: Vec<String> = rec
+            .files
+            .iter()
+            .map(|f| crate::logging::redact_secrets(f))
+            .collect();
+        let files_json = serde_json::to_string(&files)?;
+        let reason = rec.reason.as_deref().map(crate::logging::redact_secrets);
+        let summary = rec.summary.as_deref().map(crate::logging::redact_secrets);
+        let rework_json = rec
+            .rework_json
+            .as_deref()
+            .map(crate::logging::redact_secrets);
+        let stamp = rec.finished_at_ms.or(rec.started_at_ms).unwrap_or_default();
+        conn.execute(
+            "INSERT INTO loop_runs (
+                run_id, dir, workflow, status, notify_state, created_at_ms, updated_at_ms,
+                project_root, campaign_id, ticket_id, failure_kind, reason, summary, branch,
+                commit_sha, current_cycle, max_cycles, files_json, resumed_from, execution_mode,
+                started_at_ms, finished_at_ms, duration_ms, rework_json, cleaned_at_ms
+             ) VALUES (
+                ?1, '', ?5, ?6, 'none', ?2, ?2,
+                ?3, ?4, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
+             )
+             ON CONFLICT(run_id) DO UPDATE SET
+                workflow = excluded.workflow,
+                status = excluded.status,
+                project_root = excluded.project_root,
+                campaign_id = excluded.campaign_id,
+                ticket_id = excluded.ticket_id,
+                failure_kind = excluded.failure_kind,
+                reason = excluded.reason,
+                summary = excluded.summary,
+                branch = excluded.branch,
+                commit_sha = excluded.commit_sha,
+                current_cycle = excluded.current_cycle,
+                max_cycles = excluded.max_cycles,
+                files_json = excluded.files_json,
+                resumed_from = excluded.resumed_from,
+                execution_mode = excluded.execution_mode,
+                started_at_ms = excluded.started_at_ms,
+                finished_at_ms = excluded.finished_at_ms,
+                duration_ms = excluded.duration_ms,
+                rework_json = excluded.rework_json,
+                cleaned_at_ms = excluded.cleaned_at_ms,
+                updated_at_ms = CASE WHEN excluded.updated_at_ms > 0
+                    THEN excluded.updated_at_ms ELSE loop_runs.updated_at_ms END",
+            params![
+                rec.run_id,
+                stamp,
+                rec.project_root,
+                rec.campaign_id,
+                rec.workflow,
+                rec.status,
+                rec.ticket_id,
+                rec.failure_kind,
+                reason,
+                summary,
+                rec.branch,
+                rec.commit_sha,
+                i64::from(rec.current_cycle),
+                i64::from(rec.max_cycles),
+                files_json,
+                rec.resumed_from,
+                rec.execution_mode,
+                rec.started_at_ms,
+                rec.finished_at_ms,
+                rec.duration_ms as i64,
+                rework_json,
+                rec.cleaned_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_loop_run_history(&self, run_id: &str) -> Result<Option<LoopRunHistoryRecord>> {
+        let conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        let query = format!(
+            "SELECT {} FROM loop_runs WHERE run_id = ?1",
+            Self::LOOP_HISTORY_COLUMNS
+        );
+        let row = conn
+            .query_row(&query, params![run_id], Self::map_loop_history_row)
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_loop_run_histories(&self) -> Result<Vec<LoopRunHistoryRecord>> {
+        let conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        let query = format!(
+            "SELECT {} FROM loop_runs ORDER BY COALESCE(started_at_ms, created_at_ms) ASC, run_id ASC",
+            Self::LOOP_HISTORY_COLUMNS
+        );
+        let mut stmt = conn.prepare(&query)?;
+        let rows = stmt
+            .query_map([], Self::map_loop_history_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn replace_loop_stage_executions(
+        &self,
+        run_id: &str,
+        executions: &[LoopStageExecutionRecord],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM loop_stage_executions WHERE run_id = ?1",
+            params![run_id],
+        )?;
+        for exec in executions {
+            tx.execute(
+                "INSERT INTO loop_stage_executions (
+                    run_id, seq, cycle, gate_retry, stage_id, role, provider, model, outcome,
+                    verdict, stop_kind, fallback_from, escalated_from_cycle, turns, input_tokens,
+                    output_tokens, cache_read_tokens, cost_usd, duration_ms, started_at_ms, finished_at_ms
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+                 )",
+                params![
+                    exec.run_id,
+                    exec.seq,
+                    i64::from(exec.cycle),
+                    exec.gate_retry.map(i64::from),
+                    crate::logging::redact_secrets(&exec.stage_id),
+                    crate::logging::redact_secrets(&exec.role),
+                    exec.provider,
+                    exec.model.as_deref().map(crate::logging::redact_secrets),
+                    crate::logging::redact_secrets(&exec.outcome),
+                    exec.verdict.as_deref().map(crate::logging::redact_secrets),
+                    exec.stop_kind.as_deref().map(crate::logging::redact_secrets),
+                    exec.fallback_from
+                        .as_deref()
+                        .map(crate::logging::redact_secrets),
+                    exec.escalated_from_cycle.map(i64::from),
+                    exec.turns.map(|v| v as i64),
+                    exec.input_tokens.map(|v| v as i64),
+                    exec.output_tokens.map(|v| v as i64),
+                    exec.cache_read_tokens.map(|v| v as i64),
+                    exec.cost_usd,
+                    exec.duration_ms as i64,
+                    exec.started_at_ms,
+                    exec.finished_at_ms,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_loop_stage_executions(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<LoopStageExecutionRecord>> {
+        let conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT run_id, seq, cycle, gate_retry, stage_id, role, provider, model, outcome,
+                    verdict, stop_kind, fallback_from, escalated_from_cycle, turns, input_tokens,
+                    output_tokens, cache_read_tokens, cost_usd, duration_ms, started_at_ms, finished_at_ms
+             FROM loop_stage_executions WHERE run_id = ?1 ORDER BY seq ASC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![run_id], |r| {
+                let cycle: i64 = r.get(2)?;
+                let gate_retry: Option<i64> = r.get(3)?;
+                let escalated_from_cycle: Option<i64> = r.get(12)?;
+                let duration_ms: i64 = r.get(18)?;
+                Ok(LoopStageExecutionRecord {
+                    run_id: r.get(0)?,
+                    seq: r.get(1)?,
+                    cycle: cycle.max(0) as u32,
+                    gate_retry: gate_retry.map(|v| v.max(0) as u32),
+                    stage_id: r.get(4)?,
+                    role: r.get(5)?,
+                    provider: r.get(6)?,
+                    model: r.get(7)?,
+                    outcome: r.get(8)?,
+                    verdict: r.get(9)?,
+                    stop_kind: r.get(10)?,
+                    fallback_from: r.get(11)?,
+                    escalated_from_cycle: escalated_from_cycle.map(|v| v.max(0) as u32),
+                    turns: r.get::<_, Option<i64>>(13)?.map(|v| v.max(0) as u64),
+                    input_tokens: r.get::<_, Option<i64>>(14)?.map(|v| v.max(0) as u64),
+                    output_tokens: r.get::<_, Option<i64>>(15)?.map(|v| v.max(0) as u64),
+                    cache_read_tokens: r.get::<_, Option<i64>>(16)?.map(|v| v.max(0) as u64),
+                    cost_usd: r.get(17)?,
+                    duration_ms: duration_ms.max(0) as u64,
+                    started_at_ms: r.get(19)?,
+                    finished_at_ms: r.get(20)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Marks a run as cleaned while keeping its structured history and executions.
+    pub fn mark_loop_cleaned(&self, run_id: &str, cleaned_at_ms: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        conn.execute(
+            "UPDATE loop_runs SET cleaned_at_ms = ?2, updated_at_ms = ?2 WHERE run_id = ?1",
+            params![run_id, cleaned_at_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Removes the run and every stage execution associated with it.
+    pub fn purge_loop_run(&self, run_id: &str) -> Result<()> {
+        let mut conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM loop_stage_executions WHERE run_id = ?1",
+            params![run_id],
+        )?;
+        tx.execute("DELETE FROM loop_runs WHERE run_id = ?1", params![run_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn update_loop_engine_identity(
         &self,
         run_id: &str,
@@ -2952,6 +3378,19 @@ impl OrchStore {
             );
         }
         Ok(())
+    }
+
+    /// Ticket currently linked to a loop run, if any (used for durable history).
+    pub fn ticket_id_for_loop_run(&self, run_id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        let id = conn
+            .query_row(
+                "SELECT id FROM tickets WHERE active_loop_run_id = ?1 LIMIT 1",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(id)
     }
 
     pub fn record_ticket_loop_final(
@@ -3571,5 +4010,290 @@ mod tests {
         let leg2 = store.get_ticket("legacy/t-2").unwrap().unwrap();
         assert_eq!(leg2.feature, "daily");
         assert_eq!(leg2.status, TicketStatus::Done);
+    }
+
+    fn sample_loop(run_id: &str, dir: &str) -> LoopRunRecord {
+        LoopRunRecord {
+            run_id: run_id.to_string(),
+            dir: dir.to_string(),
+            workflow: "worker-reviewer".to_string(),
+            status: "RUNNING".to_string(),
+            caller_terminal: None,
+            caller_created_ms: None,
+            engine_pid: None,
+            engine_start_ticks: None,
+            orch_run_id: None,
+            notify_state: "none".to_string(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn loop_history_schema_migrates_old_db_additively_and_idempotently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("orch.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE loop_runs (
+                    run_id TEXT PRIMARY KEY,
+                    dir TEXT NOT NULL,
+                    workflow TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    caller_terminal TEXT,
+                    caller_created_ms INTEGER,
+                    engine_pid INTEGER,
+                    engine_start_ticks INTEGER,
+                    orch_run_id TEXT,
+                    notify_state TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                INSERT INTO loop_runs VALUES (
+                    '20261201-120000-abcd', '/repo/.loops/runs/20261201-120000-abcd',
+                    'worker-reviewer', 'PASS', NULL, NULL, NULL, NULL, NULL, 'none', 5, 6
+                );",
+            )
+            .unwrap();
+        }
+
+        let store = OrchStore::open(&path).unwrap();
+        let rec = store
+            .get_loop("20261201-120000-abcd")
+            .unwrap()
+            .expect("old row survives migration");
+        assert_eq!(rec.status, "PASS");
+        assert_eq!(rec.created_at_ms, 5);
+
+        let history = store
+            .get_loop_run_history("20261201-120000-abcd")
+            .unwrap()
+            .expect("history view reads the old row");
+        assert_eq!(history.workflow, "worker-reviewer");
+        assert_eq!(history.status, "PASS");
+        assert!(history.files.is_empty());
+        assert_eq!(history.started_at_ms, None);
+
+        let cols: BTreeSet<String> = {
+            let conn = store.conn.lock().unwrap();
+            let mut stmt = conn.prepare("PRAGMA table_info(loop_runs)").unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .collect::<rusqlite::Result<BTreeSet<_>>>()
+                .unwrap()
+        };
+        for col in [
+            "project_root",
+            "campaign_id",
+            "ticket_id",
+            "failure_kind",
+            "summary",
+            "files_json",
+            "started_at_ms",
+            "cleaned_at_ms",
+        ] {
+            assert!(cols.contains(col), "missing migrated column {col}");
+        }
+        {
+            let conn = store.conn.lock().unwrap();
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'loop_stage_executions'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1);
+        }
+        drop(store);
+
+        // Re-opening runs the additive migration again without failing or duplicating data.
+        let reopened = OrchStore::open(&path).unwrap();
+        assert_eq!(
+            reopened
+                .list_loops()
+                .unwrap()
+                .iter()
+                .filter(|r| r.run_id == "20261201-120000-abcd")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn structured_history_stage_executions_clean_and_purge_roundtrip() {
+        let store = OrchStore::open_in_memory().unwrap();
+        let run_id = "20261201-130000-hst1";
+        store
+            .register_loop(&sample_loop(
+                run_id,
+                "/repo/.loops/runs/20261201-130000-hst1",
+            ))
+            .unwrap();
+
+        let history = LoopRunHistoryRecord {
+            run_id: run_id.to_string(),
+            project_root: Some("/repo".to_string()),
+            campaign_id: Some("campaign-a".to_string()),
+            ticket_id: Some("feat/01".to_string()),
+            workflow: "worker-reviewer".to_string(),
+            status: "PASS".to_string(),
+            failure_kind: None,
+            reason: Some("gate ok".to_string()),
+            summary: Some("Everything verified cleanly".to_string()),
+            branch: Some("loop/worker-reviewer-20261201-130000-hst1".to_string()),
+            commit_sha: Some("deadbeef".to_string()),
+            current_cycle: 2,
+            max_cycles: 3,
+            files: vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
+            resumed_from: None,
+            execution_mode: Some("interactive".to_string()),
+            started_at_ms: Some(1_000),
+            finished_at_ms: Some(2_500),
+            duration_ms: 1_500,
+            rework_json: None,
+            cleaned_at_ms: None,
+        };
+        store.record_loop_run_history(&history).unwrap();
+        let loaded = store.get_loop_run_history(run_id).unwrap().unwrap();
+        assert_eq!(loaded, history);
+
+        let executions = vec![
+            LoopStageExecutionRecord {
+                run_id: run_id.to_string(),
+                seq: 0,
+                cycle: 1,
+                gate_retry: None,
+                stage_id: "implement".to_string(),
+                role: "worker".to_string(),
+                provider: Some("claude".to_string()),
+                model: Some("sonnet".to_string()),
+                outcome: "OK".to_string(),
+                verdict: None,
+                stop_kind: None,
+                fallback_from: None,
+                escalated_from_cycle: None,
+                turns: Some(2),
+                input_tokens: Some(100),
+                output_tokens: Some(40),
+                cache_read_tokens: Some(20),
+                cost_usd: Some(0.01),
+                duration_ms: 500,
+                started_at_ms: 1_100,
+                finished_at_ms: Some(1_600),
+            },
+            LoopStageExecutionRecord {
+                run_id: run_id.to_string(),
+                seq: 1,
+                cycle: 1,
+                gate_retry: Some(1),
+                stage_id: "review".to_string(),
+                role: "reviewer".to_string(),
+                provider: Some("agy".to_string()),
+                model: Some("gemini-test".to_string()),
+                outcome: "OK".to_string(),
+                verdict: Some("PASS".to_string()),
+                stop_kind: None,
+                fallback_from: None,
+                escalated_from_cycle: None,
+                turns: Some(1),
+                input_tokens: Some(50),
+                output_tokens: Some(20),
+                cache_read_tokens: Some(5),
+                cost_usd: None,
+                duration_ms: 700,
+                started_at_ms: 1_700,
+                finished_at_ms: Some(2_400),
+            },
+        ];
+        store
+            .replace_loop_stage_executions(run_id, &executions)
+            .unwrap();
+        assert_eq!(
+            store.list_loop_stage_executions(run_id).unwrap(),
+            executions
+        );
+
+        // Replacing is idempotent: no duplicated seq rows.
+        store
+            .replace_loop_stage_executions(run_id, &executions[..1])
+            .unwrap();
+        assert_eq!(store.list_loop_stage_executions(run_id).unwrap().len(), 1);
+
+        store.mark_loop_cleaned(run_id, 9_000).unwrap();
+        let cleaned = store.get_loop_run_history(run_id).unwrap().unwrap();
+        assert_eq!(cleaned.cleaned_at_ms, Some(9_000));
+        assert_eq!(
+            cleaned.summary.as_deref(),
+            Some("Everything verified cleanly")
+        );
+
+        store.purge_loop_run(run_id).unwrap();
+        assert!(store.get_loop_run_history(run_id).unwrap().is_none());
+        assert!(store.list_loop_stage_executions(run_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn stored_history_text_is_redacted_for_known_secret_patterns() {
+        let store = OrchStore::open_in_memory().unwrap();
+        let secret = "ghp_abcdefghijklmnop1234";
+        let mut rec = LoopRunHistoryRecord::empty("run-secret");
+        rec.workflow = "worker-reviewer".to_string();
+        rec.status = "ERROR".to_string();
+        rec.reason = Some(format!("request failed with token {secret}"));
+        rec.summary = Some(format!("failed using {secret}"));
+        rec.files = vec![format!("/tmp/{secret}/file.rs")];
+        rec.started_at_ms = Some(1_000);
+        rec.finished_at_ms = Some(2_000);
+        store.record_loop_run_history(&rec).unwrap();
+
+        let loaded = store.get_loop_run_history("run-secret").unwrap().unwrap();
+        let text = format!(
+            "{} {} {:?}",
+            loaded.reason.unwrap_or_default(),
+            loaded.summary.unwrap_or_default(),
+            loaded.files
+        );
+        assert!(!text.contains(secret), "secret leaked into orch.db: {text}");
+        assert!(text.contains("[REDACTED]"));
+
+        let stage = LoopStageExecutionRecord {
+            run_id: "run-secret".to_string(),
+            seq: 0,
+            cycle: 1,
+            gate_retry: None,
+            stage_id: "implement".to_string(),
+            role: "worker".to_string(),
+            provider: Some("claude".to_string()),
+            model: Some(format!("model-{secret}")),
+            outcome: "ERROR".to_string(),
+            verdict: None,
+            stop_kind: None,
+            fallback_from: Some(format!("fallback-{secret}")),
+            escalated_from_cycle: None,
+            turns: None,
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cost_usd: None,
+            duration_ms: 1,
+            started_at_ms: 1,
+            finished_at_ms: None,
+        };
+        store
+            .replace_loop_stage_executions("run-secret", &[stage])
+            .unwrap();
+        let stages = store.list_loop_stage_executions("run-secret").unwrap();
+        let stage_text = format!(
+            "{} {}",
+            stages[0].model.as_deref().unwrap_or(""),
+            stages[0].fallback_from.as_deref().unwrap_or("")
+        );
+        assert!(
+            !stage_text.contains(secret),
+            "secret leaked into stage: {stage_text}"
+        );
+        assert!(stage_text.contains("[REDACTED]"));
     }
 }

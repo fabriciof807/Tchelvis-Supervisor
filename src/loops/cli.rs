@@ -1,7 +1,6 @@
-use crate::config::CockpitPaths;
 use crate::config::CockpitConfig;
+use crate::config::CockpitPaths;
 use crate::herdr::HerdrClient;
-use crate::runtime::{Multiplexer, SpawnRequest};
 use crate::loops::agy_notice::{agy_gate, is_yes, workflow_uses_agy, AgyGate, AGY_NOTICE};
 use crate::loops::artifacts::MAX_ARTIFACT_BYTES;
 use crate::loops::build_cache::{
@@ -27,8 +26,6 @@ use crate::loops::disk::{
     measure_path_disk_usage, render_du_table, run_gc, GcActionKind, GcRunCandidate, LoopDuReport,
     RunDuEntry, SystemDiskSpaceProbe,
 };
-use crate::loops::heavy_queue::FlockHeavyQueue;
-use crate::loops::home_promote::{promote_home_downloads, prune_regenerable_home_overlay_dirs};
 use crate::loops::engine::{
     Engine, EngineConfig, EvidenceRecorder, ExecutionMode, ProcessStageRunner,
 };
@@ -41,6 +38,8 @@ use crate::loops::free_check::{
     PiAccount, PlanAction, PlannedCheck, ProviderFreeOutcome, AGY_ABSENT_REASON,
     AGY_ABSENT_REASON_UNSANDBOXED,
 };
+use crate::loops::heavy_queue::FlockHeavyQueue;
+use crate::loops::home_promote::{promote_home_downloads, prune_regenerable_home_overlay_dirs};
 use crate::loops::inspect::{build_logs_json, build_run_inspect, render_run_inspect_human};
 use crate::loops::models::{
     check_project_models_references, is_confirmed, load_project_models_from_repo, parse_use_flag,
@@ -60,11 +59,13 @@ use crate::loops::sandbox::{
 };
 use crate::loops::state::{
     build_result_receipt, format_result, format_result_json, format_result_yaml, load_state,
-    redact_loop_text, result_line_one, sanitize_single_line, CallerInfo, ResultReceipt, RunState,
-    RunStatus, Usage,
+    redact_loop_text, result_line_one, sanitize_single_line, CallerInfo, FailureKind,
+    ResultReceipt, RunState, RunStatus, Usage,
 };
 use crate::loops::usage_report::{
-    compute_loop_stats, load_usage_reports, parse_since_ms, render_loop_stats_table, StatsGroupBy,
+    compute_loop_stats_with_filter, load_stats_runs, parse_since_ms, parse_until_ms,
+    render_loop_stats_csv, render_loop_stats_table, stop_kind_for_execution, StatsFilter,
+    StatsGroupBy,
 };
 use crate::loops::watch::{
     current_process_identity, reconcile_run_state, LinuxProcTable, ProcTable, ENGINE_START_GRACE_MS,
@@ -77,7 +78,10 @@ use crate::loops::workflow::{
 };
 use crate::loops::workspace::{FrozenWorkspaceMeta, GitWorkspace, Workspace};
 use crate::model::{IpcOp, IpcRequest};
-use crate::orch::store::{LoopRunRecord, OrchStore};
+use crate::orch::store::{
+    LoopRunHistoryRecord, LoopRunRecord, LoopStageExecutionRecord, OrchStore,
+};
+use crate::runtime::{Multiplexer, SpawnRequest};
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
@@ -284,12 +288,36 @@ pub enum LoopCommands {
         /// Filter runs starting from this date (YYYY-MM-DD or RFC3339)
         #[arg(long)]
         since: Option<String>,
+        /// Filter runs starting up to this date (YYYY-MM-DD or RFC3339)
+        #[arg(long)]
+        until: Option<String>,
+        /// Filter by project root or project directory name
+        #[arg(long)]
+        project: Option<String>,
+        /// Filter by campaign ID
+        #[arg(long)]
+        campaign: Option<String>,
+        /// Filter by workflow name
+        #[arg(long)]
+        workflow: Option<String>,
+        /// Filter by model used in at least one stage
+        #[arg(long)]
+        model: Option<String>,
+        /// Filter by final status (PASS, ERROR, ESCALATE, CANCELLED, ...)
+        #[arg(long)]
+        status: Option<String>,
+        /// Filter by failure kind (tool_timeout, gate_failed, ...)
+        #[arg(long = "failure-kind")]
+        failure_kind: Option<String>,
         /// Grouping dimension
         #[arg(long, value_enum, default_value_t = StatsGroupByArg::Workflow)]
         by: StatsGroupByArg,
         /// Output as JSON
-        #[arg(long)]
+        #[arg(long, conflicts_with = "csv")]
         json: bool,
+        /// Output as CSV
+        #[arg(long, conflicts_with = "json")]
+        csv: bool,
     },
     /// Show the logs of a run
     Logs {
@@ -319,6 +347,9 @@ pub enum LoopCommands {
         /// Confirm without interactive prompt
         #[arg(long)]
         yes: bool,
+        /// Also remove the run's structured records from orch.db
+        #[arg(long)]
+        purge: bool,
     },
     /// Warm the build cache for the current project by running configured warm_cmds
     Warm {
@@ -376,6 +407,10 @@ pub enum StatsGroupByArg {
     Workflow,
     Provider,
     Model,
+    #[value(name = "failure_kind", alias = "failure-kind")]
+    FailureKind,
+    Project,
+    Campaign,
 }
 
 impl From<StatsGroupByArg> for StatsGroupBy {
@@ -384,6 +419,9 @@ impl From<StatsGroupByArg> for StatsGroupBy {
             StatsGroupByArg::Workflow => Self::Workflow,
             StatsGroupByArg::Provider => Self::Provider,
             StatsGroupByArg::Model => Self::Model,
+            StatsGroupByArg::FailureKind => Self::FailureKind,
+            StatsGroupByArg::Project => Self::Project,
+            StatsGroupByArg::Campaign => Self::Campaign,
         }
     }
 }
@@ -1027,13 +1065,14 @@ fn load_roles_for_workflow(
 }
 
 fn build_sandbox(cfg: &LoopsConfig, paths: &CockpitPaths) -> Box<dyn Sandbox + Sync> {
-    let build_cache = (cfg.build_cache.enabled && matches!(cfg.sandbox, SandboxConfig::Bwrap { .. }))
-        .then(|| BuildCacheMount {
-            env_var: cfg.build_cache.env.clone(),
-            mount_point: PathBuf::from(BUILD_CACHE_MOUNT_POINT),
-            lower_dir: None,
-            overlay_root: None,
-        });
+    let build_cache = (cfg.build_cache.enabled
+        && matches!(cfg.sandbox, SandboxConfig::Bwrap { .. }))
+    .then(|| BuildCacheMount {
+        env_var: cfg.build_cache.env.clone(),
+        mount_point: PathBuf::from(BUILD_CACHE_MOUNT_POINT),
+        lower_dir: None,
+        overlay_root: None,
+    });
     sandbox_from_config_with_build_cache(&cfg.sandbox, &cfg.env_pass, paths, None, build_cache)
 }
 
@@ -1053,7 +1092,14 @@ fn sandbox_from_config_with_build_cache(
     overlay_root: Option<PathBuf>,
     build_cache: Option<BuildCacheMount>,
 ) -> Box<dyn Sandbox + Sync> {
-    sandbox_from_config_full(sandbox, env_pass, paths, overlay_root, build_cache, Vec::new())
+    sandbox_from_config_full(
+        sandbox,
+        env_pass,
+        paths,
+        overlay_root,
+        build_cache,
+        Vec::new(),
+    )
 }
 
 fn sandbox_from_config_full(
@@ -2112,8 +2158,8 @@ fn init_loops_config_with_confirm(
 }
 
 fn init_repo_loops(repo: &Path) -> Result<(), LoopError> {
-    let _ = ensure_dir_no_symlink(repo, &[".loops"])
-        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let _ =
+        ensure_dir_no_symlink(repo, &[".loops"]).map_err(|e| LoopError::err(format!("{e:#}")))?;
     let wf_dir = ensure_dir_no_symlink(repo, &[".loops", "loops"])
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
     let roles_dir = ensure_dir_no_symlink(repo, &[".loops", "roles"])
@@ -2887,9 +2933,7 @@ async fn cmd_auth(paths: &CockpitPaths, action: Option<AuthSubcommand>) -> Resul
                     first_message: String::new(),
                 })
                 .await
-                .map_err(|e| {
-                    LoopError::err(format!("falha ao abrir terminal de login: {e:#}"))
-                })?;
+                .map_err(|e| LoopError::err(format!("falha ao abrir terminal de login: {e:#}")))?;
             println!("Terminal de login aberto para '{cli}': {}", term.id);
             if agy_loop_login {
                 println!(
@@ -4001,9 +4045,7 @@ async fn cmd_run(
                 .filter(|w| !w.trim().is_empty())
         })
         .ok_or_else(|| {
-            LoopError::usage(
-                "informe <workflow> ou defina 'workflow:' / 'loop_profile:' no ticket",
-            )
+            LoopError::usage("informe <workflow> ou defina 'workflow:' / 'loop_profile:' no ticket")
         })?;
 
     let mut effective_gate_cmds: Vec<String> = Vec::new();
@@ -4726,8 +4768,7 @@ async fn cmd_resume(
     }
 
     if execution_mode.is_interactive() {
-        ensure_interactive_support(&workflow)
-            .map_err(|e| LoopError::usage(format!("{e:#}")))?;
+        ensure_interactive_support(&workflow).map_err(|e| LoopError::usage(format!("{e:#}")))?;
     }
     let resume_pt = compute_resume_point(
         &workflow,
@@ -4943,8 +4984,8 @@ async fn cmd_resume(
         ],
         keep: false,
     };
-    let project_cfg = load_project_loops_config(&repo)
-        .map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    let project_cfg =
+        load_project_loops_config(&repo).map_err(|e| LoopError::usage(format!("{e:#}")))?;
     let project_caches = project_cfg
         .as_ref()
         .and_then(|p| p.caches.clone())
@@ -5215,6 +5256,99 @@ impl Drop for CreatedRun {
     }
 }
 
+fn campaign_id_from_env() -> Option<String> {
+    ["TCHELVIS_CAMPAIGN_ID", "TCHELVIS_CAMPAIGN"]
+        .iter()
+        .find_map(|key| std::env::var(key).ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn project_root_for_frozen(frozen: &FrozenRunConfig) -> Option<String> {
+    frozen
+        .workspace
+        .main_git_dir
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|p| !p.is_empty())
+}
+
+/// Persists the structured, secret-redacted summary of a finished run and all of its
+/// stage executions in `orch.db`, so `loop result`/`loop stats` survive `loop clean`.
+fn record_loop_durable_history(
+    store: &OrchStore,
+    st: &RunState,
+    project_root: Option<&str>,
+    execution_mode: Option<&str>,
+    resumed_from: Option<&str>,
+    extra_secrets: &[String],
+) {
+    let refs: Vec<&str> = extra_secrets.iter().map(String::as_str).collect();
+    let clean_text = |raw: &str| sanitize_single_line(&redact_loop_text(raw, &refs), None);
+
+    let ticket_id = store.ticket_id_for_loop_run(&st.run_id).ok().flatten();
+    let duration_ms = st
+        .finished_at_ms
+        .map(|fin| fin.saturating_sub(st.started_at_ms).max(0) as u64)
+        .unwrap_or_else(|| st.executions.iter().map(|e| e.duration_ms).sum());
+    let history = LoopRunHistoryRecord {
+        run_id: st.run_id.clone(),
+        project_root: project_root.map(str::to_string),
+        campaign_id: campaign_id_from_env(),
+        ticket_id,
+        workflow: clean_text(&st.workflow),
+        status: st.status.as_str().to_string(),
+        failure_kind: st.failure_kind.map(|k| k.as_str().to_string()),
+        reason: st.reason.as_deref().map(clean_text),
+        summary: Some(clean_text(&st.summary)).filter(|s| !s.is_empty()),
+        branch: st.branch.as_deref().map(clean_text),
+        commit_sha: st.base_commit.clone(),
+        current_cycle: st.current_cycle,
+        max_cycles: st.max_cycles,
+        files: st.files.iter().map(|f| clean_text(f)).collect(),
+        resumed_from: resumed_from
+            .map(str::to_string)
+            .or_else(|| st.resumed_from.clone()),
+        execution_mode: execution_mode.map(str::to_string),
+        started_at_ms: Some(st.started_at_ms),
+        finished_at_ms: st.finished_at_ms,
+        duration_ms,
+        rework_json: None,
+        cleaned_at_ms: None,
+    };
+    let _ = store.record_loop_run_history(&history);
+
+    let executions: Vec<LoopStageExecutionRecord> = st
+        .executions
+        .iter()
+        .enumerate()
+        .map(|(seq, exec)| LoopStageExecutionRecord {
+            run_id: st.run_id.clone(),
+            seq: seq as i64,
+            cycle: exec.cycle,
+            gate_retry: exec.gate_retry,
+            stage_id: clean_text(&exec.stage_id),
+            role: clean_text(&exec.role),
+            provider: exec.provider.map(|p| p.as_str().to_string()),
+            model: exec.model.as_deref().map(clean_text),
+            outcome: clean_text(&exec.outcome),
+            verdict: exec.verdict.map(|v| v.as_str().to_string()),
+            stop_kind: stop_kind_for_execution(exec),
+            fallback_from: exec.fallback_from.as_deref().map(clean_text),
+            escalated_from_cycle: exec.escalated_from_cycle,
+            turns: exec.usage.turns,
+            input_tokens: exec.usage.input_tokens,
+            output_tokens: exec.usage.output_tokens,
+            cache_read_tokens: exec.usage.cache_read_tokens,
+            cost_usd: exec.usage.cost_usd,
+            duration_ms: exec.duration_ms,
+            started_at_ms: exec.started_at_ms,
+            finished_at_ms: exec.finished_at_ms,
+        })
+        .collect();
+    let _ = store.replace_loop_stage_executions(&st.run_id, &executions);
+}
+
 async fn ensure_daemon(paths: &CockpitPaths) -> Result<(), LoopError> {
     #[cfg(debug_assertions)]
     if std::env::var_os("TCHELVIS_TEST_NO_DAEMON").is_some() {
@@ -5320,6 +5454,10 @@ async fn run_frozen_engine_with_cancel(
         .map(|loops_dir| loops_dir.join("loop-usage"));
     let cancel_for_thread = cancel.clone();
     let secrets_for_thread = extra_secrets.clone();
+    let secrets_for_history = extra_secrets.clone();
+    let history_project_root = project_root_for_frozen(&frozen);
+    let history_execution_mode = frozen.execution_mode.as_str().to_string();
+    let history_resumed_from = frozen.resumed_from.clone();
     let orch_db_path = paths.orch_db_file();
     let ev_path = evidence_store_path(paths);
     let sandbox_paths = paths.clone();
@@ -5513,6 +5651,14 @@ async fn run_frozen_engine_with_cancel(
                 if let Ok(store) = OrchStore::open(&orch_db_path) {
                     let _ = store.record_loop_final(&st.run_id, st.status.as_str(), unix_now_ms());
                     record_ticket_final(&store, st);
+                    record_loop_durable_history(
+                        &store,
+                        st,
+                        history_project_root.as_deref(),
+                        Some(&history_execution_mode),
+                        history_resumed_from.as_deref(),
+                        &secrets_for_history,
+                    );
                 }
             });
         if let Some(min_free) = retention_cfg.min_free_disk_bytes {
@@ -5861,6 +6007,96 @@ fn cmd_status(paths: &CockpitPaths, run_id: Option<&str>, json: bool) -> Result<
     }
 }
 
+fn failure_kind_from_db(raw: Option<&str>) -> Option<FailureKind> {
+    match raw? {
+        "tool_timeout" => Some(FailureKind::ToolTimeout),
+        "model_timeout" => Some(FailureKind::ModelTimeout),
+        "stalled" => Some(FailureKind::Stalled),
+        "scope_violation" => Some(FailureKind::ScopeViolation),
+        "gate_failed" => Some(FailureKind::GateFailed),
+        "review_rejected" => Some(FailureKind::ReviewRejected),
+        "infra" => Some(FailureKind::Infra),
+        "cancelled" => Some(FailureKind::Cancelled),
+        _ => None,
+    }
+}
+
+fn result_from_history(history: &LoopRunHistoryRecord, missing_dir: bool) -> ResultReceipt {
+    let fallback_summary = if missing_dir {
+        "histórico preservado em orch.db; os artefatos em disco foram removidos".to_string()
+    } else {
+        "sem estado gravado; o motor não chegou a iniciar".to_string()
+    };
+    let summary = history
+        .summary
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| history.reason.clone().filter(|s| !s.trim().is_empty()))
+        .unwrap_or(fallback_summary);
+    ResultReceipt {
+        status: sanitize_single_line(&history.status, None),
+        failure_kind: failure_kind_from_db(history.failure_kind.as_deref()),
+        workflow: sanitize_single_line(&history.workflow, None),
+        run_id: sanitize_single_line(&history.run_id, None),
+        current_cycle: history.current_cycle,
+        max_cycles: history.max_cycles,
+        sandbox: "bwrap".to_string(),
+        branch: history
+            .branch
+            .as_deref()
+            .map(|b| sanitize_single_line(b, None))
+            .filter(|b| !b.is_empty()),
+        report_path: None,
+        resumed_from: history
+            .resumed_from
+            .as_deref()
+            .map(|r| sanitize_single_line(r, None))
+            .filter(|r| !r.is_empty()),
+        gates: Vec::new(),
+        files: history
+            .files
+            .iter()
+            .map(|f| sanitize_single_line(f, None))
+            .collect(),
+        summary: sanitize_single_line(&summary, Some(crate::loops::verdict::MAX_SUMMARY_CHARS)),
+    }
+}
+
+fn print_result_from_history(
+    history: &LoopRunHistoryRecord,
+    missing_dir: bool,
+    json: bool,
+    yaml: bool,
+) {
+    let receipt = result_from_history(history, missing_dir);
+    if json || yaml {
+        if json {
+            println!("{}", format_result_json(&receipt));
+        } else {
+            println!("{}", format_result_yaml(&receipt));
+        }
+    } else {
+        let branch = receipt.branch.as_deref().unwrap_or("(nenhuma)");
+        let files = if receipt.files.is_empty() {
+            "(nenhum)".to_string()
+        } else {
+            receipt.files.join(", ")
+        };
+        println!(
+            "STATUS: {} | LOOP: {} | CICLOS: {}/{}\nRUN_ID: {}\nBRANCH: {}\nARQUIVOS: {}\nRESUMO: {}",
+            receipt.status,
+            receipt.workflow,
+            receipt.current_cycle,
+            receipt.max_cycles,
+            receipt.run_id,
+            branch,
+            files,
+            receipt.summary,
+        );
+    }
+}
+
 fn cmd_result(
     paths: &CockpitPaths,
     run_id: Option<&str>,
@@ -5886,8 +6122,16 @@ fn cmd_result(
             }
             ack_notice_on_read(paths, &state);
         }
-        // The engine ended before writing anything (or disk files were cleaned): the record still says how.
+        // The engine ended before writing anything, or disk files were cleaned:
+        // the structured history in orch.db still tells the whole story.
         Err(_) => {
+            let history = OrchStore::open(&paths.orch_db_file())
+                .and_then(|store| store.get_loop_run_history(&id))
+                .map_err(|e| LoopError::err(format!("{e:#}")))?;
+            if let Some(history) = history {
+                print_result_from_history(&history, run_dir_missing(&run_dir), json, yaml);
+                return Ok(());
+            }
             let rec = registered_run(&id, paths)?;
             let summary = if run_dir_missing(&run_dir) {
                 removed_records_message(&rec.run_id, &rec.status)
@@ -5926,21 +6170,63 @@ fn cmd_result(
     Ok(())
 }
 
-fn cmd_stats(since: Option<&str>, by: StatsGroupByArg, json: bool) -> Result<(), LoopError> {
-    let repo = find_git_repo_root().map_err(|e| LoopError::usage(format!("{e:#}")))?;
-    let since_ms = match since {
+struct StatsArgs {
+    since: Option<String>,
+    until: Option<String>,
+    project: Option<String>,
+    campaign: Option<String>,
+    workflow: Option<String>,
+    model: Option<String>,
+    status: Option<String>,
+    failure_kind: Option<String>,
+    by: StatsGroupByArg,
+    json: bool,
+    csv: bool,
+}
+
+fn cmd_stats(paths: &CockpitPaths, args: StatsArgs) -> Result<(), LoopError> {
+    // Stats read durable history from `orch.db`; a git repo is only needed to
+    // best-effort import legacy `.loops/loop-usage/*.json` reports.
+    cmd_stats_with_repo(paths, args, try_find_git_repo_root())
+}
+
+fn cmd_stats_with_repo(
+    paths: &CockpitPaths,
+    args: StatsArgs,
+    repo: Option<PathBuf>,
+) -> Result<(), LoopError> {
+    let since_ms = match args.since.as_deref() {
         Some(raw) => Some(parse_since_ms(raw).map_err(|e| LoopError::usage(format!("{e:#}")))?),
         None => None,
     };
-    let usage_dir = repo.join(".loops").join("loop-usage");
-    let (reports, skipped) =
-        load_usage_reports(&usage_dir).map_err(|e| LoopError::err(format!("{e:#}")))?;
-    let mut stats = compute_loop_stats(&reports, since_ms, since, by.into());
+    let until_ms = match args.until.as_deref() {
+        Some(raw) => Some(parse_until_ms(raw).map_err(|e| LoopError::usage(format!("{e:#}")))?),
+        None => None,
+    };
+    let store =
+        OrchStore::open(&paths.orch_db_file()).map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let usage_dir = repo.map(|root| root.join(".loops").join("loop-usage"));
+    let (runs, skipped) = load_stats_runs(&store, usage_dir.as_deref())
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let filter = StatsFilter {
+        since_ms,
+        until_ms,
+        project: args.project.clone(),
+        campaign: args.campaign.clone(),
+        workflow: args.workflow.clone(),
+        model: args.model.clone(),
+        status: args.status.clone(),
+        failure_kind: args.failure_kind.clone(),
+    };
+    let mut stats =
+        compute_loop_stats_with_filter(&runs, &filter, args.since.as_deref(), args.by.into());
     stats.skipped_files = skipped;
-    if json {
+    if args.json {
         let rendered = serde_json::to_string_pretty(&stats)
             .map_err(|e| LoopError::err(format!("falha ao serializar stats em JSON: {e}")))?;
         println!("{rendered}");
+    } else if args.csv {
+        print!("{}", render_loop_stats_csv(&stats));
     } else {
         print!("{}", render_loop_stats_table(&stats));
     }
@@ -6196,7 +6482,32 @@ fn is_stuck_without_state(rec: &LoopRunRecord) -> bool {
         && !dir.join("state.json").is_file()
 }
 
-fn cmd_clean(paths: &CockpitPaths, run_id: Option<&str>, yes: bool) -> Result<(), LoopError> {
+/// Removes the run's legacy usage exports on `--purge`. Otherwise `loop stats`
+/// would re-import them as a "legacy report absent from the DB" and the purged
+/// run would reappear.
+fn purge_usage_exports(rec: &LoopRunRecord) {
+    let Some(repo) = Path::new(&rec.dir)
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+    else {
+        return;
+    };
+    let usage_dir = repo.join(".loops/loop-usage");
+    for ext in ["json", "md"] {
+        let path = usage_dir.join(format!("{}.{ext}", rec.run_id));
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn cmd_clean(
+    paths: &CockpitPaths,
+    run_id: Option<&str>,
+    yes: bool,
+    purge: bool,
+) -> Result<(), LoopError> {
     let records = match run_id {
         Some(id) => {
             let rec = registered_run(id, paths)?;
@@ -6219,6 +6530,10 @@ fn cmd_clean(paths: &CockpitPaths, run_id: Option<&str>, yes: bool) -> Result<()
                 .collect()
         }
     };
+    if records.is_empty() {
+        println!("Nenhuma execução finalizada para limpar.");
+        return Ok(());
+    }
     let targets: Vec<(String, bool, Option<PathBuf>, Option<PathBuf>)> = records
         .iter()
         .map(|rec| {
@@ -6232,16 +6547,24 @@ fn cmd_clean(paths: &CockpitPaths, run_id: Option<&str>, yes: bool) -> Result<()
         .filter(|(_, _, run, ws)| run.is_some() || ws.is_some())
         .collect();
 
-    if targets.is_empty() {
+    if targets.is_empty() && !purge {
         println!("Nenhuma execução finalizada para limpar.");
         return Ok(());
     }
 
-    println!("Diretórios que serão removidos (branches git serão mantidas):");
-    for (id, _, run_dir, ws_parent) in &targets {
-        println!("  [{id}]");
-        for dir in [run_dir, ws_parent].into_iter().flatten() {
-            println!("    - {}", dir.display());
+    if !targets.is_empty() {
+        println!("Diretórios que serão removidos (branches git serão mantidas):");
+        for (id, _, run_dir, ws_parent) in &targets {
+            println!("  [{id}]");
+            for dir in [run_dir, ws_parent].into_iter().flatten() {
+                println!("    - {}", dir.display());
+            }
+        }
+    }
+    if purge {
+        println!("Registros que serão removidos de orch.db:");
+        for rec in &records {
+            println!("  - {}", rec.run_id);
         }
     }
 
@@ -6285,11 +6608,23 @@ fn cmd_clean(paths: &CockpitPaths, run_id: Option<&str>, yes: bool) -> Result<()
         fs::remove_dir_all(&dir)
             .map_err(|e| LoopError::err(format!("falha ao remover {}: {e:#}", dir.display())))?;
     }
-    if !cleaned_running_ids.is_empty() {
-        if let Ok(store) = OrchStore::open(&paths.orch_db_file()) {
-            let now_ms = unix_now_ms();
-            for id in cleaned_running_ids {
-                let _ = store.mark_loop_launch_failed(&id, now_ms);
+
+    if let Ok(store) = OrchStore::open(&paths.orch_db_file()) {
+        let now_ms = unix_now_ms();
+        for id in cleaned_running_ids {
+            let _ = store.mark_loop_launch_failed(&id, now_ms);
+        }
+        for rec in &records {
+            if purge {
+                purge_usage_exports(rec);
+                if let Err(err) = store.purge_loop_run(&rec.run_id) {
+                    eprintln!(
+                        "aviso: falha ao remover registros da execução '{}': {err:#}",
+                        rec.run_id
+                    );
+                }
+            } else {
+                let _ = store.mark_loop_cleaned(&rec.run_id, now_ms);
             }
         }
     }
@@ -6452,13 +6787,10 @@ fn cmd_warm(paths: &CockpitPaths, git_ref: Option<&str>) -> Result<(), LoopError
         if cancel.load(Ordering::SeqCst) {
             return Err(LoopError::cancelled("aquecimento cancelado"));
         }
-        eprintln!(
-            "Aquecendo cache [{}/{}]: {cmd_str}",
-            idx + 1,
-            total_cmds
-        );
-        let sandboxed = wrap_for_command(sandbox.as_ref(), cmd_str, ws.path())
-            .map_err(|e| LoopError::err(format!("falha ao preparar comando de aquecimento: {e:#}")))?;
+        eprintln!("Aquecendo cache [{}/{}]: {cmd_str}", idx + 1, total_cmds);
+        let sandboxed = wrap_for_command(sandbox.as_ref(), cmd_str, ws.path()).map_err(|e| {
+            LoopError::err(format!("falha ao preparar comando de aquecimento: {e:#}"))
+        })?;
         let log_path = warm_root.path().join(format!("warm-{idx:02}.log"));
         let outcome = crate::loops::process::run_process(
             sandboxed,
@@ -6625,8 +6957,9 @@ fn cmd_warm_project_caches(
             return Err(LoopError::cancelled("aquecimento cancelado"));
         }
         eprintln!("Aquecendo caches [{}/{}]: {cmd_str}", idx + 1, total_cmds);
-        let sandboxed = wrap_for_command(sandbox.as_ref(), cmd_str, ws.path())
-            .map_err(|e| LoopError::err(format!("falha ao preparar comando de aquecimento: {e:#}")))?;
+        let sandboxed = wrap_for_command(sandbox.as_ref(), cmd_str, ws.path()).map_err(|e| {
+            LoopError::err(format!("falha ao preparar comando de aquecimento: {e:#}"))
+        })?;
         let log_path = warm_root.path().join(format!("warm-{idx:02}.log"));
         let outcome = crate::loops::process::run_process(
             sandboxed,
@@ -6698,7 +7031,9 @@ fn cmd_warm_project_caches(
             println!("  chave: {k}");
         }
     } else {
-        println!("Nenhum diretório de cache declarado foi produzido pelos comandos de aquecimento.");
+        println!(
+            "Nenhum diretório de cache declarado foi produzido pelos comandos de aquecimento."
+        );
     }
     Ok(())
 }
@@ -6713,7 +7048,9 @@ fn cmd_cache_status(paths: &CockpitPaths) -> Result<(), LoopError> {
             .output()
             .map_err(|e| LoopError::err(format!("falha ao localizar .git: {e:#}")))?;
         if !out.status.success() {
-            return Err(LoopError::usage("diretório atual não é um repositório git válido"));
+            return Err(LoopError::usage(
+                "diretório atual não é um repositório git válido",
+            ));
         }
         PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
     };
@@ -7031,7 +7368,9 @@ fn cmd_cache_clean(paths: &CockpitPaths, all: bool, yes: bool) -> Result<(), Loo
             .output()
             .map_err(|e| LoopError::err(format!("falha ao localizar .git: {e:#}")))?;
         if !out.status.success() {
-            return Err(LoopError::usage("diretório atual não é um repositório git válido"));
+            return Err(LoopError::usage(
+                "diretório atual não é um repositório git válido",
+            ));
         }
         PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
     };
@@ -7177,9 +7516,35 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
         LoopCommands::Result { run_id, json, yaml } => {
             cmd_result(paths, run_id.as_deref(), json, yaml).map(|()| EXIT_PASS)
         }
-        LoopCommands::Stats { since, by, json } => {
-            cmd_stats(since.as_deref(), by, json).map(|()| EXIT_PASS)
-        }
+        LoopCommands::Stats {
+            since,
+            until,
+            project,
+            campaign,
+            workflow,
+            model,
+            status,
+            failure_kind,
+            by,
+            json,
+            csv,
+        } => cmd_stats(
+            paths,
+            StatsArgs {
+                since,
+                until,
+                project,
+                campaign,
+                workflow,
+                model,
+                status,
+                failure_kind,
+                by,
+                json,
+                csv,
+            },
+        )
+        .map(|()| EXIT_PASS),
         LoopCommands::Logs {
             run_id,
             stage,
@@ -7187,8 +7552,8 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
         } => cmd_logs(paths, run_id.as_deref(), stage.as_deref(), json).map(|()| EXIT_PASS),
         LoopCommands::Report { run_id } => cmd_report(paths, run_id.as_deref()).map(|()| EXIT_PASS),
         LoopCommands::Stop { run_id } => cmd_stop(paths, run_id.as_deref()).map(|()| EXIT_PASS),
-        LoopCommands::Clean { run_id, yes } => {
-            cmd_clean(paths, run_id.as_deref(), yes).map(|()| EXIT_PASS)
+        LoopCommands::Clean { run_id, yes, purge } => {
+            cmd_clean(paths, run_id.as_deref(), yes, purge).map(|()| EXIT_PASS)
         }
         LoopCommands::Warm { git_ref } => cmd_warm(paths, git_ref.as_deref()).map(|()| EXIT_PASS),
         LoopCommands::Cache { action } => match action {
@@ -8633,7 +8998,7 @@ mod tests {
         store.register_loop(&reg).unwrap();
         store.record_loop_final(run_id, "PASS", 2_000).unwrap();
 
-        cmd_clean(&paths, Some(run_id), true)
+        cmd_clean(&paths, Some(run_id), true, false)
             .map_err(|e| e.message)
             .expect("cmd_clean");
         assert!(!run_dir.exists(), "run_dir should be removed by clean");
@@ -8646,7 +9011,12 @@ mod tests {
         let argv = detached_engine_argv("/usr/bin/tchelvis".to_string(), "20261207-220000-ab12");
         assert_eq!(
             argv,
-            vec!["/usr/bin/tchelvis", "loop", "engine", "20261207-220000-ab12"]
+            vec![
+                "/usr/bin/tchelvis",
+                "loop",
+                "engine",
+                "20261207-220000-ab12"
+            ]
         );
     }
 
@@ -8675,7 +9045,7 @@ mod tests {
         reg.created_at_ms = unix_now_ms();
         store.register_loop(&reg).unwrap();
 
-        cmd_clean(&paths, Some(run_id), true)
+        cmd_clean(&paths, Some(run_id), true, false)
             .map_err(|e| e.message)
             .expect("cmd_clean should remove stuck run without state.json");
         assert!(!run_dir.exists(), "stuck run_dir should be removed");
@@ -8691,8 +9061,8 @@ mod tests {
         let run_id = "20261207-220000-ac01";
         let run_dir = repo.join(".loops/runs").join(run_id);
         fs::create_dir_all(&run_dir).unwrap();
-        let _lock = FlockGuard::try_lock_exclusive(&run_dir.join("engine.lock"))
-            .expect("acquire lock");
+        let _lock =
+            FlockGuard::try_lock_exclusive(&run_dir.join("engine.lock")).expect("acquire lock");
 
         let paths = CockpitPaths {
             home_dir: tmp.path().to_path_buf(),
@@ -8710,7 +9080,7 @@ mod tests {
         reg.created_at_ms = unix_now_ms();
         store.register_loop(&reg).unwrap();
 
-        let err = cmd_clean(&paths, Some(run_id), true).unwrap_err();
+        let err = cmd_clean(&paths, Some(run_id), true, false).unwrap_err();
         assert!(err.message.contains("está ativa"), "got: {}", err.message);
         assert!(run_dir.exists(), "locked active run_dir must remain");
     }
@@ -8810,9 +9180,92 @@ mod tests {
             def.cmd,
             LoopCommands::Stats {
                 since: None,
+                until: None,
+                project: None,
+                campaign: None,
+                workflow: None,
+                model: None,
+                status: None,
+                failure_kind: None,
                 by: StatsGroupByArg::Workflow,
-                json: false
+                json: false,
+                csv: false
             }
+        ));
+
+        let filtered = TestLoopCli::try_parse_from([
+            "loop",
+            "stats",
+            "--since",
+            "2026-12-01",
+            "--until",
+            "2026-12-02",
+            "--project",
+            "alpha",
+            "--campaign",
+            "camp-1",
+            "--workflow",
+            "wf",
+            "--model",
+            "sonnet",
+            "--status",
+            "PASS",
+            "--failure-kind",
+            "gate_failed",
+            "--by",
+            "failure-kind",
+            "--csv",
+        ])
+        .unwrap();
+        assert!(matches!(
+            filtered.cmd,
+            LoopCommands::Stats {
+                since: Some(ref since),
+                until: Some(ref until),
+                project: Some(ref project),
+                campaign: Some(ref campaign),
+                workflow: Some(ref workflow),
+                model: Some(ref model),
+                status: Some(ref status),
+                failure_kind: Some(ref failure_kind),
+                by: StatsGroupByArg::FailureKind,
+                json: false,
+                csv: true,
+            } if since == "2026-12-01"
+                && until == "2026-12-02"
+                && project == "alpha"
+                && campaign == "camp-1"
+                && workflow == "wf"
+                && model == "sonnet"
+                && status == "PASS"
+                && failure_kind == "gate_failed"
+        ));
+
+        for (by, expected) in [
+            ("workflow", StatsGroupByArg::Workflow),
+            ("provider", StatsGroupByArg::Provider),
+            ("model", StatsGroupByArg::Model),
+            ("failure_kind", StatsGroupByArg::FailureKind),
+            ("failure-kind", StatsGroupByArg::FailureKind),
+            ("project", StatsGroupByArg::Project),
+            ("campaign", StatsGroupByArg::Campaign),
+        ] {
+            let parsed = TestLoopCli::try_parse_from(["loop", "stats", "--by", by]).unwrap();
+            assert!(matches!(
+                parsed.cmd,
+                LoopCommands::Stats { by: got, .. } if got == expected
+            ));
+        }
+
+        let clean =
+            TestLoopCli::try_parse_from(["loop", "clean", "r1", "--purge", "--yes"]).unwrap();
+        assert!(matches!(
+            clean.cmd,
+            LoopCommands::Clean {
+                run_id: Some(ref id),
+                yes: true,
+                purge: true,
+            } if id == "r1"
         ));
 
         let custom = TestLoopCli::try_parse_from([
@@ -8829,8 +9282,16 @@ mod tests {
             custom.cmd,
             LoopCommands::Stats {
                 since: Some(ref s),
+                until: None,
+                project: None,
+                campaign: None,
+                workflow: None,
+                model: None,
+                status: None,
+                failure_kind: None,
                 by: StatsGroupByArg::Model,
-                json: true
+                json: true,
+                csv: false
             } if s == "2026-12-01"
         ));
     }
@@ -9205,7 +9666,14 @@ mod tests {
         })
         .unwrap();
 
-        for seg in ["loops", "workflows", "roles", "tickets", "runs", "loop-usage"] {
+        for seg in [
+            "loops",
+            "workflows",
+            "roles",
+            "tickets",
+            "runs",
+            "loop-usage",
+        ] {
             assert!(
                 repo.join(".loops").join(seg).is_dir(),
                 ".loops/{seg} must exist"
@@ -9221,15 +9689,13 @@ mod tests {
         );
         for (name, content) in PRESET_WORKFLOWS {
             assert_eq!(
-                fs::read_to_string(repo.join(".loops/loops").join(format!("{name}.toml")))
-                    .unwrap(),
+                fs::read_to_string(repo.join(".loops/loops").join(format!("{name}.toml"))).unwrap(),
                 *content
             );
         }
         for (name, content) in DEFAULT_ROLES {
             assert_eq!(
-                fs::read_to_string(repo.join(".loops/roles").join(format!("{name}.md")))
-                    .unwrap(),
+                fs::read_to_string(repo.join(".loops/roles").join(format!("{name}.md"))).unwrap(),
                 *content
             );
         }
@@ -9290,7 +9756,14 @@ mod tests {
             fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        for seg in ["loops", "workflows", "roles", "tickets", "runs", "loop-usage"] {
+        for seg in [
+            "loops",
+            "workflows",
+            "roles",
+            "tickets",
+            "runs",
+            "loop-usage",
+        ] {
             assert!(repo.join(".loops").join(seg).is_dir());
         }
 
@@ -9505,15 +9978,9 @@ mod tests {
     fn loop_run_and_resume_parse_caller_flag() {
         use clap::Parser;
 
-        let run_caller = TestLoopCli::try_parse_from([
-            "loop",
-            "run",
-            "wf",
-            "task",
-            "--caller",
-            "25769803802",
-        ])
-        .unwrap();
+        let run_caller =
+            TestLoopCli::try_parse_from(["loop", "run", "wf", "task", "--caller", "25769803802"])
+                .unwrap();
         assert!(matches!(
             run_caller.cmd,
             LoopCommands::Run {
@@ -9523,14 +9990,8 @@ mod tests {
             } if c == "25769803802"
         ));
 
-        let resume_caller = TestLoopCli::try_parse_from([
-            "loop",
-            "resume",
-            "r-123",
-            "--caller",
-            "t1",
-        ])
-        .unwrap();
+        let resume_caller =
+            TestLoopCli::try_parse_from(["loop", "resume", "r-123", "--caller", "t1"]).unwrap();
         assert!(matches!(
             resume_caller.cmd,
             LoopCommands::Resume {
@@ -9546,13 +10007,8 @@ mod tests {
     fn resolve_loop_caller_source_precedence_and_validation() {
         // Explicit --caller wins over TCHELVIS_CALLER and ambient env.
         assert_eq!(
-            resolve_loop_caller_source(
-                Some(" pane-flag "),
-                Some("pane-env"),
-                Some("t1"),
-                false
-            )
-            .unwrap(),
+            resolve_loop_caller_source(Some(" pane-flag "), Some("pane-env"), Some("t1"), false)
+                .unwrap(),
             Some(LoopCallerSource::ExplicitFlag("pane-flag".to_string()))
         );
 
@@ -9575,8 +10031,7 @@ mod tests {
         );
 
         // Empty --caller is rejected.
-        let empty_err =
-            resolve_loop_caller_source(Some("   "), None, None, false).unwrap_err();
+        let empty_err = resolve_loop_caller_source(Some("   "), None, None, false).unwrap_err();
         assert!(empty_err.message.contains("--caller"));
 
         // Detached without any caller source is rejected.
@@ -9637,7 +10092,7 @@ mod tests {
         reg.status = "PASS".to_string();
         store.register_loop(&reg).unwrap();
 
-        cmd_clean(&paths, Some(run_id), true).expect("clean should succeed");
+        cmd_clean(&paths, Some(run_id), true, false).expect("clean should succeed");
         assert!(!run_dir.exists(), "run_dir should be removed");
         assert!(
             !ws_parent.exists(),
@@ -9647,6 +10102,188 @@ mod tests {
             cache_marker.is_file(),
             "build cache must NOT be removed by loop clean"
         );
+    }
+
+    #[test]
+    fn clean_without_purge_preserves_history_and_result_reads_it_from_db() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let run_id = "20261211-120000-hst1";
+        let run_dir = repo.join(".loops/runs").join(run_id);
+        fs::create_dir_all(&run_dir).unwrap();
+
+        let paths = CockpitPaths {
+            home_dir: tmp.path().to_path_buf(),
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            state_dir: tmp.path().join("state"),
+            runtime_dir: tmp.path().join("runtime"),
+        };
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        let store = OrchStore::open(&paths.orch_db_file()).unwrap();
+        let mut reg = sample_registered_loop(run_id);
+        reg.dir = run_dir.display().to_string();
+        reg.status = "PASS".to_string();
+        reg.engine_pid = None;
+        reg.engine_start_ticks = None;
+        reg.notify_state = "none".to_string();
+        store.register_loop(&reg).unwrap();
+
+        let mut state = test_parent_state(2, 3, "review", "OK");
+        state.run_id = run_id.to_string();
+        state.status = RunStatus::Pass;
+        state.failure_kind = None;
+        state.summary = "Everything verified cleanly".to_string();
+        state.files = vec!["src/a.rs".to_string(), "src/b.rs".to_string()];
+        record_loop_durable_history(&store, &state, Some("/repo"), Some("headless"), None, &[]);
+
+        cmd_clean(&paths, Some(run_id), true, false).expect("clean without purge");
+        assert!(!run_dir.exists());
+        let history = store
+            .get_loop_run_history(run_id)
+            .unwrap()
+            .expect("history survives clean");
+        assert!(history.cleaned_at_ms.is_some());
+        assert_eq!(history.status, "PASS");
+        assert_eq!(
+            history.summary.as_deref(),
+            Some("Everything verified cleanly")
+        );
+
+        let receipt = result_from_history(&history, true);
+        assert_eq!(receipt.status, "PASS");
+        assert_eq!(receipt.run_id, run_id);
+        assert_eq!(receipt.summary, "Everything verified cleanly");
+        assert_eq!(receipt.files, vec!["src/a.rs", "src/b.rs"]);
+        assert_eq!(receipt.branch.as_deref(), Some("loop/wf-r-parent"));
+        assert_eq!(receipt.current_cycle, 2);
+        assert_eq!(receipt.max_cycles, 3);
+
+        let usage_dir = repo.join(".loops/loop-usage");
+        let (runs, _) = crate::loops::usage_report::load_stats_runs(&store, Some(&usage_dir))
+            .expect("stats read from orch.db");
+        assert!(runs.iter().any(|r| r.run_id == run_id));
+
+        cmd_clean(&paths, Some(run_id), true, true).expect("clean with purge");
+        assert!(store.get_loop_run_history(run_id).unwrap().is_none());
+        assert!(store
+            .list_loops()
+            .unwrap()
+            .iter()
+            .all(|r| r.run_id != run_id));
+        assert!(store.list_loop_stage_executions(run_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn cmd_stats_reads_orch_db_without_a_git_repo() {
+        let tmp = TempDir::new().unwrap();
+        let paths = CockpitPaths {
+            home_dir: tmp.path().to_path_buf(),
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            state_dir: tmp.path().join("state"),
+            runtime_dir: tmp.path().join("runtime"),
+        };
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        let run_id = "20261211-140000-nogit";
+        let store = OrchStore::open(&paths.orch_db_file()).unwrap();
+        let mut history = LoopRunHistoryRecord::empty(run_id);
+        history.workflow = "code-review".to_string();
+        history.status = "PASS".to_string();
+        history.summary = Some("done".to_string());
+        history.started_at_ms = Some(10_000);
+        history.finished_at_ms = Some(12_000);
+        history.duration_ms = 2_000;
+        store.record_loop_run_history(&history).unwrap();
+        drop(store);
+
+        // `None` means no git repo was found: the legacy import is skipped but
+        // `orch.db` must still be readable (including multi-project filters).
+        let args = StatsArgs {
+            since: None,
+            until: None,
+            project: Some("/repo/alpha".to_string()),
+            campaign: None,
+            workflow: None,
+            model: None,
+            status: None,
+            failure_kind: None,
+            by: StatsGroupByArg::Project,
+            json: true,
+            csv: false,
+        };
+        cmd_stats_with_repo(&paths, args, None).expect("stats must work outside a git repo");
+        let runs = crate::loops::usage_report::load_stats_runs_from_store(
+            &OrchStore::open(&paths.orch_db_file()).unwrap(),
+        )
+        .unwrap();
+        assert!(runs.iter().any(|r| r.run_id == run_id));
+    }
+
+    #[test]
+    fn durable_history_redacts_secrets_and_persists_stage_usage() {
+        let store = OrchStore::open_in_memory().unwrap();
+        let secret = "sk-super-secret";
+        let mut state = test_parent_state(2, 3, "review", "OK");
+        state.run_id = "20261211-130000-sec1".to_string();
+        state.status = RunStatus::Error;
+        state.failure_kind = Some(FailureKind::GateFailed);
+        state.reason = Some(format!("falha com {secret}"));
+        state.summary = format!("resumo com {secret}");
+        state.files = vec!["src/a.rs".to_string()];
+        state.executions[0].usage = Usage {
+            turns: Some(2),
+            input_tokens: Some(100),
+            output_tokens: Some(40),
+            cache_read_tokens: Some(20),
+            cost_usd: Some(0.01),
+        };
+        state.executions[0].verdict = Some(crate::loops::verdict::Verdict::Pass);
+
+        record_loop_durable_history(
+            &store,
+            &state,
+            Some("/repo"),
+            Some("interactive"),
+            Some("20261210-120000-prev"),
+            &[secret.to_string()],
+        );
+
+        let history = store.get_loop_run_history(&state.run_id).unwrap().unwrap();
+        assert_eq!(history.status, "ERROR");
+        assert_eq!(history.failure_kind.as_deref(), Some("gate_failed"));
+        assert_eq!(history.project_root.as_deref(), Some("/repo"));
+        assert_eq!(history.execution_mode.as_deref(), Some("interactive"));
+        assert_eq!(
+            history.resumed_from.as_deref(),
+            Some("20261210-120000-prev")
+        );
+        assert_eq!(history.files, vec!["src/a.rs"]);
+        assert_eq!(history.branch.as_deref(), Some("loop/wf-r-parent"));
+        assert_eq!(history.commit_sha.as_deref(), Some("abc1234"));
+        let stored_text = format!(
+            "{} {} {:?}",
+            history.summary.as_deref().unwrap_or(""),
+            history.reason.as_deref().unwrap_or(""),
+            history.files,
+        );
+        assert!(
+            !stored_text.contains(secret),
+            "secret leaked: {stored_text}"
+        );
+        assert!(stored_text.contains("[REDACTED]"));
+
+        let stages = store.list_loop_stage_executions(&state.run_id).unwrap();
+        assert_eq!(stages.len(), 1);
+        assert_eq!(stages[0].stage_id, "review");
+        assert_eq!(stages[0].provider.as_deref(), Some("claude"));
+        assert_eq!(stages[0].model.as_deref(), Some("haiku"));
+        assert_eq!(stages[0].verdict.as_deref(), Some("PASS"));
+        assert_eq!(stages[0].turns, Some(2));
+        assert_eq!(stages[0].input_tokens, Some(100));
+        assert_eq!(stages[0].output_tokens, Some(40));
+        assert_eq!(stages[0].cache_read_tokens, Some(20));
+        assert_eq!(stages[0].cost_usd, Some(0.01));
     }
 
     #[test]
@@ -9677,7 +10314,10 @@ mod tests {
         assert!(matches!(
             parsed_clean.cmd,
             LoopCommands::Cache {
-                action: CacheSubcommand::Clean { all: true, yes: true }
+                action: CacheSubcommand::Clean {
+                    all: true,
+                    yes: true
+                }
             }
         ));
 
@@ -9691,10 +10331,7 @@ mod tests {
         ));
 
         let parsed_gc = TestLoopCli::try_parse_from(["loop", "gc", "--dry-run"]).unwrap();
-        assert!(matches!(
-            parsed_gc.cmd,
-            LoopCommands::Gc { dry_run: true }
-        ));
+        assert!(matches!(parsed_gc.cmd, LoopCommands::Gc { dry_run: true }));
 
         let parsed_du = TestLoopCli::try_parse_from(["loop", "du", "--json"]).unwrap();
         assert!(matches!(parsed_du.cmd, LoopCommands::Du { json: true }));
