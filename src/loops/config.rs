@@ -217,7 +217,12 @@ pub struct RetentionConfig {
     #[serde(default)]
     pub max_total_size_bytes: Option<u64>,
     #[serde(default)]
+    pub max_project_size_bytes: Option<u64>,
+    #[serde(default)]
     pub min_free_disk_bytes: Option<u64>,
+    /// Remove the run's workspace/overlays when a linked ticket is marked `merged`.
+    #[serde(default)]
+    pub clean_on_merge: bool,
 }
 
 impl Default for RetentionConfig {
@@ -226,9 +231,40 @@ impl Default for RetentionConfig {
             on_finish: RetentionOnFinish::None,
             keep_escalated_for_secs: DEFAULT_KEEP_ESCALATED_SECS,
             max_total_size_bytes: None,
+            max_project_size_bytes: None,
             min_free_disk_bytes: None,
+            clean_on_merge: false,
         }
     }
+}
+
+/// Project-level overrides for `[retention]` in `<repo>/.loops/config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProjectRetentionConfig {
+    pub max_project_size_bytes: Option<u64>,
+    pub clean_on_merge: Option<bool>,
+}
+
+/// Effective per-project disk quota: the project override wins over the global value.
+pub fn effective_max_project_size_bytes(
+    global: &RetentionConfig,
+    project: Option<&ProjectLoopsConfig>,
+) -> Option<u64> {
+    project
+        .and_then(|p| p.retention.as_ref())
+        .and_then(|r| r.max_project_size_bytes)
+        .or(global.max_project_size_bytes)
+}
+
+/// Whether a ticket marked `merged` should clean its run workspace/overlays.
+pub fn effective_clean_on_merge(
+    global: &RetentionConfig,
+    project: Option<&ProjectLoopsConfig>,
+) -> bool {
+    project
+        .and_then(|p| p.retention.as_ref())
+        .and_then(|r| r.clean_on_merge)
+        .unwrap_or(global.clean_on_merge)
 }
 
 /// Parses human-readable byte sizes such as `"60G"`, `"20GiB"`, `"512M"`, `"100MB"`, `"1024"`.
@@ -594,6 +630,7 @@ pub struct ProjectLoopsConfig {
     pub dirty_tree_ignore: Option<Vec<String>>,
     pub build_cache: Option<ProjectBuildCacheConfig>,
     pub caches: Option<ProjectCachesConfig>,
+    pub retention: Option<ProjectRetentionConfig>,
     pub timeouts: ProjectTimeoutsConfig,
     pub campaign: Option<ProjectCampaignConfig>,
     pub routing: Option<RoutingConfig>,
@@ -654,6 +691,8 @@ struct RawProjectLoopsConfig {
     build_cache: Option<ProjectBuildCacheConfig>,
     #[serde(default)]
     caches: Option<ProjectCachesConfig>,
+    #[serde(default)]
+    retention: Option<RawProjectRetentionConfig>,
     #[serde(default)]
     model_timeout: Option<TomlDuration>,
     #[serde(default)]
@@ -776,6 +815,22 @@ pub fn parse_project_loops_config(raw: &str) -> Result<ProjectLoopsConfig> {
         }
     }
 
+    let retention = parsed
+        .retention
+        .map(|raw| -> Result<ProjectRetentionConfig> {
+            let max_project_size_bytes = match raw.max_project_size.as_deref() {
+                None => None,
+                Some(s) => Some(parse_size_bytes(s).with_context(|| {
+                    format!("valor inválido em [retention].max_project_size: '{s}'")
+                })?),
+            };
+            Ok(ProjectRetentionConfig {
+                max_project_size_bytes,
+                clean_on_merge: raw.clean_on_merge,
+            })
+        })
+        .transpose()?;
+
     let campaign = parsed.campaign.map(|raw| ProjectCampaignConfig {
         max_parallel: raw.max_parallel,
         auto_resume_tool_timeouts: raw.auto_resume_tool_timeouts,
@@ -797,6 +852,7 @@ pub fn parse_project_loops_config(raw: &str) -> Result<ProjectLoopsConfig> {
         dirty_tree_ignore: parsed.dirty_tree_ignore,
         build_cache: parsed.build_cache,
         caches: parsed.caches,
+        retention,
         timeouts: ProjectTimeoutsConfig { defaults, stages },
         campaign,
         routing: parsed.routing,
@@ -957,8 +1013,21 @@ struct RawRetentionConfig {
     keep_escalated_for: Option<String>,
     #[serde(default)]
     max_total_size: Option<String>,
+    #[serde(default, alias = "max_project_size_bytes")]
+    max_project_size: Option<String>,
     #[serde(default)]
     min_free_disk: Option<String>,
+    #[serde(default)]
+    clean_on_merge: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProjectRetentionConfig {
+    #[serde(default, alias = "max_project_size_bytes")]
+    max_project_size: Option<String>,
+    #[serde(default)]
+    clean_on_merge: Option<bool>,
 }
 
 fn default_preflight_valid_hours() -> u32 {
@@ -1275,6 +1344,12 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
                     .with_context(|| format!("valor inválido em [retention].max_total_size: '{s}'"))?,
             ),
         };
+        let max_project_size_bytes = match raw_ret.max_project_size.as_deref() {
+            None => None,
+            Some(s) => Some(parse_size_bytes(s).with_context(|| {
+                format!("valor inválido em [retention].max_project_size: '{s}'")
+            })?),
+        };
         let min_free_disk_bytes = match raw_ret.min_free_disk.as_deref() {
             None => None,
             Some(s) => Some(
@@ -1286,7 +1361,9 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
             on_finish,
             keep_escalated_for_secs,
             max_total_size_bytes,
+            max_project_size_bytes,
             min_free_disk_bytes,
+            clean_on_merge: raw_ret.clean_on_merge,
         }
     } else {
         RetentionConfig::default()
@@ -2380,6 +2457,65 @@ window_hours = 12
         ] {
             assert!(parse_project_loops_config(raw).is_err(), "{raw}");
         }
+    }
+
+    #[test]
+    fn retention_parses_project_quota_and_clean_on_merge_with_project_override() {
+        let global = parse_loops_config(
+            r#"
+[retention]
+max_project_size = "5G"
+clean_on_merge = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            global.retention.max_project_size_bytes,
+            Some(5 * 1024 * 1024 * 1024)
+        );
+        assert!(global.retention.clean_on_merge);
+        assert!(!RetentionConfig::default().clean_on_merge);
+
+        let aliased = parse_loops_config(
+            r#"
+[retention]
+max_project_size_bytes = "2G"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            aliased.retention.max_project_size_bytes,
+            Some(2 * 1024 * 1024 * 1024)
+        );
+
+        let project = parse_project_loops_config(
+            r#"
+[retention]
+max_project_size = "1G"
+clean_on_merge = false
+"#,
+        )
+        .unwrap();
+        let project_ret = project.retention.as_ref().unwrap();
+        assert_eq!(
+            project_ret.max_project_size_bytes,
+            Some(1024 * 1024 * 1024)
+        );
+        assert_eq!(project_ret.clean_on_merge, Some(false));
+
+        assert_eq!(
+            effective_max_project_size_bytes(&global.retention, Some(&project)),
+            Some(1024 * 1024 * 1024)
+        );
+        assert!(!effective_clean_on_merge(&global.retention, Some(&project)));
+        assert!(effective_clean_on_merge(&global.retention, None));
+        assert_eq!(
+            effective_max_project_size_bytes(&global.retention, None),
+            Some(5 * 1024 * 1024 * 1024)
+        );
+
+        assert!(parse_loops_config("[retention]\nmax_project_size = \"0\"\n").is_err());
+        assert!(parse_project_loops_config("[retention]\nmax_project_size = \"bad\"\n").is_err());
     }
 
 }

@@ -444,7 +444,9 @@ fn on_finish_caches_preserves_logs_report_and_branch_and_git_workspace_excludes_
         on_finish: RetentionOnFinish::Caches,
         keep_escalated_for_secs: 48 * 3600,
         max_total_size_bytes: None,
+        max_project_size_bytes: None,
         min_free_disk_bytes: None,
+        clean_on_merge: false,
     };
     let freed = apply_on_finish_retention(
         &run_state,
@@ -909,7 +911,9 @@ cache_key_cmd = "sha256sum Cargo.lock"
         on_finish: RetentionOnFinish::None,
         keep_escalated_for_secs: 48 * 3600,
         max_total_size_bytes: Some(80 * 1024),
+        max_project_size_bytes: None,
         min_free_disk_bytes: None,
+        clean_on_merge: false,
     };
     let rep = run_gc(
         &[
@@ -920,6 +924,8 @@ cache_key_cmd = "sha256sum Cargo.lock"
                 created_at_ms: 1_000,
                 run_state_dir: r_old.clone(),
                 cache_paths: vec!["target".into()],
+                project_root: None,
+                max_project_size_bytes: None,
             },
             GcRunCandidate {
                 run_id: "r-new".into(),
@@ -928,6 +934,8 @@ cache_key_cmd = "sha256sum Cargo.lock"
                 created_at_ms: 2_000,
                 run_state_dir: r_new.clone(),
                 cache_paths: vec!["target".into()],
+                project_root: None,
+                max_project_size_bytes: None,
             },
         ],
         &gc_ret,
