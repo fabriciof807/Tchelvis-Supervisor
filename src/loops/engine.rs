@@ -5,17 +5,19 @@ use crate::loops::adapters::{
 use crate::loops::artifacts::{collect_output, prepare_exchange};
 use crate::loops::disk::{check_min_free_disk, DiskSpaceProbe};
 use crate::loops::heavy_queue::{AcquireOutcome, HeavyQueue};
+use crate::loops::interactive::{InteractiveEvent, InteractiveIo, InteractivePoll, InteractiveSession};
 use crate::loops::models::ModelSource;
 use crate::loops::preflight::ProbeRecord;
 use crate::loops::process::{
-    run_process_with_budget, Clock, Limits, Outcome, StopSnapshot, ToolTimeoutBudget, ToolWatch,
+    run_process_with_budget, Clock, DeadlineAction, Limits, Outcome, StopSnapshot,
+    ToolExtensionTracker, ToolTimeoutBudget, ToolWatch, DEFAULT_CPU_DELTA_THRESHOLD_MS,
 };
 use crate::loops::report::{render_report_with_secrets, sanitize_multiline};
-use crate::loops::sandbox::{wrap_for_command, wrap_for_provider, Sandbox};
+use crate::loops::sandbox::{wrap_for_command, wrap_for_provider, Sandbox, SandboxedCommand};
 use crate::loops::state::{
     redact_loop_text, sanitize_single_line, save_state, ActiveStage, CallerInfo, Execution,
     FailureKind, RunState, RunStatus, StopDiagnostic, StopLimit, StopProcess, ToolSignal,
-    ToolSilence, Usage, LOOP_STATE_SCHEMA_VERSION,
+    ToolSilence, ToolSource, Usage, LOOP_STATE_SCHEMA_VERSION,
 };
 use crate::loops::usage_report::write_usage_report;
 use crate::loops::verdict::{parse_verdict, summary_line, MAX_SUMMARY_CHARS};
@@ -24,6 +26,7 @@ use crate::loops::workflow::{
     DEFAULT_COMMAND_ARTIFACT_BYTES,
 };
 use crate::loops::workspace::Workspace;
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -31,16 +34,41 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 pub const HEARTBEAT_INTERVAL_MS: u64 = 10_000;
 pub const PROBE_SAMPLE_INTERVAL_MS: u64 = 10_000;
+/// How often the interactive driver samples the stage tree CPU from `/proc`.
+const INTERACTIVE_CPU_SAMPLE: Duration = Duration::from_millis(500);
 const MAX_PROBE_ENTRIES: usize = 100_000;
 const MAX_REASON_CHARS: usize = 500;
 /// Upper bounds on what a single stop diagnostic keeps, so a wedged stage cannot bloat the state.
 const MAX_STOP_TOOLS: usize = 10;
 const MAX_STOP_PROCESSES: usize = 20;
 const MAX_STOP_NAME_CHARS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    /// One-shot CLI invocation with the whole prompt on `stdin` (historical behavior).
+    #[default]
+    Headless,
+    /// Long-lived structured session with mid-turn messages (e.g. time warnings).
+    Interactive,
+}
+
+impl ExecutionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Headless => "headless",
+            Self::Interactive => "interactive",
+        }
+    }
+
+    pub fn is_interactive(self) -> bool {
+        matches!(self, Self::Interactive)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StageOutcome {
@@ -117,6 +145,39 @@ pub struct ProcessStageRunner<'a> {
     pub clock: &'a dyn Clock,
     pub opencode_api_key: Option<String>,
     pub extra_secrets: Vec<String>,
+    pub execution_mode: ExecutionMode,
+    pub warn_before_timeout: Duration,
+    pub interactive_launcher: Box<dyn InteractiveLauncher + 'a>,
+}
+
+/// Creates the structured session used by [`ExecutionMode::Interactive`].
+pub trait InteractiveLauncher {
+    fn launch(
+        &mut self,
+        provider: Provider,
+        model: Option<&str>,
+        sandboxed: &SandboxedCommand,
+    ) -> anyhow::Result<Box<dyn InteractiveIo>>;
+}
+
+/// Production launcher: spawns the provider CLI inside the already-wrapped sandbox.
+pub struct SpawnInteractiveLauncher;
+
+impl InteractiveLauncher for SpawnInteractiveLauncher {
+    fn launch(
+        &mut self,
+        provider: Provider,
+        model: Option<&str>,
+        sandboxed: &SandboxedCommand,
+    ) -> anyhow::Result<Box<dyn InteractiveIo>> {
+        Ok(Box::new(InteractiveSession::spawn(
+            &sandboxed.argv,
+            &sandboxed.env,
+            &sandboxed.cwd,
+            provider,
+            model,
+        )?))
+    }
 }
 
 impl<'a> ProcessStageRunner<'a> {
@@ -126,7 +187,30 @@ impl<'a> ProcessStageRunner<'a> {
             clock,
             opencode_api_key: None,
             extra_secrets: Vec::new(),
+            execution_mode: ExecutionMode::Headless,
+            warn_before_timeout: Duration::from_secs(
+                crate::loops::config::DEFAULT_WARN_BEFORE_TIMEOUT_SECS,
+            ),
+            interactive_launcher: Box::new(SpawnInteractiveLauncher),
         }
+    }
+
+    pub fn with_execution_mode(mut self, mode: ExecutionMode) -> Self {
+        self.execution_mode = mode;
+        self
+    }
+
+    pub fn with_warn_before_timeout(mut self, warn: Duration) -> Self {
+        self.warn_before_timeout = warn;
+        self
+    }
+
+    pub fn with_interactive_launcher(
+        mut self,
+        launcher: Box<dyn InteractiveLauncher + 'a>,
+    ) -> Self {
+        self.interactive_launcher = launcher;
+        self
     }
 
     pub fn with_opencode_api_key(mut self, key: Option<String>) -> Self {
@@ -267,17 +351,351 @@ impl<'a> ProcessStageRunner<'a> {
 }
 
 impl<'a> ProcessStageRunner<'a> {
+    fn run_interactive_stage(
+        &mut self,
+        req: &StageRequest<'_>,
+        provider: Provider,
+        model: Option<&str>,
+        extra_refs: &[&str],
+        budget: Option<&mut ToolTimeoutBudget>,
+    ) -> StageResult {
+        let argv = match InteractiveSession::command(provider, model) {
+            Ok(argv) => argv,
+            Err(e) => {
+                return StageResult {
+                    outcome: StageOutcome::Error,
+                    usage: Usage::default(),
+                    error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                    stop: None,
+                    tool_silence: None,
+                };
+            }
+        };
+
+        let sandboxed = match wrap_for_provider(
+            self.sandbox,
+            provider,
+            &argv,
+            req.workspace,
+            &req.log_path.with_extension("scratch"),
+            self.opencode_api_key.as_deref(),
+        ) {
+            Ok(sandboxed) => sandboxed,
+            Err(e) => {
+                return StageResult {
+                    outcome: StageOutcome::Error,
+                    usage: Usage::default(),
+                    error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                    stop: None,
+                    tool_silence: None,
+                };
+            }
+        };
+
+        let mut session = match self.interactive_launcher.launch(provider, model, &sandboxed) {
+            Ok(session) => session,
+            Err(e) => {
+                return StageResult {
+                    outcome: StageOutcome::Error,
+                    usage: Usage::default(),
+                    error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                    stop: None,
+                    tool_silence: None,
+                };
+            }
+        };
+
+        if let Some(parent) = req.log_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(req.log_path)
+            .ok();
+
+        if let Err(e) = session.send_message(req.prompt) {
+            let _ = session.cancel();
+            return StageResult {
+                outcome: StageOutcome::Error,
+                usage: session.usage(),
+                error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                stop: None,
+                tool_silence: None,
+            };
+        }
+        write_interactive_log(&mut log, "[interactive] prompt enviado");
+
+        let limit_ms = duration_ms(req.limits.timeout);
+        let warn_ms = duration_ms(self.warn_before_timeout);
+        let budget_params = budget
+            .as_ref()
+            .map(|b| (b.cap, b.extension_slice, b.cpu_delta_threshold_ms));
+        let mut ext_tracker = budget_params
+            .map(|(cap, slice, _)| ToolExtensionTracker::new(req.limits.timeout, cap, slice));
+        let cpu_delta_threshold_ms =
+            budget_params.map_or(DEFAULT_CPU_DELTA_THRESHOLD_MS, |(_, _, threshold)| threshold);
+        let mut ext_tool_active_at_timeout = false;
+        let mut cpu_previous = if budget_params.is_some() {
+            interactive_tree_cpu_ms(&*session, req.workspace)
+        } else {
+            0
+        };
+        let mut last_cpu_sample = Instant::now();
+        let mut sampler = WorkspaceSampler::new(req.workspace, self.clock)
+            .with_extra_dirs(self.sandbox.extra_activity_dirs());
+        let pulse = req.pulse;
+        let started = self.clock.monotonic_ms();
+        let mut last_activity = started;
+        let mut last_output_at_ms: Option<i64> = None;
+        let mut silent_ms = 0u64;
+        let mut warned = false;
+        let mut timed_out = false;
+        let mut stalled = false;
+        let mut cancelled = false;
+        let mut processes: Vec<StopProcess> = Vec::new();
+        let mut processes_total = 0usize;
+
+        loop {
+            if req.cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                if let Some(pid) = session.child_pid() {
+                    processes = crate::loops::process::snapshot_process_tree(pid, req.workspace);
+                    processes_total = processes.len();
+                }
+                let _ = session.cancel();
+                break;
+            }
+
+            // Workspace writes and child CPU keep a silent but busy tool alive, exactly like
+            // the one-shot monitor: silence alone must not fake a stall.
+            pulse(false);
+            let mut progress = sampler.sample_throttled();
+            if budget_params.is_some() && last_cpu_sample.elapsed() >= INTERACTIVE_CPU_SAMPLE {
+                let current = interactive_tree_cpu_ms(&*session, req.workspace);
+                if current.saturating_sub(cpu_previous) >= cpu_delta_threshold_ms {
+                    progress = true;
+                }
+                cpu_previous = current;
+                last_cpu_sample = Instant::now();
+            }
+            if progress {
+                pulse(true);
+                last_activity = self.clock.monotonic_ms();
+            }
+
+            let now = self.clock.monotonic_ms();
+            let elapsed = now.saturating_sub(started);
+            silent_ms = now.saturating_sub(last_activity);
+            let open_tool = matches!(
+                session.tool_view(),
+                crate::loops::adapters::ToolView::Open(_)
+            );
+
+            // The deadline slides via `ToolExtensionTracker` up to the effective cap, so the
+            // warning is always measured against the deadline that will actually expire.
+            if let Some(tracker) = ext_tracker.as_mut() {
+                if progress {
+                    tracker.record_progress(elapsed);
+                }
+                match tracker.on_deadline_check(elapsed, open_tool) {
+                    DeadlineAction::Continue => {}
+                    DeadlineAction::Extend => {
+                        write_interactive_log(
+                            &mut log,
+                            &format!(
+                                "[interactive] prazo estendido para {}s",
+                                tracker.current_deadline_ms() / 1000
+                            ),
+                        );
+                    }
+                    DeadlineAction::Expire { tool_active } => {
+                        timed_out = true;
+                        ext_tool_active_at_timeout = tool_active;
+                        if let Some(pid) = session.child_pid() {
+                            processes =
+                                crate::loops::process::snapshot_process_tree(pid, req.workspace);
+                            processes_total = processes.len();
+                        }
+                        let _ = session.cancel();
+                        break;
+                    }
+                }
+            } else if elapsed >= limit_ms {
+                timed_out = true;
+                if let Some(pid) = session.child_pid() {
+                    processes = crate::loops::process::snapshot_process_tree(pid, req.workspace);
+                    processes_total = processes.len();
+                }
+                let _ = session.cancel();
+                break;
+            }
+
+            let stall_limit = if open_tool {
+                req.tool_stall
+            } else {
+                req.limits.stall
+            };
+            if silent_ms >= duration_ms(stall_limit) {
+                stalled = true;
+                if let Some(pid) = session.child_pid() {
+                    processes = crate::loops::process::snapshot_process_tree(pid, req.workspace);
+                    processes_total = processes.len();
+                }
+                let _ = session.cancel();
+                break;
+            }
+
+            let effective_limit_ms = ext_tracker
+                .as_ref()
+                .map_or(limit_ms, |tracker| tracker.current_deadline_ms());
+            let remaining_ms = effective_limit_ms.saturating_sub(elapsed);
+            if !warned && warn_ms > 0 && remaining_ms <= warn_ms {
+                let minutes = remaining_ms.div_ceil(60_000).max(1);
+                let warning = format!(
+                    "Faltam {minutes} min para o limite da etapa: salve o progresso, evite novos rebuilds completos e rode apenas os testes direcionados"
+                );
+                if let Err(e) = session.send_message(&warning) {
+                    let _ = session.cancel();
+                    return StageResult {
+                        outcome: StageOutcome::Error,
+                        usage: session.usage(),
+                        error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                        stop: None,
+                        tool_silence: None,
+                    };
+                }
+                warned = true;
+                write_interactive_log(
+                    &mut log,
+                    &format!("[interactive] aviso de tempo enviado ({minutes} min)"),
+                );
+            }
+
+            match session.poll_event(Duration::from_millis(100)) {
+                Ok(InteractivePoll::Event(event)) => {
+                    let event_now = self.clock.monotonic_ms();
+                    last_activity = event_now;
+                    last_output_at_ms = Some(self.clock.now_ms());
+                    pulse(true);
+                    if let Some(tracker) = ext_tracker.as_mut() {
+                        // A streamed event is the interactive analog of a stdout byte: it
+                        // proves the CLI is still doing work and may extend the deadline.
+                        tracker.record_progress(event_now.saturating_sub(started));
+                    }
+                    log_interactive_event(&mut log, &event);
+                    if matches!(event, InteractiveEvent::TurnComplete { .. })
+                        && !session.has_active_turn()
+                    {
+                        break;
+                    }
+                }
+                Ok(InteractivePoll::Timeout) => {}
+                Ok(InteractivePoll::Eof) => break,
+                Err(e) => {
+                    let _ = session.cancel();
+                    return StageResult {
+                        outcome: StageOutcome::Error,
+                        usage: session.usage(),
+                        error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                        stop: None,
+                        tool_silence: None,
+                    };
+                }
+            }
+        }
+
+        if let Some(budget) = budget {
+            budget.extensions_granted = ext_tracker
+                .as_ref()
+                .map_or(0, ToolExtensionTracker::extensions_granted);
+            budget.tool_active_at_timeout = ext_tool_active_at_timeout;
+        }
+
+        if timed_out || stalled || cancelled {
+            let stream = session.finish_interrupted();
+            let has_open_tool = stream
+                .running_tools
+                .as_ref()
+                .is_some_and(|tools| tools.iter().any(|t| !t.trim().is_empty()));
+            let stop = StopDiagnostic {
+                last_event: stream.last_event.clone(),
+                last_output_at_ms,
+                silent_ms,
+                cli_alive: true,
+                running_tools: stream.running_tools.clone(),
+                processes,
+                processes_total,
+                limit: stalled.then_some(if has_open_tool {
+                    StopLimit::ToolStall
+                } else {
+                    StopLimit::Stall
+                }),
+                limit_secs: stalled.then_some(duration_ms(if has_open_tool {
+                    req.tool_stall
+                } else {
+                    req.limits.stall
+                }) / 1000),
+                tool_signal: None,
+            };
+            let outcome = if cancelled {
+                StageOutcome::Cancelled
+            } else if timed_out {
+                StageOutcome::TimedOut
+            } else {
+                StageOutcome::Stalled
+            };
+            let tool_silence = (stalled && has_open_tool).then_some(ToolSilence {
+                longest_ms: silent_ms,
+                source: ToolSource::Events,
+            });
+            return StageResult {
+                outcome,
+                usage: stream.usage,
+                error: stream.error,
+                stop: (!cancelled).then_some(stop),
+                tool_silence,
+            };
+        }
+
+        // A `TurnComplete` (or an early EOF) leaves the long-lived CLI waiting on stdin.
+        // Close it, drain the rest of the stream and reap the child so its exit status can
+        // be validated by `finish`.
+        if let Err(e) = session.shutdown() {
+            return StageResult {
+                outcome: StageOutcome::Error,
+                usage: session.usage(),
+                error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                stop: None,
+                tool_silence: None,
+            };
+        }
+        let parsed = session.finish();
+        let outcome = if parsed.error.is_some() {
+            StageOutcome::Error
+        } else {
+            StageOutcome::Ok
+        };
+        StageResult {
+            outcome,
+            usage: parsed.usage,
+            error: parsed.error.map(|e| sanitize_reason(&e, extra_refs)),
+            stop: None,
+            tool_silence: None,
+        }
+    }
+
     fn run_inner(
         &mut self,
         req: StageRequest<'_>,
         budget: Option<&mut ToolTimeoutBudget>,
     ) -> StageResult {
-        let extra_refs: Vec<&str> = self.extra_secrets.iter().map(|s| s.as_str()).collect();
         if let Some(cmd_str) = req
             .command_override
             .or(req.stage.command.as_deref())
             .or_else(|| req.stage.checks.first().map(String::as_str))
         {
+            let extra_refs: Vec<&str> = self.extra_secrets.iter().map(|s| s.as_str()).collect();
             return self.run_command_stage(&req, cmd_str, &extra_refs, budget);
         }
 
@@ -286,6 +704,20 @@ impl<'a> ProcessStageRunner<'a> {
             model: req.stage.model.clone(),
         });
         let provider = choice.provider;
+
+        if self.execution_mode.is_interactive() {
+            let secrets = self.extra_secrets.clone();
+            let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+            return self.run_interactive_stage(
+                &req,
+                provider,
+                choice.model.as_deref(),
+                &refs,
+                budget,
+            );
+        }
+        let extra_refs: Vec<&str> = self.extra_secrets.iter().map(|s| s.as_str()).collect();
+
         let cmd = match adapter_command(provider, choice.model.as_deref(), req.prompt) {
             Ok(c) => c,
             Err(e) => {
@@ -715,6 +1147,66 @@ pub struct Engine<W: Workspace, R: StageRunner, C: Clock> {
     heavy_queue: Option<Arc<dyn HeavyQueue>>,
     cold_cache: bool,
     expected_build_secs: Option<u64>,
+}
+
+fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Total CPU time (ms) currently accounted to the interactive stage's process tree.
+fn interactive_tree_cpu_ms(session: &dyn InteractiveIo, workspace: &Path) -> u64 {
+    session.child_pid().map_or(0, |pid| {
+        crate::loops::process::snapshot_process_tree(pid, workspace)
+            .iter()
+            .map(|process| process.cpu_ms)
+            .sum()
+    })
+}
+
+fn write_interactive_log(log: &mut Option<std::fs::File>, line: &str) {
+    if let Some(file) = log.as_mut() {
+        let _ = writeln!(file, "{line}");
+        let _ = file.flush();
+    }
+}
+
+fn log_interactive_event(log: &mut Option<std::fs::File>, event: &InteractiveEvent) {
+    match event {
+        InteractiveEvent::SessionReady { session_id } => {
+            let suffix = session_id
+                .as_deref()
+                .map(|id| format!(" ({id})"))
+                .unwrap_or_default();
+            write_interactive_log(log, &format!("[interactive] sessão pronta{suffix}"));
+        }
+        InteractiveEvent::ToolStarted { name, .. } => {
+            write_interactive_log(log, &format!("[tool] início: {name}"));
+        }
+        InteractiveEvent::ToolFinished { name, .. } => {
+            write_interactive_log(log, &format!("[tool] fim: {name}"));
+        }
+        InteractiveEvent::Activity { event } => {
+            write_interactive_log(log, &format!("[event] {event}"));
+        }
+        InteractiveEvent::UsageUpdated(usage) => {
+            write_interactive_log(
+                log,
+                &format!(
+                    "[usage] turnos: {:?}, entrada: {:?}, saída: {:?}",
+                    usage.turns, usage.input_tokens, usage.output_tokens
+                ),
+            );
+        }
+        InteractiveEvent::TurnComplete { usage, error } => {
+            write_interactive_log(
+                log,
+                &format!("[turn] concluído (turnos: {:?})", usage.turns),
+            );
+            if let Some(error) = error {
+                write_interactive_log(log, &format!("[turn] erro: {error}"));
+            }
+        }
+    }
 }
 
 fn append_stage_budget_prompt(
@@ -4481,7 +4973,7 @@ on_retry = "implement"
         };
         let cancel = AtomicBool::new(false);
         let log_path = tmp.path().join("stage.log");
-        ProcessStageRunner::new(&sb, &clock).run(StageRequest {
+        let result = ProcessStageRunner::new(&sb, &clock).run(StageRequest {
             run_id: "20261125-000000-tst0",
             cycle: 1,
             exec_seq: 1,
@@ -4498,7 +4990,8 @@ on_retry = "implement"
             tool_stall: Duration::from_secs(1200),
             cancel: &cancel,
             pulse: &pulse,
-        })
+        });
+        result
     }
 
     const PI_START: &str = r#"{"type":"tool_execution_start","toolCallId":"c1","toolName":"bash"}"#;
@@ -4911,6 +5404,475 @@ on_retry = "implement"
             stop.silent_ms
         );
         assert_eq!(stop.hint(), "ferramenta em execução: bash");
+    }
+
+    struct FakeInteractiveSession {
+        events: VecDeque<InteractiveEvent>,
+        sent: Arc<Mutex<Vec<String>>>,
+        usage: Usage,
+        open_tools: Vec<String>,
+        clock: Arc<FakeClock>,
+        advance_ms: u64,
+        /// When the scripted events end, keep answering `Timeout` (instead of EOF)
+        /// so the engine's stall/timeout monitors get a chance to fire.
+        stall_when_empty: bool,
+        cancelled: bool,
+        shutdowns: Arc<Mutex<u32>>,
+    }
+
+    impl InteractiveIo for FakeInteractiveSession {
+        fn send_message(&mut self, message: &str) -> Result<()> {
+            self.sent.lock().unwrap().push(message.to_string());
+            Ok(())
+        }
+
+        fn poll_event(&mut self, _timeout: Duration) -> Result<InteractivePoll> {
+            self.clock.advance(self.advance_ms);
+            if self.cancelled {
+                return Ok(InteractivePoll::Eof);
+            }
+            match self.events.pop_front() {
+                Some(event) => {
+                    if let InteractiveEvent::ToolStarted { name, .. } = &event {
+                        self.open_tools.push(name.clone());
+                    }
+                    if let InteractiveEvent::ToolFinished { name, .. } = &event {
+                        self.open_tools.retain(|tool| tool != name);
+                    }
+                    Ok(InteractivePoll::Event(event))
+                }
+                None if self.stall_when_empty => Ok(InteractivePoll::Timeout),
+                None => Ok(InteractivePoll::Eof),
+            }
+        }
+
+        fn usage(&self) -> Usage {
+            self.usage.clone()
+        }
+
+        fn tool_view(&self) -> crate::loops::adapters::ToolView {
+            if self.open_tools.is_empty() {
+                crate::loops::adapters::ToolView::NoneOpen
+            } else {
+                crate::loops::adapters::ToolView::Open(self.open_tools.clone())
+            }
+        }
+
+        fn stream_state(&self) -> crate::loops::adapters::StreamState {
+            crate::loops::adapters::StreamState {
+                last_event: Some("tool_execution_start (bash)".to_string()),
+                running_tools: Some(self.open_tools.clone()),
+                usage: self.usage(),
+                error: None,
+            }
+        }
+
+        fn finish(&self) -> AdapterResult {
+            AdapterResult {
+                usage: self.usage(),
+                error: None,
+            }
+        }
+
+        fn finish_interrupted(&self) -> crate::loops::adapters::StreamState {
+            self.stream_state()
+        }
+
+        fn cancel(&mut self) -> Result<()> {
+            self.cancelled = true;
+            Ok(())
+        }
+
+        fn has_active_turn(&self) -> bool {
+            false
+        }
+
+        fn shutdown(&mut self) -> Result<()> {
+            *self.shutdowns.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    type LaunchedSessions = Arc<Mutex<Vec<(Provider, Option<String>)>>>;
+
+    struct FakeInteractiveLauncher {
+        session: Option<Box<dyn InteractiveIo>>,
+        launched: LaunchedSessions,
+    }
+
+    impl InteractiveLauncher for FakeInteractiveLauncher {
+        fn launch(
+            &mut self,
+            provider: Provider,
+            model: Option<&str>,
+            _sandboxed: &SandboxedCommand,
+        ) -> Result<Box<dyn InteractiveIo>> {
+            self.launched
+                .lock()
+                .unwrap()
+                .push((provider, model.map(str::to_string)));
+            Ok(self
+                .session
+                .take()
+                .expect("FakeInteractiveLauncher used more than once"))
+        }
+    }
+
+    #[test]
+    fn interactive_mode_warns_once_and_collects_usage() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let sb = PassthroughSandbox {
+            bin_dir: tmp.path().join("bin"),
+        };
+        let clock = Arc::new(FakeClock::new());
+        let usage = Usage {
+            turns: Some(3),
+            input_tokens: Some(1_200),
+            output_tokens: Some(240),
+            cache_read_tokens: Some(300),
+            cost_usd: Some(0.02),
+        };
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let launched = Arc::new(Mutex::new(Vec::new()));
+        let shutdowns = Arc::new(Mutex::new(0u32));
+        let events = VecDeque::from([
+            InteractiveEvent::ToolStarted {
+                id: "t1".to_string(),
+                name: "bash".to_string(),
+            },
+            InteractiveEvent::Activity {
+                event: "step 1".to_string(),
+            },
+            InteractiveEvent::Activity {
+                event: "step 2".to_string(),
+            },
+            InteractiveEvent::Activity {
+                event: "step 3".to_string(),
+            },
+            InteractiveEvent::Activity {
+                event: "step 4".to_string(),
+            },
+            InteractiveEvent::Activity {
+                event: "step 5".to_string(),
+            },
+            InteractiveEvent::ToolFinished {
+                id: "t1".to_string(),
+                name: "bash".to_string(),
+            },
+            InteractiveEvent::UsageUpdated(usage.clone()),
+            InteractiveEvent::TurnComplete {
+                usage: usage.clone(),
+                error: None,
+            },
+        ]);
+        let session = FakeInteractiveSession {
+            events,
+            sent: sent.clone(),
+            usage: usage.clone(),
+            open_tools: Vec::new(),
+            clock: clock.clone(),
+            advance_ms: 45_000,
+            stall_when_empty: false,
+            cancelled: false,
+            shutdowns: shutdowns.clone(),
+        };
+        let launcher = FakeInteractiveLauncher {
+            session: Some(Box::new(session)),
+            launched: launched.clone(),
+        };
+
+        let mut stage = wrc_workflow(1).stages[0].clone();
+        stage.provider = Some(Provider::Claude);
+        let cancel = AtomicBool::new(false);
+        let pulse = |_active: bool| {};
+        let log_path = tmp.path().join("interactive.log");
+        let result = ProcessStageRunner::new(&sb, &clock)
+            .with_execution_mode(ExecutionMode::Interactive)
+            .with_warn_before_timeout(Duration::from_secs(300))
+            .with_interactive_launcher(Box::new(launcher))
+            .run(StageRequest {
+                run_id: "20261125-000000-tst0",
+                cycle: 1,
+                exec_seq: 1,
+                stage: &stage,
+                command_override: None,
+                choice: Some(ModelChoice {
+                    provider: Provider::Claude,
+                    model: None,
+                }),
+                workspace: ws.path(),
+                prompt: "faça algo",
+                log_path: &log_path,
+                limits: Limits {
+                    timeout: Duration::from_secs(600),
+                    stall: Duration::from_secs(3_600),
+                },
+                tool_stall: Duration::from_secs(3_600),
+                cancel: &cancel,
+                pulse: &pulse,
+            });
+
+        assert_eq!(result.outcome, StageOutcome::Ok);
+        assert_eq!(result.usage, usage);
+        assert_eq!(result.error, None);
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.first().map(String::as_str), Some("faça algo"));
+        let warnings: Vec<&String> = sent
+            .iter()
+            .filter(|message| message.contains("limite da etapa"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "sent: {sent:?}");
+        assert!(
+            warnings[0].contains("Faltam")
+                && warnings[0].contains("salve o progresso")
+                && warnings[0].contains("rode apenas os testes direcionados"),
+            "{}",
+            warnings[0]
+        );
+        assert_eq!(
+            launched.lock().unwrap().as_slice(),
+            &[(Provider::Claude, None)]
+        );
+        assert_eq!(
+            *shutdowns.lock().unwrap(),
+            1,
+            "a completed turn must close stdin and reap the child exactly once"
+        );
+    }
+
+    #[test]
+    fn interactive_mode_records_open_tools_when_it_stalls() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let sb = PassthroughSandbox {
+            bin_dir: tmp.path().join("bin"),
+        };
+        let clock = Arc::new(FakeClock::new());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let session = FakeInteractiveSession {
+            events: VecDeque::from([InteractiveEvent::ToolStarted {
+                id: "t1".to_string(),
+                name: "bash".to_string(),
+            }]),
+            sent,
+            usage: Usage::default(),
+            open_tools: Vec::new(),
+            clock: clock.clone(),
+            advance_ms: 60_000,
+            stall_when_empty: true,
+            cancelled: false,
+            shutdowns: Arc::new(Mutex::new(0u32)),
+        };
+        let launcher = FakeInteractiveLauncher {
+            session: Some(Box::new(session)),
+            launched: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        let mut stage = wrc_workflow(1).stages[0].clone();
+        stage.provider = Some(Provider::Claude);
+        let cancel = AtomicBool::new(false);
+        let pulse = |_active: bool| {};
+        let log_path = tmp.path().join("interactive-stall.log");
+        let result = ProcessStageRunner::new(&sb, &clock)
+            .with_execution_mode(ExecutionMode::Interactive)
+            .with_interactive_launcher(Box::new(launcher))
+            .run(StageRequest {
+                run_id: "20261125-000000-tst0",
+                cycle: 1,
+                exec_seq: 1,
+                stage: &stage,
+                command_override: None,
+                choice: Some(ModelChoice {
+                    provider: Provider::Claude,
+                    model: None,
+                }),
+                workspace: ws.path(),
+                prompt: "faça algo",
+                log_path: &log_path,
+                limits: Limits {
+                    timeout: Duration::from_secs(3_600),
+                    stall: Duration::from_secs(60),
+                },
+                tool_stall: Duration::from_secs(200),
+                cancel: &cancel,
+                pulse: &pulse,
+            });
+
+        assert_eq!(result.outcome, StageOutcome::Stalled);
+        let stop = result.stop.expect("a stalled interactive stage records a stop");
+        assert_eq!(stop.running_tools, Some(vec!["bash".to_string()]));
+        assert_eq!(stop.limit, Some(StopLimit::ToolStall));
+        assert!(stop.silent_ms >= 200_000, "silent_ms {}", stop.silent_ms);
+        assert!(
+            stop.last_output_at_ms.is_some(),
+            "an event was streamed before the stall"
+        );
+    }
+
+    #[test]
+    fn interactive_mode_stall_without_events_keeps_output_unset_for_fallback() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let sb = PassthroughSandbox {
+            bin_dir: tmp.path().join("bin"),
+        };
+        let clock = Arc::new(FakeClock::new());
+        let session = FakeInteractiveSession {
+            events: VecDeque::new(),
+            sent: Arc::new(Mutex::new(Vec::new())),
+            usage: Usage::default(),
+            open_tools: Vec::new(),
+            clock: clock.clone(),
+            advance_ms: 60_000,
+            stall_when_empty: true,
+            cancelled: false,
+            shutdowns: Arc::new(Mutex::new(0u32)),
+        };
+        let launcher = FakeInteractiveLauncher {
+            session: Some(Box::new(session)),
+            launched: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        let mut stage = wrc_workflow(1).stages[0].clone();
+        stage.provider = Some(Provider::Claude);
+        let cancel = AtomicBool::new(false);
+        let pulse = |_active: bool| {};
+        let log_path = tmp.path().join("interactive-silent-stall.log");
+        let result = ProcessStageRunner::new(&sb, &clock)
+            .with_execution_mode(ExecutionMode::Interactive)
+            .with_interactive_launcher(Box::new(launcher))
+            .run(StageRequest {
+                run_id: "20261125-000000-tst0",
+                cycle: 1,
+                exec_seq: 1,
+                stage: &stage,
+                command_override: None,
+                choice: Some(ModelChoice {
+                    provider: Provider::Claude,
+                    model: None,
+                }),
+                workspace: ws.path(),
+                prompt: "faça algo",
+                log_path: &log_path,
+                limits: Limits {
+                    timeout: Duration::from_secs(3_600),
+                    stall: Duration::from_secs(60),
+                },
+                tool_stall: Duration::from_secs(200),
+                cancel: &cancel,
+                pulse: &pulse,
+            });
+
+        assert_eq!(result.outcome, StageOutcome::Stalled);
+        let stop = result
+            .stop
+            .as_ref()
+            .expect("a stalled interactive stage records a stop");
+        assert_eq!(
+            stop.last_output_at_ms, None,
+            "a CLI that never streamed an event has no output timestamp"
+        );
+        assert!(stop.silent_ms >= 60_000, "silent_ms {}", stop.silent_ms);
+        assert!(
+            should_trigger_fallback(&result),
+            "a silent interactive stall must allow fallback"
+        );
+    }
+
+    #[test]
+    fn interactive_mode_extends_the_deadline_with_streamed_progress() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let sb = PassthroughSandbox {
+            bin_dir: tmp.path().join("bin"),
+        };
+        let clock = Arc::new(FakeClock::new());
+        let usage = Usage {
+            turns: Some(1),
+            input_tokens: Some(10),
+            output_tokens: Some(2),
+            cache_read_tokens: None,
+            cost_usd: None,
+        };
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let shutdowns = Arc::new(Mutex::new(0u32));
+        let mut events: VecDeque<InteractiveEvent> = (1..=12)
+            .map(|i| InteractiveEvent::Activity {
+                event: format!("step {i}"),
+            })
+            .collect();
+        events.push_back(InteractiveEvent::UsageUpdated(usage.clone()));
+        events.push_back(InteractiveEvent::TurnComplete {
+            usage: usage.clone(),
+            error: None,
+        });
+        let session = FakeInteractiveSession {
+            events,
+            sent: sent.clone(),
+            usage: usage.clone(),
+            open_tools: Vec::new(),
+            clock: clock.clone(),
+            advance_ms: 60_000,
+            stall_when_empty: false,
+            cancelled: false,
+            shutdowns: shutdowns.clone(),
+        };
+        let launcher = FakeInteractiveLauncher {
+            session: Some(Box::new(session)),
+            launched: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        let mut stage = wrc_workflow(1).stages[0].clone();
+        stage.provider = Some(Provider::Claude);
+        let cancel = AtomicBool::new(false);
+        let pulse = |_active: bool| {};
+        let log_path = tmp.path().join("interactive-budget.log");
+        let mut budget = ToolTimeoutBudget::new(Duration::from_secs(900), Duration::from_secs(300));
+        let result = ProcessStageRunner::new(&sb, &clock)
+            .with_execution_mode(ExecutionMode::Interactive)
+            .with_warn_before_timeout(Duration::from_secs(60))
+            .with_interactive_launcher(Box::new(launcher))
+            .run_with_budget(
+                StageRequest {
+                    run_id: "20261125-000000-tst0",
+                    cycle: 1,
+                    exec_seq: 1,
+                    stage: &stage,
+                    command_override: None,
+                    choice: Some(ModelChoice {
+                        provider: Provider::Claude,
+                        model: None,
+                    }),
+                    workspace: ws.path(),
+                    prompt: "faça algo",
+                    log_path: &log_path,
+                    limits: Limits {
+                        timeout: Duration::from_secs(300),
+                        stall: Duration::from_secs(3_600),
+                    },
+                    tool_stall: Duration::from_secs(3_600),
+                    cancel: &cancel,
+                    pulse: &pulse,
+                },
+                Some(&mut budget),
+            );
+
+        assert_eq!(result.outcome, StageOutcome::Ok, "{:?}", result.error);
+        assert_eq!(result.usage, usage);
+        assert_eq!(
+            budget.extensions_granted, 2,
+            "streamed progress must slide the deadline up to the cap"
+        );
+        assert!(!budget.tool_active_at_timeout);
+        let warnings = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|message| message.contains("limite da etapa"))
+            .count();
+        assert_eq!(warnings, 1, "the warning is sent exactly once");
+        assert_eq!(*shutdowns.lock().unwrap(), 1);
     }
 
     fn base_defaults() -> RoleDefaults {

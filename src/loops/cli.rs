@@ -20,6 +20,7 @@ use crate::loops::config::{
     load_project_loops_config, parse_loops_config, BuildCacheConfig, BuildCachePromote,
     DirtyTreeCheck, LoopsConfig, PreflightConfig, PreflightMode, ProjectCachesConfig,
     RetentionConfig, SandboxConfig, DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_HEAVY,
+    DEFAULT_WARN_BEFORE_TIMEOUT_SECS,
 };
 use crate::loops::disk::{
     apply_on_finish_retention, check_min_free_disk, format_bytes_human, free_disk_bytes,
@@ -28,7 +29,9 @@ use crate::loops::disk::{
 };
 use crate::loops::heavy_queue::FlockHeavyQueue;
 use crate::loops::home_promote::{promote_home_downloads, prune_regenerable_home_overlay_dirs};
-use crate::loops::engine::{Engine, EngineConfig, EvidenceRecorder, ProcessStageRunner};
+use crate::loops::engine::{
+    Engine, EngineConfig, EvidenceRecorder, ExecutionMode, ProcessStageRunner,
+};
 use crate::loops::evidence::{
     compute_account_identity, compute_executable_identity, hex_decode_32, hex_encode,
     AccountIdentityInput, CliIdentity, EvidenceStore,
@@ -147,6 +150,9 @@ pub enum LoopCommands {
         /// Override CLI/model for a stage (stage=cli[:model])
         #[arg(long = "use")]
         use_overrides: Vec<String>,
+        /// Validate that the workflow providers expose the structured interactive protocol
+        #[arg(long)]
+        interactive: bool,
     },
     /// Inspect or configure models per loop and role
     #[command(args_conflicts_with_subcommands = true)]
@@ -186,6 +192,9 @@ pub enum LoopCommands {
         /// Override CLI/model for a stage (stage=cli[:model])
         #[arg(long = "use")]
         use_overrides: Vec<String>,
+        /// Run LLM stages as long-lived structured sessions (no PTY)
+        #[arg(long)]
+        interactive: bool,
         /// Start the engine in a Herdr terminal and return only the RUN_ID
         #[arg(long)]
         detach: bool,
@@ -230,6 +239,9 @@ pub enum LoopCommands {
         /// Explicitly resume starting from this loop stage
         #[arg(long)]
         from_stage: Option<String>,
+        /// Run LLM stages as long-lived structured sessions (no PTY)
+        #[arg(long)]
+        interactive: bool,
         /// Start the engine in a Herdr terminal and return only the new RUN_ID
         #[arg(long)]
         detach: bool,
@@ -412,6 +424,10 @@ fn default_frozen_max_heavy() -> u32 {
     DEFAULT_MAX_HEAVY
 }
 
+fn default_warn_before_timeout_secs() -> u64 {
+    DEFAULT_WARN_BEFORE_TIMEOUT_SECS
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct FrozenRunConfig {
     run_id: String,
@@ -434,6 +450,12 @@ struct FrozenRunConfig {
     workspace: FrozenWorkspaceMeta,
     /// `PATH` the CLIs were verified with: a Herdr terminal has its own.
     path: Option<String>,
+    #[serde(default)]
+    execution_mode: ExecutionMode,
+    #[serde(default = "default_warn_before_timeout_secs")]
+    warn_before_timeout_secs: u64,
+    #[serde(default)]
+    expected_build_secs: Option<u64>,
     #[serde(default)]
     start_cycle: Option<u32>,
     #[serde(default)]
@@ -2662,6 +2684,7 @@ fn auth_loops_config(paths: &CockpitPaths) -> Result<LoopsConfig, LoopError> {
             defaults: RoleDefaults::default(),
             preflight: PreflightConfig::default(),
             agy_warning: true,
+            warn_before_timeout_secs: DEFAULT_WARN_BEFORE_TIMEOUT_SECS,
             dirty_tree_policy: crate::loops::config::DirtyTreePolicy::default(),
             dirty_tree_ignore: crate::loops::config::DEFAULT_DIRTY_TREE_IGNORE
                 .iter()
@@ -3047,11 +3070,52 @@ fn check_header(workflow: &str, kind: &str) -> String {
     format!("Workflow '{workflow}' válido (sandbox: {kind}).")
 }
 
+fn interactive_providers(wf: &Workflow) -> Vec<Provider> {
+    let mut providers = BTreeSet::new();
+    for stage in &wf.stages {
+        if stage.is_command() {
+            continue;
+        }
+        if let Some(provider) = stage.provider {
+            providers.insert(provider);
+        }
+        // A fallback or a later escalation can switch the stage to another provider
+        // mid-run, so the preflight must validate those CLIs before spending tokens.
+        for choice in &stage.fallback {
+            providers.insert(choice.provider);
+        }
+        for escalation in &stage.escalate {
+            providers.insert(escalation.choice.provider);
+        }
+    }
+    providers.into_iter().collect()
+}
+
+fn ensure_interactive_support_with<F>(wf: &Workflow, mut probe: F) -> Result<()>
+where
+    F: FnMut(Provider) -> Result<()>,
+{
+    for provider in interactive_providers(wf) {
+        probe(provider).with_context(|| {
+            format!(
+                "provider '{}' não expõe o protocolo estruturado necessário ao modo interativo",
+                provider.as_str()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn ensure_interactive_support(wf: &Workflow) -> Result<()> {
+    ensure_interactive_support_with(wf, crate::loops::interactive::check_interactive_support)
+}
+
 fn cmd_check(
     paths: &CockpitPaths,
     workflow_name: &str,
     live: bool,
     use_overrides_raw: &[String],
+    interactive: bool,
 ) -> Result<(), LoopError> {
     let repo = try_find_git_repo_root();
 
@@ -3082,6 +3146,10 @@ fn cmd_check(
         &cfg.defaults,
     )
     .map_err(|errs| LoopError::usage(errs.join("\n")))?;
+    if interactive {
+        ensure_interactive_support(&resolution.workflow)
+            .map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    }
     let opencode_key = opencode_key_for(&resolution.workflow);
     let extra = collect_extra_secrets(opencode_key.as_deref());
     let pi_install = pi_managed_install(&paths.home_dir, std::env::var_os("PATH").as_deref());
@@ -3829,6 +3897,7 @@ async fn cmd_run(
     strict: bool,
     max_cycles: Option<u32>,
     use_overrides_raw: Vec<String>,
+    interactive: bool,
     detach: bool,
     caller_flag: Option<String>,
     verbose: bool,
@@ -3901,12 +3970,20 @@ async fn cmd_run(
         return Err(LoopError::usage("a tarefa (prompt) não pode estar vazia"));
     }
 
-    let parsed_input_fm = if input_file.is_some() {
+    let parsed_input_fm = if input_file.is_some() || bound_ticket.is_some() {
         crate::tickets::markdown::parse_ticket_markdown(&input_prompt)
             .ok()
             .map(|p| p.frontmatter)
     } else {
         None
+    };
+    let expected_build_secs = parsed_input_fm
+        .as_ref()
+        .and_then(|fm| fm.expected_build_secs);
+    let execution_mode = if interactive {
+        ExecutionMode::Interactive
+    } else {
+        ExecutionMode::Headless
     };
 
     let workflow_name = workflow_arg
@@ -4018,6 +4095,10 @@ async fn cmd_run(
     }
     if commit_on_pass {
         resolution.workflow.commit_on_pass = true;
+    }
+    if execution_mode.is_interactive() {
+        ensure_interactive_support(&resolution.workflow)
+            .map_err(|e| LoopError::usage(format!("{e:#}")))?;
     }
     // What is confirmed is the repository's choices, the same ones `models confirm` records,
     // whatever `--use` replaces in this run.
@@ -4283,6 +4364,9 @@ async fn cmd_run(
         evidence_salt: Some(hex_encode(&frozen_salt)),
         workspace: ws_meta,
         path: std::env::var("PATH").ok(),
+        execution_mode,
+        warn_before_timeout_secs: cfg.warn_before_timeout_secs,
+        expected_build_secs,
         start_cycle: None,
         start_stage: None,
         resumed_from: None,
@@ -4561,6 +4645,7 @@ async fn cmd_resume(
     note: Option<String>,
     note_file: Option<PathBuf>,
     from_stage: Option<String>,
+    interactive: bool,
     detach: bool,
     caller_flag: Option<String>,
     verbose: bool,
@@ -4597,6 +4682,11 @@ async fn cmd_resume(
             "frozen.json inválido na execução '{parent_run_id}': {e:#}"
         ))
     })?;
+    let execution_mode = if interactive {
+        ExecutionMode::Interactive
+    } else {
+        parent_frozen.execution_mode
+    };
 
     if parent_state.status == RunStatus::Pass {
         return Err(LoopError::usage(format!(
@@ -4635,6 +4725,10 @@ async fn cmd_resume(
         model_sources.insert(stage_id.clone(), ModelSource::RunFlag);
     }
 
+    if execution_mode.is_interactive() {
+        ensure_interactive_support(&workflow)
+            .map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    }
     let resume_pt = compute_resume_point(
         &workflow,
         &parent_state,
@@ -4957,6 +5051,9 @@ async fn cmd_resume(
         evidence_salt: Some(hex_encode(&frozen_salt)),
         workspace: ws_meta,
         path: std::env::var("PATH").ok(),
+        execution_mode,
+        warn_before_timeout_secs: cfg.warn_before_timeout_secs,
+        expected_build_secs: parent_frozen.expected_build_secs,
         start_cycle: Some(resume_pt.start_cycle),
         start_stage: Some(resume_pt.start_stage),
         resumed_from: Some(parent_run_id),
@@ -5370,7 +5467,9 @@ async fn run_frozen_engine_with_cancel(
         let clock = SystemClock::new();
         let runner = ProcessStageRunner::new(sandbox.as_ref(), &clock)
             .with_opencode_api_key(opencode_key)
-            .with_extra_secrets(secrets_for_thread.clone());
+            .with_extra_secrets(secrets_for_thread.clone())
+            .with_execution_mode(frozen.execution_mode)
+            .with_warn_before_timeout(Duration::from_secs(frozen.warn_before_timeout_secs));
         let ws = GitWorkspace::from_frozen(frozen.workspace);
         let resume_cfg = (
             frozen.resumed_from,
@@ -5403,6 +5502,7 @@ async fn run_frozen_engine_with_cancel(
         let mut engine = Engine::new(cfg, ws, runner, SystemClock::new())
             .with_model_sources(frozen.model_sources)
             .with_preflight(frozen.preflight)
+            .with_expected_build_secs(frozen.expected_build_secs)
             .with_evidence_recorder(recorder)
             .with_extra_secrets(secrets_for_thread)
             .with_heavy_queue(
@@ -6994,7 +7094,8 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
             workflow,
             live,
             use_overrides,
-        } => cmd_check(paths, &workflow, live, &use_overrides).map(|()| EXIT_PASS),
+            interactive,
+        } => cmd_check(paths, &workflow, live, &use_overrides, interactive).map(|()| EXIT_PASS),
         LoopCommands::Models { action, workflow } => {
             cmd_models(paths, action, workflow).map(|()| EXIT_PASS)
         }
@@ -7008,6 +7109,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
             strict,
             max_cycles,
             use_overrides,
+            interactive,
             detach,
             caller,
             verbose,
@@ -7026,6 +7128,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
                 strict,
                 max_cycles,
                 use_overrides,
+                interactive,
                 detach,
                 caller,
                 verbose,
@@ -7044,6 +7147,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
             note,
             note_file,
             from_stage,
+            interactive,
             detach,
             caller,
             verbose,
@@ -7057,6 +7161,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
                 note,
                 note_file,
                 from_stage,
+                interactive,
                 detach,
                 caller,
                 verbose,
@@ -8263,6 +8368,127 @@ mod tests {
         assert_eq!(err, "pi ausente");
     }
 
+    fn frozen_for_test(wf: Workflow, expected_build_secs: Option<u64>) -> FrozenRunConfig {
+        FrozenRunConfig {
+            run_id: "r-test".to_string(),
+            workflow: wf,
+            roles: BTreeMap::from([("worker".to_string(), "work".to_string())]),
+            input_prompt: "fix".to_string(),
+            sandbox_kind: "inherited".to_string(),
+            sandbox: SandboxConfig::Inherited,
+            env_pass: Vec::new(),
+            sandbox_exposures: Vec::new(),
+            branch: "loop/full-wf-r-test".to_string(),
+            base_commit: Some("abc".to_string()),
+            caller: None,
+            model_sources: BTreeMap::new(),
+            preflight: Vec::new(),
+            evidence_identities: BTreeMap::new(),
+            evidence_salt: None,
+            workspace: FrozenWorkspaceMeta {
+                main_git_dir: PathBuf::from("/tmp/repo/.git"),
+                workspace_path: PathBuf::from("/tmp/ws"),
+                index_file: PathBuf::from("/tmp/idx"),
+                branch: "loop/full-wf-r-test".to_string(),
+                base_commit: "abc".to_string(),
+                base_tree: "def".to_string(),
+                base_gitlinks: BTreeMap::new(),
+                disabled_filters: Vec::new(),
+                lfs_enabled: false,
+                cache_paths: Vec::new(),
+            },
+            path: None,
+            execution_mode: ExecutionMode::Interactive,
+            warn_before_timeout_secs: 120,
+            expected_build_secs,
+            start_cycle: None,
+            start_stage: None,
+            resumed_from: None,
+            parent_branch: None,
+            allowed_files: Vec::new(),
+            domain_skills: BTreeMap::new(),
+            build_cache: None,
+            build_cache_project_id: None,
+            project_caches: None,
+            project_id: None,
+            retention: RetentionConfig::default(),
+            max_heavy: DEFAULT_MAX_HEAVY,
+            inherited_caches: false,
+        }
+    }
+
+    #[test]
+    fn ticket_expected_build_widens_the_frozen_effective_cap() {
+        let md = "---\nid: \"05\"\ntitle: t\nstatus: ready\nexpected_build: \"1h\"\n---\nbody\n";
+        let expected = crate::tickets::markdown::parse_ticket_markdown(md)
+            .expect("valid ticket frontmatter")
+            .frontmatter
+            .expected_build_secs;
+        assert_eq!(expected, Some(3600));
+
+        let frozen = frozen_for_test(test_workflow_for_resume(), expected);
+        assert_eq!(frozen.expected_build_secs, Some(3600));
+        let effective = frozen
+            .workflow
+            .effective_stage_timeouts("implement", frozen.expected_build_secs);
+        assert_eq!(effective.tool_timeout_cap_secs, 3600);
+        assert!(effective.max_duration_secs >= 3600);
+    }
+
+    #[test]
+    fn interactive_support_is_validated_before_any_run() {
+        let mut wf = test_workflow_for_resume();
+        wf.stages[1].provider = Some(Provider::Pi);
+        wf.stages[1].model = Some("opencode-go/glm-5.3".to_string());
+
+        let mut probed = Vec::new();
+        let err = ensure_interactive_support_with(&wf, |provider| {
+            probed.push(provider);
+            if provider == Provider::Pi {
+                bail!("'pi' não expõe '--mode rpc'");
+            }
+            Ok(())
+        })
+        .expect_err("unsupported provider must fail before spending tokens");
+
+        assert_eq!(probed.len(), 2, "{probed:?}");
+        assert!(probed.contains(&Provider::Claude));
+        assert!(probed.contains(&Provider::Pi));
+        let text = format!("{err:#}");
+        assert!(text.contains("pi"), "{text}");
+        assert!(text.contains("modo interativo"), "{text}");
+    }
+
+    #[test]
+    fn interactive_support_covers_fallback_and_escalate_providers() {
+        let mut wf = test_workflow_for_resume();
+        wf.stages[0].provider = Some(Provider::Claude);
+        wf.stages[0].fallback = vec![ModelChoice {
+            provider: Provider::Agy,
+            model: None,
+        }];
+        wf.stages[0].escalate = vec![crate::loops::models::CycleEscalation {
+            from_cycle: 2,
+            choice: ModelChoice {
+                provider: Provider::Pi,
+                model: Some("opencode-go/glm-5.3".to_string()),
+            },
+        }];
+
+        let mut probed = Vec::new();
+        ensure_interactive_support_with(&wf, |provider| {
+            probed.push(provider);
+            Ok(())
+        })
+        .expect("all providers are supported");
+
+        assert_eq!(
+            probed,
+            vec![Provider::Claude, Provider::Agy, Provider::Pi],
+            "fallback and escalate providers must be validated too"
+        );
+    }
+
     #[test]
     fn frozen_run_config_roundtrips_command_fallback_escalate_and_timeout() {
         use crate::loops::models::CycleEscalation;
@@ -8341,53 +8567,14 @@ mod tests {
             ],
         };
 
-        let frozen = FrozenRunConfig {
-            run_id: "r-test".to_string(),
-            workflow: wf.clone(),
-            roles: BTreeMap::from([("worker".to_string(), "work".to_string())]),
-            input_prompt: "fix".to_string(),
-            sandbox_kind: "inherited".to_string(),
-            sandbox: SandboxConfig::Inherited,
-            env_pass: Vec::new(),
-            sandbox_exposures: Vec::new(),
-            branch: "loop/full-wf-r-test".to_string(),
-            base_commit: Some("abc".to_string()),
-            caller: None,
-            model_sources: BTreeMap::new(),
-            preflight: Vec::new(),
-            evidence_identities: BTreeMap::new(),
-            evidence_salt: None,
-            workspace: FrozenWorkspaceMeta {
-                main_git_dir: PathBuf::from("/tmp/repo/.git"),
-                workspace_path: PathBuf::from("/tmp/ws"),
-                index_file: PathBuf::from("/tmp/idx"),
-                branch: "loop/full-wf-r-test".to_string(),
-                base_commit: "abc".to_string(),
-                base_tree: "def".to_string(),
-                base_gitlinks: BTreeMap::new(),
-                disabled_filters: Vec::new(),
-                lfs_enabled: false,
-                cache_paths: Vec::new(),
-            },
-            path: None,
-            start_cycle: None,
-            start_stage: None,
-            resumed_from: None,
-            parent_branch: None,
-            allowed_files: Vec::new(),
-            domain_skills: BTreeMap::new(),
-            build_cache: None,
-            build_cache_project_id: None,
-            project_caches: None,
-            project_id: None,
-            retention: RetentionConfig::default(),
-            max_heavy: DEFAULT_MAX_HEAVY,
-            inherited_caches: false,
-        };
+        let frozen = frozen_for_test(wf.clone(), Some(2400));
 
         let json = serde_json::to_string(&frozen).unwrap();
         let decoded: FrozenRunConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.workflow, wf);
+        assert_eq!(decoded.execution_mode, ExecutionMode::Interactive);
+        assert_eq!(decoded.warn_before_timeout_secs, 120);
+        assert_eq!(decoded.expected_build_secs, Some(2400));
     }
 
     #[test]
@@ -8852,8 +9039,27 @@ mod tests {
                 workflow: None,
                 ticket: Some(ref t),
                 detach: true,
+                interactive: false,
                 ..
             } if t == "ui/01"
+        ));
+        let run_interactive =
+            TestLoopCli::try_parse_from(["loop", "run", "wf", "task", "--interactive"]).unwrap();
+        assert!(matches!(
+            run_interactive.cmd,
+            LoopCommands::Run {
+                interactive: true,
+                ..
+            }
+        ));
+        let check_interactive =
+            TestLoopCli::try_parse_from(["loop", "check", "wf", "--interactive"]).unwrap();
+        assert!(matches!(
+            check_interactive.cmd,
+            LoopCommands::Check {
+                interactive: true,
+                ..
+            }
         ));
         assert!(TestLoopCli::try_parse_from([
             "loop",
@@ -8895,6 +9101,15 @@ mod tests {
                 verbose: true,
                 ..
             } if run_id == "r-123" && n == "fix test" && st == "review"
+        ));
+        let resume_interactive =
+            TestLoopCli::try_parse_from(["loop", "resume", "r-123", "--interactive"]).unwrap();
+        assert!(matches!(
+            resume_interactive.cmd,
+            LoopCommands::Resume {
+                interactive: true,
+                ..
+            }
         ));
         assert!(TestLoopCli::try_parse_from([
             "loop",

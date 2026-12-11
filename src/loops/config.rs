@@ -7,6 +7,8 @@ use std::path::{Component, Path, PathBuf};
 pub const DEFAULT_MAX_CONCURRENT: u32 = 2;
 pub const DEFAULT_MAX_HEAVY: u32 = 1;
 pub const DEFAULT_KEEP_ESCALATED_SECS: u64 = 48 * 3600;
+/// How long before the effective stage limit the interactive mode warns the agent.
+pub const DEFAULT_WARN_BEFORE_TIMEOUT_SECS: u64 = 5 * 60;
 pub const UNSANDBOXED_GATE_ERROR: &str = "sandbox 'none' exige allow_unsandboxed = true em ~/.config/tchelvis/loops.toml: o agente roda sem isolamento, com seu HOME, sua rede e seus terminais";
 
 /// Where tchelvis keeps its own configuration and state: never visible to a stage.
@@ -361,6 +363,19 @@ impl TomlDuration {
         }
         Ok(secs)
     }
+
+    /// Like [`TomlDuration::to_secs`], but `0` is accepted so a setting can be disabled.
+    fn to_secs_allow_zero(&self, key: &str) -> Result<u64> {
+        let secs = match self {
+            Self::Int(v) => u64::try_from(*v)
+                .map_err(|_| anyhow::anyhow!("duração inválida em '{key}': {v}"))?,
+            Self::Str(s) => parse_duration_secs(s)?,
+        };
+        if secs > MAX_TIMEOUT_SECS {
+            bail!("duração em '{key}' deve estar entre 0 e {MAX_TIMEOUT_SECS} (recebido {secs})");
+        }
+        Ok(secs)
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -572,6 +587,8 @@ pub struct LoopsConfig {
     /// Ask before a run drives `agy` (see `loops::agy_notice`); `false` skips the question.
     #[serde(default = "default_agy_warning")]
     pub agy_warning: bool,
+    #[serde(default = "default_warn_before_timeout_secs")]
+    pub warn_before_timeout_secs: u64,
     #[serde(default)]
     pub dirty_tree_policy: DirtyTreePolicy,
     #[serde(default = "default_dirty_tree_ignore")]
@@ -580,6 +597,10 @@ pub struct LoopsConfig {
 
 fn default_agy_warning() -> bool {
     true
+}
+
+fn default_warn_before_timeout_secs() -> u64 {
+    DEFAULT_WARN_BEFORE_TIMEOUT_SECS
 }
 
 fn default_dirty_tree_ignore() -> Vec<String> {
@@ -612,6 +633,8 @@ struct RawLoopsConfig {
     preflight: RawPreflightConfig,
     #[serde(default = "default_agy_warning")]
     agy_warning: bool,
+    #[serde(default)]
+    warn_before_timeout: Option<TomlDuration>,
     #[serde(default)]
     dirty_tree_policy: DirtyTreePolicy,
     #[serde(default = "default_dirty_tree_ignore")]
@@ -977,6 +1000,12 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
             valid_hours: parsed.preflight.valid_hours,
         },
         agy_warning: parsed.agy_warning,
+        warn_before_timeout_secs: parsed
+            .warn_before_timeout
+            .as_ref()
+            .map(|d| d.to_secs_allow_zero("warn_before_timeout"))
+            .transpose()?
+            .unwrap_or(DEFAULT_WARN_BEFORE_TIMEOUT_SECS),
         dirty_tree_policy: parsed.dirty_tree_policy,
         dirty_tree_ignore,
     })
