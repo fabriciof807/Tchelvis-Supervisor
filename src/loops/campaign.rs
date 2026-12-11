@@ -399,6 +399,21 @@ impl CampaignEngine {
         let id = validate_campaign_id(&options.id)?;
         let prefix = normalize_integration_prefix(&options.integration_prefix)?;
         options.auto_merge.validate(&prefix)?;
+        let repo_root_canon = canonical_or_owned(repo_root);
+        let tickets = store.list_tickets(
+            Some(repo_root_canon.as_str()),
+            Some(options.feature.as_str()),
+            None,
+        )?;
+        let cycles = crate::tickets::detect_ticket_cycles(&tickets);
+        if !cycles.is_empty() {
+            let formatted: Vec<String> = cycles.iter().map(|c| c.join(" -> ")).collect();
+            bail!(
+                "ciclo detectado nas dependências dos tickets da campanha '{}': {}",
+                options.feature,
+                formatted.join("; ")
+            );
+        }
         let integration_branch = options.auto_merge.effective_into(&id, &prefix)?;
         let worktree_path = options
             .worktree_path
@@ -410,7 +425,7 @@ impl CampaignEngine {
         let config_json = serde_json::to_string(&config)?;
         let record = store.upsert_campaign(&CampaignRecord {
             id: id.clone(),
-            repo_root: canonical_or_owned(repo_root),
+            repo_root: repo_root_canon,
             feature: options.feature.clone(),
             integration_branch,
             worktree_path: worktree_path.to_string_lossy().to_string(),

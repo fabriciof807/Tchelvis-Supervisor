@@ -260,21 +260,22 @@ fn stop_active_loops(
     )?;
     let mut stopped = 0usize;
     for ticket in tickets {
+        if ticket.status != TicketStatus::Running {
+            continue;
+        }
         if let Some(run_id) = ticket.active_loop_run_id.as_deref() {
             let _ = (hooks.stop_loop)(run_id);
             stopped += 1;
         }
-        if ticket.status == TicketStatus::Running {
-            store.update_ticket(
-                &ticket.id,
-                &TicketPatch {
-                    status: Some(TicketStatus::Ready),
-                    active_loop_run_id: Some(None),
-                    ..Default::default()
-                },
-                now_ms(),
-            )?;
-        }
+        store.update_ticket(
+            &ticket.id,
+            &TicketPatch {
+                status: Some(TicketStatus::Ready),
+                active_loop_run_id: Some(None),
+                ..Default::default()
+            },
+            now_ms(),
+        )?;
     }
     Ok(stopped)
 }
@@ -366,6 +367,21 @@ pub fn run_command(
             detach,
         } => {
             let id = validate_campaign_id(&campaign)?;
+            let options = options_for(repo, state_dir, &id, max_parallel, auto_merge, from_ref.clone())?;
+            let repo_canon = fs::canonicalize(repo)
+                .unwrap_or_else(|_| repo.to_path_buf())
+                .to_string_lossy()
+                .to_string();
+            let tickets = store.list_tickets(Some(repo_canon.as_str()), Some(options.feature.as_str()), None)?;
+            let cycles = crate::tickets::detect_ticket_cycles(&tickets);
+            if !cycles.is_empty() {
+                let formatted: Vec<String> = cycles.iter().map(|c| c.join(" -> ")).collect();
+                bail!(
+                    "ciclo detectado nas dependências dos tickets da campanha '{}': {}",
+                    options.feature,
+                    formatted.join("; ")
+                );
+            }
             if detach {
                 writeln!(out, "{id}")?;
                 return (hooks.spawn_background)(
@@ -379,7 +395,6 @@ pub fn run_command(
                     },
                 );
             }
-            let options = options_for(repo, state_dir, &id, max_parallel, auto_merge, from_ref)?;
             let mut engine = CampaignEngine::start(store, repo, options)?;
             let branch = engine.record().integration_branch.clone();
             let report = engine.run(dispatcher)?;
@@ -610,6 +625,7 @@ impl LoopDispatcher for SubprocessLoopDispatcher {
         let args = loop_run_args(request, &run_id, self.interactive);
         let output = Command::new(exe)
             .current_dir(&request.repo_root)
+            .env("TCHELVIS_CAMPAIGN_ID", &request.campaign_id)
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1209,5 +1225,129 @@ mod tests {
                 "--interactive",
             ]
         );
+    }
+
+    #[test]
+    fn campaign_run_rejects_dependency_cycles_even_with_detach() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let state = tmp.path().join("state");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let repo_canon = fs::canonicalize(&repo).unwrap().to_string_lossy().to_string();
+        let store = OrchStore::open_in_memory().unwrap();
+        for (id, dep) in [("cyc/01", "cyc/02"), ("cyc/02", "cyc/01")] {
+            store
+                .create_ticket(&TicketRecord {
+                    id: id.into(),
+                    repo_root: repo_canon.clone(),
+                    feature: "cyc".into(),
+                    title: id.into(),
+                    status: TicketStatus::Ready,
+                    blocked_by: vec![dep.into()],
+                    files: vec![],
+                    workflow: None,
+                    gate_cmds: vec![],
+                    domain: vec![],
+                    priority: "normal".into(),
+                    source_path: None,
+                    content_hash: None,
+                    briefing_md: String::new(),
+                    active_loop_run_id: None,
+                    last_cycle: None,
+                    last_stage: None,
+                    last_verdict: None,
+                    summary_md: None,
+                    worktree_path: None,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                })
+                .unwrap();
+        }
+
+        let spawned = std::cell::Cell::new(false);
+        let hooks = Hooks {
+            stop_loop: &|_| Ok(()),
+            spawn_background: &|_, _| {
+                spawned.set(true);
+                Ok(())
+            },
+        };
+        let mut out = Vec::new();
+        let err = run_command(
+            &repo,
+            &state,
+            &store,
+            CampaignCommands::Run {
+                campaign: "cyc".into(),
+                max_parallel: Some(2),
+                auto_merge: false,
+                from_ref: None,
+                interactive: false,
+                detach: true,
+            },
+            &SubprocessLoopDispatcher::new(&repo, &state, false),
+            &hooks,
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("ciclo"), "{err:#}");
+        assert!(!spawned.get(), "detach must not spawn when DAG has a cycle");
+    }
+
+    #[test]
+    fn stop_active_loops_skips_non_running_tickets_with_stale_run_id() {
+        let store = OrchStore::open_in_memory().unwrap();
+        let mk = |id: &str, status: TicketStatus, run_id: Option<&str>| TicketRecord {
+            id: id.into(),
+            repo_root: "/repo".into(),
+            feature: "feat".into(),
+            title: id.into(),
+            status,
+            blocked_by: vec![],
+            files: vec![],
+            workflow: None,
+            gate_cmds: vec![],
+            domain: vec![],
+            priority: "normal".into(),
+            source_path: None,
+            content_hash: None,
+            briefing_md: String::new(),
+            active_loop_run_id: run_id.map(str::to_string),
+            last_cycle: None,
+            last_stage: None,
+            last_verdict: None,
+            summary_md: None,
+            worktree_path: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        store.create_ticket(&mk("feat/01", TicketStatus::Running, Some("run-live"))).unwrap();
+        store.create_ticket(&mk("feat/02", TicketStatus::NeedsDecision, Some("run-done"))).unwrap();
+        store.create_ticket(&mk("feat/03", TicketStatus::Failed, Some("run-fail"))).unwrap();
+
+        let record = CampaignRecord {
+            id: "feat".into(),
+            repo_root: "/repo".into(),
+            feature: "feat".into(),
+            integration_branch: "integration/feat".into(),
+            worktree_path: "/repo/.loops/campaigns/feat".into(),
+            status: "paused".into(),
+            max_parallel: 2,
+            config_json: "{}".into(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let stopped_ids = std::cell::RefCell::new(Vec::new());
+        let hooks = Hooks {
+            stop_loop: &|id| {
+                stopped_ids.borrow_mut().push(id.to_string());
+                Ok(())
+            },
+            spawn_background: &|_, _| Ok(()),
+        };
+        let count = stop_active_loops(&store, &record, &hooks).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(*stopped_ids.borrow(), vec!["run-live".to_string()]);
     }
 }
