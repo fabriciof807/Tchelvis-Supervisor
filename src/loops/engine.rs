@@ -16,6 +16,7 @@ use crate::loops::process::{
     ToolExtensionTracker, ToolTimeoutBudget, ToolWatch, DEFAULT_CPU_DELTA_THRESHOLD_MS,
 };
 use crate::loops::report::{render_report_with_secrets, sanitize_multiline};
+use crate::loops::routing::RoutingNotice;
 use crate::loops::sandbox::{wrap_for_command, wrap_for_provider, Sandbox, SandboxedCommand};
 use crate::loops::state::{
     redact_loop_text, sanitize_single_line, save_state, ActiveStage, CallerInfo, Execution,
@@ -1096,6 +1097,8 @@ pub struct EngineConfig {
     pub cancel: Arc<AtomicBool>,
     pub allowed_files: Vec<String>,
     pub domain_skills: BTreeMap<String, String>,
+    #[doc(hidden)]
+    pub routing_notices: Vec<RoutingNotice>,
 }
 
 fn normalize_rel_path(raw: &str) -> &str {
@@ -1727,6 +1730,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             summary: String::new(),
             active_stage: None,
             resumed_from: self.resumed_from.clone(),
+            routing_notices: self.config.routing_notices.clone(),
         };
 
         let shared = Mutex::new(SharedState {
@@ -3739,6 +3743,7 @@ mod tests {
                     model: None,
                     fallback: Vec::new(),
                     escalate: Vec::new(),
+                    ladder: Vec::new(),
                 },
             );
         }
@@ -3794,6 +3799,7 @@ on_retry = "implement"
             cancel: Arc::new(AtomicBool::new(false)),
             allowed_files: Vec::new(),
             domain_skills: BTreeMap::new(),
+            routing_notices: Vec::new(),
         }
     }
 
@@ -6195,6 +6201,7 @@ on_fail = "gate"
                     model: Some("haiku".to_string()),
                     fallback: Vec::new(),
                     escalate: Vec::new(),
+                    ladder: Vec::new(),
                 },
             );
         }
@@ -7091,6 +7098,95 @@ on_retry = "implement"
     }
 
     #[test]
+    fn ladder_switches_model_on_cycles_two_and_three() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let wf = parse_workflow(
+            r#"
+name = "ladder"
+description = "test"
+max_cycles = 3
+stage_timeout_secs = 60
+stall_secs = 15
+max_duration_secs = 300
+
+[[stages]]
+id = "implement"
+role = "worker"
+ladder = ["claude:haiku", "agy:gemini-4-hydrogen-medium", "claude:claude-sonnet-5-5"]
+edits = true
+next = "review"
+
+[[stages]]
+id = "review"
+role = "reviewer"
+writes = "review.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
+"#,
+            &base_defaults(),
+        )
+        .unwrap();
+
+        let mut runner = ScriptedRunner::new();
+        for (expected, verdict) in [
+            ("claude:haiku", "RETRY"),
+            ("agy:gemini-4-hydrogen-medium", "RETRY"),
+            ("claude:claude-sonnet-5-5", "PASS"),
+        ] {
+            runner.push(move |req| {
+                assert_eq!(req.choice.as_ref().unwrap().display(), expected);
+                ok_result()
+            });
+            runner.push(move |req| {
+                write_out(
+                    req.workspace,
+                    "review.md",
+                    &format!("{verdict}\nVERDICT: {verdict}\n"),
+                );
+                ok_result()
+            });
+        }
+
+        let state = Engine::new(make_config(&tmp, wf), ws, runner, FakeClock::new()).run();
+        assert_eq!(state.status, RunStatus::Pass);
+        assert_eq!(state.executions[0].escalated_from_cycle, None);
+        assert_eq!(state.executions[2].escalated_from_cycle, Some(2));
+        assert_eq!(state.executions[4].escalated_from_cycle, Some(3));
+    }
+
+    #[test]
+    fn routing_notice_is_visible_in_state_and_report() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let mut cfg = make_config(&tmp, wrc_workflow(2));
+        cfg.routing_notices = vec![RoutingNotice {
+            stage_id: "implement".to_string(),
+            from: "claude:haiku".to_string(),
+            to: "agy:gemini".to_string(),
+            consecutive_failures: 3,
+            window_hours: 24,
+        }];
+        let mut runner = ScriptedRunner::new();
+        runner.push(|_| ok_result());
+        runner.push(|req| {
+            write_out(req.workspace, "review.md", "PASS\n");
+            ok_result()
+        });
+        runner.push(|req| {
+            write_out(req.workspace, "critic.md", "PASS\nVERDICT: PASS\n");
+            ok_result()
+        });
+        let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
+        assert_eq!(state.routing_notices.len(), 1);
+        assert_eq!(state.routing_notices[0].stage_id, "implement");
+        let report = render_report_with_secrets(&state, tmp.path(), &[]);
+        assert!(report.contains("Roteamento automático"), "{report}");
+        assert!(report.contains("agy:gemini"), "{report}");
+    }
+
+    #[test]
     fn passed_gates_injected_into_readonly_prompt_and_invalidated_on_edits() {
         let tmp = TempDir::new().unwrap();
         let ws = FakeWorkspace::new(tmp.path().join("ws"));
@@ -7912,6 +8008,7 @@ on_fail = "implement"
                 model: None,
                 fallback: Vec::new(),
                 escalate: Vec::new(),
+                ladder: Vec::new(),
             },
         );
         let raw = r#"

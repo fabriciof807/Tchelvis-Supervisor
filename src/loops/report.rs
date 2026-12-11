@@ -259,6 +259,17 @@ pub fn render_report_with_secrets(state: &RunState, dir: &Path, extra_secrets: &
             let _ = writeln!(out, "- **Motivo:** {clean_reason}");
         }
     }
+    for notice in &state.routing_notices {
+        let _ = writeln!(
+            out,
+            "- **Roteamento automático:** etapa `{}`: `{}` -> `{}` após {} falhas consecutivas não-infra em {}h",
+            sanitize_line(&notice.stage_id, None, extra_secrets),
+            sanitize_line(&notice.from, None, extra_secrets),
+            sanitize_line(&notice.to, None, extra_secrets),
+            notice.consecutive_failures,
+            notice.window_hours,
+        );
+    }
     let clean_summary = sanitize_line(&state.summary, Some(MAX_SUMMARY_CHARS), extra_secrets);
     if !clean_summary.is_empty() {
         let _ = writeln!(out, "- **Resumo final:** {clean_summary}");
@@ -855,6 +866,7 @@ mod tests {
             summary: "ok".to_string(),
             active_stage: None,
             resumed_from: None,
+            routing_notices: Vec::new(),
         };
 
         let md = render_report(&state, tmp.path());
@@ -926,6 +938,7 @@ mod tests {
             summary: format!("summary saw {secret}"),
             active_stage: None,
             resumed_from: None,
+            routing_notices: Vec::new(),
         };
         let md = render_report_with_secrets(&state, tmp.path(), &[secret]);
         assert!(!md.contains(secret), "secret leaked in report:\n{md}");
@@ -1053,6 +1066,7 @@ mod tests {
             summary: "Tudo corrigido com token glpat-abcdefghijklmn".to_string(),
             active_stage: None,
             resumed_from: None,
+            routing_notices: Vec::new(),
         }
     }
 

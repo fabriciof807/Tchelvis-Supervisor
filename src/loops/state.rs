@@ -1,5 +1,6 @@
 use crate::loops::models::ModelSource;
 use crate::loops::preflight::ProbeRecord;
+use crate::loops::routing::RoutingNotice;
 use crate::loops::verdict::{Verdict, MAX_SUMMARY_CHARS};
 use crate::loops::workflow::Provider;
 use crate::model::{sanitize_terminal_text, LoopProgress};
@@ -418,6 +419,9 @@ pub struct RunState {
     pub active_stage: Option<ActiveStage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed_from: Option<String>,
+    /// Evidence-based model demotions applied before this run started.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routing_notices: Vec<RoutingNotice>,
 }
 
 /// Deserialization mirror of [`RunState`], so a legacy `DISK_LOW` status can normalize
@@ -464,6 +468,8 @@ struct RunStateRaw {
     active_stage: Option<ActiveStage>,
     #[serde(default)]
     resumed_from: Option<String>,
+    #[serde(default)]
+    routing_notices: Vec<RoutingNotice>,
 }
 
 impl From<RunStateRaw> for RunState {
@@ -494,6 +500,7 @@ impl From<RunStateRaw> for RunState {
             summary: raw.summary,
             active_stage: raw.active_stage,
             resumed_from: raw.resumed_from,
+            routing_notices: raw.routing_notices,
         };
         if state.status == RunStatus::Paused && state.failure_kind.is_none() {
             state.failure_kind = Some(FailureKind::Infra);
@@ -965,6 +972,7 @@ mod tests {
             summary: "Tudo implementado e verificado.".to_string(),
             active_stage: None,
             resumed_from: None,
+            routing_notices: Vec::new(),
         }
     }
 

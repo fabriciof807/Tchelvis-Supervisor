@@ -85,6 +85,8 @@ pub struct UsageExecutionJson {
     pub escalated_from_cycle: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<String>,
     pub result_label: String,
 }
 
@@ -357,6 +359,11 @@ pub fn build_usage_json(state: &RunState, extra_secrets: &[&str]) -> UsageReport
                 fallback_from,
                 escalated_from_cycle: exec.escalated_from_cycle,
                 stop_kind,
+                failure_kind: crate::loops::routing::failure_kind_for_execution(
+                    exec,
+                    state.failure_kind,
+                )
+                .map(|k| k.as_str().to_string()),
                 result_label,
             }
         })
@@ -1012,6 +1019,10 @@ pub struct StatsRun {
     pub status: String,
     pub failure_kind: Option<String>,
     pub started_at_ms: Option<i64>,
+    /// Wall-clock duration of the run, used by the cost-benefit report.
+    pub duration_ms: u64,
+    /// Cycles consumed by the run, used by the cost-benefit report.
+    pub cycles: u32,
     pub executions: Vec<UsageExecutionJson>,
 }
 
@@ -1024,6 +1035,8 @@ fn stats_run_from_report(report: &UsageReportJson) -> StatsRun {
         status: report.summary.status.clone(),
         failure_kind: None,
         started_at_ms: run_started_at_ms(report),
+        duration_ms: report.summary.total_duration_ms,
+        cycles: report.summary.current_cycle,
         executions: report.executions.clone(),
     }
 }
@@ -1066,6 +1079,7 @@ fn usage_execution_from_stage(exec: &LoopStageExecutionRecord) -> UsageExecution
         fallback_from: exec.fallback_from.clone(),
         escalated_from_cycle: exec.escalated_from_cycle,
         stop_kind: exec.stop_kind.clone(),
+        failure_kind: exec.failure_kind.clone(),
         result_label: build_result_label(
             &exec.outcome,
             exec.verdict.as_deref(),
@@ -1090,6 +1104,8 @@ fn stats_run_from_history(
             .started_at_ms
             .or(history.finished_at_ms)
             .or_else(|| parse_run_id_timestamp_ms(&history.run_id)),
+        duration_ms: history.duration_ms,
+        cycles: history.current_cycle,
         executions: executions.iter().map(usage_execution_from_stage).collect(),
     }
 }
@@ -1593,6 +1609,405 @@ pub fn render_loop_stats_csv(stats: &LoopStats) -> String {
     out
 }
 
+/// One group in the cost-benefit report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CostBenefitRow {
+    pub key: String,
+    pub runs: usize,
+    pub pass_runs: usize,
+    pub pass_rate: f64,
+    pub median_duration_ms: u64,
+    pub avg_cycles: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_cost_per_pass_usd: Option<f64>,
+    pub failure_kinds: BTreeMap<String, usize>,
+}
+
+/// Cost-benefit aggregate over runs from `orch.db`/legacy usage reports.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CostBenefitReport {
+    pub group_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    pub total_runs: usize,
+    pub pass_runs: usize,
+    pub pass_rate: f64,
+    pub median_duration_ms: u64,
+    pub avg_cycles: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_cost_per_pass_usd: Option<f64>,
+    pub failure_kinds: BTreeMap<String, usize>,
+    pub rows: Vec<CostBenefitRow>,
+}
+
+#[derive(Default)]
+struct CostBenefitAcc {
+    runs: usize,
+    pass_runs: usize,
+    durations: Vec<u64>,
+    cycles_total: u64,
+    cost_usd: f64,
+    cost_seen: bool,
+    failure_kinds: BTreeMap<String, usize>,
+}
+
+impl CostBenefitAcc {
+    fn add_run(&mut self, pass: bool, duration_ms: u64, cycles: u32) {
+        self.runs += 1;
+        if pass {
+            self.pass_runs += 1;
+        }
+        self.durations.push(duration_ms);
+        self.cycles_total = self.cycles_total.saturating_add(u64::from(cycles));
+    }
+
+    fn add_cost(&mut self, cost: Option<f64>) {
+        if let Some(cost) = cost.filter(|c| c.is_finite()) {
+            self.cost_usd += cost;
+            self.cost_seen = true;
+        }
+    }
+
+    fn add_failure(&mut self, kind: Option<&str>) {
+        if let Some(kind) = kind.filter(|k| !k.trim().is_empty()) {
+            *self.failure_kinds.entry(kind.to_string()).or_default() += 1;
+        }
+    }
+
+    fn finish(self, key: String) -> CostBenefitRow {
+        let mut durations = self.durations;
+        durations.sort_unstable();
+        let median_duration_ms = if durations.is_empty() {
+            0
+        } else {
+            let mid = durations.len() / 2;
+            if durations.len().is_multiple_of(2) {
+                durations[mid - 1].saturating_add(durations[mid]) / 2
+            } else {
+                durations[mid]
+            }
+        };
+        let pass_rate = if self.runs == 0 {
+            0.0
+        } else {
+            self.pass_runs as f64 / self.runs as f64
+        };
+        let avg_cycles = if self.runs == 0 {
+            0.0
+        } else {
+            self.cycles_total as f64 / self.runs as f64
+        };
+        let avg_cost_per_pass_usd = if self.pass_runs == 0 || !self.cost_seen {
+            None
+        } else {
+            Some(self.cost_usd / self.pass_runs as f64)
+        };
+        CostBenefitRow {
+            key,
+            runs: self.runs,
+            pass_runs: self.pass_runs,
+            pass_rate,
+            median_duration_ms,
+            avg_cycles,
+            avg_cost_per_pass_usd,
+            failure_kinds: self.failure_kinds,
+        }
+    }
+}
+
+fn exec_failure_label(exec: &UsageExecutionJson) -> Option<&str> {
+    exec.failure_kind
+        .as_deref()
+        .or(match exec.outcome.as_str() {
+            "OK" | "PASS" | "RUNNING" => None,
+            "CANCELLED" => Some("cancelled"),
+            "STALLED" => Some("stalled"),
+            "SCOPE_VIOLATION" => Some("scope_violation"),
+            "RETRY" | "MALFORMED_VERDICT" => Some("review_rejected"),
+            "TIMEOUT" | "MAX_DURATION" => Some("model_timeout"),
+            _ => Some("gate_failed"),
+        })
+}
+
+/// Aggregates pass rate, median duration, average cycles, average cost per PASS and failure-kind
+/// counts. Data comes from the same filtered run set as `loop stats`.
+pub fn compute_cost_benefit(
+    runs: &[StatsRun],
+    filter: &StatsFilter,
+    since_label: Option<&str>,
+    by: StatsGroupBy,
+) -> CostBenefitReport {
+    let mut rows_map: BTreeMap<String, CostBenefitAcc> = BTreeMap::new();
+    let mut totals = CostBenefitAcc::default();
+
+    for run in runs {
+        if let Some(cutoff) = filter.since_ms {
+            if !run.started_at_ms.is_some_and(|ts| ts >= cutoff) {
+                continue;
+            }
+        }
+        if let Some(cutoff) = filter.until_ms {
+            if !run.started_at_ms.is_some_and(|ts| ts <= cutoff) {
+                continue;
+            }
+        }
+        if !matches_ci(&filter.workflow, &run.workflow)
+            || !matches_ci(&filter.status, &run.status)
+            || !matches_optional_ci(&filter.failure_kind, run.failure_kind.as_deref())
+            || !matches_project(&filter.project, &run.project)
+            || !matches_ci(&filter.campaign, dimension_value(&run.campaign))
+        {
+            continue;
+        }
+        let executions: Vec<&UsageExecutionJson> = if let Some(model) = filter.model.as_deref() {
+            let filtered: Vec<&UsageExecutionJson> = run
+                .executions
+                .iter()
+                .filter(|exec| execution_matches_model(exec, model))
+                .collect();
+            if filtered.is_empty() {
+                continue;
+            }
+            filtered
+        } else {
+            run.executions.iter().collect()
+        };
+        let is_pass = run.status == "PASS";
+        totals.add_run(is_pass, run.duration_ms, run.cycles);
+        totals.add_failure(run.failure_kind.as_deref());
+        for exec in &executions {
+            totals.add_cost(exec.cost_usd);
+        }
+
+        match by {
+            StatsGroupBy::Workflow
+            | StatsGroupBy::FailureKind
+            | StatsGroupBy::Project
+            | StatsGroupBy::Campaign => {
+                let key = run_group_key(run, by);
+                let row = rows_map
+                    .entry(key.clone())
+                    .or_default();
+                row.add_run(is_pass, run.duration_ms, run.cycles);
+                row.add_failure(run.failure_kind.as_deref());
+                for exec in &executions {
+                    row.add_cost(exec.cost_usd);
+                }
+            }
+            StatsGroupBy::Provider | StatsGroupBy::Model => {
+                let mut per_run: BTreeMap<String, (u64, f64, bool)> = BTreeMap::new();
+                for exec in &executions {
+                    let key = execution_group_key(exec, by);
+                    let entry = per_run.entry(key).or_insert((0, 0.0, false));
+                    entry.0 = entry.0.saturating_add(exec.duration_ms);
+                    if let Some(cost) = exec.cost_usd.filter(|c| c.is_finite()) {
+                        entry.1 += cost;
+                        entry.2 = true;
+                    }
+                    let failure = exec_failure_label(exec).map(str::to_string);
+                    let row = rows_map
+                        .entry(execution_group_key(exec, by))
+                        .or_default();
+                    row.add_failure(failure.as_deref());
+                }
+                for (key, (_duration, cost, cost_seen)) in per_run {
+                    let row = rows_map
+                        .entry(key.clone())
+                        .or_default();
+                    row.add_run(is_pass, run.duration_ms, run.cycles);
+                    if cost_seen {
+                        row.add_cost(Some(cost));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut rows: Vec<CostBenefitRow> = rows_map
+        .into_iter()
+        .map(|(key, acc)| acc.finish(key))
+        .collect();
+    rows.sort_by(|a, b| {
+        b.pass_rate
+            .partial_cmp(&a.pass_rate)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    let total = totals.finish("TOTAL".to_string());
+    CostBenefitReport {
+        group_by: by.as_str().to_string(),
+        since: since_label.map(str::to_string),
+        total_runs: total.runs,
+        pass_runs: total.pass_runs,
+        pass_rate: total.pass_rate,
+        median_duration_ms: total.median_duration_ms,
+        avg_cycles: total.avg_cycles,
+        avg_cost_per_pass_usd: total.avg_cost_per_pass_usd,
+        failure_kinds: total.failure_kinds,
+        rows,
+    }
+}
+
+fn format_pass_rate(rate: f64) -> String {
+    format!("{:.1}%", rate * 100.0)
+}
+
+fn format_cost_per_pass(cost: Option<f64>) -> String {
+    match cost {
+        Some(cost) if cost.is_finite() => format!("${cost:.4}"),
+        _ => "-".to_string(),
+    }
+}
+
+fn format_failure_kinds(kinds: &BTreeMap<String, usize>) -> String {
+    if kinds.is_empty() {
+        return "-".to_string();
+    }
+    kinds
+        .iter()
+        .map(|(kind, count)| format!("{kind}={count}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Renders the cost-benefit report as a CLI table.
+pub fn render_cost_benefit_table(report: &CostBenefitReport) -> String {
+    let mut out = String::new();
+    let since_part = report
+        .since
+        .as_deref()
+        .map(|s| format!(" desde {s}"))
+        .unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "Custo-benefício (por {}{}) — {} runs ({} PASS, {})",
+        report.group_by,
+        since_part,
+        report.total_runs,
+        report.pass_runs,
+        format_pass_rate(report.pass_rate),
+    );
+    if report.rows.is_empty() {
+        let _ = writeln!(out, "(nenhum dado)");
+        return out;
+    }
+    let headers = [
+        "Key".to_string(),
+        "PASS%".to_string(),
+        "Runs".to_string(),
+        "Duração mediana".to_string(),
+        "Ciclos médios".to_string(),
+        "Custo/PASS".to_string(),
+        "Falhas".to_string(),
+    ];
+    let format_cells = |row: &CostBenefitRow| -> [String; 7] {
+        [
+            row.key.clone(),
+            format_pass_rate(row.pass_rate),
+            row.runs.to_string(),
+            format_duration_ms(row.median_duration_ms),
+            format!("{:.1}", row.avg_cycles),
+            format_cost_per_pass(row.avg_cost_per_pass_usd),
+            format_failure_kinds(&row.failure_kinds),
+        ]
+    };
+    let total = CostBenefitRow {
+        key: "TOTAL".to_string(),
+        runs: report.total_runs,
+        pass_runs: report.pass_runs,
+        pass_rate: report.pass_rate,
+        median_duration_ms: report.median_duration_ms,
+        avg_cycles: report.avg_cycles,
+        avg_cost_per_pass_usd: report.avg_cost_per_pass_usd,
+        failure_kinds: report.failure_kinds.clone(),
+    };
+    let table_rows: Vec<[String; 7]> = report.rows.iter().map(format_cells).collect();
+    let total_cells = format_cells(&total);
+    let mut widths = [0usize; 7];
+    for (i, h) in headers.iter().enumerate() {
+        widths[i] = h.chars().count();
+    }
+    for row in table_rows.iter().chain(std::iter::once(&total_cells)) {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.chars().count());
+        }
+    }
+    let write_line = |out: &mut String, cols: &[String; 7]| {
+        for (i, col) in cols.iter().enumerate() {
+            if i > 0 {
+                out.push_str("  ");
+            }
+            let pad = widths[i].saturating_sub(col.chars().count());
+            if i == 0 {
+                out.push_str(col);
+                for _ in 0..pad {
+                    out.push(' ');
+                }
+            } else {
+                for _ in 0..pad {
+                    out.push(' ');
+                }
+                out.push_str(col);
+            }
+        }
+        out.push('\n');
+    };
+    let sep_len: usize = widths.iter().sum::<usize>() + (widths.len() - 1) * 2;
+    let sep = "-".repeat(sep_len);
+    out.push('\n');
+    write_line(&mut out, &headers);
+    let _ = writeln!(out, "{sep}");
+    for row in table_rows {
+        write_line(&mut out, &row);
+    }
+    let _ = writeln!(out, "{sep}");
+    write_line(&mut out, &total_cells);
+    out
+}
+
+/// Renders the cost-benefit report as CSV.
+pub fn render_cost_benefit_csv(report: &CostBenefitReport) -> String {
+    let mut out = String::new();
+    out.push_str(
+        "group_by,key,runs,pass_runs,pass_rate,median_duration_ms,avg_cycles,\
+         avg_cost_per_pass_usd,failure_kinds\n",
+    );
+    let render = |row: &CostBenefitRow, out: &mut String| {
+        let cost = row
+            .avg_cost_per_pass_usd
+            .filter(|v| v.is_finite())
+            .map(|v| format!("{v:.6}"))
+            .unwrap_or_default();
+        let fields = vec![
+            report.group_by.clone(),
+            row.key.clone(),
+            row.runs.to_string(),
+            row.pass_runs.to_string(),
+            format!("{:.6}", row.pass_rate),
+            row.median_duration_ms.to_string(),
+            format!("{:.6}", row.avg_cycles),
+            cost,
+            format_failure_kinds(&row.failure_kinds),
+        ];
+        out.push_str(&csv_row(&fields));
+    };
+    for row in &report.rows {
+        render(row, &mut out);
+    }
+    let total = CostBenefitRow {
+        key: "TOTAL".to_string(),
+        runs: report.total_runs,
+        pass_runs: report.pass_runs,
+        pass_rate: report.pass_rate,
+        median_duration_ms: report.median_duration_ms,
+        avg_cycles: report.avg_cycles,
+        avg_cost_per_pass_usd: report.avg_cost_per_pass_usd,
+        failure_kinds: report.failure_kinds.clone(),
+    };
+    render(&total, &mut out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1711,6 +2126,7 @@ mod tests {
             files: Vec::new(),
             summary: "ok".to_string(),
             active_stage: None,
+            routing_notices: Vec::new(),
         }
     }
 
@@ -2284,6 +2700,7 @@ mod tests {
             duration_ms: 1_000,
             started_at_ms: 1_000,
             finished_at_ms: Some(2_000),
+            failure_kind: None,
         }
     }
 
@@ -2565,5 +2982,132 @@ mod tests {
         assert!(midday < end_of_day);
         assert!(parse_until_ms("").is_err());
         assert!(parse_until_ms("nope").is_err());
+    }
+    fn stats_run(
+        run_id: &str,
+        status: &str,
+        failure_kind: Option<&str>,
+        duration_ms: u64,
+        cycles: u32,
+        execs: Vec<UsageExecutionJson>,
+    ) -> StatsRun {
+        StatsRun {
+            run_id: run_id.to_string(),
+            workflow: "wf".to_string(),
+            project: "/repo".to_string(),
+            campaign: String::new(),
+            status: status.to_string(),
+            failure_kind: failure_kind.map(str::to_string),
+            started_at_ms: Some(1_000),
+            duration_ms,
+            cycles,
+            executions: execs,
+        }
+    }
+
+    fn exec(
+        provider: &str,
+        model: &str,
+        cost: f64,
+        outcome: &str,
+        failure_kind: Option<&str>,
+    ) -> UsageExecutionJson {
+        UsageExecutionJson {
+            cycle: 1,
+            gate_retry: None,
+            cycle_label: "1".to_string(),
+            stage_id: "implement".to_string(),
+            role: "worker".to_string(),
+            provider_model: format!("{provider}:{model}"),
+            turns: Some(1),
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            cache_read_tokens: Some(0),
+            cache_hit_pct: Some(0.0),
+            cost_usd: Some(cost),
+            duration_ms: 100,
+            outcome: outcome.to_string(),
+            verdict: None,
+            fallback_from: None,
+            escalated_from_cycle: None,
+            stop_kind: None,
+            failure_kind: failure_kind.map(str::to_string),
+            result_label: outcome.to_string(),
+        }
+    }
+
+    #[test]
+    fn cost_benefit_computes_pass_rate_median_cycles_and_cost_per_pass() {
+        let runs = vec![
+            stats_run(
+                "r1",
+                "PASS",
+                None,
+                1_000,
+                2,
+                vec![exec("claude", "sonnet", 0.10, "PASS", None)],
+            ),
+            stats_run(
+                "r2",
+                "PASS",
+                None,
+                3_000,
+                4,
+                vec![exec("claude", "sonnet", 0.20, "PASS", None)],
+            ),
+            stats_run(
+                "r3",
+                "ERROR",
+                Some("gate_failed"),
+                2_000,
+                1,
+                vec![exec("claude", "sonnet", 0.30, "ERROR", Some("gate_failed"))],
+            ),
+            stats_run(
+                "r4",
+                "ERROR",
+                Some("infra"),
+                5_000,
+                1,
+                vec![exec("agy", "gemini", 0.0, "ERROR", Some("infra"))],
+            ),
+        ];
+        let report =
+            compute_cost_benefit(&runs, &StatsFilter::default(), None, StatsGroupBy::Model);
+        assert_eq!(report.group_by, "model");
+        assert_eq!(report.total_runs, 4);
+        assert_eq!(report.pass_runs, 2);
+        assert!((report.pass_rate - 0.5).abs() < 1e-9);
+        assert_eq!(report.median_duration_ms, 2_500);
+        assert!((report.avg_cycles - 2.0).abs() < 1e-9);
+        assert!((report.avg_cost_per_pass_usd.unwrap() - 0.30).abs() < 1e-9);
+        assert_eq!(report.failure_kinds.get("gate_failed"), Some(&1));
+        assert_eq!(report.failure_kinds.get("infra"), Some(&1));
+
+        let sonnet = report.rows.iter().find(|r| r.key == "sonnet").unwrap();
+        assert_eq!(sonnet.runs, 3);
+        assert_eq!(sonnet.pass_runs, 2);
+        assert!((sonnet.pass_rate - 2.0 / 3.0).abs() < 1e-9);
+        assert_eq!(sonnet.median_duration_ms, 2_000);
+        assert!((sonnet.avg_cycles - 7.0 / 3.0).abs() < 1e-9);
+        assert!((sonnet.avg_cost_per_pass_usd.unwrap() - 0.30).abs() < 1e-9);
+
+        let gemini = report.rows.iter().find(|r| r.key == "gemini").unwrap();
+        assert_eq!(gemini.pass_runs, 0);
+        assert_eq!(gemini.avg_cost_per_pass_usd, None);
+
+        let table = render_cost_benefit_table(&report);
+        assert!(table.contains("PASS%"), "{table}");
+        assert!(table.contains("Custo/PASS"), "{table}");
+        assert!(table.contains("sonnet"), "{table}");
+        let csv = render_cost_benefit_csv(&report);
+        assert!(
+            csv.starts_with("group_by,key,runs,pass_runs,pass_rate"),
+            "{csv}"
+        );
+        assert!(csv.contains("TOTAL"), "{csv}");
+        let json = serde_json::to_value(&report).unwrap();
+        assert!(json.get("avg_cost_per_pass_usd").is_some());
+        assert_eq!(json["rows"].as_array().unwrap().len(), report.rows.len());
     }
 }

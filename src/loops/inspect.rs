@@ -485,6 +485,7 @@ mod tests {
             summary: "summary".to_string(),
             active_stage: None,
             resumed_from: None,
+            routing_notices: Vec::new(),
         }
     }
 

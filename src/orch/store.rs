@@ -113,6 +113,8 @@ pub struct LoopStageExecutionRecord {
     pub outcome: String,
     pub verdict: Option<String>,
     pub stop_kind: Option<String>,
+    /// Closed failure classification used by evidence-based routing; `None` on success.
+    pub failure_kind: Option<String>,
     pub fallback_from: Option<String>,
     pub escalated_from_cycle: Option<u32>,
     pub turns: Option<u64>,
@@ -123,6 +125,19 @@ pub struct LoopStageExecutionRecord {
     pub duration_ms: u64,
     pub started_at_ms: i64,
     pub finished_at_ms: Option<i64>,
+}
+
+/// Read model for routing: one stage execution plus the project that produced it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageExecutionHistoryRecord {
+    pub project_root: Option<String>,
+    pub stage_id: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub outcome: String,
+    pub failure_kind: Option<String>,
+    pub finished_at_ms: Option<i64>,
+    pub started_at_ms: i64,
 }
 
 /// Durable campaign orchestration row. `config_json` stores the validated policy and the last
@@ -309,6 +324,7 @@ impl OrchStore {
                 outcome TEXT NOT NULL,
                 verdict TEXT,
                 stop_kind TEXT,
+                failure_kind TEXT,
                 fallback_from TEXT,
                 escalated_from_cycle INTEGER,
                 turns INTEGER,
@@ -401,6 +417,27 @@ impl OrchStore {
             )?;
         }
         Self::ensure_loop_history_schema(conn)?;
+        Self::ensure_loop_stage_execution_schema(conn)?;
+        Ok(())
+    }
+
+    /// Additive migration for backups created before routing stored a per-execution
+    /// `failure_kind`. Existing rows stay valid; the new column defaults to `NULL`.
+    fn ensure_loop_stage_execution_schema(conn: &Connection) -> Result<()> {
+        let mut existing: BTreeSet<String> = BTreeSet::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(loop_stage_executions)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for col in cols {
+                existing.insert(col?);
+            }
+        }
+        if !existing.contains("failure_kind") {
+            conn.execute(
+                "ALTER TABLE loop_stage_executions ADD COLUMN failure_kind TEXT",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -2740,10 +2777,10 @@ impl OrchStore {
             tx.execute(
                 "INSERT INTO loop_stage_executions (
                     run_id, seq, cycle, gate_retry, stage_id, role, provider, model, outcome,
-                    verdict, stop_kind, fallback_from, escalated_from_cycle, turns, input_tokens,
+                    verdict, stop_kind, failure_kind, fallback_from, escalated_from_cycle, turns, input_tokens,
                     output_tokens, cache_read_tokens, cost_usd, duration_ms, started_at_ms, finished_at_ms
                  ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
                  )",
                 params![
                     exec.run_id,
@@ -2757,6 +2794,9 @@ impl OrchStore {
                     crate::logging::redact_secrets(&exec.outcome),
                     exec.verdict.as_deref().map(crate::logging::redact_secrets),
                     exec.stop_kind.as_deref().map(crate::logging::redact_secrets),
+                    exec.failure_kind
+                        .as_deref()
+                        .map(crate::logging::redact_secrets),
                     exec.fallback_from
                         .as_deref()
                         .map(crate::logging::redact_secrets),
@@ -2783,7 +2823,7 @@ impl OrchStore {
         let conn = self.conn.lock().expect("orch sqlite mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT run_id, seq, cycle, gate_retry, stage_id, role, provider, model, outcome,
-                    verdict, stop_kind, fallback_from, escalated_from_cycle, turns, input_tokens,
+                    verdict, stop_kind, failure_kind, fallback_from, escalated_from_cycle, turns, input_tokens,
                     output_tokens, cache_read_tokens, cost_usd, duration_ms, started_at_ms, finished_at_ms
              FROM loop_stage_executions WHERE run_id = ?1 ORDER BY seq ASC, id ASC",
         )?;
@@ -2791,8 +2831,8 @@ impl OrchStore {
             .query_map(params![run_id], |r| {
                 let cycle: i64 = r.get(2)?;
                 let gate_retry: Option<i64> = r.get(3)?;
-                let escalated_from_cycle: Option<i64> = r.get(12)?;
-                let duration_ms: i64 = r.get(18)?;
+                let escalated_from_cycle: Option<i64> = r.get(13)?;
+                let duration_ms: i64 = r.get(19)?;
                 Ok(LoopStageExecutionRecord {
                     run_id: r.get(0)?,
                     seq: r.get(1)?,
@@ -2805,16 +2845,49 @@ impl OrchStore {
                     outcome: r.get(8)?,
                     verdict: r.get(9)?,
                     stop_kind: r.get(10)?,
-                    fallback_from: r.get(11)?,
+                    failure_kind: r.get(11)?,
+                    fallback_from: r.get(12)?,
                     escalated_from_cycle: escalated_from_cycle.map(|v| v.max(0) as u32),
-                    turns: r.get::<_, Option<i64>>(13)?.map(|v| v.max(0) as u64),
-                    input_tokens: r.get::<_, Option<i64>>(14)?.map(|v| v.max(0) as u64),
-                    output_tokens: r.get::<_, Option<i64>>(15)?.map(|v| v.max(0) as u64),
-                    cache_read_tokens: r.get::<_, Option<i64>>(16)?.map(|v| v.max(0) as u64),
-                    cost_usd: r.get(17)?,
+                    turns: r.get::<_, Option<i64>>(14)?.map(|v| v.max(0) as u64),
+                    input_tokens: r.get::<_, Option<i64>>(15)?.map(|v| v.max(0) as u64),
+                    output_tokens: r.get::<_, Option<i64>>(16)?.map(|v| v.max(0) as u64),
+                    cache_read_tokens: r.get::<_, Option<i64>>(17)?.map(|v| v.max(0) as u64),
+                    cost_usd: r.get(18)?,
                     duration_ms: duration_ms.max(0) as u64,
-                    started_at_ms: r.get(19)?,
-                    finished_at_ms: r.get(20)?,
+                    started_at_ms: r.get(20)?,
+                    finished_at_ms: r.get(21)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Stage executions joined with the owning run's project root, newest first. Used by
+    /// evidence-based routing to count consecutive failures per `(project, stage, model)`.
+    pub fn list_stage_executions_for_project(
+        &self,
+        project_root: Option<&str>,
+    ) -> Result<Vec<StageExecutionHistoryRecord>> {
+        let conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT r.project_root, e.stage_id, e.provider, e.model, e.outcome, e.failure_kind,
+                    e.finished_at_ms, e.started_at_ms
+             FROM loop_stage_executions e
+             JOIN loop_runs r ON r.run_id = e.run_id
+             WHERE (?1 IS NULL OR r.project_root = ?1)
+             ORDER BY COALESCE(e.finished_at_ms, e.started_at_ms) DESC, e.id DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![project_root], |r| {
+                Ok(StageExecutionHistoryRecord {
+                    project_root: r.get(0)?,
+                    stage_id: r.get(1)?,
+                    provider: r.get(2)?,
+                    model: r.get(3)?,
+                    outcome: r.get(4)?,
+                    failure_kind: r.get(5)?,
+                    finished_at_ms: r.get(6)?,
+                    started_at_ms: r.get(7)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -4664,6 +4737,7 @@ mod tests {
                 duration_ms: 500,
                 started_at_ms: 1_100,
                 finished_at_ms: Some(1_600),
+                failure_kind: None,
             },
             LoopStageExecutionRecord {
                 run_id: run_id.to_string(),
@@ -4687,6 +4761,7 @@ mod tests {
                 duration_ms: 700,
                 started_at_ms: 1_700,
                 finished_at_ms: Some(2_400),
+                failure_kind: None,
             },
         ];
         store
@@ -4762,6 +4837,7 @@ mod tests {
             duration_ms: 1,
             started_at_ms: 1,
             finished_at_ms: None,
+            failure_kind: None,
         };
         store
             .replace_loop_stage_executions("run-secret", &[stage])

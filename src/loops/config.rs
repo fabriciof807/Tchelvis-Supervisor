@@ -541,6 +541,52 @@ fn validate_git_branch_component(branch: &str) -> Result<()> {
     Ok(())
 }
 
+/// Evidence-based model routing. `auto_demote` is opt-in and only ever moves to the first
+/// model explicitly approved in a stage's `fallback` list; it never invents a model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutingConfig {
+    #[serde(default)]
+    pub auto_demote: bool,
+    #[serde(default = "default_consecutive_failures")]
+    pub consecutive_failures: u32,
+    #[serde(default = "default_window_hours")]
+    pub window_hours: u32,
+}
+
+fn default_consecutive_failures() -> u32 {
+    3
+}
+
+fn default_window_hours() -> u32 {
+    24
+}
+
+impl Default for RoutingConfig {
+    fn default() -> Self {
+        Self {
+            auto_demote: false,
+            consecutive_failures: default_consecutive_failures(),
+            window_hours: default_window_hours(),
+        }
+    }
+}
+
+impl RoutingConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.consecutive_failures == 0 {
+            bail!("'consecutive_failures' em [routing] deve ser maior que zero");
+        }
+        if self.window_hours == 0 {
+            bail!("'window_hours' em [routing] deve ser maior que zero");
+        }
+        if self.window_hours > 24 * 365 {
+            bail!("'window_hours' em [routing] deve ser no máximo 8760 (1 ano)");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ProjectLoopsConfig {
     pub dirty_tree_policy: Option<DirtyTreePolicy>,
@@ -549,6 +595,7 @@ pub struct ProjectLoopsConfig {
     pub caches: Option<ProjectCachesConfig>,
     pub timeouts: ProjectTimeoutsConfig,
     pub campaign: Option<ProjectCampaignConfig>,
+    pub routing: Option<RoutingConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -618,6 +665,8 @@ struct RawProjectLoopsConfig {
     stages: Option<toml::Value>,
     #[serde(default)]
     campaign: Option<RawProjectCampaignConfig>,
+    #[serde(default)]
+    routing: Option<RoutingConfig>,
 }
 
 fn parse_stage_timeout_config(
@@ -736,6 +785,11 @@ pub fn parse_project_loops_config(raw: &str) -> Result<ProjectLoopsConfig> {
         validate_project_campaign_config(campaign)
             .context("configuração inválida em [campaign]")?;
     }
+    if let Some(routing) = &parsed.routing {
+        routing
+            .validate()
+            .context("configuração inválida em [routing]")?;
+    }
 
     Ok(ProjectLoopsConfig {
         dirty_tree_policy: parsed.dirty_tree_policy,
@@ -744,6 +798,7 @@ pub fn parse_project_loops_config(raw: &str) -> Result<ProjectLoopsConfig> {
         caches: parsed.caches,
         timeouts: ProjectTimeoutsConfig { defaults, stages },
         campaign,
+        routing: parsed.routing,
     })
 }
 
@@ -835,6 +890,8 @@ pub struct LoopsConfig {
     pub dirty_tree_policy: DirtyTreePolicy,
     #[serde(default = "default_dirty_tree_ignore")]
     pub dirty_tree_ignore: Vec<String>,
+    #[serde(default)]
+    pub routing: RoutingConfig,
 }
 
 fn default_agy_warning() -> bool {
@@ -881,6 +938,8 @@ struct RawLoopsConfig {
     dirty_tree_policy: DirtyTreePolicy,
     #[serde(default = "default_dirty_tree_ignore")]
     dirty_tree_ignore: Vec<String>,
+    #[serde(default)]
+    routing: RoutingConfig,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1065,6 +1124,12 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
             crate::loops::workflow::validate_model_name(model)
                 .map_err(|e| anyhow::anyhow!("[defaults.{role}]: {e}"))?;
         }
+        crate::loops::workflow::validate_ladder(
+            &format!("[defaults.{role}]"),
+            &def.ladder,
+            &def.escalate,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
         crate::loops::workflow::validate_fallback_and_escalate(
             &format!("[defaults.{role}]"),
             &def.fallback,
@@ -1250,6 +1315,10 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
             .unwrap_or(DEFAULT_WARN_BEFORE_TIMEOUT_SECS),
         dirty_tree_policy: parsed.dirty_tree_policy,
         dirty_tree_ignore,
+        routing: {
+            parsed.routing.validate()?;
+            parsed.routing
+        },
     })
 }
 
@@ -2232,4 +2301,35 @@ on_fail = "gate"
         let proj = parse_project_loops_config(raw).unwrap();
         assert!(apply_project_timeouts(&mut wf, &proj).is_err());
     }
+    #[test]
+    fn routing_defaults_are_opt_in_and_validated() {
+        let default: RoutingConfig = toml::from_str("").unwrap();
+        assert!(!default.auto_demote);
+        assert_eq!(default.consecutive_failures, 3);
+        assert_eq!(default.window_hours, 24);
+        assert!(default.validate().is_ok());
+
+        let project = parse_project_loops_config(
+            r#"
+[routing]
+auto_demote = true
+consecutive_failures = 4
+window_hours = 12
+"#,
+        )
+        .unwrap();
+        let routing = project.routing.unwrap();
+        assert!(routing.auto_demote);
+        assert_eq!(routing.consecutive_failures, 4);
+        assert_eq!(routing.window_hours, 12);
+
+        for raw in [
+            "[routing]\nconsecutive_failures = 0\n",
+            "[routing]\nwindow_hours = 0\n",
+            "[routing]\nwindow_hours = 8761\n",
+        ] {
+            assert!(parse_project_loops_config(raw).is_err(), "{raw}");
+        }
+    }
+
 }
