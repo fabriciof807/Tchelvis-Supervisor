@@ -40,6 +40,7 @@ use crate::loops::free_check::{
 };
 use crate::loops::heavy_queue::FlockHeavyQueue;
 use crate::loops::home_promote::{promote_home_downloads, prune_regenerable_home_overlay_dirs};
+use crate::loops::infra::{self, InfraPause, InfraPauseSink, PauseLatch};
 use crate::loops::inspect::{build_logs_json, build_run_inspect, render_run_inspect_human};
 use crate::loops::models::{
     check_project_models_references, is_confirmed, load_project_models_from_repo, parse_use_flag,
@@ -221,10 +222,14 @@ pub enum LoopCommands {
         #[arg(long, hide = true)]
         run_id: Option<String>,
     },
-    /// Resume an unfinished run (ESCALATE, ERROR, STALLED, or CANCELLED) from its saved branch/state
+    /// Resume an unfinished run (ESCALATE, ERROR, STALLED, PAUSED, or CANCELLED) from its saved branch/state
     Resume {
-        /// Previous run ID
-        run_id: String,
+        /// Previous run ID (omit with --all-paused)
+        #[arg(required_unless_present = "all_paused", conflicts_with = "all_paused")]
+        run_id: Option<String>,
+        /// Clear resolved infrastructure pauses and resume every PAUSED run
+        #[arg(long)]
+        all_paused: bool,
         /// Number of extra cycles beyond the previous limit (conflicts with --max-cycles)
         #[arg(long, conflicts_with = "max_cycles")]
         extra_cycles: Option<u32>,
@@ -1857,6 +1862,30 @@ impl EvidenceRecorder for StoreEvidenceRecorder {
             model: model.map(ToString::to_string),
         };
         let _ = store.discard(&choice);
+    }
+}
+
+struct StoreInfraPauseSink {
+    db_path: PathBuf,
+}
+
+impl InfraPauseSink for StoreInfraPauseSink {
+    fn record(&self, pause: &InfraPause, state: &RunState, now_ms: i64) {
+        let Ok(store) = OrchStore::open(&self.db_path) else {
+            return;
+        };
+        let latch = PauseLatch::from_pause(pause, now_ms, Some(state.run_id.clone()));
+        let _ = store.record_infra_pause(&latch);
+        let Ok(Some(stored)) = store.get_infra_pause(&latch.scope) else {
+            return;
+        };
+        let caller = state.caller.as_ref();
+        let _ = store.notify_infra_pause(
+            &stored,
+            caller.map(|c| c.terminal.as_str()),
+            caller.map(|c| c.created_ms),
+            now_ms,
+        );
     }
 }
 
@@ -3959,6 +3988,14 @@ async fn cmd_run(
         }
     }
 
+    // A global latch (disk/sandbox/network) refuses the dispatch before any lookup, workspace, or
+    // token spend. Provider latches are checked once the workflow tells us which providers it uses.
+    {
+        let store =
+            OrchStore::open(&paths.orch_db_file()).map_err(|e| LoopError::err(format!("{e:#}")))?;
+        ensure_no_infra_pause(&store, &[])?;
+    }
+
     let bound_ticket = if let Some(ref tid) = ticket_id {
         let store =
             OrchStore::open(&paths.orch_db_file()).map_err(|e| LoopError::err(format!("{e:#}")))?;
@@ -4149,6 +4186,12 @@ async fn cmd_run(
     let roles = load_roles_for_workflow(&resolution.workflow, Some(&repo), paths)
         .map_err(|e| LoopError::usage(format!("{e:#}")))?;
 
+    {
+        let store =
+            OrchStore::open(&paths.orch_db_file()).map_err(|e| LoopError::err(format!("{e:#}")))?;
+        ensure_no_infra_pause(&store, &infra::providers_in_workflow(&resolution.workflow))?;
+    }
+
     let mut run_id = forced_run_id.clone().unwrap_or_else(generate_run_id);
     while repo.join(".loops/runs").join(&run_id).exists()
         || paths.state_dir.join("loops").join(&run_id).exists()
@@ -4189,16 +4232,8 @@ async fn cmd_run(
     // A foreground run without --caller / TCHELVIS_CALLER prints its result: there is nobody to wake.
     let caller = resolve_caller_info(paths, caller_flag.as_deref(), detach).await?;
 
-    if let Some(min_free) = cfg.retention.min_free_disk_bytes {
-        check_min_free_disk(&SystemDiskSpaceProbe, &paths.state_dir, min_free)
-            .map_err(|e| LoopError::disk_low(e.to_string()))?;
-    }
-
     // Check max_concurrent in orch.db
-    if let Some(min_free) = cfg.retention.min_free_disk_bytes {
-        check_min_free_disk(&SystemDiskSpaceProbe, &paths.state_dir, min_free)
-            .map_err(|e| LoopError::disk_low(e.to_string()))?;
-    }
+    check_dispatch_disk_gate(paths, &cfg, 1)?;
 
     let store =
         OrchStore::open(&paths.orch_db_file()).map_err(|e| LoopError::err(format!("{e:#}")))?;
@@ -4677,8 +4712,359 @@ fn render_resume_md(
     out
 }
 
+/// Moves the ticket link from a resumed parent run to its child, so the child's final result is
+/// recorded against the ticket instead of leaving it stuck in `running`.
+fn relink_resumed_ticket(
+    store: &OrchStore,
+    parent_run_id: &str,
+    new_run_id: &str,
+    ws_path: &str,
+    now_ms: i64,
+) {
+    if let Ok(Some(ticket_id)) = store.ticket_id_for_loop_run(parent_run_id) {
+        let _ = store.link_ticket_loop(&ticket_id, new_run_id, Some(ws_path), now_ms);
+    }
+}
+
+fn paused_resume_candidates(store: &OrchStore) -> Result<Vec<LoopRunRecord>, LoopError> {
+    let mut candidates = Vec::new();
+    for rec in store
+        .list_loops()
+        .map_err(|e| LoopError::err(format!("{e:#}")))?
+    {
+        if rec.status != "PAUSED" || is_active(&rec) {
+            continue;
+        }
+        if store
+            .is_loop_resumed(&rec.run_id)
+            .map_err(|e| LoopError::err(format!("{e:#}")))?
+        {
+            continue;
+        }
+        candidates.push(rec);
+    }
+    Ok(candidates)
+}
+
+/// Refuses a new dispatch as soon as an applicable latch exists, before any workspace, sandbox, or
+/// model call is created. `providers` may be empty for the early global-only check.
+fn ensure_no_infra_pause(store: &OrchStore, providers: &[Provider]) -> Result<(), LoopError> {
+    let pauses = store
+        .list_infra_pauses()
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    if let Some(pause) = infra::blocking_pause(&pauses, providers) {
+        return Err(LoopError::err(infra::refusal_message(pause)));
+    }
+    Ok(())
+}
+
+/// Disk preflight for a dispatch wave. Without history it uses the conservative per-run estimate.
+fn check_dispatch_disk_gate(
+    paths: &CockpitPaths,
+    cfg: &LoopsConfig,
+    parallelism: u32,
+) -> Result<(), LoopError> {
+    let min_free = cfg.retention.min_free_disk_bytes.unwrap_or(0);
+    infra::check_disk_preflight(
+        &SystemDiskSpaceProbe,
+        &paths.state_dir,
+        min_free,
+        None,
+        parallelism,
+    )
+    .map_err(|e| LoopError::disk_low(e.to_string()))?;
+    Ok(())
+}
+
+/// Clears the latches that the preflight actually covered, then returns the runs that were paused
+/// at that moment. Re-listing keeps a concurrent pause from being silently resumed, and clearing
+/// by scope leaves any latch opened after the preflight in place until it is checked too.
+fn prepare_all_paused_resume(
+    store: &OrchStore,
+    latches: &[PauseLatch],
+) -> Result<(usize, Vec<LoopRunRecord>), LoopError> {
+    let candidates = paused_resume_candidates(store)?;
+    let mut cleared = 0;
+    for latch in latches {
+        if store
+            .clear_infra_pause(&latch.scope)
+            .map_err(|e| LoopError::err(format!("{e:#}")))?
+        {
+            cleared += 1;
+        }
+    }
+    Ok((cleared, candidates))
+}
+
+fn paused_workflows(candidates: &[LoopRunRecord]) -> Vec<crate::loops::workflow::Workflow> {
+    candidates
+        .iter()
+        .filter_map(|rec| {
+            let raw = fs::read_to_string(Path::new(&rec.dir).join("frozen.json")).ok()?;
+            serde_json::from_str::<FrozenRunConfig>(&raw)
+                .ok()
+                .map(|frozen| frozen.workflow)
+        })
+        .collect()
+}
+
+/// Probe targets for provider-scoped latches, so a resume validates the credentials that caused the
+/// pause even when no paused run still carries that workflow. Global latches are already covered by
+/// the disk and sandbox checks.
+fn latch_probe_targets(latches: &[PauseLatch]) -> Vec<ProbeTarget> {
+    let mut targets: Vec<ProbeTarget> = Vec::new();
+    for latch in latches {
+        let Some(raw) = latch
+            .provider
+            .as_deref()
+            .or_else(|| latch.scope.strip_prefix("provider:"))
+        else {
+            continue;
+        };
+        let Ok(provider) = raw.parse::<Provider>() else {
+            continue;
+        };
+        if targets.iter().any(|t| t.choice.provider == provider) {
+            continue;
+        }
+        targets.push(ProbeTarget {
+            choice: ModelChoice {
+                provider,
+                model: None,
+            },
+            stage_ids: Vec::new(),
+        });
+    }
+    targets
+}
+
+fn preflight_all_paused(
+    paths: &CockpitPaths,
+    cfg: &LoopsConfig,
+    candidates: &[LoopRunRecord],
+    latches: &[PauseLatch],
+) -> Result<(), LoopError> {
+    let parallelism = u32::try_from(candidates.len()).unwrap_or(u32::MAX).max(1);
+    let samples = candidates.iter().filter_map(|rec| {
+        let run_state_dir = paths.state_dir.join("loops").join(&rec.run_id);
+        let stats = measure_path_disk_usage(&run_state_dir);
+        (stats.disk_bytes > 0).then_some(stats.disk_bytes)
+    });
+    let average_disk = infra::average_disk_per_run_bytes(samples);
+    let min_free = cfg.retention.min_free_disk_bytes.unwrap_or(0);
+    infra::check_disk_preflight(
+        &SystemDiskSpaceProbe,
+        &paths.state_dir,
+        min_free,
+        average_disk,
+        parallelism,
+    )
+    .map_err(|e| LoopError::disk_low(e.to_string()))?;
+
+    ensure_sandbox_prereqs(cfg)?;
+    let sandbox = build_sandbox(cfg, paths);
+    let sandbox_probe_dir = TempDirGuard::create(
+        paths
+            .state_dir
+            .join("loops")
+            .join(format!(".sandbox-check-all-paused-{}", std::process::id())),
+    )
+    .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    sandbox.check(sandbox_probe_dir.path()).map_err(|e| {
+        LoopError::err(format!(
+            "verificação do sandbox '{}' falhou: {e:#}",
+            sandbox.kind()
+        ))
+    })?;
+    drop(sandbox_probe_dir);
+
+    let workflows = paused_workflows(candidates);
+    let mut targets: Vec<ProbeTarget> = Vec::new();
+    for workflow in &workflows {
+        let split = probe_targets_split(workflow);
+        // Only required targets block the resume; fallback-only targets are advisory, matching
+        // `run_three_level_preflight`.
+        targets.extend(split.required);
+    }
+    // Active provider latches must be checked even when no paused run still uses that provider;
+    // otherwise `resume --all-paused` would clear them without validating the credentials.
+    for target in latch_probe_targets(latches) {
+        if !targets
+            .iter()
+            .any(|t| t.choice.provider == target.choice.provider)
+        {
+            targets.push(target);
+        }
+    }
+    if targets.is_empty() {
+        return Ok(());
+    }
+
+    let providers = distinct_providers(&targets);
+    let pi_providers = pi_providers_of(&targets);
+    let opencode_key = workflows.iter().find_map(opencode_key_for);
+    let preflight_dir = TempDirGuard::create(
+        paths
+            .state_dir
+            .join("loops")
+            .join(format!(".preflight-all-paused-{}", std::process::id())),
+    )
+    .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let cancel = install_cancel_signal_flag();
+    let clock = SystemClock::new();
+    let outcomes = run_free_checks_with_options(
+        &providers,
+        sandbox.as_ref(),
+        preflight_dir.path(),
+        &paths.home_dir,
+        &cancel,
+        &clock,
+        opencode_key.as_deref(),
+        &pi_providers,
+    )
+    .map_err(LoopError::cancelled)?;
+    let checks = build_free_checks_for_targets(
+        &targets,
+        &outcomes,
+        &paths.home_dir,
+        sandbox.agy_state_dir(),
+        opencode_key.as_deref(),
+        sandbox.kind(),
+    );
+    let mut account_errs = Vec::new();
+    for check in &checks {
+        if let Err(reason) = &check.account_ok {
+            if !account_errs.contains(reason) {
+                account_errs.push(reason.clone());
+            }
+        }
+    }
+    if !account_errs.is_empty() {
+        return Err(LoopError::err(account_errs.join("\n")));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_resume_all_paused(
+    paths: &CockpitPaths,
+    use_overrides_raw: Vec<String>,
+    interactive: bool,
+    detach: bool,
+    caller_flag: Option<String>,
+    verbose: bool,
+) -> Result<i32, LoopError> {
+    let cfg = load_loops_config_required(paths).map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    let store =
+        OrchStore::open(&paths.orch_db_file()).map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let candidates = paused_resume_candidates(&store)?;
+    let latches = store
+        .list_infra_pauses()
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    if candidates.is_empty() && latches.is_empty() {
+        println!("Nenhuma execução PAUSED para retomar.");
+        return Ok(EXIT_PASS);
+    }
+
+    // Active latches still block new dispatches, so the preflight must run and clear them even
+    // when there is no paused run waiting to be retaken.
+    preflight_all_paused(paths, &cfg, &candidates, &latches)?;
+    let (cleared, candidates) = prepare_all_paused_resume(&store, &latches)?;
+    if candidates.is_empty() {
+        println!(
+            "Pré-checagem verde; {cleared} pausa(s) de infraestrutura limpa(s); nenhuma execução PAUSED para retomar."
+        );
+        return Ok(EXIT_PASS);
+    }
+    println!(
+        "Pré-checagem verde; {cleared} pausa(s) de infraestrutura limpa(s) e {} execução(ões) PAUSED para retomar.",
+        candidates.len()
+    );
+
+    let mut exit = EXIT_PASS;
+    let mut first_error: Option<LoopError> = None;
+    for rec in candidates {
+        let run_id = rec.run_id;
+        match cmd_resume_one(
+            paths,
+            run_id.clone(),
+            None,
+            None,
+            use_overrides_raw.clone(),
+            None,
+            None,
+            None,
+            interactive,
+            detach,
+            caller_flag.clone(),
+            verbose,
+        )
+        .await
+        {
+            Ok(code) => exit = exit.max(code),
+            Err(err) => {
+                eprintln!("aviso: falha ao retomar '{run_id}': {}", err.message);
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+    }
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+    Ok(exit)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_resume(
+    paths: &CockpitPaths,
+    parent_run_id: Option<String>,
+    all_paused: bool,
+    extra_cycles: Option<u32>,
+    max_cycles: Option<u32>,
+    use_overrides_raw: Vec<String>,
+    note: Option<String>,
+    note_file: Option<PathBuf>,
+    from_stage: Option<String>,
+    interactive: bool,
+    detach: bool,
+    caller_flag: Option<String>,
+    verbose: bool,
+) -> Result<i32, LoopError> {
+    if all_paused {
+        return cmd_resume_all_paused(
+            paths,
+            use_overrides_raw,
+            interactive,
+            detach,
+            caller_flag,
+            verbose,
+        )
+        .await;
+    }
+    let parent_run_id = parent_run_id.ok_or_else(|| {
+        LoopError::usage("informe o RUN_ID ou use 'tchelvis loop resume --all-paused'")
+    })?;
+    cmd_resume_one(
+        paths,
+        parent_run_id,
+        extra_cycles,
+        max_cycles,
+        use_overrides_raw,
+        note,
+        note_file,
+        from_stage,
+        interactive,
+        detach,
+        caller_flag,
+        verbose,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_resume_one(
     paths: &CockpitPaths,
     parent_run_id: String,
     extra_cycles: Option<u32>,
@@ -4844,10 +5230,7 @@ async fn cmd_resume(
 
     let caller = resolve_caller_info(paths, caller_flag.as_deref(), detach).await?;
 
-    if let Some(min_free) = cfg.retention.min_free_disk_bytes {
-        check_min_free_disk(&SystemDiskSpaceProbe, &paths.state_dir, min_free)
-            .map_err(|e| LoopError::disk_low(e.to_string()))?;
-    }
+    check_dispatch_disk_gate(paths, &cfg, 1)?;
 
     let store =
         OrchStore::open(&paths.orch_db_file()).map_err(|e| LoopError::err(format!("{e:#}")))?;
@@ -5097,7 +5480,7 @@ async fn cmd_resume(
         expected_build_secs: parent_frozen.expected_build_secs,
         start_cycle: Some(resume_pt.start_cycle),
         start_stage: Some(resume_pt.start_stage),
-        resumed_from: Some(parent_run_id),
+        resumed_from: Some(parent_run_id.clone()),
         parent_branch,
         allowed_files: parent_frozen.allowed_files.clone(),
         domain_skills: parent_frozen.domain_skills.clone(),
@@ -5143,6 +5526,18 @@ async fn cmd_resume(
         )));
     }
     created.keep = true;
+    store
+        .set_loop_resumed_from(&new_run_id, &parent_run_id, now_ms)
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+
+    // A resumed run replaces the parent for the linked ticket; otherwise the child finishes and
+    // `record_ticket_final` can no longer find the ticket, leaving it stuck in `running`.
+    let ws_path_str = frozen
+        .workspace
+        .workspace_path
+        .to_string_lossy()
+        .into_owned();
+    relink_resumed_ticket(&store, &parent_run_id, &new_run_id, &ws_path_str, now_ms);
 
     if detach {
         launch_detached_engine(caller.as_ref(), &repo, &new_run_id, &store, &extra_secrets).await?;
@@ -5387,6 +5782,8 @@ fn record_ticket_final(store: &OrchStore, st: &RunState) {
     let mapped_status = match st.status {
         RunStatus::Pass => crate::tickets::TicketStatus::NeedsDecision,
         RunStatus::Cancelled => crate::tickets::TicketStatus::Ready,
+        // A paused run is infrastructure trouble, not a ticket failure: keep it retomável.
+        RunStatus::Paused => crate::tickets::TicketStatus::Running,
         _ => crate::tickets::TicketStatus::Failed,
     };
     let last_stage = st.executions.last().map(|e| e.stage_id.as_str());
@@ -5637,6 +6034,7 @@ async fn run_frozen_engine_with_cancel(
             identities: frozen.evidence_identities,
         };
         let orch_db_for_gc = orch_db_path.clone();
+        let orch_db_for_pause = orch_db_path.clone();
         let mut engine = Engine::new(cfg, ws, runner, SystemClock::new())
             .with_model_sources(frozen.model_sources)
             .with_preflight(frozen.preflight)
@@ -5647,6 +6045,9 @@ async fn run_frozen_engine_with_cancel(
                 Arc::new(FlockHeavyQueue::new(&sandbox_paths.state_dir, max_heavy)),
                 cold_cache,
             )
+            .with_infra_pause_sink(StoreInfraPauseSink {
+                db_path: orch_db_for_pause,
+            })
             .with_on_final(move |st| {
                 if let Ok(store) = OrchStore::open(&orch_db_path) {
                     let _ = store.record_loop_final(&st.run_id, st.status.as_str(), unix_now_ms());
@@ -7480,6 +7881,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
         }
         LoopCommands::Resume {
             run_id,
+            all_paused,
             extra_cycles,
             max_cycles,
             use_overrides,
@@ -7494,6 +7896,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
             cmd_resume(
                 paths,
                 run_id,
+                all_paused,
                 extra_cycles,
                 max_cycles,
                 use_overrides,
@@ -8475,6 +8878,36 @@ mod tests {
         }
     }
 
+    fn sample_run_state(status: RunStatus) -> RunState {
+        RunState {
+            schema_version: crate::loops::state::LOOP_STATE_SCHEMA_VERSION,
+            run_id: "20261201-150000-abcd".to_string(),
+            workflow: "worker-reviewer".to_string(),
+            status,
+            failure_kind: (status == RunStatus::Paused).then_some(FailureKind::Infra),
+            reason: None,
+            sandbox: "bwrap".to_string(),
+            sandbox_exposures: Vec::new(),
+            preflight: Vec::new(),
+            current_cycle: 1,
+            max_cycles: 2,
+            branch: Some("loop/wf-run".to_string()),
+            base_commit: None,
+            engine_pid: None,
+            engine_start_ticks: None,
+            caller: None,
+            heartbeat_at_ms: 1,
+            last_activity_at_ms: 1,
+            started_at_ms: 1,
+            finished_at_ms: Some(2),
+            executions: Vec::new(),
+            files: Vec::new(),
+            summary: String::new(),
+            active_stage: None,
+            resumed_from: None,
+        }
+    }
+
     fn sample_registered_loop(run_id: &str) -> LoopRunRecord {
         LoopRunRecord {
             run_id: run_id.to_string(),
@@ -8490,6 +8923,248 @@ mod tests {
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
         }
+    }
+
+    #[test]
+    fn loop_run_refusal_honors_global_and_provider_infra_latches() {
+        let tmp = TempDir::new().unwrap();
+        let store = OrchStore::open(&tmp.path().join("orch.db")).unwrap();
+        let global = PauseLatch {
+            scope: "global".to_string(),
+            reason: "ENOSPC: no space left on device".to_string(),
+            provider: None,
+            paused_at_ms: 1_000,
+            sample_run_id: Some("r1".to_string()),
+        };
+        assert!(store.record_infra_pause(&global).unwrap());
+        let err = ensure_no_infra_pause(&store, &[]).unwrap_err();
+        assert!(err.message.contains("ENOSPC"), "{}", err.message);
+        assert!(
+            err.message.contains("resume --all-paused"),
+            "{}",
+            err.message
+        );
+        store.clear_infra_pauses().unwrap();
+
+        let provider = PauseLatch {
+            scope: "provider:claude".to_string(),
+            reason: "OAuth token revoked".to_string(),
+            provider: Some("claude".to_string()),
+            paused_at_ms: 2_000,
+            sample_run_id: Some("r2".to_string()),
+        };
+        store.record_infra_pause(&provider).unwrap();
+        // The early global-only check lets a provider latch through...
+        ensure_no_infra_pause(&store, &[]).unwrap();
+        // ...the workflow-aware check refuses only the matching provider.
+        assert!(ensure_no_infra_pause(&store, &[Provider::Claude]).is_err());
+        ensure_no_infra_pause(&store, &[Provider::Pi]).unwrap();
+    }
+
+    #[test]
+    fn resume_all_paused_clears_latches_and_selects_only_paused_runs() {
+        let tmp = TempDir::new().unwrap();
+        let store = OrchStore::open(&tmp.path().join("orch.db")).unwrap();
+        store
+            .register_loop(&sample_registered_loop("paused-1"))
+            .unwrap();
+        store
+            .register_loop(&sample_registered_loop("done-1"))
+            .unwrap();
+        store
+            .register_loop(&sample_registered_loop("paused-2"))
+            .unwrap();
+        store
+            .register_loop(&sample_registered_loop("child-1"))
+            .unwrap();
+        store
+            .record_loop_final("paused-1", "PAUSED", 2_000)
+            .unwrap();
+        store
+            .record_loop_final("paused-2", "PAUSED", 2_000)
+            .unwrap();
+        store.record_loop_final("done-1", "PASS", 2_000).unwrap();
+        store
+            .set_loop_resumed_from("child-1", "paused-2", 2_100)
+            .unwrap();
+        store
+            .record_infra_pause(&PauseLatch {
+                scope: "global".to_string(),
+                reason: "bwrap: namespace failed".to_string(),
+                provider: None,
+                paused_at_ms: 1_000,
+                sample_run_id: Some("paused-1".to_string()),
+            })
+            .unwrap();
+
+        let latches = store.list_infra_pauses().unwrap();
+        let (cleared, candidates) = prepare_all_paused_resume(&store, &latches).unwrap();
+        assert_eq!(cleared, 1);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|rec| rec.run_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["paused-1"]
+        );
+        assert!(store.list_infra_pauses().unwrap().is_empty());
+    }
+
+    #[test]
+    fn paused_ticket_final_stays_running_instead_of_failed() {
+        use crate::tickets::{TicketRecord, TicketStatus};
+
+        let tmp = TempDir::new().unwrap();
+        let store = OrchStore::open(&tmp.path().join("orch.db")).unwrap();
+        let ticket = TicketRecord {
+            id: "infra/01".to_string(),
+            repo_root: "/repo".to_string(),
+            feature: "infra".to_string(),
+            title: "Infra pause".to_string(),
+            status: TicketStatus::Ready,
+            blocked_by: vec![],
+            files: vec![],
+            workflow: Some("worker-reviewer".to_string()),
+            gate_cmds: vec![],
+            domain: vec![],
+            priority: "normal".to_string(),
+            source_path: None,
+            content_hash: None,
+            briefing_md: String::new(),
+            active_loop_run_id: None,
+            last_cycle: None,
+            last_stage: None,
+            last_verdict: None,
+            summary_md: None,
+            worktree_path: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        store.create_ticket(&ticket).unwrap();
+        store
+            .link_ticket_loop("infra/01", "run-paused", None, 2)
+            .unwrap();
+        let mut state = sample_run_state(RunStatus::Paused);
+        state.run_id = "run-paused".to_string();
+
+        record_ticket_final(&store, &state);
+
+        let updated = store.get_ticket("infra/01").unwrap().unwrap();
+        assert_eq!(updated.status, TicketStatus::Running);
+        assert_eq!(updated.last_verdict.as_deref(), Some("PAUSED"));
+    }
+
+    #[test]
+    fn resume_relinks_the_ticket_from_the_paused_parent_to_the_child() {
+        use crate::tickets::{TicketRecord, TicketStatus};
+
+        let tmp = TempDir::new().unwrap();
+        let store = OrchStore::open(&tmp.path().join("orch.db")).unwrap();
+        let ticket = TicketRecord {
+            id: "infra/02".to_string(),
+            repo_root: "/repo".to_string(),
+            feature: "infra".to_string(),
+            title: "Relink".to_string(),
+            status: TicketStatus::Ready,
+            blocked_by: vec![],
+            files: vec![],
+            workflow: Some("worker-reviewer".to_string()),
+            gate_cmds: vec![],
+            domain: vec![],
+            priority: "normal".to_string(),
+            source_path: None,
+            content_hash: None,
+            briefing_md: String::new(),
+            active_loop_run_id: None,
+            last_cycle: None,
+            last_stage: None,
+            last_verdict: None,
+            summary_md: None,
+            worktree_path: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        store.create_ticket(&ticket).unwrap();
+        store
+            .link_ticket_loop("infra/02", "paused-parent", None, 2)
+            .unwrap();
+
+        relink_resumed_ticket(&store, "paused-parent", "child-run", "/ws/child", 3);
+
+        assert!(store
+            .ticket_id_for_loop_run("paused-parent")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store
+                .ticket_id_for_loop_run("child-run")
+                .unwrap()
+                .as_deref(),
+            Some("infra/02")
+        );
+        let updated = store.get_ticket("infra/02").unwrap().unwrap();
+        assert_eq!(updated.status, TicketStatus::Running);
+        assert_eq!(updated.active_loop_run_id.as_deref(), Some("child-run"));
+        assert_eq!(updated.worktree_path.as_deref(), Some("/ws/child"));
+    }
+
+    #[test]
+    fn prepare_all_paused_resume_clears_latches_even_without_paused_runs() {
+        let tmp = TempDir::new().unwrap();
+        let store = OrchStore::open(&tmp.path().join("orch.db")).unwrap();
+        store
+            .record_infra_pause(&PauseLatch {
+                scope: "global".to_string(),
+                reason: "ENOSPC".to_string(),
+                provider: None,
+                paused_at_ms: 1_000,
+                sample_run_id: Some("gone".to_string()),
+            })
+            .unwrap();
+
+        let latches = store.list_infra_pauses().unwrap();
+        let (cleared, candidates) = prepare_all_paused_resume(&store, &latches).unwrap();
+        assert_eq!(cleared, 1);
+        assert!(candidates.is_empty());
+        assert!(store.list_infra_pauses().unwrap().is_empty());
+    }
+
+    #[test]
+    fn all_paused_preflight_covers_provider_latches_without_paused_runs() {
+        let provider = PauseLatch {
+            scope: "provider:claude".to_string(),
+            reason: "OAuth token revoked".to_string(),
+            provider: Some("claude".to_string()),
+            paused_at_ms: 1_000,
+            sample_run_id: Some("gone".to_string()),
+        };
+        let global = PauseLatch {
+            scope: "global".to_string(),
+            reason: "ENOSPC".to_string(),
+            provider: None,
+            paused_at_ms: 1_000,
+            sample_run_id: Some("gone".to_string()),
+        };
+        let targets = latch_probe_targets(&[provider, global]);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].choice.provider, Provider::Claude);
+        assert_eq!(targets[0].choice.model, None);
+
+        // A latch that was not part of the preflight stays active instead of being cleared blind.
+        let tmp = TempDir::new().unwrap();
+        let store = OrchStore::open(&tmp.path().join("orch.db")).unwrap();
+        store
+            .record_infra_pause(&PauseLatch {
+                scope: "provider:agy".to_string(),
+                reason: "nova pausa".to_string(),
+                provider: Some("agy".to_string()),
+                paused_at_ms: 2_000,
+                sample_run_id: Some("run-late".to_string()),
+            })
+            .unwrap();
+        let (cleared, _) = prepare_all_paused_resume(&store, &[]).unwrap();
+        assert_eq!(cleared, 0);
+        assert_eq!(store.list_infra_pauses().unwrap().len(), 1);
     }
 
     #[test]
@@ -9561,7 +10236,7 @@ mod tests {
                 detach: true,
                 verbose: true,
                 ..
-            } if run_id == "r-123" && n == "fix test" && st == "review"
+            } if run_id.as_deref() == Some("r-123") && n == "fix test" && st == "review"
         ));
         let resume_interactive =
             TestLoopCli::try_parse_from(["loop", "resume", "r-123", "--interactive"]).unwrap();
@@ -9999,8 +10674,20 @@ mod tests {
                 caller: Some(ref c),
                 detach: false,
                 ..
-            } if run_id == "r-123" && c == "t1"
+            } if run_id.as_deref() == Some("r-123") && c == "t1"
         ));
+        let resume_all_paused =
+            TestLoopCli::try_parse_from(["loop", "resume", "--all-paused"]).unwrap();
+        assert!(matches!(
+            resume_all_paused.cmd,
+            LoopCommands::Resume {
+                run_id: None,
+                all_paused: true,
+                ..
+            }
+        ));
+        assert!(TestLoopCli::try_parse_from(["loop", "resume", "r-123", "--all-paused"]).is_err());
+        assert!(TestLoopCli::try_parse_from(["loop", "resume"]).is_err());
     }
 
     #[test]

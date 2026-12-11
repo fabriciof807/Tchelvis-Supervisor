@@ -1,3 +1,4 @@
+use crate::loops::infra::PauseLatch;
 use crate::orch::legacy_tasks::LegacyDailyTaskStore;
 use crate::orch::{
     generate_orch_id, DispatchContext, DispatchStatus, InboxCheckResult, MessageType, OrchMessage,
@@ -310,6 +311,14 @@ impl OrchStore {
             CREATE INDEX IF NOT EXISTS idx_loop_runs_status ON loop_runs(status);
             CREATE INDEX IF NOT EXISTS idx_loop_runs_notify ON loop_runs(notify_state);
             CREATE INDEX IF NOT EXISTS idx_loop_stage_exec_run ON loop_stage_executions(run_id, seq);
+            CREATE TABLE IF NOT EXISTS infra_pauses (
+                scope TEXT PRIMARY KEY,
+                reason TEXT NOT NULL,
+                provider TEXT,
+                paused_at_ms INTEGER NOT NULL,
+                sample_run_id TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_infra_pauses_paused_at ON infra_pauses(paused_at_ms);
             CREATE TABLE IF NOT EXISTS kv_meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -2490,6 +2499,34 @@ impl OrchStore {
         Ok(row)
     }
 
+    /// Records that `run_id` was resumed from `parent_run_id`, so bulk resume does not retake
+    /// a parent that already has a child run (even while that child is still running).
+    pub fn set_loop_resumed_from(
+        &self,
+        run_id: &str,
+        parent_run_id: &str,
+        now_ms: i64,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        conn.execute(
+            "UPDATE loop_runs SET resumed_from = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
+            params![run_id, parent_run_id, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_loop_resumed(&self, parent_run_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        let found = conn
+            .query_row(
+                "SELECT 1 FROM loop_runs WHERE resumed_from = ?1 LIMIT 1",
+                params![parent_run_id],
+                |_| Ok(()),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
     pub fn list_loops(&self) -> Result<Vec<LoopRunRecord>> {
         let conn = self.conn.lock().expect("orch sqlite mutex poisoned");
         let mut stmt = conn.prepare(
@@ -2807,7 +2844,10 @@ impl OrchStore {
         status: &str,
         now_ms: i64,
     ) -> Result<Option<OrchMessage>> {
-        if !matches!(status, "PASS" | "ERROR" | "ESCALATE" | "CANCELLED") {
+        if !matches!(
+            status,
+            "PASS" | "ERROR" | "ESCALATE" | "CANCELLED" | "PAUSED"
+        ) {
             bail!("invalid final loop status '{status}'");
         }
         let mut conn = self.conn.lock().expect("orch sqlite mutex poisoned");
@@ -2825,6 +2865,19 @@ impl OrchStore {
             .with_context(|| format!("loop run '{run_id}' not found"))?;
 
         if row.status != "RUNNING" {
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        // A paused run is not a final answer for the caller: it must not create a per-run notice.
+        // The aggregated `notify_infra_pause` is the only message sent when the latch opens.
+        if status == "PAUSED" {
+            tx.execute(
+                "UPDATE loop_runs
+                 SET status = ?2, notify_state = 'none', updated_at_ms = ?3
+                 WHERE run_id = ?1",
+                params![run_id, status, now_ms],
+            )?;
             tx.commit()?;
             return Ok(None);
         }
@@ -2984,6 +3037,122 @@ impl OrchStore {
         )?;
         tx.commit()?;
         Ok(changed > 0)
+    }
+
+    fn map_infra_pause_row(r: &Row<'_>) -> rusqlite::Result<PauseLatch> {
+        Ok(PauseLatch {
+            scope: r.get(0)?,
+            reason: r.get(1)?,
+            provider: r.get(2)?,
+            paused_at_ms: r.get(3)?,
+            sample_run_id: r.get(4)?,
+        })
+    }
+
+    /// Opens an infrastructure latch. Returns `true` only when this call created it, so the
+    /// coordinator is notified once per activation instead of once per paused run.
+    pub fn record_infra_pause(&self, pause: &PauseLatch) -> Result<bool> {
+        let conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO infra_pauses (scope, reason, provider, paused_at_ms, sample_run_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                pause.scope,
+                pause.reason,
+                pause.provider,
+                pause.paused_at_ms,
+                pause.sample_run_id,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn get_infra_pause(&self, scope: &str) -> Result<Option<PauseLatch>> {
+        let conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        let row = conn
+            .query_row(
+                "SELECT scope, reason, provider, paused_at_ms, sample_run_id
+                 FROM infra_pauses WHERE scope = ?1",
+                params![scope],
+                Self::map_infra_pause_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_infra_pauses(&self) -> Result<Vec<PauseLatch>> {
+        let conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT scope, reason, provider, paused_at_ms, sample_run_id
+             FROM infra_pauses ORDER BY paused_at_ms ASC, scope ASC",
+        )?;
+        let rows = stmt
+            .query_map([], Self::map_infra_pause_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn clear_infra_pause(&self, scope: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        let changed = conn.execute("DELETE FROM infra_pauses WHERE scope = ?1", params![scope])?;
+        Ok(changed > 0)
+    }
+
+    pub fn clear_infra_pauses(&self) -> Result<usize> {
+        let conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        Ok(conn.execute("DELETE FROM infra_pauses", [])?)
+    }
+
+    /// One aggregated notice per latch activation. The caller terminal is the one that
+    /// registered the sample run; without a caller nobody can be woken, so this is a no-op.
+    pub fn notify_infra_pause(
+        &self,
+        pause: &PauseLatch,
+        caller_terminal: Option<&str>,
+        caller_created_ms: Option<i64>,
+        now_ms: i64,
+    ) -> Result<bool> {
+        let Some(caller_terminal) = caller_terminal else {
+            return Ok(false);
+        };
+        let slug: String = pause
+            .scope
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let orch_run_id = format!("infra_pause_{slug}_{}", pause.paused_at_ms);
+        let msg_id = format!("msg_infra_pause_{slug}_{}", pause.paused_at_ms);
+        let title = format!("Infra pause {}", pause.scope);
+        let body = format!(
+            "Infraestrutura pausou a fila ({}): {}. Novos despachos estão suspensos; rode: {}",
+            pause.scope,
+            pause.reason,
+            crate::loops::infra::RESUME_ALL_PAUSED
+        );
+        let mut conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO runs (
+                id, title, coordinator_terminal, coordinator_created_ms, status, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, 'completed', ?5, ?5)",
+            params![
+                orch_run_id,
+                title,
+                caller_terminal,
+                caller_created_ms.unwrap_or(now_ms),
+                now_ms,
+            ],
+        )?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO messages (
+                id, run_id, task_id, dispatch_id, from_handle, to_handle, target_terminal,
+                msg_type, outcome, body, pointer_state, pointer_terminal, delivery_attempts,
+                next_retry_at_ms, delivered_at_ms, acknowledged_at_ms, created_at_ms
+             ) VALUES (?1, ?2, NULL, NULL, 'loop:infra', ?3, ?3, 'status', 'PAUSED', ?4, 'pending', NULL, 0, NULL, NULL, NULL, ?5)",
+            params![msg_id, orch_run_id, caller_terminal, body, now_ms],
+        )?;
+        tx.commit()?;
+        Ok(inserted > 0)
     }
 
     fn map_ticket_row(r: &Row<'_>) -> rusqlite::Result<TicketRecord> {
@@ -4010,6 +4179,110 @@ mod tests {
         let leg2 = store.get_ticket("legacy/t-2").unwrap().unwrap();
         assert_eq!(leg2.feature, "daily");
         assert_eq!(leg2.status, TicketStatus::Done);
+    }
+
+    #[test]
+    fn infra_pauses_latch_is_idempotent_listable_and_clearable() {
+        let store = OrchStore::open_in_memory().unwrap();
+        let pause = PauseLatch {
+            scope: "global".to_string(),
+            reason: "ENOSPC: no space left on device".to_string(),
+            provider: None,
+            paused_at_ms: 1_000,
+            sample_run_id: Some("run-a".to_string()),
+        };
+
+        assert!(store.record_infra_pause(&pause).unwrap());
+        assert!(!store.record_infra_pause(&pause).unwrap());
+        let listed = store.list_infra_pauses().unwrap();
+        assert_eq!(listed, vec![pause.clone()]);
+        assert_eq!(store.get_infra_pause("global").unwrap(), Some(pause));
+
+        let provider = PauseLatch {
+            scope: "provider:claude".to_string(),
+            reason: "OAuth token revoked".to_string(),
+            provider: Some("claude".to_string()),
+            paused_at_ms: 2_000,
+            sample_run_id: Some("run-b".to_string()),
+        };
+        assert!(store.record_infra_pause(&provider).unwrap());
+        assert_eq!(store.list_infra_pauses().unwrap().len(), 2);
+
+        assert!(store.clear_infra_pause("global").unwrap());
+        assert!(!store.clear_infra_pause("global").unwrap());
+        assert_eq!(store.list_infra_pauses().unwrap(), vec![provider]);
+        assert_eq!(store.clear_infra_pauses().unwrap(), 1);
+        assert!(store.list_infra_pauses().unwrap().is_empty());
+    }
+
+    #[test]
+    fn infra_pause_notice_is_aggregated_once_per_latch_activation() {
+        let store = OrchStore::open_in_memory().unwrap();
+        let pause = PauseLatch {
+            scope: "provider:claude".to_string(),
+            reason: "OAuth token revoked".to_string(),
+            provider: Some("claude".to_string()),
+            paused_at_ms: 1_000,
+            sample_run_id: Some("run-a".to_string()),
+        };
+        assert!(store.record_infra_pause(&pause).unwrap());
+        assert!(store
+            .notify_infra_pause(&pause, Some("t1"), Some(10), 1_100)
+            .unwrap());
+        // A second paused run in the same scope does not fire the notification again.
+        assert!(!store
+            .notify_infra_pause(&pause, Some("t1"), Some(10), 1_200)
+            .unwrap());
+        let msgs = store
+            .list_messages_for_run("infra_pause_provider_claude_1000")
+            .unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].target_terminal, "t1");
+        assert!(msgs[0].body.contains("tchelvis loop resume --all-paused"));
+        // Without a caller there is nowhere to deliver the notice.
+        assert!(!store.notify_infra_pause(&pause, None, None, 1_300).unwrap());
+    }
+
+    #[test]
+    fn record_loop_final_accepts_paused_runs() {
+        let store = OrchStore::open_in_memory().unwrap();
+        store
+            .register_loop(&sample_loop("paused-1", "/repo/.loops/runs/paused-1"))
+            .unwrap();
+        assert!(store
+            .record_loop_final("paused-1", "PAUSED", 2_000)
+            .unwrap()
+            .is_none());
+        let rec = store.get_loop("paused-1").unwrap().unwrap();
+        assert_eq!(rec.status, "PAUSED");
+        assert_eq!(rec.notify_state, "none");
+
+        // Even with a caller terminal, a paused run waits for the aggregated infra notice instead
+        // of sending one per-run message that would defeat aggregation.
+        let mut called = sample_loop("paused-2", "/repo/.loops/runs/paused-2");
+        called.caller_terminal = Some("tty-a".to_string());
+        called.caller_created_ms = Some(1_000);
+        store.register_loop(&called).unwrap();
+        assert!(store
+            .record_loop_final("paused-2", "PAUSED", 2_000)
+            .unwrap()
+            .is_none());
+        let rec = store.get_loop("paused-2").unwrap().unwrap();
+        assert_eq!(rec.status, "PAUSED");
+        assert_eq!(rec.notify_state, "none");
+        assert!(store
+            .list_messages_for_run("loop_paused-2")
+            .unwrap()
+            .is_empty());
+
+        store
+            .register_loop(&sample_loop("child-1", "/repo/.loops/runs/child-1"))
+            .unwrap();
+        store
+            .set_loop_resumed_from("child-1", "paused-1", 2_100)
+            .unwrap();
+        assert!(store.is_loop_resumed("paused-1").unwrap());
+        assert!(!store.is_loop_resumed("paused-1-not").unwrap());
     }
 
     fn sample_loop(run_id: &str, dir: &str) -> LoopRunRecord {
