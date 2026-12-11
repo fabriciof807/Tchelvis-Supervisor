@@ -18,7 +18,8 @@ use crate::loops::caches::{
 };
 use crate::loops::config::{
     allow_unsandboxed_warning, build_cache_warning, check_home_ro_does_not_reach,
-    load_project_loops_config, parse_loops_config, BuildCacheConfig, BuildCachePromote,
+    effective_max_project_size_bytes, load_project_loops_config,
+    parse_loops_config, BuildCacheConfig, BuildCachePromote,
     DirtyTreeCheck, LoopsConfig, PreflightConfig, PreflightMode, ProjectCachesConfig,
     RetentionConfig, RoutingConfig, SandboxConfig, DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_HEAVY,
     DEFAULT_WARN_BEFORE_TIMEOUT_SECS,
@@ -147,6 +148,9 @@ pub enum LoopCommands {
         /// List only currently active runs
         #[arg(long)]
         active: bool,
+        /// Include runs from every project (and orphan runs whose origin worktree is gone)
+        #[arg(long)]
+        all: bool,
     },
     /// Validate loop, config, models, and sandbox (no tokens spent unless --live)
     Check {
@@ -2533,7 +2537,7 @@ fn collect_workflow_catalog(
     Ok(catalog)
 }
 
-fn cmd_list(paths: &CockpitPaths, runs: bool, active: bool) -> Result<(), LoopError> {
+fn cmd_list(paths: &CockpitPaths, runs: bool, active: bool, all: bool) -> Result<(), LoopError> {
     if runs || active {
         let empty_msg = if active {
             "Nenhum loop em execução."
@@ -2551,23 +2555,19 @@ fn cmd_list(paths: &CockpitPaths, runs: bool, active: bool) -> Result<(), LoopEr
             .map_err(|e| LoopError::err(format!("{e:#}")))?;
         if active {
             items.retain(is_active);
+        } else if !all {
+            // Without `--all`, scope the list to the current project when inside a git repo.
+            if let Some(repo) = try_find_git_repo_root() {
+                items.retain(|rec| run_belongs_to_repo(rec, &repo));
+            }
         }
+        items.sort_by_key(|rec| std::cmp::Reverse(rec.created_at_ms));
         if items.is_empty() {
             println!("{empty_msg}");
             return Ok(());
         }
         for rec in items {
-            let notify_note = if rec.notify_state == "undelivered" {
-                " [aviso não entregue]"
-            } else if rec.notify_state == "pending" {
-                " [aviso pendente]"
-            } else {
-                ""
-            };
-            println!(
-                "{}\t{}\t{}{}",
-                rec.run_id, rec.workflow, rec.status, notify_note
-            );
+            println!("{}", format_run_list_line(&rec));
         }
         return Ok(());
     }
@@ -2593,6 +2593,44 @@ fn cmd_list(paths: &CockpitPaths, runs: bool, active: bool) -> Result<(), LoopEr
         println!("{name}\t[{origin_label}]{desc}");
     }
     Ok(())
+}
+
+fn format_run_list_line(rec: &LoopRunRecord) -> String {
+    let notify_note = if rec.notify_state == "undelivered" {
+        " [aviso não entregue]"
+    } else if rec.notify_state == "pending" {
+        " [aviso pendente]"
+    } else {
+        ""
+    };
+    let orphan_note = if run_dir_missing(Path::new(&rec.dir)) {
+        " [órfã: worktree ausente]"
+    } else {
+        ""
+    };
+    format!(
+        "{}\t{}\t{}{}{}",
+        rec.run_id, rec.workflow, rec.status, notify_note, orphan_note
+    )
+}
+
+/// Project root that owns a run, derived from `<repo>/.loops/runs/<run_id>`.
+fn project_root_from_run_dir(dir: &str) -> Option<PathBuf> {
+    let dir = Path::new(dir);
+    let runs = dir.parent()?;
+    if runs.file_name()? != "runs" {
+        return None;
+    }
+    let loops = runs.parent()?;
+    if loops.file_name()? != ".loops" {
+        return None;
+    }
+    let root = loops.parent()?;
+    Some(fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()))
+}
+
+fn run_belongs_to_repo(rec: &LoopRunRecord, repo: &Path) -> bool {
+    project_root_from_run_dir(&rec.dir).is_some_and(|root| root == repo)
 }
 
 fn parse_use_overrides(raw_flags: &[String]) -> Result<Vec<(String, ModelChoice)>, LoopError> {
@@ -4514,6 +4552,7 @@ async fn cmd_run(
     // 4. Read-only git check BEFORE preflight so dirty repo runs zero CLIs
     let project_cfg = crate::loops::config::load_project_loops_config(&repo)
         .map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    check_project_size_quota(paths, &cfg.retention, &repo, project_cfg.as_ref())?;
     let routing_cfg: RoutingConfig = project_cfg
         .as_ref()
         .and_then(|p| p.routing.clone())
@@ -5498,6 +5537,12 @@ async fn cmd_resume_one(
     let pi_install = pi_managed_install(&paths.home_dir, std::env::var_os("PATH").as_deref());
     pi_run_gate(&workflow, &pi_install, sandbox.kind()).map_err(LoopError::err)?;
 
+    // Refuse an over-quota resume before any preflight probe, directory creation or daemon
+    // spawn, mirroring `cmd_run`'s pre-dispatch quota check.
+    let project_cfg =
+        load_project_loops_config(&repo).map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    check_project_size_quota(paths, &cfg.retention, &repo, project_cfg.as_ref())?;
+
     let (base_ref, parent_branch) = if let Some(ref b) = parent_state.branch {
         let ref_name = format!("refs/heads/{b}");
         let exists = Command::new("git")
@@ -5571,8 +5616,6 @@ async fn cmd_resume_one(
         ],
         keep: false,
     };
-    let project_cfg =
-        load_project_loops_config(&repo).map_err(|e| LoopError::usage(format!("{e:#}")))?;
     let project_caches = project_cfg
         .as_ref()
         .and_then(|p| p.caches.clone())
@@ -6258,6 +6301,7 @@ async fn run_frozen_engine_with_cancel(
         };
         let orch_db_for_gc = orch_db_path.clone();
         let orch_db_for_pause = orch_db_path.clone();
+        let history_project_root_for_gc = history_project_root.clone();
         let mut engine = Engine::new(cfg, ws, runner, SystemClock::new())
             .with_model_sources(frozen.model_sources)
             .with_preflight(frozen.preflight)
@@ -6428,10 +6472,19 @@ async fn run_frozen_engine_with_cancel(
         ) {
             eprintln!("aviso: falha na retenção pós-execução: {err:#}");
         }
-        if retention_cfg.max_total_size_bytes.is_some() {
+        // The effective project quota may come from the project's `.loops/config.toml`, so
+        // consult it before deciding whether the post-run GC has anything to enforce.
+        let project_cfg_for_gc = history_project_root_for_gc
+            .as_deref()
+            .map(Path::new)
+            .and_then(|root| load_project_loops_config(root).ok().flatten());
+        let has_effective_project_quota =
+            effective_max_project_size_bytes(&retention_cfg, project_cfg_for_gc.as_ref()).is_some();
+        if retention_cfg.max_total_size_bytes.is_some() || has_effective_project_quota {
             if let Ok(store) = OrchStore::open(&orch_db_for_gc) {
                 if let Ok(records) = store.list_loops() {
-                    let cands = build_gc_candidates(&records, &sandbox_paths.state_dir);
+                    let cands =
+                        build_gc_candidates(&records, &sandbox_paths.state_dir, &retention_cfg);
                     let _ = run_gc(&cands, &retention_cfg, unix_now_ms(), false);
                 }
             }
@@ -7280,7 +7333,11 @@ fn resolve_cargo_home_override(env_pass: &[String]) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn build_gc_candidates(records: &[LoopRunRecord], state_dir: &Path) -> Vec<GcRunCandidate> {
+fn build_gc_candidates(
+    records: &[LoopRunRecord],
+    state_dir: &Path,
+    retention: &RetentionConfig,
+) -> Vec<GcRunCandidate> {
     records
         .iter()
         .map(|rec| {
@@ -7297,6 +7354,12 @@ fn build_gc_candidates(records: &[LoopRunRecord], state_dir: &Path) -> Vec<GcRun
                 })
                 .flatten()
                 .unwrap_or_default();
+            let project_root = project_root_from_run_dir(&rec.dir);
+            let project_cfg = project_root
+                .as_deref()
+                .and_then(|root| load_project_loops_config(root).ok().flatten());
+            let max_project_size_bytes =
+                effective_max_project_size_bytes(retention, project_cfg.as_ref());
             GcRunCandidate {
                 run_id: rec.run_id.clone(),
                 status: rec.status.clone(),
@@ -7304,9 +7367,60 @@ fn build_gc_candidates(records: &[LoopRunRecord], state_dir: &Path) -> Vec<GcRun
                 created_at_ms: rec.created_at_ms,
                 run_state_dir,
                 cache_paths,
+                project_root: project_root.map(|p| p.to_string_lossy().into_owned()),
+                max_project_size_bytes,
             }
         })
         .collect()
+}
+
+fn project_usage_bytes(candidates: &[GcRunCandidate], project_root: &str) -> u64 {
+    candidates
+        .iter()
+        .filter(|c| c.project_root.as_deref() == Some(project_root))
+        .map(|c| measure_path_disk_usage(&c.run_state_dir).disk_bytes)
+        .fold(0u64, u64::saturating_add)
+}
+
+/// Refuses a dispatch before any workspace exists when this project is already over its quota.
+fn check_project_size_quota(
+    paths: &CockpitPaths,
+    retention: &RetentionConfig,
+    repo: &Path,
+    project_cfg: Option<&crate::loops::config::ProjectLoopsConfig>,
+) -> Result<(), LoopError> {
+    let Some(limit) = effective_max_project_size_bytes(retention, project_cfg) else {
+        return Ok(());
+    };
+    let store =
+        OrchStore::open(&paths.orch_db_file()).map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let records = store
+        .list_loops()
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let candidates = build_gc_candidates(&records, &paths.state_dir, retention);
+    let project_root = repo.to_string_lossy();
+    let used = project_usage_bytes(&candidates, &project_root);
+    if used > limit {
+        return Err(LoopError::err(format!(
+            "cota de disco do projeto excedida (max_project_size): {} usados de {} em {}; \
+             rode 'tchelvis loop gc' para liberar espaço antes de despachar outra execução",
+            format_bytes_human(used),
+            format_bytes_human(limit),
+            repo.display()
+        )));
+    }
+    if used.saturating_mul(10) >= limit.saturating_mul(9) {
+        eprintln!(
+            "aviso: projeto em {} da cota de disco ({} de {}); considere rodar 'tchelvis loop gc'",
+            format!(
+                "{:.0}%",
+                (used as f64 / limit as f64) * 100.0
+            ),
+            format_bytes_human(used),
+            format_bytes_human(limit)
+        );
+    }
+    Ok(())
 }
 
 fn cmd_warm(paths: &CockpitPaths, git_ref: Option<&str>) -> Result<(), LoopError> {
@@ -7842,7 +7956,7 @@ fn cmd_gc(paths: &CockpitPaths, dry_run: bool) -> Result<(), LoopError> {
     let records = store
         .list_loops()
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
-    let cands = build_gc_candidates(&records, &paths.state_dir);
+    let cands = build_gc_candidates(&records, &paths.state_dir, &cfg.retention);
     let report = run_gc(&cands, &cfg.retention, unix_now_ms(), dry_run)
         .map_err(|e| LoopError::err(format!("falha ao executar gc: {e:#}")))?;
 
@@ -8067,7 +8181,9 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
             cmd_init(paths, global).map(|()| EXIT_PASS)
         }
         LoopCommands::New { name, stages } => cmd_new(paths, &name, &stages).map(|()| EXIT_PASS),
-        LoopCommands::List { runs, active } => cmd_list(paths, runs, active).map(|()| EXIT_PASS),
+        LoopCommands::List { runs, active, all } => {
+            cmd_list(paths, runs, active, all).map(|()| EXIT_PASS)
+        }
         LoopCommands::Check {
             workflow,
             live,
@@ -10075,6 +10191,179 @@ mod tests {
         assert!(!run_dir.exists(), "run_dir should be removed by clean");
         assert!(md_path.is_file(), "loop-usage .md must be preserved");
         assert!(json_path.is_file(), "loop-usage .json must be preserved");
+    }
+
+    fn cli_temp_paths(tmp: &TempDir) -> CockpitPaths {
+        let paths = CockpitPaths {
+            home_dir: tmp.path().to_path_buf(),
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            state_dir: tmp.path().join("state"),
+            runtime_dir: tmp.path().join("runtime"),
+        };
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        paths
+    }
+
+    #[test]
+    fn orphan_run_is_listed_measured_and_cleanable_without_its_worktree() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let run_id = "20261211-210000-orph";
+        let run_dir = repo.join(".loops/runs").join(run_id);
+        // The origin worktree (and its run directory) is already gone.
+        let paths = cli_temp_paths(&tmp);
+        let store = OrchStore::open(&paths.orch_db_file()).unwrap();
+        let mut reg = sample_registered_loop(run_id);
+        reg.dir = run_dir.display().to_string();
+        reg.status = "PASS".to_string();
+        reg.engine_pid = None;
+        store.register_loop(&reg).unwrap();
+        store.record_loop_final(run_id, "PASS", 2_000).unwrap();
+
+        let workspace = paths.state_dir.join("loops").join(run_id);
+        fs::create_dir_all(workspace.join("workspace/src")).unwrap();
+        fs::write(workspace.join("workspace/src/main.rs"), "fn main() {}").unwrap();
+
+        let rec = store.get_loop(run_id).unwrap().unwrap();
+        let line = format_run_list_line(&rec);
+        assert!(line.contains("órfã"), "{line}");
+        assert_eq!(project_root_from_run_dir(&reg.dir), Some(repo.clone()));
+
+        // Both work by run_id through orch.db, with no dependency on a git worktree.
+        cmd_du(&paths, true).map_err(|e| e.message).expect("du");
+        cmd_clean(&paths, Some(run_id), true, false)
+            .map_err(|e| e.message)
+            .expect("clean");
+        assert!(!workspace.exists(), "orphan workspace should be removed");
+        assert!(
+            store.get_loop(run_id).unwrap().is_some(),
+            "history must remain in orch.db"
+        );
+    }
+
+    #[test]
+    fn merging_a_ticket_with_clean_on_merge_reclaims_the_linked_run_workspace() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let paths = cli_temp_paths(&tmp);
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(
+            paths.config_dir.join("loops.toml"),
+            "[retention]\nclean_on_merge = true\n",
+        )
+        .unwrap();
+        let store = OrchStore::open(&paths.orch_db_file()).unwrap();
+        let run_id = "20261211-210000-merg";
+        let mut reg = sample_registered_loop(run_id);
+        reg.dir = repo.join(".loops/runs").join(run_id).display().to_string();
+        reg.status = "PASS".to_string();
+        reg.engine_pid = None;
+        store.register_loop(&reg).unwrap();
+        store.record_loop_final(run_id, "PASS", 2_000).unwrap();
+        let workspace = paths.state_dir.join("loops").join(run_id);
+        fs::create_dir_all(workspace.join("workspace/src")).unwrap();
+
+        let ticket = crate::tickets::TicketRecord {
+            id: "feature/14".to_string(),
+            repo_root: repo.display().to_string(),
+            feature: "feature".to_string(),
+            title: "Ticket".to_string(),
+            status: crate::tickets::TicketStatus::NeedsDecision,
+            blocked_by: Vec::new(),
+            files: Vec::new(),
+            workflow: None,
+            gate_cmds: Vec::new(),
+            domain: Vec::new(),
+            priority: "normal".to_string(),
+            source_path: None,
+            content_hash: None,
+            briefing_md: String::new(),
+            active_loop_run_id: Some(run_id.to_string()),
+            last_cycle: None,
+            last_stage: None,
+            last_verdict: None,
+            summary_md: None,
+            worktree_path: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        store.create_ticket(&ticket).unwrap();
+
+        crate::tickets::cli::execute_ticket_command(
+            crate::tickets::cli::TicketCommands::Update {
+                id: ticket.id.clone(),
+                title: None,
+                status: Some("merged".to_string()),
+                blocked_by: None,
+                workflow: None,
+                summary: None,
+                run_id: None,
+                write_frontmatter: false,
+                json: false,
+            },
+            &paths,
+        )
+        .unwrap();
+
+        assert!(!workspace.exists(), "merged ticket must release its run state");
+        assert!(store.get_loop(run_id).unwrap().is_some());
+        assert_eq!(
+            store.get_ticket(&ticket.id).unwrap().unwrap().status,
+            crate::tickets::TicketStatus::Merged
+        );
+    }
+
+    #[test]
+    fn project_size_quota_blocks_dispatch_before_creating_a_run() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let run_id = "20261211-210000-quot";
+        let run_dir = repo.join(".loops/runs").join(run_id);
+        let paths = cli_temp_paths(&tmp);
+        let store = OrchStore::open(&paths.orch_db_file()).unwrap();
+        let mut reg = sample_registered_loop(run_id);
+        reg.dir = run_dir.display().to_string();
+        reg.status = "PASS".to_string();
+        reg.engine_pid = None;
+        store.register_loop(&reg).unwrap();
+        let state = paths.state_dir.join("loops").join(run_id);
+        fs::create_dir_all(state.join("workspace/target")).unwrap();
+        fs::write(state.join("workspace/target/blob.bin"), vec![7u8; 64 * 1024]).unwrap();
+
+        let mut retention = RetentionConfig::default();
+        retention.max_project_size_bytes = Some(1024);
+        let err = check_project_size_quota(&paths, &retention, &repo, None).unwrap_err();
+        assert!(err.message.contains("max_project_size"), "{}", err.message);
+        assert!(
+            err.message.contains("loop gc"),
+            "the refusal points at the recovery command: {}",
+            err.message
+        );
+
+        retention.max_project_size_bytes = Some(1024 * 1024 * 1024);
+        check_project_size_quota(&paths, &retention, &repo, None).expect("under quota");
+    }
+
+    #[test]
+    fn run_list_is_scoped_to_the_current_project_unless_all_is_used() {
+        let tmp = TempDir::new().unwrap();
+        let repo_a = tmp.path().join("repo-a");
+        let repo_b = tmp.path().join("repo-b");
+        fs::create_dir_all(repo_a.join(".loops/runs/run-a")).unwrap();
+        fs::create_dir_all(repo_b.join(".loops/runs/run-b")).unwrap();
+        let mk = |id: &str, repo: &Path| {
+            let mut rec = sample_registered_loop(id);
+            rec.dir = repo.join(".loops/runs").join(id).display().to_string();
+            rec
+        };
+        let a = mk("run-a", &repo_a);
+        let b = mk("run-b", &repo_b);
+        let canonical_a = fs::canonicalize(&repo_a).unwrap();
+        assert!(run_belongs_to_repo(&a, &canonical_a));
+        assert!(!run_belongs_to_repo(&b, &canonical_a));
+        assert!(!format_run_list_line(&a).contains("órfã"));
     }
 
     #[test]
