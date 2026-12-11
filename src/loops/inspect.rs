@@ -1,5 +1,7 @@
 use crate::loops::report::sanitize_line;
-use crate::loops::state::{RunState, RunStatus, StopDiagnostic, StopProcess, ToolSignal};
+use crate::loops::state::{
+    FailureKind, RunState, RunStatus, StopDiagnostic, StopProcess, ToolSignal,
+};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::fs;
@@ -30,6 +32,8 @@ pub struct RunInspect {
     pub run_id: String,
     pub workflow: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<FailureKind>,
     pub current_cycle: u32,
     pub max_cycles: u32,
     pub sandbox: String,
@@ -271,6 +275,7 @@ pub fn build_run_inspect(
         run_id: sanitize_line(&state.run_id, None, extra_secrets),
         workflow: sanitize_line(&state.workflow, None, extra_secrets),
         status: state.status.as_str().to_string(),
+        failure_kind: state.failure_kind,
         current_cycle: state.current_cycle,
         max_cycles: state.max_cycles,
         sandbox: sanitize_line(&state.sandbox, None, extra_secrets),
@@ -389,6 +394,9 @@ pub fn render_run_inspect_human(inspect: &RunInspect) -> String {
     if let Some(reason) = &inspect.reason {
         let _ = writeln!(out, "Reason: {reason}");
     }
+    if let Some(failure_kind) = &inspect.failure_kind {
+        let _ = writeln!(out, "Failure kind: {}", failure_kind.as_str());
+    }
     if let Some(stop_hint) = &inspect.stop_hint {
         let _ = writeln!(out, "Stop hint: {stop_hint}");
     }
@@ -455,6 +463,7 @@ mod tests {
             run_id: "run-123".to_string(),
             workflow: "default".to_string(),
             status,
+            failure_kind: None,
             reason: None,
             sandbox: "workspace".to_string(),
             sandbox_exposures: Vec::new(),
@@ -548,6 +557,7 @@ mod tests {
         fs::write(run_dir.join("review.md"), "ok").unwrap();
 
         let mut state = sample_state(RunStatus::Escalate);
+        state.failure_kind = Some(FailureKind::Stalled);
         state.reason = Some("falhou com TOKEN_SECRETO_123\nlinha2".to_string());
         state.summary = "resumo com TOKEN_SECRETO_123".to_string();
         state.files = vec!["src/TOKEN_SECRETO_123.rs".to_string()];
@@ -587,6 +597,7 @@ mod tests {
         );
 
         assert_eq!(inspect.status, "ESCALATE");
+        assert_eq!(inspect.failure_kind, Some(FailureKind::Stalled));
         assert_eq!(inspect.resumed_from.as_deref(), Some("parent-001"));
         assert_eq!(inspect.caller.as_deref(), Some("25769803802"));
         assert_eq!(inspect.notify_state.as_deref(), Some("pending"));
@@ -613,6 +624,7 @@ mod tests {
         assert!(!hint.contains("TOKEN_SECRETO_123"));
 
         let human = render_run_inspect_human(&inspect);
+        assert!(human.contains("Failure kind: stalled"));
         assert!(human.contains("Caller: 25769803802"));
         assert!(human.contains("Notify: pending"));
         assert!(human.contains("Reason: falhou com [REDACTED] linha2"));

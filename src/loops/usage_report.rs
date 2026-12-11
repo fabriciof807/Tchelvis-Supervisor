@@ -1213,6 +1213,7 @@ mod tests {
             run_id: "20261201-120000-abcd".to_string(),
             workflow: "code-review".to_string(),
             status: RunStatus::Pass,
+            failure_kind: None,
             reason: None,
             sandbox: "ai-jail".to_string(),
             sandbox_exposures: Vec::new(),

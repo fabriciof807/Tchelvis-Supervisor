@@ -23,7 +23,7 @@ use tchelvis::loops::heavy_queue::FlockHeavyQueue;
 use tchelvis::loops::home_promote::promote_home_downloads;
 use tchelvis::loops::process::SystemClock;
 use tchelvis::loops::sandbox::{BwrapSandbox, NoSandbox};
-use tchelvis::loops::state::{RunStatus, Usage};
+use tchelvis::loops::state::{FailureKind, RunStatus, Usage};
 use tchelvis::loops::workflow::parse_workflow;
 use tchelvis::loops::workspace::{GitWorkspace, Workspace};
 use tempfile::TempDir;
@@ -513,7 +513,7 @@ impl StageRunner for PanicIfCalledRunner {
 
 /// Criterion 7:
 /// When free disk is below `min_free_disk`, execution does not start / aborts before any stage
-/// with `RunStatus::DiskLow` (`DISK_LOW`) and a clear reason.
+/// with `RunStatus::Paused` (`PAUSED`, exit code 5) and a clear reason.
 #[test]
 fn engine_aborts_before_stage_with_disk_low_status_when_below_min_free_disk() {
     let tmp = TempDir::new().unwrap();
@@ -542,7 +542,7 @@ on_fail = "gate"
     let err = check_min_free_disk(&probe, tmp.path(), 20 * 1024 * 1024 * 1024).unwrap_err();
     assert!(err.to_string().contains("DISK_LOW"));
 
-    // 2. Engine pre-stage check aborts with RunStatus::DiskLow without ever calling StageRunner
+    // 2. Engine pre-stage check aborts with RunStatus::Paused without ever calling StageRunner
     let cfg = EngineConfig {
         run_id: "disk-low-run".into(),
         workflow: wf,
@@ -572,8 +572,10 @@ on_fail = "gate"
     );
 
     let state = engine.run();
-    assert_eq!(state.status, RunStatus::DiskLow);
-    assert_eq!(state.status.as_str(), "DISK_LOW");
+    assert_eq!(state.status, RunStatus::Paused);
+    assert_eq!(state.status.as_str(), "PAUSED");
+    assert_eq!(state.status.exit_code(), 5);
+    assert_eq!(state.failure_kind, Some(FailureKind::Infra));
     assert!(state.executions.is_empty());
     assert!(state
         .reason

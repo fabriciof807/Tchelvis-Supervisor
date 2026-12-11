@@ -201,6 +201,13 @@ pub fn render_report_with_secrets(state: &RunState, dir: &Path, extra_secrets: &
     let _ = writeln!(out, "# Relatório do Loop — {workflow}\n");
     let _ = writeln!(out, "## Resumo\n");
     let _ = writeln!(out, "- **Status:** {}", state.status);
+    if let Some(failure_kind) = state.failure_kind {
+        let _ = writeln!(
+            out,
+            "- **Tipo de falha (`failure_kind`):** `{}`",
+            failure_kind.as_str()
+        );
+    }
     let _ = writeln!(out, "- **Run ID:** `{run_id}`");
     if let Some(parent_id) = &state.resumed_from {
         let _ = writeln!(
@@ -617,8 +624,8 @@ pub fn render_report_with_secrets(state: &RunState, dir: &Path, extra_secrets: &
 mod tests {
     use super::*;
     use crate::loops::state::{
-        CallerInfo, Execution, RunStatus, StopDiagnostic, StopLimit, StopProcess, ToolSignal,
-        ToolSilence, ToolSource, Usage, LOOP_STATE_SCHEMA_VERSION,
+        CallerInfo, Execution, FailureKind, RunStatus, StopDiagnostic, StopLimit, StopProcess,
+        ToolSignal, ToolSilence, ToolSource, Usage, LOOP_STATE_SCHEMA_VERSION,
     };
 
     fn stopped_state(
@@ -778,6 +785,7 @@ mod tests {
             run_id: "20261123-182500-a1b2".to_string(),
             workflow: "fast-worker-reviewer".to_string(),
             status: RunStatus::Pass,
+            failure_kind: None,
             reason: None,
             sandbox: "bwrap".to_string(),
             sandbox_exposures: vec![],
@@ -896,6 +904,7 @@ mod tests {
             run_id: "r1".to_string(),
             workflow: "w".to_string(),
             status: RunStatus::Error,
+            failure_kind: None,
             reason: Some(format!("failed with {secret}")),
             sandbox: "inherited".to_string(),
             sandbox_exposures: vec![],
@@ -928,6 +937,7 @@ mod tests {
             run_id: "20261123-182500-a1b2".to_string(),
             workflow: "worker-reviewer-critic".to_string(),
             status: RunStatus::Pass,
+            failure_kind: None,
             reason: None,
             sandbox: "bwrap".to_string(),
             sandbox_exposures: vec![
@@ -1260,6 +1270,22 @@ mod tests {
                 "- **Run ID:** `20261123-182500-a1b2`\n- **Retomado de:** `20261123-180000-prev`\n"
             ),
             "Retomado de: should appear right after Run ID:\n{md_some}"
+        );
+    }
+
+    #[test]
+    fn report_renders_failure_kind_only_when_the_run_did_not_pass() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = rich_state();
+        let pass = render_report(&state, tmp.path());
+        assert!(!pass.contains("failure_kind"), "{pass}");
+
+        state.status = RunStatus::Escalate;
+        state.failure_kind = Some(FailureKind::ReviewRejected);
+        let md = render_report(&state, tmp.path());
+        assert!(
+            md.contains("- **Tipo de falha (`failure_kind`):** `review_rejected`"),
+            "{md}"
         );
     }
 }

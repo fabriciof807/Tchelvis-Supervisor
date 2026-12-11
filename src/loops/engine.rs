@@ -14,8 +14,8 @@ use crate::loops::report::{render_report_with_secrets, sanitize_multiline};
 use crate::loops::sandbox::{wrap_for_command, wrap_for_provider, Sandbox};
 use crate::loops::state::{
     redact_loop_text, sanitize_single_line, save_state, ActiveStage, CallerInfo, Execution,
-    RunState, RunStatus, StopDiagnostic, StopLimit, StopProcess, ToolSignal, ToolSilence, Usage,
-    LOOP_STATE_SCHEMA_VERSION,
+    FailureKind, RunState, RunStatus, StopDiagnostic, StopLimit, StopProcess, ToolSignal,
+    ToolSilence, Usage, LOOP_STATE_SCHEMA_VERSION,
 };
 use crate::loops::usage_report::write_usage_report;
 use crate::loops::verdict::{parse_verdict, summary_line, MAX_SUMMARY_CHARS};
@@ -1021,6 +1021,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             run_id: self.config.run_id.clone(),
             workflow: self.config.workflow.name.clone(),
             status: RunStatus::Running,
+            failure_kind: None,
             reason: None,
             sandbox: self.config.sandbox_kind.clone(),
             sandbox_exposures: self.config.sandbox_exposures.clone(),
@@ -1118,9 +1119,17 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             });
             let _hb_guard = HeartbeatGuard(&hb_signal);
 
-            let end_run = |status: RunStatus, reason: Option<String>, summary: Option<String>| {
+            let end_run_with_kind = |status: RunStatus,
+                                     failure_kind: FailureKind,
+                                     reason: Option<String>,
+                                     summary: Option<String>| {
                 let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                 guard.state.status = status;
+                guard.state.failure_kind = if status == RunStatus::Pass {
+                    None
+                } else {
+                    Some(failure_kind)
+                };
                 guard.state.active_stage = None;
                 if let Some(r) = reason {
                     guard.state.reason = Some(sanitize_reason(&r, extra_secrets));
@@ -1128,6 +1137,13 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                 if let Some(s) = summary {
                     guard.state.summary = sanitize_text(&s, Some(MAX_SUMMARY_CHARS), extra_secrets);
                 }
+            };
+
+            // The status alone decides the kind for generic failures; paths that know the
+            // cause (gate, reviewer, timeout, scope) call `end_run_with_kind` instead.
+            let end_run = |status: RunStatus, reason: Option<String>, summary: Option<String>| {
+                let kind = FailureKind::for_status(status).unwrap_or(FailureKind::Infra);
+                end_run_with_kind(status, kind, reason, summary);
             };
 
             if let Err(e) = fs::create_dir_all(&logs_dir) {
@@ -1251,7 +1267,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
 
                 if let Some((min_bytes, ref check_path, ref probe)) = self.disk_guard {
                     if let Err(err) = check_min_free_disk(probe.as_ref(), check_path, min_bytes) {
-                        end_run(RunStatus::DiskLow, Some(err.to_string()), None);
+                        end_run(RunStatus::Paused, Some(err.to_string()), None);
                         break;
                     }
                 }
@@ -1350,8 +1366,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                     None,
                                 );
                             } else {
-                                end_run(
+                                end_run_with_kind(
                                     RunStatus::Escalate,
+                                    FailureKind::ToolTimeout,
                                     Some(
                                         "tempo limite da etapa atingido (STAGE_TIMEOUT)"
                                             .to_string(),
@@ -1496,8 +1513,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                     );
                                 } else {
                                     push_cmd_exec("TIMEOUT", result.error, None);
-                                    end_run(
+                                    end_run_with_kind(
                                         RunStatus::Escalate,
+                                        FailureKind::ToolTimeout,
                                         Some(
                                             "tempo limite da etapa atingido (STAGE_TIMEOUT)"
                                                 .to_string(),
@@ -1510,8 +1528,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             }
                             StageOutcome::Stalled => {
                                 push_cmd_exec("STALLED", result.error, None);
-                                end_run(
+                                end_run_with_kind(
                                     RunStatus::Escalate,
+                                    FailureKind::Stalled,
                                     Some("etapa travada sem atividade (STALLED)".to_string()),
                                     None,
                                 );
@@ -1770,8 +1789,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                     let code = failed_rec.map(|r| r.exit_code).unwrap_or(1);
                                     format!("comando retornou código {code}")
                                 });
-                            end_run(
+                            end_run_with_kind(
                                 RunStatus::Escalate,
+                                FailureKind::GateFailed,
                                 Some(format!(
                                     "etapa '{}' falhou 2 vezes consecutivas pela mesma causa raiz",
                                     stage.id
@@ -1814,8 +1834,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                             format!("comando retornou código {code}")
                                         }
                                     });
-                                end_run(
+                                end_run_with_kind(
                                     RunStatus::Escalate,
+                                    FailureKind::GateFailed,
                                     Some(format!(
                                         "máximo de ciclos atingido ({}/{})",
                                         current_cycle, self.config.workflow.max_cycles
@@ -2249,11 +2270,25 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         } else {
                             "etapa travada sem atividade (STALLED)"
                         };
-                        end_run(RunStatus::Escalate, Some(with_hint(base)), None);
+                        end_run_with_kind(
+                            RunStatus::Escalate,
+                            FailureKind::Stalled,
+                            Some(with_hint(base)),
+                            None,
+                        );
                         break;
                     }
                     StageOutcome::TimedOut => {
                         let total_elapsed = self.clock.monotonic_ms().saturating_sub(start_mono_ms);
+                        let timeout_kind = if result
+                            .stop
+                            .as_ref()
+                            .is_some_and(StopDiagnostic::has_open_tool)
+                        {
+                            FailureKind::ToolTimeout
+                        } else {
+                            FailureKind::ModelTimeout
+                        };
                         if total_elapsed >= max_dur_ms {
                             push_exec("MAX_DURATION", None, result.error);
                             end_run(
@@ -2263,8 +2298,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             );
                         } else {
                             push_exec("TIMEOUT", None, result.error);
-                            end_run(
+                            end_run_with_kind(
                                 RunStatus::Escalate,
+                                timeout_kind,
                                 Some(with_hint("tempo limite da etapa atingido (STAGE_TIMEOUT)")),
                                 None,
                             );
@@ -2388,7 +2424,12 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                             violations.join(", ")
                                         );
                                         push_exec("SCOPE_VIOLATION", None, Some(msg.clone()));
-                                        end_run(RunStatus::Escalate, Some(msg), None);
+                                        end_run_with_kind(
+                                            RunStatus::Escalate,
+                                            FailureKind::ScopeViolation,
+                                            Some(msg),
+                                            None,
+                                        );
                                         break;
                                     }
                                 }
@@ -2442,8 +2483,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             push_exec("RETRY", Some(crate::loops::verdict::Verdict::Retry), None);
                             let sum = summary_line(output_text);
                             if current_cycle >= self.config.workflow.max_cycles {
-                                end_run(
+                                end_run_with_kind(
                                     RunStatus::Escalate,
+                                    FailureKind::ReviewRejected,
                                     Some(format!(
                                         "máximo de ciclos atingido ({}/{})",
                                         current_cycle, self.config.workflow.max_cycles
@@ -2483,8 +2525,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             } else {
                                 format!("etapa '{}' solicitou ESCALATE: {sum}", stage.id)
                             };
-                            end_run(
+                            end_run_with_kind(
                                 RunStatus::Escalate,
+                                FailureKind::ReviewRejected,
                                 Some(reason),
                                 (!sum.is_empty()).then_some(sum),
                             );
@@ -2566,6 +2609,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                 );
                                 if final_state.status == RunStatus::Pass {
                                     final_state.status = RunStatus::Error;
+                                    final_state.failure_kind = Some(FailureKind::Infra);
                                     final_state.reason = Some(pub_err);
                                 } else if final_state.reason.is_none() {
                                     final_state.reason = Some(pub_err);
@@ -2581,6 +2625,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     );
                     if final_state.status == RunStatus::Pass {
                         final_state.status = RunStatus::Error;
+                        final_state.failure_kind = Some(FailureKind::Infra);
                         final_state.reason = Some(diff_err);
                     }
                 }
@@ -2611,6 +2656,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
 
         if let Err(e) = save_state(&self.config.run_dir, &final_state) {
             final_state.status = RunStatus::Error;
+            final_state.failure_kind = Some(FailureKind::Infra);
             if final_state.reason.is_none() {
                 final_state.reason = Some(sanitize_reason(
                     &format!("falha ao gravar state.json final: {e:#}"),
@@ -2973,6 +3019,7 @@ on_retry = "implement"
         let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
 
         assert_eq!(state.status, RunStatus::Pass);
+        assert_eq!(state.failure_kind, None);
         assert_eq!(state.current_cycle, 1);
         assert_eq!(
             state.branch.as_deref(),
@@ -3175,6 +3222,7 @@ on_retry = "implement"
         )
         .run();
         assert_eq!(state.status, RunStatus::Escalate);
+        assert_eq!(state.failure_kind, Some(FailureKind::ReviewRejected));
         assert_eq!(state.current_cycle, 3);
         let gates = state
             .executions
@@ -3339,6 +3387,7 @@ on_retry = "implement"
             )
             .run();
             assert_eq!(state.status, RunStatus::Escalate);
+            assert_eq!(state.failure_kind, Some(FailureKind::Stalled));
             assert!(state.reason.as_deref().unwrap_or("").contains("STALLED"));
         }
 
@@ -3359,6 +3408,7 @@ on_retry = "implement"
             )
             .run();
             assert_eq!(state.status, RunStatus::Escalate);
+            assert_eq!(state.failure_kind, Some(FailureKind::ModelTimeout));
             assert!(state
                 .reason
                 .as_deref()
@@ -3379,11 +3429,54 @@ on_retry = "implement"
             });
             let state = Engine::new(make_config(&tmp, wrc_workflow(3)), ws, runner, clock).run();
             assert_eq!(state.status, RunStatus::Escalate);
+            assert_eq!(state.failure_kind, Some(FailureKind::Infra));
             assert!(state
                 .reason
                 .as_deref()
                 .unwrap_or("")
                 .contains("MAX_DURATION"));
+        }
+    }
+
+    #[test]
+    fn stage_timeout_is_tool_timeout_with_an_open_tool_and_model_timeout_without_one() {
+        for (open_tool, expected) in [
+            (true, FailureKind::ToolTimeout),
+            (false, FailureKind::ModelTimeout),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let ws = FakeWorkspace::new(tmp.path().join("ws"));
+            let mut runner = ScriptedRunner::new();
+            runner.push(move |_| StageResult {
+                outcome: StageOutcome::TimedOut,
+                stop: Some(StopDiagnostic {
+                    last_event: None,
+                    last_output_at_ms: None,
+                    silent_ms: 60_000,
+                    cli_alive: true,
+                    running_tools: open_tool.then(|| vec!["bash".to_string()]),
+                    processes: Vec::new(),
+                    processes_total: 0,
+                    limit: None,
+                    limit_secs: None,
+                    tool_signal: None,
+                }),
+                ..StageResult::default()
+            });
+            let state = Engine::new(
+                make_config(&tmp, wrc_workflow(3)),
+                ws,
+                runner,
+                FakeClock::new(),
+            )
+            .run();
+            assert_eq!(state.status, RunStatus::Escalate);
+            assert_eq!(state.failure_kind, Some(expected));
+            assert!(state
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("STAGE_TIMEOUT"));
         }
     }
 
@@ -3406,7 +3499,13 @@ on_retry = "implement"
 
         let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
         assert_eq!(state.status, RunStatus::Cancelled);
+        assert_eq!(state.failure_kind, Some(FailureKind::Cancelled));
         assert!(state.branch.is_some());
+
+        let persisted = load_state(&tmp.path().join("run")).unwrap();
+        assert_eq!(persisted.failure_kind, Some(FailureKind::Cancelled));
+        let report = fs::read_to_string(tmp.path().join("run/report.md")).unwrap();
+        assert!(report.contains("cancelled"), "{report}");
     }
 
     #[test]
@@ -4851,6 +4950,7 @@ on_fail = "implement"
         let cfg = make_config(&tmp, wf);
         let state = Engine::new(cfg, ws, runner, clock).run();
         assert_eq!(state.status, RunStatus::Escalate);
+        assert_eq!(state.failure_kind, Some(FailureKind::GateFailed));
         assert_eq!(state.summary, "fatal: assertion failed at line 42");
     }
 
@@ -5741,7 +5841,7 @@ on_fail = "gate"
                 RunStatus::Escalate => StageOutcome::NonZeroExit(1),
                 RunStatus::Error => StageOutcome::Error,
                 RunStatus::Cancelled => StageOutcome::Cancelled,
-                RunStatus::Running | RunStatus::DiskLow => unreachable!(),
+                RunStatus::Running | RunStatus::Paused => unreachable!(),
             };
             runner.push(move |_| StageResult {
                 outcome,
@@ -6202,6 +6302,7 @@ on_fail = "implement"
 
         let state = Engine::new(make_config(&tmp, wrc_workflow(3)), ws, runner, FakeClock::new()).run();
         assert_eq!(state.status, RunStatus::Escalate);
+        assert_eq!(state.failure_kind, Some(FailureKind::ReviewRejected));
         assert_eq!(state.current_cycle, 1);
         assert_eq!(state.summary, "Spec contradiz contrato em disk.");
         assert!(state
@@ -6229,6 +6330,7 @@ on_fail = "implement"
         cfg.allowed_files = vec!["allowed.rs".to_string()];
         let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
         assert_eq!(state.status, RunStatus::Escalate);
+        assert_eq!(state.failure_kind, Some(FailureKind::ScopeViolation));
         assert_eq!(state.executions.len(), 1);
         assert_eq!(state.executions[0].outcome, "SCOPE_VIOLATION");
         assert!(state
@@ -6310,6 +6412,7 @@ on_fail = "implement"
 
         let state = Engine::new(make_config(&tmp, wf), ws, runner, FakeClock::new()).run();
         assert_eq!(state.status, RunStatus::Escalate);
+        assert_eq!(state.failure_kind, Some(FailureKind::GateFailed));
         assert_eq!(state.current_cycle, 2);
         assert!(state
             .reason

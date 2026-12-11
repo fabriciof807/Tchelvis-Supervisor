@@ -21,7 +21,10 @@ pub enum RunStatus {
     Error,
     Escalate,
     Cancelled,
-    DiskLow,
+    /// The run stopped without failing an assertion: disk/infra trouble, or a global pause.
+    /// Legacy `state.json` files wrote `DISK_LOW` here and still deserialize into this variant.
+    #[serde(alias = "DISK_LOW")]
+    Paused,
 }
 
 impl RunStatus {
@@ -32,7 +35,7 @@ impl RunStatus {
             Self::Error => "ERROR",
             Self::Escalate => "ESCALATE",
             Self::Cancelled => "CANCELLED",
-            Self::DiskLow => "DISK_LOW",
+            Self::Paused => "PAUSED",
         }
     }
 
@@ -42,7 +45,8 @@ impl RunStatus {
             Self::Error | Self::Running => 1,
             Self::Escalate => 3,
             Self::Cancelled => 4,
-            Self::DiskLow => 5,
+            // Preserves the historical `DISK_LOW` exit code used by scripts.
+            Self::Paused => 5,
         }
     }
 
@@ -52,6 +56,51 @@ impl RunStatus {
 }
 
 impl fmt::Display for RunStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Why a run ended outside `PASS`. Closed on purpose: dashboards and scripts can rely on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    ToolTimeout,
+    ModelTimeout,
+    Stalled,
+    ScopeViolation,
+    GateFailed,
+    ReviewRejected,
+    Infra,
+    Cancelled,
+}
+
+impl FailureKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ToolTimeout => "tool_timeout",
+            Self::ModelTimeout => "model_timeout",
+            Self::Stalled => "stalled",
+            Self::ScopeViolation => "scope_violation",
+            Self::GateFailed => "gate_failed",
+            Self::ReviewRejected => "review_rejected",
+            Self::Infra => "infra",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Best classification when only the final status is known. Callers that know the
+    /// terminal path (gate, reviewer, timeout, ...) should pass the precise kind instead.
+    pub fn for_status(status: RunStatus) -> Option<Self> {
+        match status {
+            RunStatus::Running | RunStatus::Pass => None,
+            RunStatus::Cancelled => Some(Self::Cancelled),
+            RunStatus::Paused | RunStatus::Error | RunStatus::Escalate => Some(Self::Infra),
+        }
+    }
+}
+
+impl fmt::Display for FailureKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -207,6 +256,26 @@ pub struct StopDiagnostic {
 const MAX_HINT_NAMES: usize = 3;
 
 impl StopDiagnostic {
+    /// Whether the diagnostic points at an open tool, used to split timeouts into
+    /// `tool_timeout` (tool wedged) and `model_timeout` (model never answered).
+    pub fn has_open_tool(&self) -> bool {
+        if self
+            .running_tools
+            .as_ref()
+            .is_some_and(|tools| tools.iter().any(|t| !t.trim().is_empty()))
+        {
+            return true;
+        }
+        if let Some(signal) = &self.tool_signal {
+            if signal.source == ToolSource::Processes
+                && signal.names.iter().any(|n| !n.trim().is_empty())
+            {
+                return true;
+            }
+        }
+        self.processes.iter().any(|p| p.after_last_output)
+    }
+
     /// One line explaining what most likely kept the stage from finishing.
     pub fn hint(&self) -> String {
         let tools = unique_names(self.running_tools.iter().flatten().map(|s| s.as_str()));
@@ -302,11 +371,15 @@ pub struct ActiveStage {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "RunStateRaw")]
 pub struct RunState {
     pub schema_version: u32,
     pub run_id: String,
     pub workflow: String,
     pub status: RunStatus,
+    /// Why the run left `PASS`. `None` while `RUNNING` and on a successful run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<FailureKind>,
     #[serde(default)]
     pub reason: Option<String>,
     pub sandbox: String,
@@ -342,6 +415,88 @@ pub struct RunState {
     pub active_stage: Option<ActiveStage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed_from: Option<String>,
+}
+
+/// Deserialization mirror of [`RunState`], so a legacy `DISK_LOW` status can normalize
+/// `failure_kind` to `infra` without a second parse pass by every caller.
+#[derive(Deserialize)]
+struct RunStateRaw {
+    schema_version: u32,
+    run_id: String,
+    workflow: String,
+    status: RunStatus,
+    #[serde(default)]
+    failure_kind: Option<FailureKind>,
+    #[serde(default)]
+    reason: Option<String>,
+    sandbox: String,
+    #[serde(default)]
+    sandbox_exposures: Vec<String>,
+    #[serde(default)]
+    preflight: Vec<ProbeRecord>,
+    current_cycle: u32,
+    max_cycles: u32,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    base_commit: Option<String>,
+    #[serde(default)]
+    engine_pid: Option<u32>,
+    #[serde(default)]
+    engine_start_ticks: Option<u64>,
+    #[serde(default)]
+    caller: Option<CallerInfo>,
+    heartbeat_at_ms: i64,
+    last_activity_at_ms: i64,
+    started_at_ms: i64,
+    #[serde(default)]
+    finished_at_ms: Option<i64>,
+    #[serde(default)]
+    executions: Vec<Execution>,
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    active_stage: Option<ActiveStage>,
+    #[serde(default)]
+    resumed_from: Option<String>,
+}
+
+impl From<RunStateRaw> for RunState {
+    fn from(raw: RunStateRaw) -> Self {
+        let mut state = RunState {
+            schema_version: raw.schema_version,
+            run_id: raw.run_id,
+            workflow: raw.workflow,
+            status: raw.status,
+            failure_kind: raw.failure_kind,
+            reason: raw.reason,
+            sandbox: raw.sandbox,
+            sandbox_exposures: raw.sandbox_exposures,
+            preflight: raw.preflight,
+            current_cycle: raw.current_cycle,
+            max_cycles: raw.max_cycles,
+            branch: raw.branch,
+            base_commit: raw.base_commit,
+            engine_pid: raw.engine_pid,
+            engine_start_ticks: raw.engine_start_ticks,
+            caller: raw.caller,
+            heartbeat_at_ms: raw.heartbeat_at_ms,
+            last_activity_at_ms: raw.last_activity_at_ms,
+            started_at_ms: raw.started_at_ms,
+            finished_at_ms: raw.finished_at_ms,
+            executions: raw.executions,
+            files: raw.files,
+            summary: raw.summary,
+            active_stage: raw.active_stage,
+            resumed_from: raw.resumed_from,
+        };
+        if state.status == RunStatus::Paused && state.failure_kind.is_none() {
+            state.failure_kind = Some(FailureKind::Infra);
+        }
+        state
+    }
 }
 
 pub fn loop_progress_from_state(s: &RunState) -> LoopProgress {
@@ -572,6 +727,8 @@ pub struct ResultGateReceipt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultReceipt {
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<FailureKind>,
     pub workflow: String,
     pub run_id: String,
     pub current_cycle: u32,
@@ -645,6 +802,7 @@ pub fn build_result_receipt(s: &RunState, report_path: Option<&Path>) -> ResultR
 
     ResultReceipt {
         status: sanitize_single_line(s.status.as_str(), None),
+        failure_kind: s.failure_kind,
         workflow,
         run_id,
         current_cycle: s.current_cycle,
@@ -723,6 +881,13 @@ pub fn format_result_yaml(receipt: &ResultReceipt) -> String {
 
     let mut out = String::new();
     let _ = writeln!(out, "status: {}", format_yaml_scalar(&receipt.status));
+    if let Some(failure_kind) = &receipt.failure_kind {
+        let _ = writeln!(
+            out,
+            "failure_kind: {}",
+            format_yaml_scalar(failure_kind.as_str())
+        );
+    }
     let _ = writeln!(out, "workflow: {}", format_yaml_scalar(&receipt.workflow));
     let _ = writeln!(out, "run_id: {}", format_yaml_scalar(&receipt.run_id));
     let _ = writeln!(out, "current_cycle: {}", receipt.current_cycle);
@@ -773,6 +938,7 @@ mod tests {
             run_id: "20261123-182500-a1b2".to_string(),
             workflow: "worker-reviewer-critic".to_string(),
             status,
+            failure_kind: None,
             reason: Some("motivo de teste".to_string()),
             sandbox: "bwrap".to_string(),
             sandbox_exposures: vec![],
@@ -807,7 +973,7 @@ mod tests {
             (RunStatus::Error, 1, true),
             (RunStatus::Escalate, 3, true),
             (RunStatus::Cancelled, 4, true),
-            (RunStatus::DiskLow, 5, true),
+            (RunStatus::Paused, 5, true),
         ];
 
         for (status, code, is_final) in expected_codes {
@@ -1052,7 +1218,7 @@ mod tests {
             RunStatus::Error,
             RunStatus::Escalate,
             RunStatus::Cancelled,
-            RunStatus::DiskLow,
+            RunStatus::Paused,
         ] {
             let mut s = sample_state(status);
             s.sandbox = "none".to_string();
@@ -1608,5 +1774,94 @@ mod tests {
             yaml.contains("resumed_from: \"20261201-120000-prev\"\n"),
             "{yaml}"
         );
+    }
+
+    #[test]
+    fn legacy_disk_low_status_loads_as_paused_with_infra_failure_kind() {
+        assert_eq!(RunStatus::Paused.exit_code(), 5);
+        assert_eq!(RunStatus::Paused.as_str(), "PAUSED");
+
+        let mut legacy = serde_json::to_value(sample_state(RunStatus::Error)).unwrap();
+        legacy["status"] = serde_json::json!("DISK_LOW");
+        legacy.as_object_mut().unwrap().remove("failure_kind");
+        let raw = serde_json::to_string(&legacy).unwrap();
+
+        let parsed = parse_state(&raw).expect("legacy DISK_LOW state must load");
+        assert_eq!(parsed.status, RunStatus::Paused);
+        assert_eq!(parsed.failure_kind, Some(FailureKind::Infra));
+
+        let direct: RunState = serde_json::from_str(&raw).expect("direct serde must normalize too");
+        assert_eq!(direct.status, RunStatus::Paused);
+        assert_eq!(direct.failure_kind, Some(FailureKind::Infra));
+
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        assert!(serialized.contains("\"status\":\"PAUSED\""), "{serialized}");
+        assert!(
+            serialized.contains("\"failure_kind\":\"infra\""),
+            "{serialized}"
+        );
+    }
+
+    #[test]
+    fn failure_kind_round_trips_in_state_and_result_receipts() {
+        assert_eq!(FailureKind::ToolTimeout.as_str(), "tool_timeout");
+        assert_eq!(FailureKind::ModelTimeout.as_str(), "model_timeout");
+        assert_eq!(FailureKind::Stalled.as_str(), "stalled");
+        assert_eq!(FailureKind::ScopeViolation.as_str(), "scope_violation");
+        assert_eq!(FailureKind::GateFailed.as_str(), "gate_failed");
+        assert_eq!(FailureKind::ReviewRejected.as_str(), "review_rejected");
+        assert_eq!(FailureKind::Infra.as_str(), "infra");
+        assert_eq!(FailureKind::Cancelled.as_str(), "cancelled");
+
+        let mut s = sample_state(RunStatus::Escalate);
+        s.failure_kind = Some(FailureKind::ScopeViolation);
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(
+            json.contains("\"failure_kind\":\"scope_violation\""),
+            "{json}"
+        );
+        assert_eq!(parse_state(&json).unwrap().failure_kind, s.failure_kind);
+
+        let receipt = build_result_receipt(&s, None);
+        assert_eq!(receipt.failure_kind, Some(FailureKind::ScopeViolation));
+        let receipt_json = format_result_json(&receipt);
+        assert!(
+            receipt_json.contains("\"failure_kind\": \"scope_violation\""),
+            "{receipt_json}"
+        );
+        let yaml = format_result_yaml(&receipt);
+        assert!(
+            yaml.contains("failure_kind: scope_violation\n"),
+            "{yaml}"
+        );
+
+        let pass = build_result_receipt(&sample_state(RunStatus::Pass), None);
+        assert_eq!(pass.failure_kind, None);
+        assert!(
+            !format_result_yaml(&pass).contains("failure_kind"),
+            "a PASS receipt must not expose a failure kind"
+        );
+        assert!(
+            !format_result_json(&pass).contains("failure_kind"),
+            "a PASS receipt must not expose a failure kind"
+        );
+    }
+
+    #[test]
+    fn stop_diagnostic_splits_open_tools_from_model_silence() {
+        let mut stop = wedged_stop();
+        assert!(stop.has_open_tool(), "running_tools names a tool");
+
+        stop.running_tools = Some(Vec::new());
+        stop.processes.clear();
+        assert!(!stop.has_open_tool(), "no tool and no late process");
+
+        stop.processes.push(StopProcess {
+            name: "late_tool.sh".into(),
+            age_ms: 100,
+            cpu_ms: 5,
+            after_last_output: true,
+        });
+        assert!(stop.has_open_tool(), "a late process hints at a tool");
     }
 }

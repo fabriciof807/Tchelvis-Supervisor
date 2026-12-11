@@ -5797,6 +5797,7 @@ fn cmd_result(
             if json || yaml {
                 let receipt = ResultReceipt {
                     status: sanitize_single_line(&rec.status, None),
+                    failure_kind: None,
                     workflow: sanitize_single_line(&rec.workflow, None),
                     run_id: sanitize_single_line(&rec.run_id, None),
                     resumed_from: None,
@@ -8516,6 +8517,7 @@ mod tests {
             run_id: "20261201-150000-cd34".to_string(),
             workflow: "wf".to_string(),
             status: crate::loops::state::RunStatus::Pass,
+            failure_kind: None,
             reason: None,
             sandbox: "bwrap".to_string(),
             sandbox_exposures: Vec::new(),
@@ -8698,6 +8700,7 @@ mod tests {
             run_id: "r-parent".to_string(),
             workflow: "wf".to_string(),
             status: crate::loops::state::RunStatus::Escalate,
+            failure_kind: None,
             reason: Some("parou".to_string()),
             sandbox: "inherited".to_string(),
             sandbox_exposures: Vec::new(),

@@ -311,6 +311,7 @@ mod tests {
             run_id: run_id.to_string(),
             workflow: "worker-reviewer-critic".to_string(),
             status: RunStatus::Running,
+            failure_kind: None,
             reason: None,
             sandbox: "bwrap".to_string(),
             sandbox_exposures: vec![],
