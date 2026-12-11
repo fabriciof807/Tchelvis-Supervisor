@@ -18,7 +18,7 @@ use crate::loops::config::{
     allow_unsandboxed_warning, build_cache_warning, check_home_ro_does_not_reach,
     load_project_loops_config, parse_loops_config, BuildCacheConfig, BuildCachePromote,
     DirtyTreeCheck, LoopsConfig, PreflightConfig, PreflightMode, ProjectCachesConfig,
-    RetentionConfig, SandboxConfig, DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_HEAVY,
+    RetentionConfig, RoutingConfig, SandboxConfig, DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_HEAVY,
     DEFAULT_WARN_BEFORE_TIMEOUT_SECS,
 };
 use crate::loops::disk::{
@@ -53,6 +53,7 @@ use crate::loops::preflight::{
 };
 use crate::loops::process::SystemClock;
 use crate::loops::report::render_report_with_secrets;
+use crate::loops::routing::{apply_auto_demote, RoutingNotice};
 use crate::loops::sandbox::{
     pi_managed_install, resolve_agy_credential, unsandboxed_agy_env, wrap_for_command,
     AgyCredentialSource, BuildCacheMount, BwrapSandbox, InheritedSandbox, NoSandbox, PiInstall,
@@ -64,9 +65,9 @@ use crate::loops::state::{
     ResultReceipt, RunState, RunStatus, Usage,
 };
 use crate::loops::usage_report::{
-    compute_loop_stats_with_filter, load_stats_runs, parse_since_ms, parse_until_ms,
-    render_loop_stats_csv, render_loop_stats_table, stop_kind_for_execution, StatsFilter,
-    StatsGroupBy,
+    compute_cost_benefit, compute_loop_stats_with_filter, load_stats_runs, parse_since_ms,
+    parse_until_ms, render_cost_benefit_csv, render_cost_benefit_table, render_loop_stats_csv,
+    render_loop_stats_table, stop_kind_for_execution, StatsFilter, StatsGroupBy,
 };
 use crate::loops::watch::{
     current_process_identity, reconcile_run_state, LinuxProcTable, ProcTable, ENGINE_START_GRACE_MS,
@@ -317,6 +318,9 @@ pub enum LoopCommands {
         /// Grouping dimension
         #[arg(long, value_enum, default_value_t = StatsGroupByArg::Workflow)]
         by: StatsGroupByArg,
+        /// Show PASS rate, median duration, average cycles and average cost per PASS
+        #[arg(long = "cost-benefit")]
+        cost_benefit: bool,
         /// Output as JSON
         #[arg(long, conflicts_with = "csv")]
         json: bool,
@@ -525,6 +529,8 @@ struct FrozenRunConfig {
     max_heavy: u32,
     #[serde(default)]
     inherited_caches: bool,
+    #[serde(default)]
+    routing_notices: Vec<RoutingNotice>,
 }
 
 struct TempDirGuard(PathBuf);
@@ -2765,6 +2771,7 @@ fn auth_loops_config(paths: &CockpitPaths) -> Result<LoopsConfig, LoopError> {
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
+            routing: crate::loops::config::RoutingConfig::default(),
         }),
         Err(e) => Err(LoopError::usage(format!("{e:#}"))),
     }
@@ -4339,6 +4346,31 @@ async fn cmd_run(
     // 4. Read-only git check BEFORE preflight so dirty repo runs zero CLIs
     let project_cfg = crate::loops::config::load_project_loops_config(&repo)
         .map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    let routing_cfg: RoutingConfig = project_cfg
+        .as_ref()
+        .and_then(|p| p.routing.clone())
+        .unwrap_or_else(|| cfg.routing.clone());
+    routing_cfg
+        .validate()
+        .map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    let routing_notices = if routing_cfg.auto_demote {
+        let store =
+            OrchStore::open(&paths.orch_db_file()).map_err(|e| LoopError::err(format!("{e:#}")))?;
+        let notices = apply_auto_demote(
+            &mut resolution.workflow,
+            &routing_cfg,
+            &store,
+            &repo.to_string_lossy(),
+            unix_now_ms(),
+        )
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+        for notice in &notices {
+            eprintln!("aviso de roteamento: {}", notice.message());
+        }
+        notices
+    } else {
+        Vec::new()
+    };
     let dirty_check = if from_ref.is_some() && !strict {
         DirtyTreeCheck::FromHead
     } else {
@@ -4457,6 +4489,7 @@ async fn cmd_run(
         retention: cfg.retention.clone(),
         max_heavy: cfg.max_heavy,
         inherited_caches: false,
+        routing_notices: routing_notices.clone(),
     };
     let frozen_bytes = serde_json::to_vec_pretty(&frozen)
         .map_err(|e| LoopError::err(format!("falha ao serializar frozen.json: {e:#}")))?;
@@ -5491,6 +5524,7 @@ async fn cmd_resume_one(
         retention: cfg.retention.clone(),
         max_heavy: cfg.max_heavy,
         inherited_caches: inherited_report.any_inherited(),
+        routing_notices: parent_frozen.routing_notices.clone(),
     };
     let frozen_bytes = serde_json::to_vec_pretty(&frozen)
         .map_err(|e| LoopError::err(format!("falha ao serializar frozen.json: {e:#}")))?;
@@ -5729,6 +5763,8 @@ fn record_loop_durable_history(
             outcome: clean_text(&exec.outcome),
             verdict: exec.verdict.map(|v| v.as_str().to_string()),
             stop_kind: stop_kind_for_execution(exec),
+            failure_kind: crate::loops::routing::failure_kind_for_execution(exec, st.failure_kind)
+                .map(|k| k.as_str().to_string()),
             fallback_from: exec.fallback_from.as_deref().map(clean_text),
             escalated_from_cycle: exec.escalated_from_cycle,
             turns: exec.usage.turns,
@@ -6027,6 +6063,7 @@ async fn run_frozen_engine_with_cancel(
             cancel: cancel_for_thread,
             allowed_files: frozen.allowed_files,
             domain_skills: frozen.domain_skills,
+            routing_notices: frozen.routing_notices,
         };
         let recorder = StoreEvidenceRecorder {
             path: ev_path,
@@ -6581,6 +6618,7 @@ struct StatsArgs {
     status: Option<String>,
     failure_kind: Option<String>,
     by: StatsGroupByArg,
+    cost_benefit: bool,
     json: bool,
     csv: bool,
 }
@@ -6619,6 +6657,20 @@ fn cmd_stats_with_repo(
         status: args.status.clone(),
         failure_kind: args.failure_kind.clone(),
     };
+    if args.cost_benefit {
+        let report = compute_cost_benefit(&runs, &filter, args.since.as_deref(), args.by.into());
+        if args.json {
+            let rendered = serde_json::to_string_pretty(&report).map_err(|e| {
+                LoopError::err(format!("falha ao serializar custo-benefício em JSON: {e}"))
+            })?;
+            println!("{rendered}");
+        } else if args.csv {
+            print!("{}", render_cost_benefit_csv(&report));
+        } else {
+            print!("{}", render_cost_benefit_table(&report));
+        }
+        return Ok(());
+    }
     let mut stats =
         compute_loop_stats_with_filter(&runs, &filter, args.since.as_deref(), args.by.into());
     stats.skipped_files = skipped;
@@ -7929,6 +7981,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
             status,
             failure_kind,
             by,
+            cost_benefit,
             json,
             csv,
         } => cmd_stats(
@@ -7943,6 +7996,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
                 status,
                 failure_kind,
                 by,
+                cost_benefit,
                 json,
                 csv,
             },
@@ -8000,6 +8054,7 @@ mod tests {
                     model: Some("sonnet".to_string()),
                     fallback: Vec::new(),
                     escalate: Vec::new(),
+                    ladder: Vec::new(),
                 },
             );
         }
@@ -8905,6 +8960,7 @@ mod tests {
             summary: String::new(),
             active_stage: None,
             resumed_from: None,
+            routing_notices: Vec::new(),
         }
     }
 
@@ -9454,6 +9510,7 @@ mod tests {
             retention: RetentionConfig::default(),
             max_heavy: DEFAULT_MAX_HEAVY,
             inherited_caches: false,
+            routing_notices: Vec::new(),
         }
     }
 
@@ -9788,6 +9845,7 @@ mod tests {
             files: Vec::new(),
             summary: "tudo certo".to_string(),
             active_stage: None,
+            routing_notices: Vec::new(),
         };
         let output = format_result(&state);
         let lines: Vec<&str> = output.lines().collect();
@@ -9863,6 +9921,7 @@ mod tests {
                 status: None,
                 failure_kind: None,
                 by: StatsGroupByArg::Workflow,
+                cost_benefit: false,
                 json: false,
                 csv: false
             }
@@ -9904,6 +9963,7 @@ mod tests {
                 status: Some(ref status),
                 failure_kind: Some(ref failure_kind),
                 by: StatsGroupByArg::FailureKind,
+                cost_benefit: false,
                 json: false,
                 csv: true,
             } if since == "2026-12-01"
@@ -9931,6 +9991,26 @@ mod tests {
                 LoopCommands::Stats { by: got, .. } if got == expected
             ));
         }
+
+        let cost_benefit = TestLoopCli::try_parse_from([
+            "loop",
+            "stats",
+            "--cost-benefit",
+            "--by",
+            "model",
+            "--csv",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cost_benefit.cmd,
+            LoopCommands::Stats {
+                by: StatsGroupByArg::Model,
+                cost_benefit: true,
+                json: false,
+                csv: true,
+                ..
+            }
+        ));
 
         let clean =
             TestLoopCli::try_parse_from(["loop", "clean", "r1", "--purge", "--yes"]).unwrap();
@@ -9965,6 +10045,7 @@ mod tests {
                 status: None,
                 failure_kind: None,
                 by: StatsGroupByArg::Model,
+                cost_benefit: false,
                 json: true,
                 csv: false
             } if s == "2026-12-01"
@@ -10087,6 +10168,7 @@ mod tests {
             files: Vec::new(),
             summary: "resumo".to_string(),
             active_stage: None,
+            routing_notices: Vec::new(),
         }
     }
 
@@ -10898,6 +10980,7 @@ mod tests {
             by: StatsGroupByArg::Project,
             json: true,
             csv: false,
+            cost_benefit: false,
         };
         cmd_stats_with_repo(&paths, args, None).expect("stats must work outside a git repo");
         let runs = crate::loops::usage_report::load_stats_runs_from_store(

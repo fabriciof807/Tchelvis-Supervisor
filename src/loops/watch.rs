@@ -335,6 +335,7 @@ mod tests {
             files: vec![],
             summary: String::new(),
             active_stage: None,
+            routing_notices: Vec::new(),
         };
         save_state(dir, &state).unwrap();
         state

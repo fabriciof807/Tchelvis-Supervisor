@@ -21,6 +21,7 @@ pub mod pipeline;
 pub mod preflight;
 pub mod process;
 pub mod report;
+pub mod routing;
 pub mod sandbox;
 pub mod state;
 pub mod usage_report;

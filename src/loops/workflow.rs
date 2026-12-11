@@ -71,6 +71,7 @@ const STAGE_KEYS: &[&str] = &[
     "role",
     "provider",
     "model",
+    "ladder",
     "command",
     "checks",
     "gate_mode",
@@ -178,6 +179,32 @@ pub struct CycleEscalation {
     pub choice: ModelChoice,
 }
 
+/// Longest accepted `ladder`: one primary model plus one escalation per later cycle.
+pub const MAX_LADDER: usize = LIMIT_MAX_CYCLES as usize;
+
+/// Compiles a ladder into automatic cycle escalations. `ladder[0]` is the primary model and
+/// every following entry becomes an escalation starting at cycle 2, 3, and so on.
+pub fn ladder_escalations(ladder: &[ModelChoice]) -> Vec<CycleEscalation> {
+    ladder
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter_map(|(idx, choice)| {
+            u32::try_from(idx + 1)
+                .ok()
+                .map(|from_cycle| CycleEscalation {
+                    from_cycle,
+                    choice: choice.clone(),
+                })
+        })
+        .collect()
+}
+
+/// The primary model of a ladder, or `None` for an empty ladder.
+pub fn ladder_primary(ladder: &[ModelChoice]) -> Option<ModelChoice> {
+    ladder.first().cloned()
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawCycleEscalation {
@@ -230,12 +257,19 @@ pub(crate) mod serde_model_choice_vec {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RoleDefault {
     pub provider: Provider,
     #[serde(default)]
     pub model: Option<String>,
+    /// Ordered model ladder; the first entry is the primary model and the rest compile to
+    /// cycle escalations (`from_cycle = 2`, `3`, ...). Mutually exclusive with `escalate`.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "serde_model_choice_vec"
+    )]
+    pub ladder: Vec<ModelChoice>,
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
@@ -244,6 +278,50 @@ pub struct RoleDefault {
     pub fallback: Vec<ModelChoice>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub escalate: Vec<CycleEscalation>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRoleDefault {
+    #[serde(default)]
+    provider: Option<Provider>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "serde_model_choice_vec"
+    )]
+    ladder: Vec<ModelChoice>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "serde_model_choice_vec"
+    )]
+    fallback: Vec<ModelChoice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    escalate: Vec<CycleEscalation>,
+}
+
+impl<'de> Deserialize<'de> for RoleDefault {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawRoleDefault::deserialize(deserializer)?;
+        let provider = raw
+            .provider
+            .or_else(|| raw.ladder.first().map(|choice| choice.provider))
+            .ok_or_else(|| {
+                serde::de::Error::custom(
+                    "provider ausente em [defaults] (informe 'provider' ou um 'ladder' não vazio)",
+                )
+            })?;
+        Ok(RoleDefault {
+            provider,
+            model: raw.model,
+            ladder: raw.ladder,
+            fallback: raw.fallback,
+            escalate: raw.escalate,
+        })
+    }
 }
 
 pub type RoleDefaults = BTreeMap<String, RoleDefault>;
@@ -450,8 +528,7 @@ impl Workflow {
 
         if let Some(expected) = expected_build_secs.filter(|&v| v > base_cap_secs) {
             let effective_cap_secs = expected.min(MAX_TIMEOUT_SECS);
-            let scaled = (u128::from(self.max_duration_secs)
-                * u128::from(effective_cap_secs))
+            let scaled = (u128::from(self.max_duration_secs) * u128::from(effective_cap_secs))
                 / u128::from(base_cap_secs.max(1));
             let max_duration_secs = u64::try_from(scaled)
                 .unwrap_or(MAX_TIMEOUT_SECS)
@@ -780,6 +857,51 @@ fn read_opt_duration_secs(
     }
 }
 
+/// Validates a model ladder and its mutual exclusion with an explicit `escalate` list.
+pub fn validate_ladder(
+    label: &str,
+    ladder: &[ModelChoice],
+    escalate: &[CycleEscalation],
+) -> Result<(), String> {
+    if ladder.is_empty() {
+        return Ok(());
+    }
+    if !escalate.is_empty() {
+        return Err(format!(
+            "{label}: 'ladder' e 'escalate' são mutuamente exclusivos; use apenas um dos dois"
+        ));
+    }
+    if ladder.len() < 2 {
+        return Err(format!(
+            "{label}: 'ladder' exige ao menos 2 modelos (recebido {})",
+            ladder.len()
+        ));
+    }
+    if ladder.len() > MAX_LADDER {
+        return Err(format!(
+            "{label}: 'ladder' aceita no máximo {MAX_LADDER} modelos (recebido {})",
+            ladder.len()
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for (idx, mc) in ladder.iter().enumerate() {
+        if let Some(m) = &mc.model {
+            validate_model_name(m).map_err(|e| format!("{label}: ladder[{idx}]: {e}"))?;
+        }
+        if mc.provider == Provider::Pi {
+            validate_pi_model(mc.model.as_deref())
+                .map_err(|e| format!("{label}: ladder[{idx}]: {e}"))?;
+        }
+        if !seen.insert(mc.display()) {
+            return Err(format!(
+                "{label}: 'ladder' tem modelo repetido '{}'",
+                mc.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_fallback_and_escalate(
     label: &str,
     fallback: &[ModelChoice],
@@ -934,13 +1056,8 @@ fn parse_workflow_inner(
     );
     let max_cycles = u32::try_from(max_cycles_u64).expect("bounded by LIMIT_MAX_CYCLES");
     let stage_timeout_secs = {
-        let model_timeout = read_opt_duration_secs(
-            table,
-            "model_timeout",
-            LIMIT_SECS,
-            None,
-            &mut errors,
-        );
+        let model_timeout =
+            read_opt_duration_secs(table, "model_timeout", LIMIT_SECS, None, &mut errors);
         if model_timeout.is_some() && table.contains_key("stage_timeout_secs") {
             errors.push(
                 "campos 'model_timeout' e 'stage_timeout_secs' são mutuamente exclusivos"
@@ -957,13 +1074,8 @@ fn parse_workflow_inner(
             )
         })
     };
-    let tool_timeout_cap_secs = read_opt_duration_secs(
-        table,
-        "tool_timeout_cap",
-        LIMIT_SECS,
-        None,
-        &mut errors,
-    );
+    let tool_timeout_cap_secs =
+        read_opt_duration_secs(table, "tool_timeout_cap", LIMIT_SECS, None, &mut errors);
     if let Some(cap) = tool_timeout_cap_secs {
         if cap < stage_timeout_secs {
             errors.push(format!(
@@ -971,13 +1083,8 @@ fn parse_workflow_inner(
             ));
         }
     }
-    let tool_extension_slice_secs = read_opt_duration_secs(
-        table,
-        "tool_extension_slice",
-        LIMIT_SECS,
-        None,
-        &mut errors,
-    );
+    let tool_extension_slice_secs =
+        read_opt_duration_secs(table, "tool_extension_slice", LIMIT_SECS, None, &mut errors);
     let stall_secs = read_positive_u64(
         table,
         "stall_secs",
@@ -1097,13 +1204,8 @@ fn parse_workflow_inner(
             }
         };
 
-        let stage_model_timeout = read_opt_duration_secs(
-            st,
-            "model_timeout",
-            LIMIT_SECS,
-            Some(&label),
-            &mut errors,
-        );
+        let stage_model_timeout =
+            read_opt_duration_secs(st, "model_timeout", LIMIT_SECS, Some(&label), &mut errors);
         if stage_model_timeout.is_some() && st.contains_key("timeout_secs") {
             errors.push(format!(
                 "etapa '{label}': 'model_timeout' e 'timeout_secs' são mutuamente exclusivos"
@@ -1346,9 +1448,7 @@ fn parse_workflow_inner(
             None => false,
             Some(toml::Value::Boolean(b)) => *b,
             Some(_) => {
-                errors.push(format!(
-                    "etapa '{label}': campo 'heavy' deve ser booleano"
-                ));
+                errors.push(format!("etapa '{label}': campo 'heavy' deve ser booleano"));
                 false
             }
         };
@@ -1400,6 +1500,7 @@ fn parse_workflow_inner(
                 "on_retry",
                 "fallback",
                 "escalate",
+                "ladder",
             ] {
                 if st.contains_key(forbidden) {
                     errors.push(format!(
@@ -1474,7 +1575,7 @@ fn parse_workflow_inner(
             };
 
             let has_explicit_provider = st.contains_key("provider");
-            let (provider, model) = match st.get("provider") {
+            let (mut provider, mut model) = match st.get("provider") {
                 Some(toml::Value::String(s)) => match Provider::from_str(s) {
                     Ok(p) => (Some(p), stage_model),
                     Err(msg) => {
@@ -1492,6 +1593,9 @@ fn parse_workflow_inner(
                     if stage_model.is_some() && !model_invalid_or_missing_provider {
                         errors.push(format!("etapa '{label}': 'model' informado sem 'provider'"));
                         (Some(Provider::Claude), stage_model)
+                    } else if st.contains_key("ladder") {
+                        // `ladder[0]` supplies provider/model; validated below.
+                        (None, stage_model)
                     } else if let Some(defs) = defaults {
                         if let Some(def) = defs.get(&role) {
                             (Some(def.provider), def.model.clone())
@@ -1507,9 +1611,53 @@ fn parse_workflow_inner(
                 }
             };
 
+            let mut ladder = Vec::new();
+            if let Some(ladder_val) = st.get("ladder") {
+                match ladder_val {
+                    toml::Value::Array(arr) => {
+                        for (idx, item) in arr.iter().enumerate() {
+                            match item {
+                                toml::Value::String(raw) => match parse_model_choice(raw) {
+                                    Ok(mc) => ladder.push(mc),
+                                    Err(e) => errors.push(format!(
+                                        "etapa '{label}': ladder[{idx}] inválido '{raw}': {e}"
+                                    )),
+                                },
+                                _ => errors.push(format!(
+                                    "etapa '{label}': itens de 'ladder' devem ser strings"
+                                )),
+                            }
+                        }
+                    }
+                    _ => errors.push(format!(
+                        "etapa '{label}': campo 'ladder' deve ser um array de strings"
+                    )),
+                }
+            }
+            if st.contains_key("ladder") && ladder.is_empty() {
+                errors.push(format!(
+                    "etapa '{label}': 'ladder' exige ao menos 2 modelos"
+                ));
+            }
+            if !ladder.is_empty() {
+                if st.contains_key("escalate") {
+                    errors.push(format!(
+                        "etapa '{label}': 'ladder' e 'escalate' são mutuamente exclusivos; use apenas um dos dois"
+                    ));
+                } else {
+                    if let Err(e) = validate_ladder(&format!("etapa '{label}'"), &ladder, &[]) {
+                        errors.push(e);
+                    }
+                    if let Some(primary) = ladder_primary(&ladder) {
+                        provider = Some(primary.provider);
+                        model = primary.model;
+                    }
+                }
+            }
+
             let mut fallback = Vec::new();
             if let Some(fb_val) = st.get("fallback") {
-                if !has_explicit_provider {
+                if !has_explicit_provider && ladder.is_empty() {
                     errors.push(format!(
                         "etapa '{label}': 'fallback' exige 'provider' definido na etapa"
                     ));
@@ -1575,6 +1723,9 @@ fn parse_workflow_inner(
                         "etapa '{label}': campo 'escalate' deve ser um array"
                     )),
                 }
+            }
+            if !ladder.is_empty() && !st.contains_key("escalate") {
+                escalate = ladder_escalations(&ladder);
             }
 
             let mut reads = Vec::new();
@@ -2233,6 +2384,7 @@ mod tests {
                     model: Some("test-model".to_string()),
                     fallback: Vec::new(),
                     escalate: Vec::new(),
+                    ladder: Vec::new(),
                 },
             );
         }
@@ -3118,6 +3270,17 @@ escalate = [
     }
 
     #[test]
+    fn role_ladder_supplies_provider_without_an_explicit_one() {
+        let def: RoleDefault =
+            toml::from_str(r#"ladder = ["pi:opencode-go/glm-5.3", "claude:sonnet"]"#).unwrap();
+        assert_eq!(def.provider, Provider::Pi);
+        assert_eq!(def.model, None);
+        assert_eq!(def.ladder.len(), 2);
+        assert!(ladder_primary(&def.ladder).is_some());
+        assert_eq!(ladder_escalations(&def.ladder)[0].from_cycle, 2);
+    }
+
+    #[test]
     fn command_stage_parses_and_allows_reads_from_command_writes() {
         let raw = r#"
 name = "w"
@@ -3778,6 +3941,50 @@ on_fail = "gate"
             let errs = parse_workflow(raw, &full_defaults()).unwrap_err();
             assert!(!errs.is_empty(), "{name} should be rejected");
         }
+    }
+
+    #[test]
+    fn ladder_compiles_to_primary_and_cycle_escalations() {
+        let raw = two_stage("w", GATE_OK).replacen(
+            "provider = \"claude\"\nedits = true",
+            "ladder = [\"pi:opencode-go/cheap-model\", \"pi:opencode-go/mid-model\", \"claude:sonnet\"]\nedits = true",
+            1,
+        );
+        let wf = parse_workflow(&raw, &RoleDefaults::new()).expect("ladder should compile");
+        let stage = &wf.stages[0];
+        assert_eq!(stage.provider, Some(Provider::Pi));
+        assert_eq!(stage.model.as_deref(), Some("opencode-go/cheap-model"));
+        assert_eq!(stage.escalate.len(), 2);
+        assert_eq!(stage.escalate[0].from_cycle, 2);
+        assert_eq!(
+            stage.escalate[0].choice.display(),
+            "pi:opencode-go/mid-model"
+        );
+        assert_eq!(stage.escalate[1].from_cycle, 3);
+        assert_eq!(stage.escalate[1].choice.display(), "claude:sonnet");
+
+        // The compiled form survives the frozen-config round-trip.
+        let json = serde_json::to_string(&wf).unwrap();
+        let back: Workflow = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.stages[0].escalate.len(), 2);
+        assert_eq!(
+            back.stages[0].model.as_deref(),
+            Some("opencode-go/cheap-model")
+        );
+    }
+
+    #[test]
+    fn ladder_and_escalate_are_mutually_exclusive() {
+        let raw = two_stage("w", GATE_OK).replacen(
+            "provider = \"claude\"\nedits = true",
+            "ladder = [\"pi:cheap-model\", \"claude:sonnet\"]\nescalate = [{ from_cycle = 2, use = \"claude:sonnet\" }]\nedits = true",
+            1,
+        );
+        let errs = errors(&raw);
+        assert!(
+            errs.contains("ladder") && errs.contains("escalate"),
+            "{errs}"
+        );
     }
 
     #[test]

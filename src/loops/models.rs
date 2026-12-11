@@ -1,8 +1,8 @@
 use crate::loops::config::parse_loops_config;
 use crate::loops::workflow::{
-    line_at, toml_error_reason, validate_fallback_and_escalate, validate_model_name,
-    validate_pi_model, GateMode, Provider, RoleDefault, RoleDefaults, Stage, UnresolvedWorkflow,
-    Workflow,
+    ladder_escalations, ladder_primary, line_at, toml_error_reason, validate_fallback_and_escalate,
+    validate_ladder, validate_model_name, validate_pi_model, GateMode, Provider, RoleDefaults,
+    Stage, UnresolvedWorkflow, Workflow,
 };
 pub use crate::loops::workflow::{parse_model_choice, CycleEscalation, ModelChoice};
 use anyhow::{bail, Context, Result};
@@ -71,6 +71,14 @@ pub struct StageModelConfig {
     pub provider: Option<Provider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Ordered model ladder; the first entry is the primary model and the rest compile to
+    /// cycle escalations. Mutually exclusive with `escalate`.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "crate::loops::workflow::serde_model_choice_vec"
+    )]
+    pub ladder: Vec<ModelChoice>,
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
@@ -161,6 +169,8 @@ pub fn parse_project_models(raw: &str) -> Result<ProjectModels> {
         if let Some(model) = &def.model {
             validate_model_name(model).map_err(|e| anyhow::anyhow!("[defaults.{role}]: {e}"))?;
         }
+        validate_ladder(&format!("[defaults.{role}]"), &def.ladder, &def.escalate)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         validate_fallback_and_escalate(
             &format!("[defaults.{role}]"),
             &def.fallback,
@@ -174,15 +184,20 @@ pub fn parse_project_models(raw: &str) -> Result<ProjectModels> {
         for (stage, cfg) in stage_map {
             let label = format!("[stages.{wf}.{stage}]");
             validate_key_segment(stage, &label)?;
-            if cfg.provider.is_none() && (cfg.model.is_some() || !cfg.fallback.is_empty()) {
+            if cfg.provider.is_none()
+                && cfg.ladder.is_empty()
+                && (cfg.model.is_some() || !cfg.fallback.is_empty())
+            {
                 bail!("{label}: 'provider' é obrigatório quando 'model' ou 'fallback' é informado");
             }
-            if cfg.provider.is_none() && cfg.escalate.is_empty() {
-                bail!("{label}: informe 'provider' ou 'escalate'");
+            if cfg.provider.is_none() && cfg.escalate.is_empty() && cfg.ladder.is_empty() {
+                bail!("{label}: informe 'provider', 'ladder' ou 'escalate'");
             }
             if let Some(model) = &cfg.model {
                 validate_model_name(model).map_err(|e| anyhow::anyhow!("{label}: {e}"))?;
             }
+            validate_ladder(&label, &cfg.ladder, &cfg.escalate)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             validate_fallback_and_escalate(&label, &cfg.fallback, &mut cfg.escalate)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
@@ -419,15 +434,14 @@ pub fn resolve_workflow(
         let chosen: Option<(ModelChoice, Vec<ModelChoice>, ModelSource)> =
             if let Some(choice) = use_map.get(st.id.as_str()) {
                 Some(((*choice).clone(), Vec::new(), ModelSource::RunFlag))
-            } else if let Some(cfg) = project_stage_cfg.filter(|c| c.provider.is_some()) {
-                Some((
-                    ModelChoice {
-                        provider: cfg.provider.expect("filtered is_some"),
-                        model: cfg.model.clone(),
-                    },
-                    cfg.fallback.clone(),
-                    ModelSource::ProjectStage,
-                ))
+            } else if let Some(cfg) =
+                project_stage_cfg.filter(|c| c.provider.is_some() || !c.ladder.is_empty())
+            {
+                let primary = ladder_primary(&cfg.ladder).unwrap_or_else(|| ModelChoice {
+                    provider: cfg.provider.expect("filtered is_some"),
+                    model: cfg.model.clone(),
+                });
+                Some((primary, cfg.fallback.clone(), ModelSource::ProjectStage))
             } else if let Some(provider) = st.provider {
                 Some((
                     ModelChoice {
@@ -437,31 +451,19 @@ pub fn resolve_workflow(
                     st.fallback.clone(),
                     ModelSource::Workflow,
                 ))
-            } else if let Some(RoleDefault {
-                provider,
-                model,
-                fallback,
-                ..
-            }) = project.and_then(|p| p.defaults.get(&st.role))
-            {
-                Some((
-                    ModelChoice {
-                        provider: *provider,
-                        model: model.clone(),
-                    },
-                    fallback.clone(),
-                    ModelSource::ProjectDefault,
-                ))
+            } else if let Some(def) = project.and_then(|p| p.defaults.get(&st.role)) {
+                let primary = ladder_primary(&def.ladder).unwrap_or_else(|| ModelChoice {
+                    provider: def.provider,
+                    model: def.model.clone(),
+                });
+                Some((primary, def.fallback.clone(), ModelSource::ProjectDefault))
             } else {
                 global_defaults.get(&st.role).map(|def| {
-                    (
-                        ModelChoice {
-                            provider: def.provider,
-                            model: def.model.clone(),
-                        },
-                        def.fallback.clone(),
-                        ModelSource::GlobalDefault,
-                    )
+                    let primary = ladder_primary(&def.ladder).unwrap_or_else(|| ModelChoice {
+                        provider: def.provider,
+                        model: def.model.clone(),
+                    });
+                    (primary, def.fallback.clone(), ModelSource::GlobalDefault)
                 })
             };
 
@@ -482,22 +484,36 @@ pub fn resolve_workflow(
         }
 
         // `escalate` follows its own 5-level precedence (first non-empty wins); `--use` disables it.
+        // A `ladder` compiles to the same cycle escalations, so once one wins it takes precedence.
         let (escalate, escalate_from_repo) = if use_map.contains_key(st.id.as_str()) {
             (Vec::new(), false)
-        } else if let Some(cfg) = project_stage_cfg.filter(|c| !c.escalate.is_empty()) {
-            (cfg.escalate.clone(), true)
+        } else if let Some(cfg) =
+            project_stage_cfg.filter(|c| !c.escalate.is_empty() || !c.ladder.is_empty())
+        {
+            let escalations = if cfg.escalate.is_empty() {
+                ladder_escalations(&cfg.ladder)
+            } else {
+                cfg.escalate.clone()
+            };
+            (escalations, true)
         } else if !st.escalate.is_empty() {
             (st.escalate.clone(), workflow_origin == WorkflowOrigin::Repo)
-        } else if let Some(def) = project
-            .and_then(|p| p.defaults.get(&st.role))
-            .filter(|d| !d.escalate.is_empty())
-        {
-            (def.escalate.clone(), true)
-        } else if let Some(def) = global_defaults
-            .get(&st.role)
-            .filter(|d| !d.escalate.is_empty())
-        {
-            (def.escalate.clone(), false)
+        } else if let Some(def) = project.and_then(|p| p.defaults.get(&st.role)) {
+            if !def.escalate.is_empty() {
+                (def.escalate.clone(), true)
+            } else if !def.ladder.is_empty() {
+                (ladder_escalations(&def.ladder), true)
+            } else {
+                (Vec::new(), false)
+            }
+        } else if let Some(def) = global_defaults.get(&st.role) {
+            if !def.escalate.is_empty() {
+                (def.escalate.clone(), false)
+            } else if !def.ladder.is_empty() {
+                (ladder_escalations(&def.ladder), false)
+            } else {
+                (Vec::new(), false)
+            }
         } else {
             (Vec::new(), false)
         };
@@ -980,6 +996,49 @@ on_retry = "implement"
     }
 
     #[test]
+    fn project_stage_ladder_supplies_primary_and_cycle_escalations() {
+        let project = parse_project_models(
+            r#"
+[stages.w.implement]
+ladder = ["pi:opencode-go/model-a", "claude:sonnet"]
+"#,
+        )
+        .unwrap();
+        let mut global = RoleDefaults::new();
+        global.insert(
+            "critic".into(),
+            RoleDefault {
+                provider: Provider::Claude,
+                model: None,
+                ladder: Vec::new(),
+                fallback: Vec::new(),
+                escalate: Vec::new(),
+            },
+        );
+        let unres = parse_workflow_unresolved(&wf_two_stage(None, None, None)).unwrap();
+        let res = resolve_workflow(
+            unres,
+            WorkflowOrigin::Preset,
+            &[],
+            Some(&project),
+            &global,
+        )
+        .unwrap();
+        assert_eq!(res.stages[0].source, ModelSource::ProjectStage);
+        assert_eq!(
+            res.stages[0].choice.as_ref().unwrap().display(),
+            "pi:opencode-go/model-a"
+        );
+        assert_eq!(res.stages[0].escalate.len(), 1);
+        assert_eq!(res.stages[0].escalate[0].from_cycle, 2);
+        assert_eq!(res.stages[0].escalate[0].choice.display(), "claude:sonnet");
+        assert_eq!(
+            res.workflow.stages[0].model.as_deref(),
+            Some("opencode-go/model-a")
+        );
+    }
+
+    #[test]
     fn parse_project_models_rejects_unknown_keys_sandbox_and_model_without_provider() {
         let valid = r#"
 [defaults.worker]
@@ -999,6 +1058,7 @@ model = "zai/glm-5.3-flash"
                 model: Some("zai/glm-5.3-flash".to_string()),
                 fallback: Vec::new(),
                 escalate: Vec::new(),
+                ladder: Vec::new(),
             }
         );
 
@@ -1047,6 +1107,7 @@ model = "only-model"
                 model: Some("global-model".into()),
                 fallback: Vec::new(),
                 escalate: Vec::new(),
+                ladder: Vec::new(),
             },
         );
         global.insert(
@@ -1056,6 +1117,7 @@ model = "only-model"
                 model: Some("global-critic".into()),
                 fallback: Vec::new(),
                 escalate: Vec::new(),
+                ladder: Vec::new(),
             },
         );
 
@@ -1352,6 +1414,7 @@ provider = "opencode"
                 model: None,
                 fallback: Vec::new(),
                 escalate: Vec::new(),
+                ladder: Vec::new(),
             },
         );
         global.insert(
@@ -1361,6 +1424,7 @@ provider = "opencode"
                 model: None,
                 fallback: Vec::new(),
                 escalate: Vec::new(),
+                ladder: Vec::new(),
             },
         );
 
@@ -1580,6 +1644,7 @@ on_fail = "implement"
                     from_cycle: 3,
                     choice: parse_model_choice("pi:opencode-go/glm-5.3:high").unwrap(),
                 }],
+                ladder: Vec::new(),
             },
         );
 
@@ -1673,6 +1738,7 @@ escalate = [{ from_cycle = 2, use = "pi:opencode-go/glm-5.3:high" }]
                 model: None,
                 fallback: Vec::new(),
                 escalate: Vec::new(),
+                ladder: Vec::new(),
             },
         );
         let base_raw = r#"
