@@ -1,4 +1,5 @@
 use crate::loops::workflow::{RoleDefaults, Workflow, MAX_TIMEOUT_SECS};
+use crate::tickets::TicketStatus;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -325,6 +326,221 @@ pub struct ProjectTimeoutsConfig {
     pub stages: BTreeMap<String, ProjectStageTimeoutConfig>,
 }
 
+/// Prefix reserved for branch/worktree pairs a campaign is allowed to merge into.
+pub const DEFAULT_INTEGRATION_PREFIX: &str = "integration/";
+/// Maximum tickets the campaign dispatcher runs at the same time when unset in config.
+pub const DEFAULT_CAMPAIGN_MAX_PARALLEL: u32 = 2;
+/// How many times a `tool_timeout` is retried before the ticket needs a decision.
+pub const DEFAULT_AUTO_RESUME_TOOL_TIMEOUTS: u32 = 1;
+
+pub const AUTO_MERGE_GATE_GREEN: &str = "gate_green";
+pub const AUTO_MERGE_REVIEW_APPROVED: &str = "review_approved";
+pub const AUTO_MERGE_SCOPE_OK: &str = "scope_ok";
+pub const AUTO_MERGE_NO_CONFLICTS: &str = "no_conflicts";
+
+pub const AUTO_MERGE_REQUIREMENTS: &[&str] = &[
+    AUTO_MERGE_GATE_GREEN,
+    AUTO_MERGE_REVIEW_APPROVED,
+    AUTO_MERGE_SCOPE_OK,
+    AUTO_MERGE_NO_CONFLICTS,
+];
+
+fn default_auto_merge_require() -> Vec<String> {
+    AUTO_MERGE_REQUIREMENTS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+fn default_mark_ticket() -> TicketStatus {
+    TicketStatus::Merged
+}
+
+/// Opt-in policy that turns a `PASS` loop into a safe `--no-ff` merge on the campaign's
+/// integration branch. It never pushes and refuses `main`/`master` or branches outside
+/// [`DEFAULT_INTEGRATION_PREFIX`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CampaignAutoMergeConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Target branch; `None` means `integration/<campaign>`.
+    #[serde(default)]
+    pub into: Option<String>,
+    #[serde(default = "default_auto_merge_require")]
+    pub require: Vec<String>,
+    #[serde(default = "default_mark_ticket")]
+    pub mark_ticket: TicketStatus,
+    #[serde(default)]
+    pub post_merge_gate: Vec<String>,
+    #[serde(default = "default_true")]
+    pub clean_workspace_on_merge: bool,
+    #[serde(default)]
+    pub allow_unsandboxed_auto_merge: bool,
+}
+
+impl Default for CampaignAutoMergeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            into: None,
+            require: default_auto_merge_require(),
+            mark_ticket: TicketStatus::Merged,
+            post_merge_gate: Vec::new(),
+            clean_workspace_on_merge: true,
+            allow_unsandboxed_auto_merge: false,
+        }
+    }
+}
+
+impl CampaignAutoMergeConfig {
+    /// Refuses branches a campaign must never write to and fills in the campaign branch when
+    /// `into` is omitted. The returned branch is already normalized (no `refs/heads/`).
+    pub fn effective_into(
+        &self,
+        campaign_id: &str,
+        integration_prefix: &str,
+    ) -> Result<String> {
+        let prefix = normalize_integration_prefix(integration_prefix)?;
+        let raw = self
+            .into
+            .clone()
+            .unwrap_or_else(|| format!("{prefix}{campaign_id}"));
+        validate_integration_branch(&raw, &prefix)
+    }
+
+    /// Validates the whole policy. It is called by project config parsing and again when a
+    /// campaign starts, so a value cannot be smuggled in through `campaigns.config_json`.
+    pub fn validate(&self, integration_prefix: &str) -> Result<()> {
+        let prefix = normalize_integration_prefix(integration_prefix)?;
+        if let Some(into) = &self.into {
+            validate_integration_branch(into, &prefix)?;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for requirement in &self.require {
+            let requirement = requirement.trim();
+            if !AUTO_MERGE_REQUIREMENTS.contains(&requirement) {
+                bail!(
+                    "pré-condição desconhecida em [campaign.auto_merge].require: '{requirement}' (esperado: {})",
+                    AUTO_MERGE_REQUIREMENTS.join(", ")
+                );
+            }
+            if !seen.insert(requirement.to_string()) {
+                bail!("pré-condição repetida em [campaign.auto_merge].require: '{requirement}'");
+            }
+        }
+        if !matches!(self.mark_ticket, TicketStatus::Merged | TicketStatus::Done) {
+            bail!("[campaign.auto_merge].mark_ticket deve ser 'merged' ou 'done'");
+        }
+        for cmd in &self.post_merge_gate {
+            if cmd.trim().is_empty() || cmd.contains('\0') {
+                bail!("comando vazio ou inválido em [campaign.auto_merge].post_merge_gate");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn requires(&self, requirement: &str) -> bool {
+        self.require.iter().any(|r| r.trim() == requirement)
+    }
+}
+
+/// Project-level campaign defaults, loaded from `[campaign]` in `.loops/config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProjectCampaignConfig {
+    pub max_parallel: Option<u32>,
+    pub auto_resume_tool_timeouts: Option<u32>,
+    pub integration_prefix: Option<String>,
+    pub auto_merge: Option<CampaignAutoMergeConfig>,
+}
+
+impl ProjectCampaignConfig {
+    pub fn integration_prefix(&self) -> Result<String> {
+        normalize_integration_prefix(
+            self.integration_prefix
+                .as_deref()
+                .unwrap_or(DEFAULT_INTEGRATION_PREFIX),
+        )
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProjectCampaignConfig {
+    #[serde(default)]
+    max_parallel: Option<u32>,
+    #[serde(default)]
+    auto_resume_tool_timeouts: Option<u32>,
+    #[serde(default)]
+    integration_prefix: Option<String>,
+    #[serde(default)]
+    auto_merge: Option<CampaignAutoMergeConfig>,
+}
+
+/// Normalizes the configured integration prefix and refuses dangerous ones. A trailing slash is
+/// added so `integration` and `integration/` mean the same thing.
+pub fn normalize_integration_prefix(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        bail!("prefixo de integração inválido: '{raw}'");
+    }
+    if trimmed == "main" || trimmed == "master" || trimmed == "refs/heads/main" || trimmed == "refs/heads/master" {
+        bail!("prefixo de integração não pode apontar para main/master: '{raw}'");
+    }
+    let candidate = trimmed
+        .trim_start_matches("refs/heads/")
+        .trim_end_matches('/');
+    if candidate.is_empty() || candidate == "main" || candidate == "master" {
+        bail!("prefixo de integração inválido: '{raw}'");
+    }
+    validate_git_branch_component(candidate)?;
+    Ok(format!("{candidate}/"))
+}
+
+/// Validates a campaign target branch against the configured prefix. `main`/`master` are always
+/// refused, even when a broken prefix would otherwise admit them.
+pub fn validate_integration_branch(raw: &str, integration_prefix: &str) -> Result<String> {
+    let prefix = normalize_integration_prefix(integration_prefix)?;
+    let branch = raw.trim().trim_start_matches("refs/heads/");
+    if branch.is_empty() {
+        bail!("branch de integração vazia");
+    }
+    if branch == "main" || branch == "master" {
+        bail!("campanha não pode fazer merge em '{branch}'; use uma branch sob '{prefix}'");
+    }
+    validate_git_branch_component(branch)?;
+    if !branch.starts_with(&prefix) || branch.len() == prefix.len() {
+        bail!(
+            "branch de integração '{branch}' está fora do prefixo configurado '{prefix}'"
+        );
+    }
+    Ok(branch.to_string())
+}
+
+fn validate_git_branch_component(branch: &str) -> Result<()> {
+    if branch.starts_with('-') || branch.ends_with('/') || branch.contains("//") {
+        bail!("branch git inválida: '{branch}'");
+    }
+    if branch.contains(|c: char| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    }) || branch.contains("..")
+        || branch.contains("@{")
+        || branch == "."
+        || branch == ".."
+        || branch.ends_with(".lock")
+    {
+        bail!("branch git inválida: '{branch}'");
+    }
+    for component in branch.split('/') {
+        if component.is_empty() || component.starts_with('.') || component.ends_with('.') {
+            bail!("branch git inválida: '{branch}'");
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ProjectLoopsConfig {
     pub dirty_tree_policy: Option<DirtyTreePolicy>,
@@ -332,6 +548,7 @@ pub struct ProjectLoopsConfig {
     pub build_cache: Option<ProjectBuildCacheConfig>,
     pub caches: Option<ProjectCachesConfig>,
     pub timeouts: ProjectTimeoutsConfig,
+    pub campaign: Option<ProjectCampaignConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -399,6 +616,8 @@ struct RawProjectLoopsConfig {
     tool_extension_slice: Option<TomlDuration>,
     #[serde(default)]
     stages: Option<toml::Value>,
+    #[serde(default)]
+    campaign: Option<RawProjectCampaignConfig>,
 }
 
 fn parse_stage_timeout_config(
@@ -507,13 +726,36 @@ pub fn parse_project_loops_config(raw: &str) -> Result<ProjectLoopsConfig> {
         }
     }
 
+    let campaign = parsed.campaign.map(|raw| ProjectCampaignConfig {
+        max_parallel: raw.max_parallel,
+        auto_resume_tool_timeouts: raw.auto_resume_tool_timeouts,
+        integration_prefix: raw.integration_prefix,
+        auto_merge: raw.auto_merge,
+    });
+    if let Some(campaign) = &campaign {
+        validate_project_campaign_config(campaign)
+            .context("configuração inválida em [campaign]")?;
+    }
+
     Ok(ProjectLoopsConfig {
         dirty_tree_policy: parsed.dirty_tree_policy,
         dirty_tree_ignore: parsed.dirty_tree_ignore,
         build_cache: parsed.build_cache,
         caches: parsed.caches,
         timeouts: ProjectTimeoutsConfig { defaults, stages },
+        campaign,
     })
+}
+
+pub fn validate_project_campaign_config(campaign: &ProjectCampaignConfig) -> Result<()> {
+    if campaign.max_parallel == Some(0) {
+        bail!("'max_parallel' deve ser maior que zero");
+    }
+    let prefix = campaign.integration_prefix()?;
+    if let Some(auto_merge) = &campaign.auto_merge {
+        auto_merge.validate(&prefix)?;
+    }
+    Ok(())
 }
 
 /// Applies `.loops/config.toml` timeout defaults and per-stage overrides to a parsed workflow.
@@ -1845,6 +2087,64 @@ warm_cmds = [
         )
         .unwrap();
         assert!(load_project_loops_config(dir.path()).is_err());
+    }
+
+    #[test]
+    fn parses_campaign_auto_merge_defaults_and_accepts_integration_branch() {
+        let raw = r#"
+[campaign]
+max_parallel = 3
+auto_resume_tool_timeouts = 2
+
+[campaign.auto_merge]
+enabled = true
+into = "integration/camp-1"
+post_merge_gate = ["cargo test --lib"]
+"#;
+        let proj = parse_project_loops_config(raw).unwrap();
+        let campaign = proj.campaign.expect("campaign block");
+        assert_eq!(campaign.max_parallel, Some(3));
+        assert_eq!(campaign.auto_resume_tool_timeouts, Some(2));
+        let policy = campaign.auto_merge.unwrap();
+        assert!(policy.enabled);
+        assert_eq!(policy.effective_into("camp-1", "integration/").unwrap(), "integration/camp-1");
+        assert!(policy.requires(AUTO_MERGE_GATE_GREEN));
+        assert!(policy.requires(AUTO_MERGE_REVIEW_APPROVED));
+        assert!(policy.requires(AUTO_MERGE_SCOPE_OK));
+        assert!(policy.requires(AUTO_MERGE_NO_CONFLICTS));
+        assert_eq!(policy.mark_ticket, TicketStatus::Merged);
+        assert!(policy.clean_workspace_on_merge);
+        assert!(!policy.allow_unsandboxed_auto_merge);
+    }
+
+    #[test]
+    fn campaign_auto_merge_refuses_main_master_and_branches_outside_the_prefix() {
+        for into in ["main", "master", "refs/heads/main", "release/1.0", "integration"] {
+            let raw = format!(
+                "[campaign.auto_merge]\nenabled = true\ninto = \"{into}\"\n"
+            );
+            assert!(
+                parse_project_loops_config(&raw).is_err(),
+                "into={into:?} must be refused"
+            );
+        }
+        let ok = parse_project_loops_config(
+            "[campaign]\nintegration_prefix = \"integration\"\n\n[campaign.auto_merge]\nenabled = true\ninto = \"integration/camp\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ok.campaign.unwrap().auto_merge.unwrap().into.as_deref(),
+            Some("integration/camp")
+        );
+
+        for bad in [
+            "[campaign]\nmax_parallel = 0\n",
+            "[campaign.auto_merge]\nrequire = [\"unknown\"]\n",
+            "[campaign.auto_merge]\nmark_ticket = \"cancelled\"\n",
+            "[campaign.auto_merge]\npost_merge_gate = [\"  \"]\n",
+        ] {
+            assert!(parse_project_loops_config(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

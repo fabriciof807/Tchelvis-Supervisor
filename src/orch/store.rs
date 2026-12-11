@@ -125,6 +125,22 @@ pub struct LoopStageExecutionRecord {
     pub finished_at_ms: Option<i64>,
 }
 
+/// Durable campaign orchestration row. `config_json` stores the validated policy and the last
+/// aggregate summary, so a paused campaign can resume from `orch.db` alone.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CampaignRecord {
+    pub id: String,
+    pub repo_root: String,
+    pub feature: String,
+    pub integration_branch: String,
+    pub worktree_path: String,
+    pub status: String,
+    pub max_parallel: u32,
+    pub config_json: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
 #[derive(Clone)]
 pub struct OrchStore {
     conn: Arc<Mutex<Connection>>,
@@ -319,6 +335,20 @@ impl OrchStore {
                 sample_run_id TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_infra_pauses_paused_at ON infra_pauses(paused_at_ms);
+            CREATE TABLE IF NOT EXISTS campaigns (
+                id TEXT PRIMARY KEY,
+                repo_root TEXT NOT NULL,
+                feature TEXT NOT NULL,
+                integration_branch TEXT NOT NULL,
+                worktree_path TEXT NOT NULL,
+                status TEXT NOT NULL,
+                max_parallel INTEGER NOT NULL,
+                config_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_campaigns_status ON campaigns(status);
+            CREATE INDEX IF NOT EXISTS idx_campaigns_repo_feature ON campaigns(repo_root, feature);
             CREATE TABLE IF NOT EXISTS kv_meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -3103,6 +3133,132 @@ impl OrchStore {
         Ok(conn.execute("DELETE FROM infra_pauses", [])?)
     }
 
+    fn map_campaign_row(r: &Row<'_>) -> rusqlite::Result<CampaignRecord> {
+        let max_parallel: i64 = r.get(6)?;
+        Ok(CampaignRecord {
+            id: r.get(0)?,
+            repo_root: r.get(1)?,
+            feature: r.get(2)?,
+            integration_branch: r.get(3)?,
+            worktree_path: r.get(4)?,
+            status: r.get(5)?,
+            max_parallel: max_parallel.max(1) as u32,
+            config_json: r.get(7)?,
+            created_at_ms: r.get(8)?,
+            updated_at_ms: r.get(9)?,
+        })
+    }
+
+    const CAMPAIGN_COLUMNS: &'static str = "id, repo_root, feature, integration_branch, \
+         worktree_path, status, max_parallel, config_json, created_at_ms, updated_at_ms";
+
+    /// Inserts a campaign or replaces its mutable fields. `created_at_ms` is preserved for an
+    /// existing campaign, which lets a resume overwrite status/config without losing history.
+    pub fn upsert_campaign(&self, rec: &CampaignRecord) -> Result<CampaignRecord> {
+        let conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        conn.execute(
+            "INSERT INTO campaigns (
+                id, repo_root, feature, integration_branch, worktree_path, status,
+                max_parallel, config_json, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                repo_root = excluded.repo_root,
+                feature = excluded.feature,
+                integration_branch = excluded.integration_branch,
+                worktree_path = excluded.worktree_path,
+                status = excluded.status,
+                max_parallel = excluded.max_parallel,
+                config_json = excluded.config_json,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                rec.id,
+                rec.repo_root,
+                rec.feature,
+                rec.integration_branch,
+                rec.worktree_path,
+                rec.status,
+                i64::from(rec.max_parallel.max(1)),
+                rec.config_json,
+                rec.created_at_ms,
+                rec.updated_at_ms,
+            ],
+        )?;
+        let query = format!(
+            "SELECT {} FROM campaigns WHERE id = ?1",
+            Self::CAMPAIGN_COLUMNS
+        );
+        let stored = conn.query_row(&query, params![rec.id], Self::map_campaign_row)?;
+        Ok(stored)
+    }
+
+    pub fn create_campaign(&self, rec: &CampaignRecord) -> Result<CampaignRecord> {
+        self.upsert_campaign(rec)
+    }
+
+    pub fn get_campaign(&self, id: &str) -> Result<Option<CampaignRecord>> {
+        let conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        let query = format!(
+            "SELECT {} FROM campaigns WHERE id = ?1",
+            Self::CAMPAIGN_COLUMNS
+        );
+        let row = conn
+            .query_row(&query, params![id], Self::map_campaign_row)
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_campaigns(&self) -> Result<Vec<CampaignRecord>> {
+        let conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        let query = format!(
+            "SELECT {} FROM campaigns ORDER BY created_at_ms ASC, id ASC",
+            Self::CAMPAIGN_COLUMNS
+        );
+        let mut stmt = conn.prepare(&query)?;
+        let rows = stmt
+            .query_map([], Self::map_campaign_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn update_campaign(
+        &self,
+        id: &str,
+        status: &str,
+        max_parallel: Option<u32>,
+        config_json: Option<&str>,
+        now_ms: i64,
+    ) -> Result<Option<CampaignRecord>> {
+        let conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        conn.execute(
+            "UPDATE campaigns SET
+                status = ?2,
+                max_parallel = COALESCE(?3, max_parallel),
+                config_json = COALESCE(?4, config_json),
+                updated_at_ms = ?5
+             WHERE id = ?1",
+            params![
+                id,
+                status,
+                max_parallel.map(|p| i64::from(p.max(1))),
+                config_json,
+                now_ms,
+            ],
+        )?;
+        let query = format!(
+            "SELECT {} FROM campaigns WHERE id = ?1",
+            Self::CAMPAIGN_COLUMNS
+        );
+        let row = conn
+            .query_row(&query, params![id], Self::map_campaign_row)
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn delete_campaign(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        Ok(conn.execute("DELETE FROM campaigns WHERE id = ?1", params![id])? > 0)
+    }
+
     /// One aggregated notice per latch activation. The caller terminal is the one that
     /// registered the sample run; without a caller nobody can be woken, so this is a no-op.
     pub fn notify_infra_pause(
@@ -4213,6 +4369,59 @@ mod tests {
         assert_eq!(store.list_infra_pauses().unwrap(), vec![provider]);
         assert_eq!(store.clear_infra_pauses().unwrap(), 1);
         assert!(store.list_infra_pauses().unwrap().is_empty());
+    }
+
+    #[test]
+    fn campaign_rows_persist_status_and_config_across_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("orch.db");
+        let rec = CampaignRecord {
+            id: "camp-1".to_string(),
+            repo_root: "/repo".to_string(),
+            feature: "general".to_string(),
+            integration_branch: "integration/camp-1".to_string(),
+            worktree_path: "/repo/.loops/campaigns/camp-1".to_string(),
+            status: "running".to_string(),
+            max_parallel: 2,
+            config_json: "{\"feature\":\"general\"}".to_string(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        {
+            let store = OrchStore::open(&path).unwrap();
+            let stored = store.upsert_campaign(&rec).unwrap();
+            assert_eq!(stored, rec);
+            assert_eq!(store.list_campaigns().unwrap(), vec![rec.clone()]);
+            store
+                .update_campaign(
+                    "camp-1",
+                    "paused",
+                    Some(3),
+                    Some("{\"last_summary\":\"pausada\"}"),
+                    2_000,
+                )
+                .unwrap();
+        }
+
+        let reopened = OrchStore::open(&path).unwrap();
+        let loaded = reopened.get_campaign("camp-1").unwrap().unwrap();
+        assert_eq!(loaded.status, "paused");
+        assert_eq!(loaded.max_parallel, 3);
+        assert_eq!(loaded.created_at_ms, 1_000);
+        assert_eq!(loaded.updated_at_ms, 2_000);
+        assert_eq!(loaded.config_json, "{\"last_summary\":\"pausada\"}");
+
+        // Upserting again preserves the original creation stamp.
+        let mut resumed = loaded.clone();
+        resumed.status = "running".to_string();
+        resumed.created_at_ms = 9_999;
+        resumed.updated_at_ms = 3_000;
+        reopened.upsert_campaign(&resumed).unwrap();
+        let loaded = reopened.get_campaign("camp-1").unwrap().unwrap();
+        assert_eq!(loaded.status, "running");
+        assert_eq!(loaded.created_at_ms, 1_000);
+        assert!(reopened.delete_campaign("camp-1").unwrap());
+        assert!(reopened.get_campaign("camp-1").unwrap().is_none());
     }
 
     #[test]
