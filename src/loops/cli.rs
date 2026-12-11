@@ -111,8 +111,15 @@ const OPENCODE_SHELL_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Subcommand)]
 pub enum LoopCommands {
-    /// Initialize .loops/ and ~/.config/tchelvis/loops.toml (preserves existing files)
-    Init,
+    /// Initialize <repo>/.loops/ (or ~/.config/tchelvis/loops.toml with --global)
+    Init {
+        /// Initialize only <repo>/.loops/ (default)
+        #[arg(long, conflicts_with = "global")]
+        local: bool,
+        /// Initialize ~/.config/tchelvis/loops.toml (and <repo>/.loops/ when inside a git repo)
+        #[arg(long, conflicts_with = "local")]
+        global: bool,
+    },
     /// Create a new loop in .loops/loops/<name>.toml
     New {
         /// Loop name ([a-z0-9-]+)
@@ -2082,7 +2089,41 @@ fn init_loops_config_with_confirm(
     }
 }
 
-fn cmd_init(paths: &CockpitPaths) -> Result<(), LoopError> {
+fn init_repo_loops(repo: &Path) -> Result<(), LoopError> {
+    let _ = ensure_dir_no_symlink(repo, &[".loops"])
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let wf_dir = ensure_dir_no_symlink(repo, &[".loops", "loops"])
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let roles_dir = ensure_dir_no_symlink(repo, &[".loops", "roles"])
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let runs_dir = ensure_dir_no_symlink(repo, &[".loops", "runs"])
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    for seg in ["workflows", "tickets"] {
+        let _ = ensure_dir_no_symlink(repo, &[".loops", seg])
+            .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    }
+
+    let _ = write_if_absent_nofollow(&runs_dir.join(".gitignore"), "*\n", 0o644)
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let _ = init_usage_dir(repo)?;
+
+    for (name, content) in PRESET_WORKFLOWS {
+        let p = wf_dir.join(format!("{name}.toml"));
+        let _ = write_if_absent_nofollow(&p, content, 0o644)
+            .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    }
+    for (name, content) in DEFAULT_ROLES {
+        let p = roles_dir.join(format!("{name}.md"));
+        let _ = write_if_absent_nofollow(&p, content, 0o644)
+            .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    }
+    Ok(())
+}
+
+fn init_global_config(
+    paths: &CockpitPaths,
+    confirm: impl FnOnce(&Path) -> bool,
+) -> Result<LoopsConfigInitOutcome, LoopError> {
     fs::create_dir_all(&paths.config_dir).map_err(|e| {
         LoopError::err(format!(
             "falha ao criar {}: {e:#}",
@@ -2090,7 +2131,7 @@ fn cmd_init(paths: &CockpitPaths) -> Result<(), LoopError> {
         ))
     })?;
     let global_cfg = paths.config_dir.join("loops.toml");
-    let outcome = init_loops_config_with_confirm(&global_cfg, prompt_overwrite_loops_config)
+    let outcome = init_loops_config_with_confirm(&global_cfg, confirm)
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
 
     match outcome {
@@ -2110,42 +2151,62 @@ fn cmd_init(paths: &CockpitPaths) -> Result<(), LoopError> {
             println!("Kept: {}", global_cfg.display());
         }
     }
+    Ok(outcome)
+}
 
-    if let Some(repo) = try_find_git_repo_root() {
-        let _ = ensure_dir_no_symlink(&repo, &[".loops"])
-            .map_err(|e| LoopError::err(format!("{e:#}")))?;
-        let wf_dir = ensure_dir_no_symlink(&repo, &[".loops", "loops"])
-            .map_err(|e| LoopError::err(format!("{e:#}")))?;
-        let roles_dir = ensure_dir_no_symlink(&repo, &[".loops", "roles"])
-            .map_err(|e| LoopError::err(format!("{e:#}")))?;
-        let runs_dir = ensure_dir_no_symlink(&repo, &[".loops", "runs"])
-            .map_err(|e| LoopError::err(format!("{e:#}")))?;
-
-        let gitignore = runs_dir.join(".gitignore");
-        let _ = write_if_absent_nofollow(&gitignore, "*\n", 0o644)
-            .map_err(|e| LoopError::err(format!("{e:#}")))?;
-
-        let _ = init_usage_dir(&repo)?;
-
-        for (name, content) in PRESET_WORKFLOWS {
-            let p = wf_dir.join(format!("{name}.toml"));
-            let _ = write_if_absent_nofollow(&p, content, 0o644)
-                .map_err(|e| LoopError::err(format!("{e:#}")))?;
+fn cmd_init_with(
+    paths: &CockpitPaths,
+    global: bool,
+    repo: Option<PathBuf>,
+    confirm: impl FnOnce(&Path) -> bool,
+) -> Result<(), LoopError> {
+    if global {
+        init_global_config(paths, confirm)?;
+        match repo {
+            Some(repo) => {
+                init_repo_loops(&repo)?;
+                println!(
+                    "Inicializado repositório: {}",
+                    repo.join(".loops").display()
+                );
+            }
+            None => {
+                println!(
+                    "Fora de um repositório git: apenas a configuração global foi verificada."
+                );
+            }
         }
-        for (name, content) in DEFAULT_ROLES {
-            let p = roles_dir.join(format!("{name}.md"));
-            let _ = write_if_absent_nofollow(&p, content, 0o644)
-                .map_err(|e| LoopError::err(format!("{e:#}")))?;
-        }
-        println!(
-            "Inicializado repositório: {}",
-            repo.join(".loops").display()
-        );
-    } else {
-        println!("Fora de um repositório git: apenas a configuração global foi verificada.");
+        return Ok(());
     }
 
+    let repo = repo.ok_or_else(|| {
+        LoopError::usage(
+            "diretório atual não está dentro de um repositório git (use --global para configurar apenas ~/.config/tchelvis/loops.toml)",
+        )
+    })?;
+    init_repo_loops(&repo)?;
+    println!(
+        "Inicializado repositório: {}",
+        repo.join(".loops").display()
+    );
+
+    let global_cfg = paths.config_dir.join("loops.toml");
+    if fs::symlink_metadata(&global_cfg).is_err() {
+        println!(
+            "Aviso: {} não existe; rode 'tchelvis loop init --global' para criá-lo.",
+            global_cfg.display()
+        );
+    }
     Ok(())
+}
+
+fn cmd_init(paths: &CockpitPaths, global: bool) -> Result<(), LoopError> {
+    cmd_init_with(
+        paths,
+        global,
+        try_find_git_repo_root(),
+        prompt_overwrite_loops_config,
+    )
 }
 
 fn cmd_new(paths: &CockpitPaths, name: &str, stages: &[String]) -> Result<(), LoopError> {
@@ -6922,7 +6983,10 @@ fn cmd_cache_clean(paths: &CockpitPaths, all: bool, yes: bool) -> Result<(), Loo
 pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i32 {
     let extra = collect_extra_secrets(None);
     let result: Result<i32, LoopError> = match cmd {
-        LoopCommands::Init => cmd_init(paths).map(|()| EXIT_PASS),
+        LoopCommands::Init { local, global } => {
+            debug_assert!(!(local && global));
+            cmd_init(paths, global).map(|()| EXIT_PASS)
+        }
         LoopCommands::New { name, stages } => cmd_new(paths, &name, &stages).map(|()| EXIT_PASS),
         LoopCommands::List { runs, active } => cmd_list(paths, runs, active).map(|()| EXIT_PASS),
         LoopCommands::Check {
@@ -8847,6 +8911,174 @@ mod tests {
                 json: true,
             } if id == "r-1"
         ));
+    }
+
+    fn init_test_paths(root: &Path) -> CockpitPaths {
+        CockpitPaths {
+            home_dir: root.join("home"),
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            state_dir: root.join("state"),
+            runtime_dir: root.join("state/run"),
+        }
+    }
+
+    #[test]
+    fn init_cli_separates_local_and_global() {
+        use clap::Parser;
+        let default = TestLoopCli::try_parse_from(["loop", "init"]).unwrap();
+        assert!(matches!(
+            default.cmd,
+            LoopCommands::Init {
+                local: false,
+                global: false
+            }
+        ));
+        let local = TestLoopCli::try_parse_from(["loop", "init", "--local"]).unwrap();
+        assert!(matches!(
+            local.cmd,
+            LoopCommands::Init {
+                local: true,
+                global: false
+            }
+        ));
+        let global = TestLoopCli::try_parse_from(["loop", "init", "--global"]).unwrap();
+        assert!(matches!(
+            global.cmd,
+            LoopCommands::Init {
+                local: false,
+                global: true
+            }
+        ));
+        assert!(TestLoopCli::try_parse_from(["loop", "init", "--local", "--global"]).is_err());
+    }
+
+    #[test]
+    fn init_local_creates_layout_and_preserves_user_files_without_global_config() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let paths = init_test_paths(tmp.path());
+
+        cmd_init_with(&paths, false, Some(repo.clone()), |_| {
+            panic!("local init must not prompt about the global config")
+        })
+        .unwrap();
+
+        for seg in ["loops", "workflows", "roles", "tickets", "runs", "loop-usage"] {
+            assert!(
+                repo.join(".loops").join(seg).is_dir(),
+                ".loops/{seg} must exist"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(repo.join(".loops/runs/.gitignore")).unwrap(),
+            "*\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join(".loops/loop-usage/.gitignore")).unwrap(),
+            "*\n"
+        );
+        for (name, content) in PRESET_WORKFLOWS {
+            assert_eq!(
+                fs::read_to_string(repo.join(".loops/loops").join(format!("{name}.toml")))
+                    .unwrap(),
+                *content
+            );
+        }
+        for (name, content) in DEFAULT_ROLES {
+            assert_eq!(
+                fs::read_to_string(repo.join(".loops/roles").join(format!("{name}.md")))
+                    .unwrap(),
+                *content
+            );
+        }
+        assert!(
+            !paths.config_dir.exists(),
+            "local init must not create ~/.config/tchelvis"
+        );
+
+        fs::write(repo.join(".loops/loops/worker.toml"), "user workflow\n").unwrap();
+        fs::write(repo.join(".loops/roles/worker.md"), "user role\n").unwrap();
+        cmd_init_with(&paths, false, Some(repo.clone()), |_| {
+            panic!("local init must not prompt about the global config")
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(repo.join(".loops/loops/worker.toml")).unwrap(),
+            "user workflow\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join(".loops/roles/worker.md")).unwrap(),
+            "user role\n"
+        );
+        assert!(!paths.config_dir.exists());
+    }
+
+    #[test]
+    fn init_local_outside_git_repo_is_a_usage_error_without_global_config() {
+        let tmp = TempDir::new().unwrap();
+        let paths = init_test_paths(tmp.path());
+
+        let err = cmd_init_with(&paths, false, None, |_| {
+            panic!("local init must not prompt about the global config")
+        })
+        .unwrap_err();
+        assert_eq!(err.code, EXIT_USAGE);
+        assert!(err.message.contains("repositório git"), "{}", err.message);
+        assert!(!paths.config_dir.exists());
+    }
+
+    #[test]
+    fn init_global_creates_private_config_and_repo_loops() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let paths = init_test_paths(tmp.path());
+
+        cmd_init_with(&paths, true, Some(repo.clone()), |_| {
+            panic!("confirm must not be called when loops.toml does not exist")
+        })
+        .unwrap();
+
+        let cfg_path = paths.config_dir.join("loops.toml");
+        assert_eq!(
+            fs::read_to_string(&cfg_path).unwrap(),
+            default_loops_toml_template()
+        );
+        assert_eq!(
+            fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        for seg in ["loops", "workflows", "roles", "tickets", "runs", "loop-usage"] {
+            assert!(repo.join(".loops").join(seg).is_dir());
+        }
+
+        fs::write(&cfg_path, "max_concurrent = 9\n").unwrap();
+        cmd_init_with(&paths, true, Some(repo), |_| false).unwrap();
+        assert_eq!(
+            fs::read_to_string(&cfg_path).unwrap(),
+            "max_concurrent = 9\n"
+        );
+    }
+
+    #[test]
+    fn init_global_outside_git_repo_only_creates_config() {
+        let tmp = TempDir::new().unwrap();
+        let paths = init_test_paths(tmp.path());
+
+        cmd_init_with(&paths, true, None, |_| {
+            panic!("confirm must not be called when loops.toml does not exist")
+        })
+        .unwrap();
+
+        let cfg_path = paths.config_dir.join("loops.toml");
+        assert!(cfg_path.is_file());
+        assert_eq!(
+            fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!tmp.path().join(".loops").exists());
     }
 
     #[test]
