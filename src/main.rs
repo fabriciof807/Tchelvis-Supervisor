@@ -150,6 +150,11 @@ enum Commands {
         #[command(subcommand)]
         action: tchelvis::loops::workflow_cli::WorkflowCommands,
     },
+    /// Run, inspect, pause, resume, or stop ticket DAG campaigns
+    Campaign {
+        #[command(subcommand)]
+        action: tchelvis::loops::campaign_cli::CampaignCommands,
+    },
     /// Manage unified tickets, markdown sync, and DAG dependencies in orch.db
     Ticket {
         #[command(subcommand)]
@@ -376,6 +381,18 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Commands::Campaign { action } => {
+            let paths = paths.clone();
+            let code = tokio::task::spawn_blocking(move || {
+                tchelvis::loops::campaign_cli::execute_campaign_command(action, &paths)
+            })
+            .await
+            .context("campaign task panicked")?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         Commands::Ticket { action } => {
             tchelvis::tickets::cli::execute_ticket_command(action, &paths)
         }
@@ -494,6 +511,15 @@ mod tests {
         let err = Cli::try_parse_from(["tchelvis", "workflow", "--help"]).unwrap_err();
         let help = err.to_string();
         for sub in ["list", "run", "status", "resume", "skip", "abort", "stop"] {
+            assert!(help.contains(sub), "missing {sub}: {help}");
+        }
+    }
+
+    #[test]
+    fn campaign_help_lists_subcommands() {
+        let err = Cli::try_parse_from(["tchelvis", "campaign", "--help"]).unwrap_err();
+        let help = err.to_string();
+        for sub in ["run", "status", "pause", "resume", "stop"] {
             assert!(help.contains(sub), "missing {sub}: {help}");
         }
     }

@@ -4,6 +4,7 @@ pub mod artifacts;
 pub mod build_cache;
 pub mod caches;
 pub mod campaign;
+pub mod campaign_cli;
 pub mod cli;
 pub mod config;
 pub mod disk;
