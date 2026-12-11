@@ -216,6 +216,9 @@ pub enum LoopCommands {
         /// Extra commands to inject into the loop gate stage (repeatable)
         #[arg(long = "gate-cmd")]
         gate_cmds: Vec<String>,
+        /// Also run `[[gate.smoke]]` gates with scope = "integration_only"
+        #[arg(long)]
+        smoke: bool,
         /// Publica/commita a branch do loop apenas se o loop terminar em PASS
         #[arg(long)]
         commit_on_pass: bool,
@@ -2772,6 +2775,7 @@ fn auth_loops_config(paths: &CockpitPaths) -> Result<LoopsConfig, LoopError> {
                 .map(|s| (*s).to_string())
                 .collect(),
             routing: crate::loops::config::RoutingConfig::default(),
+            gate: crate::loops::smoke::GateConfig::default(),
         }),
         Err(e) => Err(LoopError::usage(format!("{e:#}"))),
     }
@@ -3190,6 +3194,64 @@ fn ensure_interactive_support(wf: &Workflow) -> Result<()> {
     ensure_interactive_support_with(wf, crate::loops::interactive::check_interactive_support)
 }
 
+/// Merges `[[gate.smoke]]` from `.loops/config.toml` into the loop's own gates. A loop entry with
+/// the same name wins so a repository can override a project default.
+fn merge_smoke_gates(
+    workflow: &mut crate::loops::workflow::Workflow,
+    gate: &crate::loops::smoke::GateConfig,
+) {
+    for candidate in &gate.smoke {
+        if !workflow
+            .smoke_gates
+            .iter()
+            .any(|existing| existing.name == candidate.name)
+        {
+            workflow.smoke_gates.push(candidate.clone());
+        }
+    }
+}
+
+/// Human-readable diagnostics for `tchelvis loop check`.
+fn smoke_check_lines(workflow: &crate::loops::workflow::Workflow) -> Vec<String> {
+    if workflow.smoke_gates.is_empty() {
+        return Vec::new();
+    }
+    let caps = crate::loops::smoke::DisplayCapabilities::detect();
+    let mut lines = Vec::new();
+    for gate in &workflow.smoke_gates {
+        let mode = match &gate.mode {
+            crate::loops::smoke::SmokeMode::Cmd { .. } => "cmd".to_string(),
+            crate::loops::smoke::SmokeMode::Service { .. } => "start_cmd+health_cmd".to_string(),
+        };
+        if gate.display == crate::loops::smoke::SmokeDisplay::Virtual {
+            let (ok, detail) = caps.diagnose();
+            if ok {
+                lines.push(format!(
+                    "  {} ({}): {} — display virtual ok ({detail})",
+                    gate.name,
+                    mode,
+                    gate.scope.as_str()
+                ));
+            } else {
+                lines.push(format!(
+                    "  {} ({}): {} — FALHA: {detail}",
+                    gate.name,
+                    mode,
+                    gate.scope.as_str()
+                ));
+            }
+        } else {
+            lines.push(format!(
+                "  {} ({}): {}",
+                gate.name,
+                mode,
+                gate.scope.as_str()
+            ));
+        }
+    }
+    lines
+}
+
 fn cmd_check(
     paths: &CockpitPaths,
     workflow_name: &str,
@@ -3218,7 +3280,7 @@ fn cmd_check(
         }
         None => None,
     };
-    let resolution = resolve_workflow(
+    let mut resolution = resolve_workflow(
         unresolved,
         origin,
         &use_overrides,
@@ -3230,6 +3292,8 @@ fn cmd_check(
         ensure_interactive_support(&resolution.workflow)
             .map_err(|e| LoopError::usage(format!("{e:#}")))?;
     }
+    merge_smoke_gates(&mut resolution.workflow, &cfg.gate);
+    let smoke_diagnostics = smoke_check_lines(&resolution.workflow);
     let opencode_key = opencode_key_for(&resolution.workflow);
     let extra = collect_extra_secrets(opencode_key.as_deref());
     let pi_install = pi_managed_install(&paths.home_dir, std::env::var_os("PATH").as_deref());
@@ -3395,6 +3459,12 @@ fn cmd_check(
         println!("Exposições do sandbox:");
         for exp in &exposures {
             println!("  - {exp}");
+        }
+    }
+    if !smoke_diagnostics.is_empty() {
+        println!("Gate smoke:");
+        for line in &smoke_diagnostics {
+            println!("{line}");
         }
     }
     println!("Modelos resolvidos:");
@@ -3983,6 +4053,7 @@ async fn cmd_run(
     verbose: bool,
     ticket_id: Option<String>,
     cli_gate_cmds: Vec<String>,
+    smoke: bool,
     commit_on_pass: bool,
     forced_run_id: Option<String>,
 ) -> Result<i32, LoopError> {
@@ -4065,6 +4136,11 @@ async fn cmd_run(
     } else {
         None
     };
+    let is_integration_ticket = parsed_input_fm
+        .as_ref()
+        .and_then(|fm| fm.kind.as_deref())
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("integration"));
+    let run_smoke = smoke || is_integration_ticket;
     let expected_build_secs = parsed_input_fm
         .as_ref()
         .and_then(|fm| fm.expected_build_secs);
@@ -4179,6 +4255,8 @@ async fn cmd_run(
             resolution.workflow.name
         );
     }
+    merge_smoke_gates(&mut resolution.workflow, &cfg.gate);
+    resolution.workflow.run_smoke = run_smoke;
     if commit_on_pass {
         resolution.workflow.commit_on_pass = true;
     }
@@ -7907,6 +7985,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
             verbose,
             ticket,
             gate_cmds,
+            smoke,
             commit_on_pass,
             run_id,
         } => {
@@ -7926,6 +8005,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
                 verbose,
                 ticket,
                 gate_cmds,
+                smoke,
                 commit_on_pass,
                 run_id,
             )
@@ -8589,6 +8669,8 @@ mod tests {
             tool_stall_secs: 1200,
             max_duration_secs: 600,
             commit_on_pass: false,
+            smoke_gates: Vec::new(),
+            run_smoke: false,
             tool_timeout_cap_secs: None,
             tool_extension_slice_secs: None,
             stage_timeouts: BTreeMap::new(),
@@ -8720,6 +8802,8 @@ mod tests {
             tool_stall_secs: 1200,
             max_duration_secs: 600,
             commit_on_pass: false,
+            smoke_gates: Vec::new(),
+            run_smoke: false,
             tool_timeout_cap_secs: None,
             tool_extension_slice_secs: None,
             stage_timeouts: BTreeMap::new(),
@@ -8785,6 +8869,8 @@ mod tests {
             tool_stall_secs: 1200,
             max_duration_secs: 600,
             commit_on_pass: false,
+            smoke_gates: Vec::new(),
+            run_smoke: false,
             tool_timeout_cap_secs: None,
             tool_extension_slice_secs: None,
             stage_timeouts: BTreeMap::new(),
@@ -9318,6 +9404,8 @@ mod tests {
             tool_stall_secs: 1200,
             max_duration_secs: 300,
             commit_on_pass: false,
+            smoke_gates: Vec::new(),
+            run_smoke: false,
             tool_timeout_cap_secs: None,
             tool_extension_slice_secs: None,
             stage_timeouts: BTreeMap::new(),
@@ -9391,6 +9479,8 @@ mod tests {
             tool_stall_secs: 1200,
             max_duration_secs: 300,
             commit_on_pass: false,
+            smoke_gates: Vec::new(),
+            run_smoke: false,
             tool_timeout_cap_secs: None,
             tool_extension_slice_secs: None,
             stage_timeouts: BTreeMap::new(),
@@ -9600,6 +9690,8 @@ mod tests {
             tool_stall_secs: 1200,
             max_duration_secs: 300,
             commit_on_pass: false,
+            smoke_gates: Vec::new(),
+            run_smoke: false,
             tool_timeout_cap_secs: None,
             tool_extension_slice_secs: None,
             stage_timeouts: BTreeMap::new(),
@@ -10063,6 +10155,8 @@ mod tests {
             tool_stall_secs: DEFAULT_TOOL_STALL_SECS,
             max_duration_secs: DEFAULT_MAX_DURATION_SECS,
             commit_on_pass: false,
+            smoke_gates: Vec::new(),
+            run_smoke: false,
             tool_timeout_cap_secs: None,
             tool_extension_slice_secs: None,
             stage_timeouts: BTreeMap::new(),
@@ -10231,6 +10325,24 @@ mod tests {
                 .max_cycles,
             4
         );
+    }
+
+    #[test]
+    fn loop_run_parses_smoke_flag() {
+        use clap::Parser;
+
+        let parsed =
+            TestLoopCli::try_parse_from(["loop", "run", "wf", "task", "--smoke"]).unwrap();
+        assert!(matches!(
+            parsed.cmd,
+            LoopCommands::Run { smoke: true, .. }
+        ));
+        let default =
+            TestLoopCli::try_parse_from(["loop", "run", "wf", "task"]).unwrap();
+        assert!(matches!(
+            default.cmd,
+            LoopCommands::Run { smoke: false, .. }
+        ));
     }
 
     #[test]

@@ -119,6 +119,17 @@ pub async fn run_doctor(
         });
     }
 
+    // 2b. Check smoke gate display capabilities (`[[gate.smoke]] display = "virtual"`).
+    {
+        let caps = crate::loops::smoke::DisplayCapabilities::detect();
+        let (available, detail) = caps.diagnose();
+        checks.push(DoctorCheck {
+            name: "smoke_display".into(),
+            status: if available { "ok".into() } else { "warn".into() },
+            detail,
+        });
+    }
+
     // 3. Check Orchestration SQLite store (`orch.db`) & runtime directory
     let _ = paths.ensure_dirs();
     match crate::orch::store::OrchStore::open(&paths.orch_db_file()) {
@@ -256,6 +267,33 @@ pub async fn run_doctor(
 mod tests {
     use super::*;
     use crate::setup::{run_setup, SetupOptions};
+
+    #[tokio::test]
+    async fn doctor_reports_smoke_display_capabilities() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let paths = CockpitPaths {
+            home_dir: home.to_path_buf(),
+            config_dir: home.join(".config/tchelvis"),
+            data_dir: home.join(".local/share/tchelvis"),
+            state_dir: home.join(".local/state/tchelvis"),
+            runtime_dir: home.join(".local/state/tchelvis/run"),
+        };
+        paths.ensure_dirs().unwrap();
+        let cfg = CockpitConfig::default();
+        let report = run_doctor(&cfg, &paths, None).await.unwrap();
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "smoke_display")
+            .expect("smoke_display check present");
+        assert!(matches!(check.status.as_str(), "ok" | "warn"));
+        assert!(
+            check.detail.contains("Xvfb") || check.detail.contains("xvfb"),
+            "{}",
+            check.detail
+        );
+    }
 
     #[tokio::test]
     async fn doctor_reports_orch_skill_install_state() {

@@ -1,3 +1,4 @@
+use crate::loops::smoke::{self, GateConfig};
 use crate::loops::workflow::{RoleDefaults, Workflow, MAX_TIMEOUT_SECS};
 use crate::tickets::TicketStatus;
 use anyhow::{bail, Context, Result};
@@ -892,6 +893,9 @@ pub struct LoopsConfig {
     pub dirty_tree_ignore: Vec<String>,
     #[serde(default)]
     pub routing: RoutingConfig,
+    /// `[[gate.smoke]]` defaults merged into every loop run.
+    #[serde(default)]
+    pub gate: GateConfig,
 }
 
 fn default_agy_warning() -> bool {
@@ -940,6 +944,8 @@ struct RawLoopsConfig {
     dirty_tree_ignore: Vec<String>,
     #[serde(default)]
     routing: RoutingConfig,
+    #[serde(default)]
+    gate: Option<toml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1292,6 +1298,12 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
         .map(|path| validate_dirty_tree_ignore_path(path))
         .collect::<Result<Vec<_>>>()?;
 
+    let gate = GateConfig {
+        smoke: smoke::parse_gate(parsed.gate.as_ref()).map_err(|errs| {
+            anyhow::anyhow!("configuração loops.toml inválida ({})", errs.join("; "))
+        })?,
+    };
+
     Ok(LoopsConfig {
         max_concurrent: parsed.max_concurrent,
         max_heavy: parsed.max_heavy,
@@ -1319,6 +1331,7 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
             parsed.routing.validate()?;
             parsed.routing
         },
+        gate,
     })
 }
 
@@ -1798,6 +1811,43 @@ model = "claude-sonnet-4"
         assert!(parse_loops_config("[preflight]\nvalid_hours = 169\n").is_err());
         assert!(parse_loops_config("[preflight]\nmode = \"bogus\"\n").is_err());
         assert!(parse_loops_config("[preflight]\nextra = true\n").is_err());
+    }
+
+    #[test]
+    fn gate_smoke_is_parsed_and_validated_from_config() {
+        let cfg = parse_loops_config(
+            r#"
+[[gate.smoke]]
+name = "binary"
+cmd = "./app --help"
+timeout = "2m"
+fail_on_stderr = ["panicked"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.gate.smoke.len(), 1);
+        assert_eq!(cfg.gate.smoke[0].name, "binary");
+        assert_eq!(cfg.gate.smoke[0].timeout_ms, 120_000);
+
+        for invalid in [
+            r#"
+[[gate.smoke]]
+name = "mixed"
+cmd = "true"
+start_cmd = "sleep 1"
+health_cmd = "true"
+"#,
+            r#"
+[[gate.smoke]]
+name = "half"
+start_cmd = "sleep 1"
+"#,
+        ] {
+            assert!(
+                parse_loops_config(invalid).is_err(),
+                "expected config failure for: {invalid}"
+            );
+        }
     }
 
     #[test]

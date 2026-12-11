@@ -77,6 +77,16 @@ pub trait Sandbox {
     fn wrap_command(&self, argv: &[OsString], workspace: &Path) -> Result<SandboxedCommand> {
         self.wrap(argv, workspace)
     }
+    /// Wraps a command for `[[gate.smoke]]`, exposing only `x11_dir` when a virtual display is
+    /// active. Non-bwrap sandboxes already share the host filesystem.
+    fn wrap_command_with_display(
+        &self,
+        argv: &[OsString],
+        workspace: &Path,
+        _x11_dir: Option<&Path>,
+    ) -> Result<SandboxedCommand> {
+        self.wrap_command(argv, workspace)
+    }
     fn wrap_with_extra_env(
         &self,
         argv: &[OsString],
@@ -788,15 +798,45 @@ impl BwrapSandbox {
         workspace: &Path,
         clean_env: Vec<(OsString, OsString)>,
     ) -> Result<SandboxedCommand> {
-        self.wrap_clean_opts(argv, workspace, clean_env, true)
+        self.wrap_clean_opts_display(argv, workspace, clean_env, true, None)
     }
 
     fn wrap_clean_opts(
         &self,
         argv: &[OsString],
         workspace: &Path,
+        clean_env: Vec<(OsString, OsString)>,
+        share_net: bool,
+    ) -> Result<SandboxedCommand> {
+        self.wrap_clean_opts_display(argv, workspace, clean_env, share_net, None)
+    }
+
+    /// Wraps a command for a smoke gate. `x11_dir` is an Xvfb socket directory on the host; bwrap
+    /// replaces `/tmp`, so the directory is bound after the tmpfs to make the display reachable.
+    pub fn wrap_command_with_display(
+        &self,
+        argv: &[OsString],
+        workspace: &Path,
+        x11_dir: Option<&Path>,
+    ) -> Result<SandboxedCommand> {
+        let env_pairs = current_env_pairs();
+        let clean_env = build_clean_env(&self.env_pass, &env_pairs);
+        self.wrap_clean_opts_display(
+            argv,
+            workspace,
+            clean_env,
+            self.command_network,
+            x11_dir,
+        )
+    }
+
+    fn wrap_clean_opts_display(
+        &self,
+        argv: &[OsString],
+        workspace: &Path,
         mut clean_env: Vec<(OsString, OsString)>,
         share_net: bool,
+        x11_dir: Option<&Path>,
     ) -> Result<SandboxedCommand> {
         if argv.is_empty() {
             bail!("comando vazio");
@@ -848,6 +888,13 @@ impl BwrapSandbox {
             OsString::from("/run"),
             OsString::from("--tmpfs"),
             OsString::from("/tmp"),
+        ]);
+        if let Some(x11_dir) = x11_dir {
+            wrapped.push(OsString::from("--ro-bind-try"));
+            wrapped.push(x11_dir.as_os_str().to_os_string());
+            wrapped.push(OsString::from("/tmp/.X11-unix"));
+        }
+        wrapped.extend([
             OsString::from("--ro-bind-try"),
             OsString::from("/run/systemd/resolve"),
             OsString::from("/run/systemd/resolve"),
@@ -1347,6 +1394,15 @@ impl Sandbox for BwrapSandbox {
         let env_pairs = current_env_pairs();
         let clean_env = build_clean_env(&self.env_pass, &env_pairs);
         self.wrap_clean_opts(argv, workspace, clean_env, self.command_network)
+    }
+
+    fn wrap_command_with_display(
+        &self,
+        argv: &[OsString],
+        workspace: &Path,
+        x11_dir: Option<&Path>,
+    ) -> Result<SandboxedCommand> {
+        BwrapSandbox::wrap_command_with_display(self, argv, workspace, x11_dir)
     }
 
     fn wrap_with_extra_env(
@@ -3032,6 +3088,57 @@ mod tests {
         }
         let rec = wrap_for_command(&RecordingSandbox, "cargo test", &ws).unwrap();
         assert_eq!(rec.argv[0], OsString::from("VIA_WRAP_COMMAND"));
+    }
+
+    #[test]
+    fn bwrap_display_binds_only_the_x11_socket_dir() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let state = tmp.path().join("state");
+        let x11 = tmp.path().join("X11-unix");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&x11).unwrap();
+        let argv = [
+            OsString::from("/bin/sh"),
+            OsString::from("-c"),
+            OsString::from("true"),
+        ];
+        let sb = BwrapSandbox::new(vec![], vec![], state);
+
+        let with_display = sb
+            .wrap_command_with_display(&argv, &ws, Some(&x11))
+            .unwrap();
+        assert!(
+            with_display.argv.windows(3).any(|w| w
+                == [
+                    OsString::from("--ro-bind-try"),
+                    x11.clone().into_os_string(),
+                    OsString::from("/tmp/.X11-unix")
+                ]),
+            "expected a narrow X11 bind: {:?}",
+            with_display.argv
+        );
+        let tmpfs_pos = with_display
+            .argv
+            .windows(2)
+            .position(|w| w == [OsString::from("--tmpfs"), OsString::from("/tmp")])
+            .expect("tmpfs /tmp");
+        let bind_pos = with_display
+            .argv
+            .windows(2)
+            .position(|w| w[0] == OsString::from("--ro-bind-try") && w[1] == x11.as_os_str())
+            .expect("x11 bind");
+        assert!(tmpfs_pos < bind_pos, "X11 bind must follow the /tmp tmpfs");
+
+        let without_display = sb.wrap_command(&argv, &ws).unwrap();
+        assert!(
+            !without_display
+                .argv
+                .iter()
+                .any(|a| a == std::ffi::OsStr::new("/tmp/.X11-unix")),
+            "no X11 bind without display: {:?}",
+            without_display.argv
+        );
     }
 
     #[test]

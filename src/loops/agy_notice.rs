@@ -100,6 +100,8 @@ mod tests {
             tool_stall_secs: 1,
             max_duration_secs: 1,
             commit_on_pass: false,
+            smoke_gates: Vec::new(),
+            run_smoke: false,
             tool_timeout_cap_secs: None,
             tool_extension_slice_secs: None,
             stage_timeouts: std::collections::BTreeMap::new(),

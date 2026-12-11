@@ -2,7 +2,7 @@ use crate::loops::adapters::{
     build_prompt, command as adapter_command, summarize_gate_output, AdapterResult, EventParser,
     PassedGate,
 };
-use crate::loops::artifacts::{collect_output, prepare_exchange};
+use crate::loops::artifacts::{collect_output, prepare_exchange, EXCHANGE_DIR, OUT_DIR};
 use crate::loops::disk::{check_min_free_disk, DiskSpaceProbe};
 use crate::loops::heavy_queue::{AcquireOutcome, HeavyQueue};
 use crate::loops::infra::{self, InfraPauseSink};
@@ -18,6 +18,7 @@ use crate::loops::process::{
 use crate::loops::report::{render_report_with_secrets, sanitize_multiline};
 use crate::loops::routing::RoutingNotice;
 use crate::loops::sandbox::{wrap_for_command, wrap_for_provider, Sandbox, SandboxedCommand};
+use crate::loops::smoke::{self, SmokeRequest, SmokeResult};
 use crate::loops::state::{
     redact_loop_text, sanitize_single_line, save_state, ActiveStage, CallerInfo, Execution,
     FailureKind, RunState, RunStatus, StopDiagnostic, StopLimit, StopProcess, ToolSignal,
@@ -136,6 +137,12 @@ pub trait StageRunner {
         _budget: Option<&mut ToolTimeoutBudget>,
     ) -> StageResult {
         self.run(req)
+    }
+
+    /// Runs one `[[gate.smoke]]` entry. The default implementation has no sandbox; the production
+    /// runner overrides it to reuse the run's `bwrap` sandbox.
+    fn run_smoke_gate(&mut self, req: SmokeRequest<'_>) -> SmokeResult {
+        smoke::run_request(&req)
     }
 }
 
@@ -2353,6 +2360,170 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         }
                     }
 
+                    if !aborted_gate && !self.config.workflow.smoke_gates.is_empty() {
+                        let gates = self.config.workflow.smoke_gates.clone();
+                        let run_integration = self.config.workflow.run_smoke;
+                        for gate in &gates {
+                            let loop_elapsed = self
+                                .clock
+                                .monotonic_ms()
+                                .saturating_sub(start_mono_ms)
+                                .saturating_sub(total_queued_ms);
+                            if loop_elapsed >= max_dur_ms {
+                                end_run(
+                                    RunStatus::Escalate,
+                                    Some(
+                                        "tempo máximo do loop atingido (MAX_DURATION)".to_string(),
+                                    ),
+                                    None,
+                                );
+                                aborted_gate = true;
+                                break;
+                            }
+
+                            exec_seq += 1;
+                            let log_rel = format!(
+                                "logs/c{current_cycle}-{exec_seq:02}-smoke-{}.log",
+                                gate.name
+                            );
+                            let log_path = self.config.run_dir.join(&log_rel);
+                            let artifact_name = gate.artifact_name();
+                            let exec_started = self.clock.now_ms();
+                            let smoke_started_mono = self.clock.monotonic_ms();
+
+                            let (outcome, reason, exit_code, raw_log) =
+                                if gate.is_integration_only() && !run_integration {
+                                    let skipped = format!(
+                                        "=== smoke {} ===\nSKIPPED (integration_only)\n",
+                                        gate.name
+                                    );
+                                    (
+                                        "SKIPPED",
+                                        Some("SKIPPED (integration_only)".to_string()),
+                                        0,
+                                        skipped,
+                                    )
+                                } else {
+                                    let result = self.runner.run_smoke_gate(SmokeRequest {
+                                        gate,
+                                        workspace: self.workspace.path(),
+                                        extra_secrets,
+                                        cancel: &self.config.cancel,
+                                    });
+                                    let outcome = match result.status {
+                                        smoke::SmokeStatus::Passed => "PASS",
+                                        smoke::SmokeStatus::NotRun => "NOT_RUN",
+                                        smoke::SmokeStatus::Failed => "FAIL",
+                                    };
+                                    (
+                                        outcome,
+                                        result.reason.clone(),
+                                        result.exit_code.unwrap_or(-1),
+                                        result.log,
+                                    )
+                                };
+
+                            if let Err(err) = write_text_file(&log_path, &raw_log) {
+                                end_run(
+                                    RunStatus::Error,
+                                    Some(format!(
+                                        "falha ao salvar log do smoke '{}': {err:#}",
+                                        gate.name
+                                    )),
+                                    None,
+                                );
+                                aborted_gate = true;
+                                break;
+                            }
+                            if let Err(err) =
+                                write_text_file(&self.config.run_dir.join(&artifact_name), &raw_log)
+                            {
+                                end_run(
+                                    RunStatus::Error,
+                                    Some(format!(
+                                        "falha ao salvar artefato '{}': {err:#}",
+                                        artifact_name
+                                    )),
+                                    None,
+                                );
+                                aborted_gate = true;
+                                break;
+                            }
+                            let exchange_out =
+                                self.workspace.path().join(EXCHANGE_DIR).join(OUT_DIR);
+                            if fs::create_dir_all(&exchange_out).is_ok() {
+                                let _ =
+                                    write_text_file(&exchange_out.join(&artifact_name), &raw_log);
+                            }
+
+                            let passed = outcome != "FAIL" && outcome != "NOT_RUN";
+                            let exec_finished = self.clock.now_ms();
+                            let smoke_duration_ms =
+                                self.clock.monotonic_ms().saturating_sub(smoke_started_mono);
+                            {
+                                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.state.executions.push(Execution {
+                                    cycle: current_cycle,
+                                    stage_id: stage.id.clone(),
+                                    role: "smoke".to_string(),
+                                    provider: None,
+                                    model: None,
+                                    model_source: None,
+                                    command: Some(format!("smoke:{}", gate.name)),
+                                    fallback_from: None,
+                                    escalated_from_cycle: None,
+                                    started_at_ms: exec_started,
+                                    finished_at_ms: Some(exec_finished),
+                                    duration_ms: smoke_duration_ms,
+                                    usage: Usage::default(),
+                                    verdict: None,
+                                    outcome: outcome.to_string(),
+                                    error: reason
+                                        .as_ref()
+                                        .map(|r| sanitize_reason(r, extra_secrets)),
+                                    log_file: Some(log_rel.clone()),
+                                    stop: None,
+                                    tool_silence: None,
+                                    gate_retry: None,
+                                    tool_extensions: None,
+                                });
+                            }
+
+                            check_records.push(CheckOutcomeRecord {
+                                command: if outcome == "SKIPPED" {
+                                    format!("smoke:{} (SKIPPED (integration_only))", gate.name)
+                                } else {
+                                    format!("smoke:{}", gate.name)
+                                },
+                                exit_code,
+                                passed,
+                                log_rel,
+                                log_path,
+                                raw_log: raw_log.clone(),
+                                output_summary: reason
+                                    .as_deref()
+                                    .map(|r| sanitize_reason(r, extra_secrets))
+                                    .unwrap_or_else(|| {
+                                        if passed {
+                                            "PASS".to_string()
+                                        } else {
+                                            "FAIL".to_string()
+                                        }
+                                    }),
+                            });
+
+                            if stage.gate_mode == GateMode::FailFast && !passed {
+                                aborted_gate = false;
+                                break;
+                            }
+                        }
+
+                        if let Err(err) = persist_now() {
+                            end_run(RunStatus::Error, Some(err), None);
+                            aborted_gate = true;
+                        }
+                    }
+
                     if aborted_gate {
                         break;
                     }
@@ -2402,6 +2573,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             .max_output_bytes
                             .unwrap_or(DEFAULT_COMMAND_ARTIFACT_BYTES);
                         let content_res: anyhow::Result<String> = if is_legacy_single
+                            && check_records.len() == 1
                             && !stage.expect_fail
                         {
                             let rec = &check_records[0];
@@ -6258,6 +6430,74 @@ on_fail = "gate"
             Some("cargo test --locked")
         );
         assert_eq!(state.executions[0].outcome, "PASS");
+    }
+
+    #[test]
+    fn smoke_integration_only_is_skipped_normally_and_runs_with_smoke() {
+        let tmp = TempDir::new().unwrap();
+        let raw = r#"
+name = "smoke-scope"
+description = "test"
+max_cycles = 1
+stage_timeout_secs = 60
+stall_secs = 15
+max_duration_secs = 300
+
+[[gate.smoke]]
+name = "probe"
+cmd = "exit 0"
+scope = "integration_only"
+
+[[stages]]
+id = "gate"
+command = "true"
+on_pass = "done"
+on_fail = "gate"
+"#;
+        let wf = parse_workflow(raw, &base_defaults()).unwrap();
+        let run_dir = tmp.path().join("run");
+
+        // A normal ticket skips integration-only smoke but records the reason.
+        let ws = FakeWorkspace::new(tmp.path().join("ws-skip"));
+        let mut runner = ScriptedRunner::new();
+        runner.push(|_| ok_result());
+        let cfg = make_config(&tmp, wf.clone());
+        let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
+        assert_eq!(state.status, RunStatus::Pass);
+        let skipped = state
+            .executions
+            .iter()
+            .find(|e| e.command.as_deref() == Some("smoke:probe"))
+            .expect("smoke execution recorded");
+        assert_eq!(skipped.outcome, "SKIPPED");
+        assert!(skipped
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("integration_only"));
+        assert!(run_dir.join("smoke-probe.log").is_file());
+
+        // `--smoke` (integration ticket) executes it and writes the sanitized artifact.
+        let ws = FakeWorkspace::new(tmp.path().join("ws-run"));
+        let mut runner = ScriptedRunner::new();
+        runner.push(|_| ok_result());
+        let mut wf = wf;
+        wf.run_smoke = true;
+        let cfg = make_config(&tmp, wf);
+        let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
+        assert_eq!(state.status, RunStatus::Pass);
+        let passed = state
+            .executions
+            .iter()
+            .find(|e| e.command.as_deref() == Some("smoke:probe"))
+            .expect("smoke execution recorded");
+        assert_eq!(passed.outcome, "PASS");
+        let artifact = fs::read_to_string(run_dir.join("smoke-probe.log")).unwrap();
+        assert!(artifact.contains("status: PASS"), "{artifact}");
+        assert!(tmp
+            .path()
+            .join("ws-run/.tchelvis-loop/out/smoke-probe.log")
+            .is_file());
     }
 
     #[test]
