@@ -643,7 +643,7 @@ impl InteractiveSession {
             return Ok(());
         }
         self.cancelled = true;
-        match self.protocol {
+        let send_res = match self.protocol {
             InteractiveProtocol::StreamJson => {
                 if self.provider == Provider::Claude && self.writer.is_some() {
                     let id = self.next_request_id();
@@ -651,9 +651,11 @@ impl InteractiveSession {
                         "type": "control_request",
                         "request_id": format!("req-{id}"),
                         "request": {"subtype": "interrupt"},
-                    }))?;
+                    }))
+                } else {
+                    // `agy` already ends cleanly on stdin EOF.
+                    Ok(())
                 }
-                // `agy` already ends cleanly on stdin EOF.
             }
             InteractiveProtocol::Rpc => {
                 if self.writer.is_some() {
@@ -661,7 +663,9 @@ impl InteractiveSession {
                     self.send_frame(&json!({
                         "id": format!("req-{id}"),
                         "type": "abort",
-                    }))?;
+                    }))
+                } else {
+                    Ok(())
                 }
             }
             InteractiveProtocol::Acp => {
@@ -671,11 +675,15 @@ impl InteractiveSession {
                             "jsonrpc": "2.0",
                             "method": "session/cancel",
                             "params": {"sessionId": sid},
-                        }))?;
+                        }))
+                    } else {
+                        Ok(())
                     }
+                } else {
+                    Ok(())
                 }
             }
-        }
+        };
         if let Some(mut writer) = self.writer.take() {
             let _ = writer.flush();
             // Dropping the writer closes the child's stdin (EOF).
@@ -683,6 +691,15 @@ impl InteractiveSession {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if let Err(err) = send_res {
+            let is_broken_pipe = err
+                .chain()
+                .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+                .any(|io_err| io_err.kind() == std::io::ErrorKind::BrokenPipe);
+            if !is_broken_pipe {
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -2274,5 +2291,33 @@ mod tests {
 
         s.exit_status = Some(ExitStatus::from_raw(0));
         assert!(s.finish().error.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_still_kills_and_reaps_child_when_send_frame_hits_broken_pipe() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exec <&-; sleep 60"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn child");
+        let pid = child.id();
+        let stdin = child.stdin.take().expect("piped stdin");
+        // Give the child a moment to close fd 0 so writes return BrokenPipe.
+        std::thread::sleep(Duration::from_millis(80));
+
+        let (mut s, _buf) = session(Provider::Claude, None);
+        s.writer = Some(Box::new(stdin));
+        s.child = Some(child);
+
+        s.cancel()
+            .expect("cancel should tolerate BrokenPipe and still clean up");
+        assert!(s.writer.is_none());
+        assert!(s.child.is_none());
+        // Child must be reaped (no live process and no zombie left behind).
+        let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+        assert!(!alive, "child pid {pid} leaked after cancel");
     }
 }

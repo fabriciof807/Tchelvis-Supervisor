@@ -652,7 +652,7 @@ impl<'a> ProcessStageRunner<'a> {
             return StageResult {
                 outcome,
                 usage: stream.usage,
-                error: stream.error,
+                error: stream.error.map(|e| sanitize_reason(&e, extra_refs)),
                 stop: (!cancelled).then_some(stop),
                 tool_silence,
             };
