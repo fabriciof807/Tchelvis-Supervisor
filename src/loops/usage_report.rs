@@ -1,5 +1,6 @@
 use crate::loops::report::{escape_table_cell, format_duration_ms, sanitize_line};
 use crate::loops::state::{sum_usage, CostTotal, Execution, RunState, StopLimit, Total};
+use crate::orch::store::{LoopRunHistoryRecord, LoopStageExecutionRecord, OrchStore};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
@@ -247,6 +248,11 @@ fn classify_stop_kind(exec: &Execution) -> Option<String> {
         }
     }
     None
+}
+
+/// Classifies why an execution stopped, for durable stage history.
+pub fn stop_kind_for_execution(exec: &Execution) -> Option<String> {
+    classify_stop_kind(exec)
 }
 
 /// Builds the structured, sanitized, and secret-redacted usage report for JSON serialization.
@@ -726,6 +732,9 @@ pub enum StatsGroupBy {
     Workflow,
     Provider,
     Model,
+    FailureKind,
+    Project,
+    Campaign,
 }
 
 impl StatsGroupBy {
@@ -734,6 +743,9 @@ impl StatsGroupBy {
             Self::Workflow => "workflow",
             Self::Provider => "provider",
             Self::Model => "model",
+            Self::FailureKind => "failure_kind",
+            Self::Project => "project",
+            Self::Campaign => "campaign",
         }
     }
 
@@ -742,6 +754,9 @@ impl StatsGroupBy {
             Self::Workflow => "Workflow",
             Self::Provider => "Provider",
             Self::Model => "Model",
+            Self::FailureKind => "Failure kind",
+            Self::Project => "Project",
+            Self::Campaign => "Campaign",
         }
     }
 }
@@ -864,6 +879,24 @@ pub fn parse_since_ms(raw: &str) -> Result<i64> {
     bail!("data inválida para --since: '{raw}' (use YYYY-MM-DD ou RFC3339)")
 }
 
+/// Parses an `--until` filter. A bare date means the very end of that UTC day,
+/// so `--since X --until X` includes the whole day.
+pub fn parse_until_ms(raw: &str) -> Result<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("data vazia para --until (use YYYY-MM-DD ou RFC3339)");
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(dt.timestamp_millis());
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        if let Some(ndt) = date.and_hms_milli_opt(23, 59, 59, 999) {
+            return Ok(ndt.and_utc().timestamp_millis());
+        }
+    }
+    bail!("data inválida para --until: '{raw}' (use YYYY-MM-DD ou RFC3339)")
+}
+
 fn parse_run_id_timestamp_ms(run_id: &str) -> Option<i64> {
     let bytes = run_id.as_bytes();
     let mut i = 0usize;
@@ -955,10 +988,246 @@ pub fn load_usage_reports(usage_dir: &Path) -> Result<(Vec<UsageReportJson>, usi
     Ok((reports, skipped))
 }
 
+/// Filters applied to a set of runs before aggregation. Every field is optional.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatsFilter {
+    pub since_ms: Option<i64>,
+    pub until_ms: Option<i64>,
+    pub project: Option<String>,
+    pub campaign: Option<String>,
+    pub workflow: Option<String>,
+    pub model: Option<String>,
+    pub status: Option<String>,
+    pub failure_kind: Option<String>,
+}
+
+/// One run in the stats dataset, regardless of whether it came from `orch.db` or
+/// a legacy `.loops/loop-usage/*.json` report.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatsRun {
+    pub run_id: String,
+    pub workflow: String,
+    pub project: String,
+    pub campaign: String,
+    pub status: String,
+    pub failure_kind: Option<String>,
+    pub started_at_ms: Option<i64>,
+    pub executions: Vec<UsageExecutionJson>,
+}
+
+fn stats_run_from_report(report: &UsageReportJson) -> StatsRun {
+    StatsRun {
+        run_id: report.summary.run_id.clone(),
+        workflow: report.summary.workflow.clone(),
+        project: String::new(),
+        campaign: String::new(),
+        status: report.summary.status.clone(),
+        failure_kind: None,
+        started_at_ms: run_started_at_ms(report),
+        executions: report.executions.clone(),
+    }
+}
+
+fn provider_model(provider: Option<&str>, model: Option<&str>) -> String {
+    match (
+        provider.filter(|p| !p.trim().is_empty()),
+        model.filter(|m| !m.trim().is_empty()),
+    ) {
+        (Some(p), Some(m)) => format!("{p}:{m}"),
+        (Some(p), None) => p.to_string(),
+        (None, Some(m)) => m.to_string(),
+        (None, None) => "command".to_string(),
+    }
+}
+
+fn usage_execution_from_stage(exec: &LoopStageExecutionRecord) -> UsageExecutionJson {
+    let provider_model = provider_model(exec.provider.as_deref(), exec.model.as_deref());
+    let input_tokens = exec.input_tokens;
+    let cache_read_tokens = exec.cache_read_tokens;
+    UsageExecutionJson {
+        cycle: exec.cycle,
+        gate_retry: exec.gate_retry,
+        cycle_label: format_cycle_label(exec.cycle, exec.gate_retry),
+        stage_id: exec.stage_id.clone(),
+        role: exec.role.clone(),
+        provider_model,
+        turns: exec.turns,
+        input_tokens,
+        output_tokens: exec.output_tokens,
+        cache_read_tokens,
+        cache_hit_pct: compute_cache_hit_pct(
+            input_tokens.unwrap_or(0),
+            cache_read_tokens.unwrap_or(0),
+        ),
+        cost_usd: exec.cost_usd,
+        duration_ms: exec.duration_ms,
+        outcome: exec.outcome.clone(),
+        verdict: exec.verdict.clone(),
+        fallback_from: exec.fallback_from.clone(),
+        escalated_from_cycle: exec.escalated_from_cycle,
+        stop_kind: exec.stop_kind.clone(),
+        result_label: build_result_label(
+            &exec.outcome,
+            exec.verdict.as_deref(),
+            exec.escalated_from_cycle,
+            exec.fallback_from.as_deref(),
+        ),
+    }
+}
+
+fn stats_run_from_history(
+    history: &LoopRunHistoryRecord,
+    executions: &[LoopStageExecutionRecord],
+) -> StatsRun {
+    StatsRun {
+        run_id: history.run_id.clone(),
+        workflow: history.workflow.clone(),
+        project: history.project_root.clone().unwrap_or_default(),
+        campaign: history.campaign_id.clone().unwrap_or_default(),
+        status: history.status.clone(),
+        failure_kind: history.failure_kind.clone(),
+        started_at_ms: history
+            .started_at_ms
+            .or(history.finished_at_ms)
+            .or_else(|| parse_run_id_timestamp_ms(&history.run_id)),
+        executions: executions.iter().map(usage_execution_from_stage).collect(),
+    }
+}
+
+/// A row migrated from `loop_runs` has no durable history yet: no structured
+/// timestamps/summary and no stage executions. Such a row must not block the
+/// best-effort import of a legacy `.loops/loop-usage/<run_id>.json` report.
+fn history_is_migration_placeholder(history: &LoopRunHistoryRecord) -> bool {
+    history.started_at_ms.is_none() && history.finished_at_ms.is_none() && history.summary.is_none()
+}
+
+/// Reads structured run history and stage executions directly from `orch.db`.
+pub fn load_stats_runs_from_store(store: &OrchStore) -> Result<Vec<StatsRun>> {
+    let histories = store.list_loop_run_histories()?;
+    let mut runs = Vec::with_capacity(histories.len());
+    for history in histories {
+        // Usage reports are only written once a run is final; keep that contract.
+        if history.status == "RUNNING" {
+            continue;
+        }
+        let executions = store.list_loop_stage_executions(&history.run_id)?;
+        runs.push(stats_run_from_history(&history, &executions));
+    }
+    Ok(runs)
+}
+
+/// Loads the DB-backed runs and best-effort imports legacy usage reports whose
+/// `run_id` is not present in the DB yet. A run present in the DB only as a
+/// migration placeholder (no durable timestamps/summary and no executions) is
+/// replaced by its legacy report when available. Returns
+/// `(runs, skipped_legacy_files)`. Passing `None` as `usage_dir` skips the
+/// legacy import entirely, which keeps `loop stats` usable outside a git repo.
+pub fn load_stats_runs(
+    store: &OrchStore,
+    usage_dir: Option<&Path>,
+) -> Result<(Vec<StatsRun>, usize)> {
+    let histories = store.list_loop_run_histories()?;
+    let mut runs: Vec<StatsRun> = Vec::with_capacity(histories.len());
+    let mut placeholders: BTreeSet<String> = BTreeSet::new();
+    for history in &histories {
+        // Usage reports are only written once a run is final; keep that contract.
+        if history.status == "RUNNING" {
+            continue;
+        }
+        let executions = store.list_loop_stage_executions(&history.run_id)?;
+        if history_is_migration_placeholder(history) && executions.is_empty() {
+            placeholders.insert(history.run_id.clone());
+        }
+        runs.push(stats_run_from_history(history, &executions));
+    }
+    let Some(usage_dir) = usage_dir else {
+        return Ok((runs, 0));
+    };
+    let (reports, skipped) = load_usage_reports(usage_dir)?;
+    let mut index_by_id: BTreeMap<String, usize> = runs
+        .iter()
+        .enumerate()
+        .map(|(idx, run)| (run.run_id.clone(), idx))
+        .collect();
+    for report in reports {
+        let run_id = report.summary.run_id.clone();
+        if let Some(&idx) = index_by_id.get(&run_id) {
+            if placeholders.remove(&run_id) {
+                let mut imported = stats_run_from_report(&report);
+                // Keep durable dimensions already known from `loop_runs`.
+                if imported.project.is_empty() {
+                    imported.project = runs[idx].project.clone();
+                }
+                if imported.campaign.is_empty() {
+                    imported.campaign = runs[idx].campaign.clone();
+                }
+                if imported.failure_kind.is_none() {
+                    imported.failure_kind = runs[idx].failure_kind.clone();
+                }
+                if imported.started_at_ms.is_none() {
+                    imported.started_at_ms = runs[idx].started_at_ms;
+                }
+                runs[idx] = imported;
+            }
+        } else {
+            runs.push(stats_run_from_report(&report));
+            index_by_id.insert(run_id, runs.len() - 1);
+        }
+    }
+    Ok((runs, skipped))
+}
+
+fn matches_ci(filter: &Option<String>, value: &str) -> bool {
+    filter
+        .as_deref()
+        .is_none_or(|f| f.eq_ignore_ascii_case(value))
+}
+
+fn matches_optional_ci(filter: &Option<String>, value: Option<&str>) -> bool {
+    match filter {
+        None => true,
+        Some(f) => value.is_some_and(|v| v.eq_ignore_ascii_case(f)),
+    }
+}
+
+fn dimension_value(raw: &str) -> &str {
+    if raw.trim().is_empty() {
+        "-"
+    } else {
+        raw
+    }
+}
+
+fn matches_project(filter: &Option<String>, project: &str) -> bool {
+    let Some(wanted) = filter.as_deref() else {
+        return true;
+    };
+    let value = dimension_value(project);
+    if wanted.eq_ignore_ascii_case(value) {
+        return true;
+    }
+    std::path::Path::new(value)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(wanted))
+}
+
+fn execution_matches_model(exec: &UsageExecutionJson, wanted: &str) -> bool {
+    let pm = exec.provider_model.as_str();
+    if pm.eq_ignore_ascii_case(wanted) {
+        return true;
+    }
+    pm.split_once(':')
+        .is_some_and(|(_, model)| model.eq_ignore_ascii_case(wanted))
+}
+
 fn execution_group_key(exec: &UsageExecutionJson, by: StatsGroupBy) -> String {
     let pm = exec.provider_model.as_str();
     match by {
-        StatsGroupBy::Workflow => unreachable!("workflow grouping uses report.summary.workflow"),
+        StatsGroupBy::Workflow
+        | StatsGroupBy::FailureKind
+        | StatsGroupBy::Project
+        | StatsGroupBy::Campaign => unreachable!("run grouping uses StatsRun fields"),
         StatsGroupBy::Provider => {
             if pm == "command" {
                 "command".to_string()
@@ -980,10 +1249,27 @@ fn execution_group_key(exec: &UsageExecutionJson, by: StatsGroupBy) -> String {
     }
 }
 
-/// Aggregates usage reports into `LoopStats` filtered by `since_ms` and grouped by `by`.
-pub fn compute_loop_stats(
-    reports: &[UsageReportJson],
-    since_ms: Option<i64>,
+fn run_group_key(run: &StatsRun, by: StatsGroupBy) -> String {
+    match by {
+        StatsGroupBy::Workflow => dimension_value(&run.workflow).to_string(),
+        StatsGroupBy::FailureKind => run
+            .failure_kind
+            .as_deref()
+            .map(dimension_value)
+            .unwrap_or("-")
+            .to_string(),
+        StatsGroupBy::Project => dimension_value(&run.project).to_string(),
+        StatsGroupBy::Campaign => dimension_value(&run.campaign).to_string(),
+        StatsGroupBy::Provider | StatsGroupBy::Model => {
+            unreachable!("execution grouping uses execution_group_key")
+        }
+    }
+}
+
+/// Aggregates runs into `LoopStats` after applying `filter` and grouping by `by`.
+pub fn compute_loop_stats_with_filter(
+    runs: &[StatsRun],
+    filter: &StatsFilter,
     since_label: Option<&str>,
     by: StatsGroupBy,
 ) -> LoopStats {
@@ -995,16 +1281,43 @@ pub fn compute_loop_stats(
     let mut totals = StatsRow::empty("TOTAL");
     let mut rows_map: BTreeMap<String, StatsRow> = BTreeMap::new();
 
-    for report in reports {
-        if let Some(cutoff) = since_ms {
-            if !run_started_at_ms(report).is_some_and(|ts| ts >= cutoff) {
+    for run in runs {
+        if let Some(cutoff) = filter.since_ms {
+            if !run.started_at_ms.is_some_and(|ts| ts >= cutoff) {
                 continue;
             }
         }
+        if let Some(cutoff) = filter.until_ms {
+            if !run.started_at_ms.is_some_and(|ts| ts <= cutoff) {
+                continue;
+            }
+        }
+        if !matches_ci(&filter.workflow, &run.workflow)
+            || !matches_ci(&filter.status, &run.status)
+            || !matches_optional_ci(&filter.failure_kind, run.failure_kind.as_deref())
+            || !matches_project(&filter.project, &run.project)
+            || !matches_ci(&filter.campaign, dimension_value(&run.campaign))
+        {
+            continue;
+        }
+
+        let executions: Vec<&UsageExecutionJson> = if let Some(model) = filter.model.as_deref() {
+            let filtered: Vec<&UsageExecutionJson> = run
+                .executions
+                .iter()
+                .filter(|exec| execution_matches_model(exec, model))
+                .collect();
+            if filtered.is_empty() {
+                continue;
+            }
+            filtered
+        } else {
+            run.executions.iter().collect()
+        };
 
         total_runs += 1;
-        let is_pass = report.summary.status == "PASS";
-        match report.summary.status.as_str() {
+        let is_pass = run.status == "PASS";
+        match run.status.as_str() {
             "PASS" => pass_runs += 1,
             "ESCALATE" => escalate_runs += 1,
             "ERROR" => error_runs += 1,
@@ -1013,8 +1326,11 @@ pub fn compute_loop_stats(
         }
 
         match by {
-            StatsGroupBy::Workflow => {
-                let key = report.summary.workflow.clone();
+            StatsGroupBy::Workflow
+            | StatsGroupBy::FailureKind
+            | StatsGroupBy::Project
+            | StatsGroupBy::Campaign => {
+                let key = run_group_key(run, by);
                 let row = rows_map
                     .entry(key.clone())
                     .or_insert_with(|| StatsRow::empty(key));
@@ -1022,14 +1338,14 @@ pub fn compute_loop_stats(
                 if is_pass {
                     row.pass_runs += 1;
                 }
-                for exec in &report.executions {
+                for exec in &executions {
                     row.record_execution(exec);
                     totals.record_execution(exec);
                 }
             }
             StatsGroupBy::Provider | StatsGroupBy::Model => {
                 let mut touched: BTreeSet<String> = BTreeSet::new();
-                for exec in &report.executions {
+                for exec in &executions {
                     let key = execution_group_key(exec, by);
                     touched.insert(key.clone());
                     let row = rows_map
@@ -1073,6 +1389,21 @@ pub fn compute_loop_stats(
     }
 }
 
+/// Aggregates usage reports into `LoopStats` filtered by `since_ms` and grouped by `by`.
+pub fn compute_loop_stats(
+    reports: &[UsageReportJson],
+    since_ms: Option<i64>,
+    since_label: Option<&str>,
+    by: StatsGroupBy,
+) -> LoopStats {
+    let runs: Vec<StatsRun> = reports.iter().map(stats_run_from_report).collect();
+    let filter = StatsFilter {
+        since_ms,
+        ..StatsFilter::default()
+    };
+    compute_loop_stats_with_filter(&runs, &filter, since_label, by)
+}
+
 /// Renders `LoopStats` as a clean aligned CLI table with totals and stall breakdown.
 pub fn render_loop_stats_table(stats: &LoopStats) -> String {
     let mut out = String::new();
@@ -1107,6 +1438,9 @@ pub fn render_loop_stats_table(stats: &LoopStats) -> String {
     let key_header = match stats.group_by.as_str() {
         "provider" => StatsGroupBy::Provider.column_header(),
         "model" => StatsGroupBy::Model.column_header(),
+        "failure_kind" => StatsGroupBy::FailureKind.column_header(),
+        "project" => StatsGroupBy::Project.column_header(),
+        "campaign" => StatsGroupBy::Campaign.column_header(),
         _ => StatsGroupBy::Workflow.column_header(),
     };
 
@@ -1195,6 +1529,67 @@ pub fn render_loop_stats_table(stats: &LoopStats) -> String {
         stats.totals.stalls.stall, stats.totals.stalls.tool_stall, stats.totals.stalls.zero_output,
     );
 
+    out
+}
+
+fn csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+fn csv_row(fields: &[String]) -> String {
+    let mut line = fields
+        .iter()
+        .map(|f| csv_field(f))
+        .collect::<Vec<_>>()
+        .join(",");
+    line.push('\n');
+    line
+}
+
+/// Renders `LoopStats` as CSV (header, one row per group, then TOTAL).
+pub fn render_loop_stats_csv(stats: &LoopStats) -> String {
+    let mut out = String::new();
+    out.push_str(
+        "group_by,key,runs,pass_runs,executions,turns,input_tokens,output_tokens,\
+         cache_read_tokens,cache_hit_pct,cost_usd,duration_ms,gate_retries,escalates,\
+         fallbacks,stalls_stall,stalls_tool_stall,stalls_zero_output\n",
+    );
+    let render = |row: &StatsRow, out: &mut String| {
+        let cache = row
+            .cache_hit_pct
+            .filter(|v| v.is_finite())
+            .map(|v| format!("{v:.4}"))
+            .unwrap_or_default();
+        let fields = vec![
+            stats.group_by.clone(),
+            row.key.clone(),
+            row.runs.to_string(),
+            row.pass_runs.to_string(),
+            row.executions.to_string(),
+            row.turns.to_string(),
+            row.input_tokens.to_string(),
+            row.output_tokens.to_string(),
+            row.cache_read_tokens.to_string(),
+            cache,
+            format!("{:.6}", row.cost_usd),
+            row.duration_ms.to_string(),
+            row.gate_retries.to_string(),
+            row.escalates.to_string(),
+            row.fallbacks.to_string(),
+            row.stalls.stall.to_string(),
+            row.stalls.tool_stall.to_string(),
+            row.stalls.zero_output.to_string(),
+        ];
+        out.push_str(&csv_row(&fields));
+    };
+    for row in &stats.rows {
+        render(row, &mut out);
+    }
+    render(&stats.totals, &mut out);
     out
 }
 
@@ -1819,5 +2214,356 @@ mod tests {
             table.contains("Stalls: stall=1, tool_stall=1, zero_output=1"),
             "{table}"
         );
+    }
+
+    fn history(
+        run_id: &str,
+        workflow: &str,
+        project: &str,
+        campaign: &str,
+        status: &str,
+        failure_kind: Option<&str>,
+        started_at_ms: i64,
+    ) -> LoopRunHistoryRecord {
+        LoopRunHistoryRecord {
+            run_id: run_id.to_string(),
+            project_root: Some(project.to_string()),
+            campaign_id: Some(campaign.to_string()),
+            ticket_id: None,
+            workflow: workflow.to_string(),
+            status: status.to_string(),
+            failure_kind: failure_kind.map(str::to_string),
+            reason: None,
+            summary: Some(format!("summary for {run_id}")),
+            branch: None,
+            commit_sha: None,
+            current_cycle: 1,
+            max_cycles: 2,
+            files: Vec::new(),
+            resumed_from: None,
+            execution_mode: Some("headless".to_string()),
+            started_at_ms: Some(started_at_ms),
+            finished_at_ms: Some(started_at_ms + 1_000),
+            duration_ms: 1_000,
+            rework_json: None,
+            cleaned_at_ms: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage(
+        run_id: &str,
+        seq: i64,
+        provider: &str,
+        model: &str,
+        turns: u64,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cost_usd: f64,
+    ) -> LoopStageExecutionRecord {
+        LoopStageExecutionRecord {
+            run_id: run_id.to_string(),
+            seq,
+            cycle: 1,
+            gate_retry: None,
+            stage_id: "implement".to_string(),
+            role: "worker".to_string(),
+            provider: Some(provider.to_string()),
+            model: Some(model.to_string()),
+            outcome: "OK".to_string(),
+            verdict: None,
+            stop_kind: None,
+            fallback_from: None,
+            escalated_from_cycle: None,
+            turns: Some(turns),
+            input_tokens: Some(input_tokens),
+            output_tokens: Some(output_tokens),
+            cache_read_tokens: Some(cache_read_tokens),
+            cost_usd: Some(cost_usd),
+            duration_ms: 1_000,
+            started_at_ms: 1_000,
+            finished_at_ms: Some(2_000),
+        }
+    }
+
+    fn stats_fixture() -> (tempfile::TempDir, OrchStore, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let usage_dir = tmp.path().join("loop-usage");
+        std::fs::create_dir_all(&usage_dir).unwrap();
+        let store = OrchStore::open_in_memory().unwrap();
+
+        store
+            .record_loop_run_history(&history(
+                "run-a",
+                "code-review",
+                "/repo/alpha",
+                "camp-1",
+                "PASS",
+                None,
+                10_000,
+            ))
+            .unwrap();
+        store
+            .replace_loop_stage_executions(
+                "run-a",
+                &[stage("run-a", 0, "claude", "sonnet", 2, 100, 40, 20, 0.01)],
+            )
+            .unwrap();
+        store
+            .record_loop_run_history(&history(
+                "run-b",
+                "fix-bug",
+                "/repo/beta",
+                "camp-2",
+                "ERROR",
+                Some("gate_failed"),
+                20_000,
+            ))
+            .unwrap();
+        store
+            .replace_loop_stage_executions(
+                "run-b",
+                &[stage("run-b", 0, "agy", "gemini-test", 1, 50, 20, 5, 0.0)],
+            )
+            .unwrap();
+        store
+            .record_loop_run_history(&history(
+                "run-c",
+                "code-review",
+                "/repo/alpha",
+                "camp-1",
+                "ESCALATE",
+                Some("review_rejected"),
+                30_000,
+            ))
+            .unwrap();
+        store
+            .replace_loop_stage_executions(
+                "run-c",
+                &[stage("run-c", 0, "claude", "opus", 3, 200, 80, 40, 0.02)],
+            )
+            .unwrap();
+
+        // Legacy report absent from the DB is imported; a duplicate run_id is skipped.
+        let legacy = build_usage_json(&sample_state(), &[]);
+        std::fs::write(
+            usage_dir.join("20261201-120000-abcd.json"),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+        let mut duplicate = legacy.clone();
+        duplicate.summary.run_id = "run-a".to_string();
+        std::fs::write(
+            usage_dir.join("run-a.json"),
+            serde_json::to_vec(&duplicate).unwrap(),
+        )
+        .unwrap();
+        (tmp, store, usage_dir)
+    }
+
+    #[test]
+    fn stats_read_orch_db_filters_groupings_and_imports_legacy() {
+        let (_tmp, store, usage_dir) = stats_fixture();
+        let (runs, skipped) = load_stats_runs(&store, Some(&usage_dir)).unwrap();
+        assert_eq!(skipped, 0);
+        let ids: BTreeSet<&str> = runs.iter().map(|r| r.run_id.as_str()).collect();
+        assert!(ids.contains("run-a"));
+        assert!(ids.contains("20261201-120000-abcd"));
+        assert_eq!(
+            runs.iter()
+                .filter(|r| r.run_id == "20261201-120000-abcd")
+                .count(),
+            1
+        );
+
+        let all = compute_loop_stats_with_filter(
+            &runs,
+            &StatsFilter::default(),
+            None,
+            StatsGroupBy::Workflow,
+        );
+        assert_eq!(all.total_runs, 4);
+
+        let since = compute_loop_stats_with_filter(
+            &runs,
+            &StatsFilter {
+                since_ms: Some(15_000),
+                ..StatsFilter::default()
+            },
+            None,
+            StatsGroupBy::Workflow,
+        );
+        assert_eq!(since.total_runs, 2);
+
+        let until = compute_loop_stats_with_filter(
+            &runs,
+            &StatsFilter {
+                until_ms: Some(15_000),
+                ..StatsFilter::default()
+            },
+            None,
+            StatsGroupBy::Workflow,
+        );
+        assert_eq!(until.total_runs, 2);
+
+        let project = compute_loop_stats_with_filter(
+            &runs,
+            &StatsFilter {
+                project: Some("alpha".to_string()),
+                ..StatsFilter::default()
+            },
+            None,
+            StatsGroupBy::Project,
+        );
+        assert_eq!(project.total_runs, 2);
+        assert_eq!(project.rows.len(), 1);
+        assert_eq!(project.rows[0].key, "/repo/alpha");
+
+        let campaign = compute_loop_stats_with_filter(
+            &runs,
+            &StatsFilter {
+                campaign: Some("camp-2".to_string()),
+                ..StatsFilter::default()
+            },
+            None,
+            StatsGroupBy::Campaign,
+        );
+        assert_eq!(campaign.total_runs, 1);
+        assert_eq!(campaign.rows[0].key, "camp-2");
+
+        let by_failure = compute_loop_stats_with_filter(
+            &runs,
+            &StatsFilter {
+                failure_kind: Some("review_rejected".to_string()),
+                ..StatsFilter::default()
+            },
+            None,
+            StatsGroupBy::FailureKind,
+        );
+        assert_eq!(by_failure.total_runs, 1);
+        assert_eq!(by_failure.rows[0].key, "review_rejected");
+
+        let by_model = compute_loop_stats_with_filter(
+            &runs,
+            &StatsFilter {
+                model: Some("opus".to_string()),
+                ..StatsFilter::default()
+            },
+            None,
+            StatsGroupBy::Model,
+        );
+        assert_eq!(by_model.total_runs, 1);
+        assert_eq!(by_model.totals.executions, 1);
+        assert_eq!(by_model.rows[0].key, "opus");
+
+        let by_status = compute_loop_stats_with_filter(
+            &runs,
+            &StatsFilter {
+                status: Some("ERROR".to_string()),
+                ..StatsFilter::default()
+            },
+            None,
+            StatsGroupBy::Workflow,
+        );
+        assert_eq!(by_status.total_runs, 1);
+        assert_eq!(by_status.rows[0].key, "fix-bug");
+
+        let by_workflow = compute_loop_stats_with_filter(
+            &runs,
+            &StatsFilter {
+                workflow: Some("code-review".to_string()),
+                ..StatsFilter::default()
+            },
+            None,
+            StatsGroupBy::Project,
+        );
+        assert_eq!(by_workflow.total_runs, 3);
+        let keys: BTreeSet<&str> = by_workflow.rows.iter().map(|r| r.key.as_str()).collect();
+        assert!(keys.contains("/repo/alpha"));
+        assert!(keys.contains("-"));
+    }
+
+    #[test]
+    fn stats_imports_legacy_report_for_migrated_placeholder_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let usage_dir = tmp.path().join("loop-usage");
+        std::fs::create_dir_all(&usage_dir).unwrap();
+        let store = OrchStore::open_in_memory().unwrap();
+        let run_id = "20261205-133000-mig1";
+
+        // A row migrated from `loop_runs`: final status, but no structured
+        // history and no stage executions recorded yet.
+        let mut placeholder = LoopRunHistoryRecord::empty(run_id);
+        placeholder.workflow = "code-review".to_string();
+        placeholder.status = "ERROR".to_string();
+        placeholder.project_root = Some("/repo/migrated".to_string());
+        placeholder.campaign_id = Some("camp-mig".to_string());
+        placeholder.failure_kind = Some("gate_failed".to_string());
+        store.record_loop_run_history(&placeholder).unwrap();
+
+        let mut legacy = build_usage_json(&sample_state(), &[]);
+        legacy.summary.run_id = run_id.to_string();
+        legacy.summary.started_at_ms = None;
+        legacy.summary.finished_at_ms = None;
+        std::fs::write(
+            usage_dir.join(format!("{run_id}.json")),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let (runs, skipped) = load_stats_runs(&store, Some(&usage_dir)).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(runs.iter().filter(|r| r.run_id == run_id).count(), 1);
+        let run = runs.iter().find(|r| r.run_id == run_id).unwrap();
+        assert!(
+            !run.executions.is_empty(),
+            "legacy executions must be imported"
+        );
+        assert_eq!(run.executions.len(), legacy.executions.len());
+        assert_eq!(run.project, "/repo/migrated");
+        assert_eq!(run.campaign, "camp-mig");
+        assert_eq!(run.failure_kind.as_deref(), Some("gate_failed"));
+        assert_eq!(run.started_at_ms, parse_run_id_timestamp_ms(run_id));
+    }
+
+    #[test]
+    fn stats_json_and_csv_emit_new_dimensions() {
+        let (_tmp, store, usage_dir) = stats_fixture();
+        let (runs, _) = load_stats_runs(&store, Some(&usage_dir)).unwrap();
+        let stats = compute_loop_stats_with_filter(
+            &runs,
+            &StatsFilter {
+                project: Some("/repo/alpha".to_string()),
+                ..StatsFilter::default()
+            },
+            None,
+            StatsGroupBy::FailureKind,
+        );
+
+        let json = serde_json::to_value(&stats).unwrap();
+        assert_eq!(json["group_by"], "failure_kind");
+        assert_eq!(json["total_runs"], 2);
+        assert!(json["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["key"] == "-"));
+
+        let csv = render_loop_stats_csv(&stats);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert!(lines[0].starts_with("group_by,key,runs,"), "{}", lines[0]);
+        assert_eq!(lines.len(), stats.rows.len() + 2, "{csv}");
+        assert!(csv.contains("TOTAL"), "{csv}");
+        assert!(csv.contains("failure_kind,-,"), "{csv}");
+    }
+
+    #[test]
+    fn parse_until_ms_accepts_dates_rfc3339_and_rejects_invalid() {
+        let end_of_day = parse_until_ms("2026-12-01").unwrap();
+        let midday = parse_until_ms("2026-12-01T12:00:00Z").unwrap();
+        assert!(midday < end_of_day);
+        assert!(parse_until_ms("").is_err());
+        assert!(parse_until_ms("nope").is_err());
     }
 }

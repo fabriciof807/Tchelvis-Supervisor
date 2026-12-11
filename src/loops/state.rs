@@ -1840,10 +1840,7 @@ mod tests {
             "{receipt_json}"
         );
         let yaml = format_result_yaml(&receipt);
-        assert!(
-            yaml.contains("failure_kind: scope_violation\n"),
-            "{yaml}"
-        );
+        assert!(yaml.contains("failure_kind: scope_violation\n"), "{yaml}");
 
         let pass = build_result_receipt(&sample_state(RunStatus::Pass), None);
         assert_eq!(pass.failure_kind, None);

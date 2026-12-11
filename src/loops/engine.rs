@@ -5,7 +5,9 @@ use crate::loops::adapters::{
 use crate::loops::artifacts::{collect_output, prepare_exchange};
 use crate::loops::disk::{check_min_free_disk, DiskSpaceProbe};
 use crate::loops::heavy_queue::{AcquireOutcome, HeavyQueue};
-use crate::loops::interactive::{InteractiveEvent, InteractiveIo, InteractivePoll, InteractiveSession};
+use crate::loops::interactive::{
+    InteractiveEvent, InteractiveIo, InteractivePoll, InteractiveSession,
+};
 use crate::loops::models::ModelSource;
 use crate::loops::preflight::ProbeRecord;
 use crate::loops::process::{
@@ -392,7 +394,10 @@ impl<'a> ProcessStageRunner<'a> {
             }
         };
 
-        let mut session = match self.interactive_launcher.launch(provider, model, &sandboxed) {
+        let mut session = match self
+            .interactive_launcher
+            .launch(provider, model, &sandboxed)
+        {
             Ok(session) => session,
             Err(e) => {
                 return StageResult {
@@ -433,8 +438,10 @@ impl<'a> ProcessStageRunner<'a> {
             .map(|b| (b.cap, b.extension_slice, b.cpu_delta_threshold_ms));
         let mut ext_tracker = budget_params
             .map(|(cap, slice, _)| ToolExtensionTracker::new(req.limits.timeout, cap, slice));
-        let cpu_delta_threshold_ms =
-            budget_params.map_or(DEFAULT_CPU_DELTA_THRESHOLD_MS, |(_, _, threshold)| threshold);
+        let cpu_delta_threshold_ms = budget_params
+            .map_or(DEFAULT_CPU_DELTA_THRESHOLD_MS, |(_, _, threshold)| {
+                threshold
+            });
         let mut ext_tool_active_at_timeout = false;
         let mut cpu_previous = if budget_params.is_some() {
             interactive_tree_cpu_ms(&*session, req.workspace)
@@ -631,11 +638,13 @@ impl<'a> ProcessStageRunner<'a> {
                 } else {
                     StopLimit::Stall
                 }),
-                limit_secs: stalled.then_some(duration_ms(if has_open_tool {
-                    req.tool_stall
-                } else {
-                    req.limits.stall
-                }) / 1000),
+                limit_secs: stalled.then_some(
+                    duration_ms(if has_open_tool {
+                        req.tool_stall
+                    } else {
+                        req.limits.stall
+                    }) / 1000,
+                ),
                 tool_signal: None,
             };
             let outcome = if cancelled {
@@ -1996,7 +2005,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         let mut budget = ToolTimeoutBudget::new(
                             Duration::from_millis(chk_cap_ms),
                             Duration::from_millis(
-                                effective_timeouts.tool_extension_slice_secs.saturating_mul(1000),
+                                effective_timeouts
+                                    .tool_extension_slice_secs
+                                    .saturating_mul(1000),
                             ),
                         );
                         let result = self.runner.run_with_budget(
@@ -2020,8 +2031,8 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             },
                             Some(&mut budget),
                         );
-                        let tool_extensions = (budget.extensions_granted > 0)
-                            .then_some(budget.extensions_granted);
+                        let tool_extensions =
+                            (budget.extensions_granted > 0).then_some(budget.extensions_granted);
                         let stage_finished_now = self.clock.now_ms();
                         let stage_duration_ms =
                             self.clock.monotonic_ms().saturating_sub(chk_started_mono);
@@ -2407,7 +2418,10 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                 _ => {
                                     end_run(
                                         RunStatus::Error,
-                                        Some(format!("etapa '{}' com 'on_fail' inválido", stage.id)),
+                                        Some(format!(
+                                            "etapa '{}' com 'on_fail' inválido",
+                                            stage.id
+                                        )),
                                         None,
                                     );
                                     break;
@@ -2450,7 +2464,10 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                 _ => {
                                     end_run(
                                         RunStatus::Error,
-                                        Some(format!("etapa '{}' com 'on_fail' inválido", stage.id)),
+                                        Some(format!(
+                                            "etapa '{}' com 'on_fail' inválido",
+                                            stage.id
+                                        )),
                                         None,
                                     );
                                     break;
@@ -2545,15 +2562,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     break;
                 }
 
-                let is_retry =
-                    current_cycle > 1 || gate_retries_used.values().any(|&v| v > 0);
-                let mut prompt = build_prompt(
-                    role_text,
-                    stage,
-                    &available_reads,
-                    &passed_gates,
-                    is_retry,
-                );
+                let is_retry = current_cycle > 1 || gate_retries_used.values().any(|&v| v > 0);
+                let mut prompt =
+                    build_prompt(role_text, stage, &available_reads, &passed_gates, is_retry);
                 append_stage_budget_prompt(
                     &mut prompt,
                     &effective_timeouts,
@@ -2626,7 +2637,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     let mut budget = ToolTimeoutBudget::new(
                         Duration::from_millis(attempt_cap_ms),
                         Duration::from_millis(
-                            effective_timeouts.tool_extension_slice_secs.saturating_mul(1000),
+                            effective_timeouts
+                                .tool_extension_slice_secs
+                                .saturating_mul(1000),
                         ),
                     );
                     let stage_started_now = self.clock.now_ms();
@@ -3040,10 +3053,8 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         if stage.edits && !self.config.allowed_files.is_empty() {
                             match self.workspace.changed_files(&new_tree) {
                                 Ok(changed) => {
-                                    let violations = find_scope_violations(
-                                        &changed,
-                                        &self.config.allowed_files,
-                                    );
+                                    let violations =
+                                        find_scope_violations(&changed, &self.config.allowed_files);
                                     if !violations.is_empty() {
                                         current_tree = Some(new_tree);
                                         let msg = format!(
@@ -5700,7 +5711,9 @@ on_retry = "implement"
             });
 
         assert_eq!(result.outcome, StageOutcome::Stalled);
-        let stop = result.stop.expect("a stalled interactive stage records a stop");
+        let stop = result
+            .stop
+            .expect("a stalled interactive stage records a stop");
         assert_eq!(stop.running_tools, Some(vec!["bash".to_string()]));
         assert_eq!(stop.limit, Some(StopLimit::ToolStall));
         assert!(stop.silent_ms >= 200_000, "silent_ms {}", stop.silent_ms);
@@ -7429,18 +7442,23 @@ on_fail = "implement"
             StageResult::default()
         });
 
-        let state = Engine::new(make_config(&tmp, wrc_workflow(3)), ws, runner, FakeClock::new()).run();
+        let state = Engine::new(
+            make_config(&tmp, wrc_workflow(3)),
+            ws,
+            runner,
+            FakeClock::new(),
+        )
+        .run();
         assert_eq!(state.status, RunStatus::Escalate);
         assert_eq!(state.failure_kind, Some(FailureKind::ReviewRejected));
         assert_eq!(state.current_cycle, 1);
         assert_eq!(state.summary, "Spec contradiz contrato em disk.");
-        assert!(state
-            .reason
-            .as_deref()
-            .unwrap_or("")
-            .contains("ESCALATE"));
+        assert!(state.reason.as_deref().unwrap_or("").contains("ESCALATE"));
         assert_eq!(state.executions.len(), 3);
-        assert_eq!(state.executions[2].verdict, Some(crate::loops::verdict::Verdict::Escalate));
+        assert_eq!(
+            state.executions[2].verdict,
+            Some(crate::loops::verdict::Verdict::Escalate)
+        );
     }
 
     #[test]
@@ -7462,11 +7480,7 @@ on_fail = "implement"
         assert_eq!(state.failure_kind, Some(FailureKind::ScopeViolation));
         assert_eq!(state.executions.len(), 1);
         assert_eq!(state.executions[0].outcome, "SCOPE_VIOLATION");
-        assert!(state
-            .reason
-            .as_deref()
-            .unwrap_or("")
-            .contains("outside.rs"));
+        assert!(state.reason.as_deref().unwrap_or("").contains("outside.rs"));
 
         assert_eq!(
             find_scope_violations(
@@ -7575,7 +7589,11 @@ on_fail = "implement"
             StageResult::default()
         });
         runner.push(|req| {
-            write_out(req.workspace, "critic.md", "Falta edge case.\nVERDICT: RETRY\n");
+            write_out(
+                req.workspace,
+                "critic.md",
+                "Falta edge case.\nVERDICT: RETRY\n",
+            );
             StageResult::default()
         });
         // Cycle 2: worker gets retry micro-block + domain skill
@@ -7633,7 +7651,10 @@ on_fail = "implement"
         assert_eq!(*cap_ms, 900_000);
         assert!(prompt.contains("## Orçamento da etapa"), "{prompt}");
         assert!(prompt.contains("`model_timeout`: 1m (60s)"), "{prompt}");
-        assert!(prompt.contains("`tool_timeout_cap`: 15m (900s)"), "{prompt}");
+        assert!(
+            prompt.contains("`tool_timeout_cap`: 15m (900s)"),
+            "{prompt}"
+        );
         assert!(prompt.contains("`expected_build`: 15m (900s)"), "{prompt}");
     }
 }
