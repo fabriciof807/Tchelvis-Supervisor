@@ -472,6 +472,11 @@ pub fn apply_on_finish_retention(
     if retention.on_finish == RetentionOnFinish::None {
         return Ok(None);
     }
+    // A paused run must keep its workspace, partial branch, and caches so it can be resumed
+    // after the infrastructure problem is fixed.
+    if status == RunStatus::Paused {
+        return Ok(None);
+    }
     if status == RunStatus::Escalate && retention.keep_escalated_for_secs > 0 {
         return Ok(None);
     }
@@ -535,6 +540,7 @@ pub fn run_gc(
         cache_reclaim_bytes: u64,
         all_reclaim_bytes: u64,
         escalated_protected: bool,
+        paused_protected: bool,
     }
 
     let mut tracked: Vec<Tracked<'_>> = candidates
@@ -556,6 +562,7 @@ pub fn run_gc(
                 cache_reclaim_bytes: cache_reclaim,
                 all_reclaim_bytes: total_usage.reclaimable_bytes,
                 escalated_protected,
+                paused_protected: c.status == "PAUSED",
             }
         })
         .collect();
@@ -563,7 +570,7 @@ pub fn run_gc(
     // Pass 1: apply `on_finish` + `keep_escalated_for` TTL.
     if retention.on_finish != RetentionOnFinish::None {
         for item in &mut tracked {
-            if item.cand.is_active || item.escalated_protected {
+            if item.cand.is_active || item.escalated_protected || item.paused_protected {
                 continue;
             }
             let reason = if item.cand.status == "ESCALATE" {
@@ -621,7 +628,7 @@ pub fn run_gc(
     if let Some(limit) = retention.max_total_size_bytes {
         if current_total > limit {
             let mut order: Vec<usize> = (0..tracked.len())
-                .filter(|&i| !tracked[i].cand.is_active)
+                .filter(|&i| !tracked[i].cand.is_active && !tracked[i].paused_protected)
                 .collect();
             order.sort_by_key(|&i| (tracked[i].escalated_protected, tracked[i].cand.created_at_ms));
 
@@ -792,6 +799,49 @@ mod tests {
         assert!(!state.join("home-overlay").exists());
         assert!(!state.join("target-overlay").exists());
         assert!(state.join("workspace/src/main.rs").is_file());
+    }
+
+    #[test]
+    fn paused_runs_keep_workspace_and_caches_through_retention_and_gc() {
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("paused-run");
+        fs::create_dir_all(state.join("workspace/src")).unwrap();
+        fs::create_dir_all(state.join("workspace/target/debug")).unwrap();
+        fs::write(state.join("workspace/src/main.rs"), b"fn main() {}").unwrap();
+        fs::write(state.join("workspace/target/debug/bin"), vec![0u8; 8192]).unwrap();
+
+        let ret = RetentionConfig {
+            on_finish: RetentionOnFinish::All,
+            keep_escalated_for_secs: 0,
+            max_total_size_bytes: Some(0),
+            min_free_disk_bytes: None,
+        };
+
+        // `on_finish` must not touch a paused run.
+        let res = apply_on_finish_retention(
+            &state,
+            RunStatus::Paused,
+            &ret,
+            &["target".into()],
+        )
+        .unwrap();
+        assert!(res.is_none());
+        assert!(state.join("workspace/src/main.rs").is_file());
+        assert!(state.join("workspace/target/debug/bin").is_file());
+
+        // Neither GC pass may reclaim a paused run, even over the total-size limit.
+        let cands = vec![GcRunCandidate {
+            run_id: "paused-run".into(),
+            status: "PAUSED".into(),
+            is_active: false,
+            created_at_ms: 0,
+            run_state_dir: state.clone(),
+            cache_paths: vec!["target".into()],
+        }];
+        let report = run_gc(&cands, &ret, 1_000_000, false).unwrap();
+        assert!(report.actions.is_empty());
+        assert!(state.join("workspace/src/main.rs").is_file());
+        assert!(state.join("workspace/target/debug/bin").is_file());
     }
 
     #[test]

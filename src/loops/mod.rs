@@ -11,6 +11,7 @@ pub mod evidence;
 pub mod free_check;
 pub mod heavy_queue;
 pub mod home_promote;
+pub mod infra;
 pub mod inspect;
 pub mod interactive;
 pub mod models;

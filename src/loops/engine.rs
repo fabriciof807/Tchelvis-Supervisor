@@ -5,6 +5,7 @@ use crate::loops::adapters::{
 use crate::loops::artifacts::{collect_output, prepare_exchange};
 use crate::loops::disk::{check_min_free_disk, DiskSpaceProbe};
 use crate::loops::heavy_queue::{AcquireOutcome, HeavyQueue};
+use crate::loops::infra::{self, InfraPauseSink};
 use crate::loops::interactive::{
     InteractiveEvent, InteractiveIo, InteractivePoll, InteractiveSession,
 };
@@ -313,20 +314,30 @@ impl<'a> ProcessStageRunner<'a> {
                 stop: None,
                 tool_silence: None,
             },
-            Ok(Outcome::Exited(code)) => StageResult {
-                outcome: StageOutcome::NonZeroExit(code),
-                usage: Usage::default(),
-                error: Some(format!("comando retornou código {code}")),
-                stop: None,
-                tool_silence: None,
-            },
-            Ok(Outcome::Signaled(sig)) => StageResult {
-                outcome: StageOutcome::Signaled(sig),
-                usage: Usage::default(),
-                error: Some(format!("processo encerrado pelo sinal {sig}")),
-                stop: None,
-                tool_silence: None,
-            },
+            Ok(Outcome::Exited(code)) => {
+                let log_error = infra_error_from_log(req.log_path, extra_refs);
+                StageResult {
+                    outcome: StageOutcome::NonZeroExit(code),
+                    usage: Usage::default(),
+                    error: prefer_infra_log_error(None, log_error, || {
+                        format!("comando retornou código {code}")
+                    }),
+                    stop: None,
+                    tool_silence: None,
+                }
+            }
+            Ok(Outcome::Signaled(sig)) => {
+                let log_error = infra_error_from_log(req.log_path, extra_refs);
+                StageResult {
+                    outcome: StageOutcome::Signaled(sig),
+                    usage: Usage::default(),
+                    error: prefer_infra_log_error(None, log_error, || {
+                        format!("processo encerrado pelo sinal {sig}")
+                    }),
+                    stop: None,
+                    tool_silence: None,
+                }
+            }
             Ok(Outcome::TimedOut) => StageResult {
                 outcome: StageOutcome::TimedOut,
                 usage: Usage::default(),
@@ -834,6 +845,7 @@ impl<'a> ProcessStageRunner<'a> {
         };
 
         let parsed_error = parsed.error.map(|e| sanitize_reason(&e, &extra_refs));
+        let log_error = infra_error_from_log(req.log_path, &extra_refs);
         match proc_res {
             Err(e) => StageResult {
                 outcome: StageOutcome::Error,
@@ -864,16 +876,18 @@ impl<'a> ProcessStageRunner<'a> {
             Ok(Outcome::Exited(code)) => StageResult {
                 outcome: StageOutcome::NonZeroExit(code),
                 usage: parsed.usage,
-                error: parsed_error
-                    .or_else(|| Some(format!("processo retornou código de saída {code}"))),
+                error: prefer_infra_log_error(parsed_error, log_error, || {
+                    format!("processo retornou código de saída {code}")
+                }),
                 stop: None,
                 tool_silence,
             },
             Ok(Outcome::Signaled(sig)) => StageResult {
                 outcome: StageOutcome::Signaled(sig),
                 usage: parsed.usage,
-                error: parsed_error
-                    .or_else(|| Some(format!("processo encerrado pelo sinal {sig}"))),
+                error: prefer_infra_log_error(parsed_error, log_error, || {
+                    format!("processo encerrado pelo sinal {sig}")
+                }),
                 stop: None,
                 tool_silence,
             },
@@ -1156,10 +1170,23 @@ pub struct Engine<W: Workspace, R: StageRunner, C: Clock> {
     heavy_queue: Option<Arc<dyn HeavyQueue>>,
     cold_cache: bool,
     expected_build_secs: Option<u64>,
+    infra_pause_sink: Option<Box<dyn InfraPauseSink>>,
 }
 
 fn duration_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Provider behind the last failing stage attempt, used to scope an auth/quota pause latch.
+fn infra_failure_provider(state: &RunState) -> Option<Provider> {
+    state
+        .executions
+        .iter()
+        .rev()
+        .find(|exec| {
+            exec.provider.is_some() && !matches!(exec.outcome.as_str(), "OK" | "PASS" | "RUNNING")
+        })
+        .and_then(|exec| exec.provider)
 }
 
 /// Total CPU time (ms) currently accounted to the interactive stage's process tree.
@@ -1417,6 +1444,76 @@ fn last_non_empty_log_line(log_path: &Path, extra_secrets: &[&str]) -> Option<St
     (!clean.is_empty()).then_some(clean)
 }
 
+/// Scans the tail of a stage log for an infrastructure signal.
+///
+/// `stderr` is written to the same log as `stdout`, but structured parsers drop non-JSON lines. A
+/// `bwrap` mount failure or `ENOSPC` would then vanish behind a generic "process exited" error and
+/// bypass both fallback suppression and the `PAUSED` transition.
+///
+/// Structured JSONL events carry tool output and message payloads, not the CLI's own
+/// diagnostics; a test or tool that prints an infra-looking word there must not pause the run.
+fn infra_error_from_log(log_path: &Path, extra_secrets: &[&str]) -> Option<String> {
+    let bytes = fs::read(log_path).ok()?;
+    let raw = String::from_utf8_lossy(&bytes);
+    for line in raw.lines().rev().take(100) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_structured_log_line(trimmed) {
+            continue;
+        }
+        if infra::classify_error(trimmed, None).is_none() {
+            continue;
+        }
+        let redacted = redact_loop_text(trimmed, extra_secrets);
+        let clean = sanitize_single_line(&redacted, Some(140));
+        if !clean.is_empty() {
+            return Some(clean);
+        }
+    }
+    None
+}
+
+/// A JSON object line in a stage log is an adapter event or a tool payload, never human stderr.
+fn is_structured_log_line(line: &str) -> bool {
+    line.starts_with('{')
+        && line.ends_with('}')
+        && serde_json::from_str::<serde_json::Value>(line).is_ok()
+}
+
+/// A placeholder the runner itself produces when the process gave no better reason.
+fn is_generic_stage_error(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower.starts_with("processo retornou código")
+        || lower.starts_with("comando retornou código")
+        || lower.starts_with("processo encerrado pelo sinal")
+}
+
+/// Keeps a structured provider error unless it is generic and the log tail carries an
+/// infrastructure signal that must drive fallback suppression and the pause. A specific provider
+/// error stays authoritative even when the log tail mentions infrastructure.
+fn prefer_infra_log_error(
+    parsed: Option<String>,
+    log_error: Option<String>,
+    fallback: impl FnOnce() -> String,
+) -> Option<String> {
+    match (parsed, log_error) {
+        (Some(parsed), Some(log_error)) => {
+            if infra::classify_error(&parsed, None).is_some() {
+                Some(parsed)
+            } else if is_generic_stage_error(&parsed) {
+                Some(log_error)
+            } else {
+                // Keep the specific provider error, but do not lose a genuine infrastructure
+                // signal found on stderr: the run still has to pause and open the latch.
+                Some(format!("{parsed} (sinal de infraestrutura: {log_error})"))
+            }
+        }
+        (Some(parsed), None) => Some(parsed),
+        (None, Some(log_error)) => Some(log_error),
+        (None, None) => Some(fallback()),
+    }
+}
+
 fn select_stage_candidates(
     stage: &Stage,
     current_cycle: u32,
@@ -1457,6 +1554,15 @@ fn select_stage_candidates(
 }
 
 fn should_trigger_fallback(result: &StageResult) -> bool {
+    // A full disk or a broken sandbox would fail the fallback the same way; the run must pause and
+    // let an operator fix the environment instead of burning a second model attempt.
+    if let Some(err) = result.error.as_deref() {
+        if infra::classify_error(err, None)
+            .is_some_and(|pause| pause.signal.pauses_before_fallback())
+        {
+            return false;
+        }
+    }
     matches!(
         result.outcome,
         StageOutcome::NonZeroExit(_) | StageOutcome::Error | StageOutcome::Signaled(_)
@@ -1510,6 +1616,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             heavy_queue: None,
             cold_cache: false,
             expected_build_secs: None,
+            infra_pause_sink: None,
         }
     }
 
@@ -1564,6 +1671,12 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
         F: FnOnce(&RunState) + Send + 'static,
     {
         self.on_final = Some(Box::new(hook));
+        self
+    }
+
+    /// Persists the `infra_pauses` latch when this run ends as `PAUSED`.
+    pub fn with_infra_pause_sink(mut self, sink: impl InfraPauseSink + 'static) -> Self {
+        self.infra_pause_sink = Some(Box::new(sink));
         self
     }
 
@@ -2075,6 +2188,29 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             end_run(RunStatus::Error, Some(err), None);
                             aborted_gate = true;
                             break;
+                        }
+
+                        // A command stage can fail because of the environment (mount, ENOSPC)
+                        // rather than the code under test. Those errors must pause the run instead
+                        // of burning gate retries or escalating.
+                        if matches!(
+                            result.outcome,
+                            StageOutcome::NonZeroExit(_)
+                                | StageOutcome::Error
+                                | StageOutcome::Signaled(_)
+                        ) {
+                            if let Some(pause) = result
+                                .error
+                                .as_deref()
+                                .and_then(|err| infra::classify_error(err, None))
+                                .filter(|pause| pause.signal.pauses_before_fallback())
+                            {
+                                let msg = pause.reason;
+                                push_cmd_exec("ERROR", Some(msg.clone()), None);
+                                end_run(RunStatus::Paused, Some(msg), None);
+                                aborted_gate = true;
+                                break;
+                            }
                         }
 
                         // Best-effort cleanup if an interrupted command touched a read-only workspace.
@@ -3218,6 +3354,22 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
         // Background heartbeat thread has stopped and joined; finalize safely.
         let mut final_state = shared.into_inner().unwrap_or_else(|e| e.into_inner()).state;
 
+        // A stage error classified as infrastructure is not a ticket failure: pause the run so it
+        // can be resumed after the operator fixes credentials, disk, or the sandbox.
+        if final_state.status == RunStatus::Error
+            && final_state.failure_kind == Some(FailureKind::Infra)
+        {
+            let provider = infra_failure_provider(&final_state);
+            if infra::classify_error(final_state.reason.as_deref().unwrap_or_default(), provider)
+                .is_some()
+            {
+                final_state.status = RunStatus::Paused;
+            }
+        }
+        if final_state.status == RunStatus::Paused {
+            final_state.failure_kind = Some(FailureKind::Infra);
+        }
+
         if let (Some(base), Some(cur)) = (base_tree.as_deref(), current_tree.as_deref()) {
             match self.workspace.changed_files(cur) {
                 Ok(files) => {
@@ -3275,6 +3427,23 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             }
         }
 
+        // Publishing the branch or listing changed files can fail for the same environmental
+        // reasons as a stage (e.g. ENOSPC). Re-apply the conversion so those failures also pause
+        // the run and open the latch instead of ending as `ERROR`.
+        if final_state.status == RunStatus::Error
+            && final_state.failure_kind == Some(FailureKind::Infra)
+        {
+            let provider = infra_failure_provider(&final_state);
+            if infra::classify_error(final_state.reason.as_deref().unwrap_or_default(), provider)
+                .is_some()
+            {
+                final_state.status = RunStatus::Paused;
+            }
+        }
+        if final_state.status == RunStatus::Paused {
+            final_state.failure_kind = Some(FailureKind::Infra);
+        }
+
         if final_state.branch.is_none() {
             if let Some(pb) = &self.parent_branch {
                 final_state.branch = Some(pb.clone());
@@ -3305,6 +3474,13 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
         }
 
         // Only now: whoever is told must find the result on disk.
+        if final_state.status == RunStatus::Paused {
+            if let Some(sink) = self.infra_pause_sink.take() {
+                let provider = infra_failure_provider(&final_state);
+                let pause = infra::pause_from_failure(final_state.reason.as_deref(), provider);
+                sink.record(&pause, &final_state, self.clock.now_ms());
+            }
+        }
         if let Some(hook) = self.on_final.take() {
             hook(&final_state);
         }
@@ -4658,6 +4834,125 @@ on_retry = "implement"
     }
 
     #[test]
+    fn llm_stage_stderr_infra_signal_pauses_the_run() {
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        crate::test_support::write_executable(
+            bin_dir.join("claude"),
+            "#!/usr/bin/env sh\n\
+             echo 'ENOSPC: no space left on device' >&2\n\
+             exit 1\n",
+        );
+
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let sb = PassthroughSandbox { bin_dir };
+        let clock = SystemClock::new();
+        let runner = ProcessStageRunner::new(&sb, &clock);
+        let cfg = make_config(&tmp, wrc_workflow(1));
+        let state = Engine::new(cfg, ws, runner, SystemClock::new()).run();
+
+        assert_eq!(state.status, RunStatus::Paused);
+        assert_eq!(state.failure_kind, Some(FailureKind::Infra));
+        assert!(
+            state.reason.as_deref().unwrap_or("").contains("ENOSPC"),
+            "stderr must survive into the reason: {:?}",
+            state.reason
+        );
+    }
+
+    #[test]
+    fn command_stage_stderr_sandbox_failure_pauses_without_gate_retries() {
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let wf = parse_workflow(
+            r#"
+name = "cmd-infra"
+max_cycles = 3
+stage_timeout_secs = 60
+stall_secs = 15
+max_duration_secs = 300
+
+[[stages]]
+id = "gate"
+command = "echo 'bwrap: setting up uid map failed' >&2; exit 1"
+on_pass = "done"
+on_fail = "gate"
+"#,
+            &base_defaults(),
+        )
+        .unwrap();
+        let sb = PassthroughSandbox { bin_dir };
+        let clock = SystemClock::new();
+        let runner = ProcessStageRunner::new(&sb, &clock);
+        let cfg = make_config(&tmp, wf);
+        let state = Engine::new(cfg, ws, runner, SystemClock::new()).run();
+
+        assert_eq!(state.status, RunStatus::Paused);
+        assert_eq!(state.failure_kind, Some(FailureKind::Infra));
+        assert_eq!(
+            state.executions.len(),
+            1,
+            "infra must not burn gate retries"
+        );
+        assert!(
+            state.reason.as_deref().unwrap_or("").contains("bwrap"),
+            "stderr must survive into the reason: {:?}",
+            state.reason
+        );
+    }
+
+    #[test]
+    fn infra_log_scan_ignores_structured_payloads_but_keeps_stderr() {
+        let tmp = TempDir::new().unwrap();
+        let log = tmp.path().join("stage.log");
+        let payload = serde_json::json!({
+            "type": "tool_execution_update",
+            "output": "store projeto em src/sandbox.rs; ENOSPC aparece num teste"
+        });
+        fs::write(
+            &log,
+            format!(
+                "{payload}\n{{\"type\":\"agent_message\",\"message\":\"namespace inválido\"}}\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(infra_error_from_log(&log, &[]), None);
+
+        let mut handle = fs::OpenOptions::new().append(true).open(&log).unwrap();
+        writeln!(handle, "bwrap: creating new namespace failed").unwrap();
+        drop(handle);
+        assert_eq!(
+            infra_error_from_log(&log, &[]).as_deref(),
+            Some("bwrap: creating new namespace failed")
+        );
+    }
+
+    #[test]
+    fn prefer_infra_log_error_keeps_a_specific_provider_error() {
+        let kept = prefer_infra_log_error(
+            Some("modelo invalido".to_string()),
+            Some("ENOSPC: no space left on device".to_string()),
+            || "fallback".to_string(),
+        )
+        .unwrap();
+        assert!(kept.starts_with("modelo invalido"), "got: {kept}");
+        assert!(kept.contains("ENOSPC"), "got: {kept}");
+        assert_eq!(
+            prefer_infra_log_error(
+                Some("processo retornou código 1".to_string()),
+                Some("ENOSPC: no space left on device".to_string()),
+                || "fallback".to_string(),
+            )
+            .as_deref(),
+            Some("ENOSPC: no space left on device")
+        );
+    }
+
+    #[test]
     fn engine_persists_model_sources_and_preflight_in_state_and_report() {
         let tmp = TempDir::new().unwrap();
         let ws = FakeWorkspace::new(tmp.path().join("ws"));
@@ -4865,7 +5160,9 @@ on_retry = "implement"
         let state = Engine::new(make_config(&tmp, wf.clone()), ws, runner, FakeClock::new())
             .with_evidence_recorder(events.clone())
             .run();
-        assert_eq!(state.status, RunStatus::Error);
+        // A quota error with no fallback candidate is infrastructure, not a ticket failure.
+        assert_eq!(state.status, RunStatus::Paused);
+        assert_eq!(state.failure_kind, Some(FailureKind::Infra));
         assert_eq!(
             *events.0.lock().unwrap(),
             vec![
@@ -6303,6 +6600,116 @@ on_retry = "review"
                 "{label}"
             );
         }
+    }
+
+    #[derive(Clone)]
+    struct StorePauseSink(Arc<Mutex<crate::orch::store::OrchStore>>);
+
+    impl crate::loops::infra::InfraPauseSink for StorePauseSink {
+        fn record(&self, pause: &crate::loops::infra::InfraPause, state: &RunState, now_ms: i64) {
+            let latch = crate::loops::infra::PauseLatch::from_pause(
+                pause,
+                now_ms,
+                Some(state.run_id.clone()),
+            );
+            let store = self.0.lock().unwrap();
+            let inserted = store.record_infra_pause(&latch).unwrap();
+            if inserted {
+                let caller = state.caller.as_ref();
+                store
+                    .notify_infra_pause(
+                        &latch,
+                        caller.map(|c| c.terminal.as_str()),
+                        caller.map(|c| c.created_ms),
+                        now_ms,
+                    )
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn auth_failure_without_fallback_pauses_and_opens_a_provider_latch() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let ws_path = ws.path().to_path_buf();
+        let mut wf = wrc_workflow(1);
+        wf.stages.truncate(1);
+
+        let mut runner = ScriptedRunner::new();
+        runner.push(|req| {
+            fs::write(req.workspace.join("partial.txt"), "preservar").unwrap();
+            StageResult {
+                outcome: StageOutcome::NonZeroExit(1),
+                error: Some("OAuth token revoked".to_string()),
+                ..StageResult::default()
+            }
+        });
+        let store = Arc::new(Mutex::new(
+            crate::orch::store::OrchStore::open_in_memory().unwrap(),
+        ));
+        let state = Engine::new(make_config(&tmp, wf), ws, runner, FakeClock::new())
+            .with_infra_pause_sink(StorePauseSink(Arc::clone(&store)))
+            .run();
+
+        assert_eq!(state.status, RunStatus::Paused);
+        assert_eq!(state.failure_kind, Some(FailureKind::Infra));
+        assert_eq!(
+            state.executions.last().and_then(|e| e.provider),
+            Some(Provider::Claude)
+        );
+        assert!(
+            ws_path.join("partial.txt").is_file(),
+            "workspace must be preserved"
+        );
+
+        let store = store.lock().unwrap();
+        let latch = store
+            .get_infra_pause("provider:claude")
+            .unwrap()
+            .expect("provider latch");
+        assert_eq!(latch.provider.as_deref(), Some("claude"));
+        assert_eq!(latch.sample_run_id.as_deref(), Some(state.run_id.as_str()));
+        assert!(latch.reason.contains("OAuth token revoked"));
+    }
+
+    struct FixedDiskProbe(u64);
+
+    impl DiskSpaceProbe for FixedDiskProbe {
+        fn free_bytes(&self, _path: &Path) -> Result<u64> {
+            Ok(self.0)
+        }
+    }
+
+    #[test]
+    fn local_disk_low_pauses_before_a_fallback_and_opens_the_global_latch() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let store = Arc::new(Mutex::new(
+            crate::orch::store::OrchStore::open_in_memory().unwrap(),
+        ));
+        let state = Engine::new(
+            make_config(&tmp, wrc_workflow(1)),
+            ws,
+            ScriptedRunner::new(),
+            FakeClock::new(),
+        )
+        .with_disk_guard(
+            1_000,
+            tmp.path().to_path_buf(),
+            Arc::new(FixedDiskProbe(10)),
+        )
+        .with_infra_pause_sink(StorePauseSink(Arc::clone(&store)))
+        .run();
+
+        assert_eq!(state.status, RunStatus::Paused);
+        assert_eq!(state.failure_kind, Some(FailureKind::Infra));
+        let store = store.lock().unwrap();
+        let latch = store
+            .get_infra_pause("global")
+            .unwrap()
+            .expect("global latch");
+        assert!(latch.reason.contains("DISK_LOW"));
     }
 
     #[test]
