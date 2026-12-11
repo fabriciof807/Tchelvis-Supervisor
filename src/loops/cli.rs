@@ -2161,7 +2161,7 @@ fn cmd_init_with(
     confirm: impl FnOnce(&Path) -> bool,
 ) -> Result<(), LoopError> {
     if global {
-        let _ = init_global_config(paths, confirm)?;
+        init_global_config(paths, confirm)?;
         match repo {
             Some(repo) => {
                 init_repo_loops(&repo)?;

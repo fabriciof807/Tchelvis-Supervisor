@@ -210,8 +210,7 @@ Loops live in `.loops/loops/*.toml`, workflows in `.loops/workflows/*.toml` and 
 
 | Subcommand | Purpose & Key Flags |
 | :--- | :--- |
-| `tchelvis loop init [--local]` | Initialize `<repo>/.loops/` idempotently (requires a git repo; `--local` is the default) |
-| `tchelvis loop init --global` | Initialize `~/.config/tchelvis/loops.toml` (`0600`) and `<repo>/.loops/` when inside a git repo |
+| `tchelvis loop init` | Initialize `~/.config/tchelvis/loops.toml` (`0600`) and `<repo>/.loops/` |
 | `tchelvis loop new <name> --stages <csv>` | Create `.loops/loops/<name>.toml` and missing custom role `.md` files |
 | `tchelvis loop list [--runs \| --active]` | List loops, recorded runs (`--runs`), or active runs (`--active`) |
 | `tchelvis loop check <name> [--live] [--use ...]` | Validate the loop, config, sandbox, and model plan (`--live` probes models) |
