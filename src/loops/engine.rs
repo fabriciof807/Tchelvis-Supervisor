@@ -2,7 +2,9 @@ use crate::loops::adapters::{
     build_prompt, command as adapter_command, summarize_gate_output, AdapterResult, EventParser,
     PassedGate,
 };
-use crate::loops::artifacts::{collect_output, prepare_exchange, EXCHANGE_DIR, OUT_DIR};
+use crate::loops::artifacts::{
+    collect_output, prepare_exchange, CAMPAIGN_CONTEXT_ARTIFACT, EXCHANGE_DIR, OUT_DIR,
+};
 use crate::loops::disk::{check_min_free_disk, DiskSpaceProbe};
 use crate::loops::heavy_queue::{AcquireOutcome, HeavyQueue};
 use crate::loops::infra::{self, InfraPauseSink};
@@ -108,6 +110,19 @@ impl Default for StageResult {
             tool_silence: None,
         }
     }
+}
+
+/// Run-level input artifacts injected into every stage regardless of its declared `reads`.
+/// Resume notes and the feature's shared context always travel with the run.
+pub(crate) fn run_level_reads(run_dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut reads = Vec::new();
+    for name in ["resume.md", CAMPAIGN_CONTEXT_ARTIFACT] {
+        let path = run_dir.join(name);
+        if path.is_file() {
+            reads.push((name.to_string(), path));
+        }
+    }
+    reads
 }
 
 pub struct StageRequest<'a> {
@@ -3302,10 +3317,13 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         reads_to_copy.push((name.clone(), path));
                     }
                 }
-                let resume_path = self.config.run_dir.join("resume.md");
-                if resume_path.is_file() && !available_reads.iter().any(|n| n == "resume.md") {
-                    available_reads.push("resume.md".to_string());
-                    reads_to_copy.push(("resume.md".to_string(), resume_path));
+                // Shared feature context (and resume notes) is injected into every stage,
+                // even when the stage does not declare it in its reads.
+                for (name, path) in run_level_reads(&self.config.run_dir) {
+                    if !available_reads.iter().any(|n| n == &name) {
+                        available_reads.push(name.clone());
+                        reads_to_copy.push((name, path));
+                    }
                 }
                 if stage.edits || stage.reads.iter().any(|r| r == "domain") {
                     for name in self.config.domain_skills.keys() {

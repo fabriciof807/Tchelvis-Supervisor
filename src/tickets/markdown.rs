@@ -193,6 +193,29 @@ fn split_frontmatter(raw: &str) -> Result<(&str, &str)> {
     bail!("missing closing '---' YAML frontmatter delimiter");
 }
 
+/// True when the markdown frontmatter declares `kind: context`, i.e. the file is
+/// shared feature context rather than a ticket to be indexed.
+pub fn declares_shared_context(raw: &str) -> bool {
+    let Ok((fm_text, _)) = split_frontmatter(raw) else {
+        return false;
+    };
+    for raw_line in fm_text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        if key.trim() == "kind"
+            && unquote_yaml_scalar(value).is_some_and(|kind| kind.eq_ignore_ascii_case("context"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn parse_ticket_markdown(raw: &str) -> Result<ParsedTicketMarkdown> {
     let (fm_text, body_text) = split_frontmatter(raw)?;
     let mut fm = ParsedTicketFrontmatter::default();
@@ -365,7 +388,15 @@ fn collect_feature_markdown_files(base_dir: &Path, out: &mut Vec<(Option<String>
         let mut md_files: Vec<PathBuf> = files
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("md"))
+            .filter(|p| {
+                p.is_file()
+                    && p.extension().and_then(|e| e.to_str()) == Some("md")
+                    // `_common.md` and other underscore-prefixed files are shared context,
+                    // not tickets: never parse or index them.
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| !n.starts_with('_'))
+            })
             .collect();
         md_files.sort();
         for f in md_files {
@@ -421,6 +452,11 @@ pub fn sync_repo_tickets(
                 continue;
             }
         };
+        // Files explicitly marked as shared context (`kind: context`) are not tickets,
+        // even when other frontmatter keys would fail ticket parsing.
+        if declares_shared_context(&raw) {
+            continue;
+        }
         let parsed = match parse_ticket_markdown(&raw) {
             Ok(p) => p,
             Err(err) => {
@@ -947,6 +983,43 @@ Body here.
         assert_eq!(parsed.frontmatter.id.as_deref(), Some("01"));
         assert_eq!(parsed.frontmatter.blocked_by, vec!["00", "db/01"]);
         assert_eq!(parsed.frontmatter.gate_cmds, vec!["cargo test --test api"]);
+    }
+
+    #[test]
+    fn sync_skips_shared_context_files_without_warnings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        fs::create_dir_all(repo.join(".loops/tickets/ui")).unwrap();
+
+        // `_common.md` is plain shared context and has no frontmatter at all.
+        fs::write(
+            repo.join(".loops/tickets/ui/_common.md"),
+            "# Contexto compartilhado\nUse Rust 2021.\n",
+        )
+        .unwrap();
+        // A sibling explicitly marked as context is skipped by frontmatter, not by name.
+        fs::write(
+            repo.join(".loops/tickets/ui/notes.md"),
+            "---\nkind: context\nstatus: not-a-status\n---\nNotas da feature.\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join(".loops/tickets/ui/01-real.md"),
+            "---\nid: \"01\"\ntitle: Real\nstatus: ready\n---\nDo it.\n",
+        )
+        .unwrap();
+
+        let store = OrchStore::open_in_memory().unwrap();
+        let report = sync_repo_tickets(&store, repo, 1_000).unwrap();
+        assert!(
+            report.warnings.is_empty(),
+            "warnings: {:?}",
+            report.warnings
+        );
+        assert_eq!(report.created, 1);
+        assert!(store.get_ticket("ui/01").unwrap().is_some());
+        assert!(store.get_ticket("ui/_common").unwrap().is_none());
+        assert!(store.get_ticket("ui/notes").unwrap().is_none());
     }
 
     #[test]

@@ -2,7 +2,9 @@ use crate::config::CockpitConfig;
 use crate::config::CockpitPaths;
 use crate::herdr::HerdrClient;
 use crate::loops::agy_notice::{agy_gate, is_yes, workflow_uses_agy, AgyGate, AGY_NOTICE};
-use crate::loops::artifacts::MAX_ARTIFACT_BYTES;
+use crate::loops::artifacts::{
+    CAMPAIGN_CONTEXT_ARTIFACT, MAX_ARTIFACT_BYTES, MAX_CAMPAIGN_CONTEXT_BYTES,
+};
 use crate::loops::build_cache::{
     acquire_cache_lease, cargo_registry_src_dirs, clean_all_caches, clean_project_cache,
     detect_rustc_version, inspect_cache_status, project_id_for_git_dir, promote_from_overlay,
@@ -862,6 +864,94 @@ fn read_regular_bytes_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>>
         );
     }
     Ok(buf)
+}
+
+/// Directory holding a ticket's feature files, taken from its source markdown path.
+fn feature_context_dir(ticket: &crate::tickets::TicketRecord) -> Option<PathBuf> {
+    ticket
+        .source_path
+        .as_deref()
+        .and_then(|src| Path::new(src).parent())
+        .filter(|dir| dir.is_dir())
+        .map(Path::to_path_buf)
+}
+
+/// Renders the shared context of a feature: `_common.md` plus sibling files whose
+/// frontmatter declares `kind: context`. Underscore-prefixed files are never tickets.
+fn collect_campaign_context(feature_dir: &Path) -> Result<Option<String>> {
+    if !feature_dir.is_dir() {
+        return Ok(None);
+    }
+    let mut parts: Vec<(String, String)> = Vec::new();
+    let common = feature_dir.join("_common.md");
+    if common.symlink_metadata().is_ok() {
+        let content = read_regular_file_nofollow(&common, MAX_CAMPAIGN_CONTEXT_BYTES)
+            .with_context(|| format!("falha ao ler contexto compartilhado {}", common.display()))?;
+        parts.push(("_common.md".to_string(), content));
+    }
+
+    let mut candidates: Vec<PathBuf> = fs::read_dir(feature_dir)
+        .with_context(|| {
+            format!(
+                "falha ao listar diretório da feature {}",
+                feature_dir.display()
+            )
+        })?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().and_then(|e| e.to_str()) == Some("md")
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !n.starts_with('_'))
+        })
+        .collect();
+    candidates.sort();
+
+    for path in candidates {
+        // A regular ticket that cannot be read is not context: leave it to `ticket sync`.
+        let Ok(raw) = read_regular_file_nofollow(&path, MAX_CAMPAIGN_CONTEXT_BYTES) else {
+            continue;
+        };
+        if !crate::tickets::markdown::declares_shared_context(&raw) {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("context.md")
+            .to_string();
+        parts.push((name, raw));
+    }
+
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let mut rendered = String::from("# Contexto compartilhado da feature\n\n");
+    for (name, content) in parts {
+        let _ = writeln!(rendered, "## {name}\n\n{}\n", content.trim_end());
+    }
+    if rendered.len() > MAX_CAMPAIGN_CONTEXT_BYTES {
+        bail!(
+            "contexto compartilhado da feature excede o limite de {MAX_CAMPAIGN_CONTEXT_BYTES} bytes"
+        );
+    }
+    Ok(Some(rendered))
+}
+
+/// Writes the feature's shared context into the run directory so every stage receives it.
+/// Returns `true` when a `campaign-context.md` artifact was created.
+fn write_campaign_context(run_dir: &Path, ticket: &crate::tickets::TicketRecord) -> Result<bool> {
+    let Some(feature_dir) = feature_context_dir(ticket) else {
+        return Ok(false);
+    };
+    let Some(context) = collect_campaign_context(&feature_dir)? else {
+        return Ok(false);
+    };
+    write_private_atomic(&run_dir.join(CAMPAIGN_CONTEXT_ARTIFACT), context.as_bytes())
+        .with_context(|| "falha ao gravar campaign-context.md")?;
+    Ok(true)
 }
 
 fn ensure_dir_no_symlink(root: &Path, segments: &[&str]) -> Result<PathBuf> {
@@ -4522,6 +4612,9 @@ async fn cmd_run(
         .with_cache_paths(cache_paths);
     let ws_meta = ws.to_frozen();
     let base_commit = ws.base_commit().to_string();
+    if let Some(ref ticket) = bound_ticket {
+        write_campaign_context(&run_dir, ticket).map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    }
     let project_id = project_id_for_git_dir(&ws_meta.main_git_dir).ok();
     let (frozen_build_cache, frozen_build_cache_project_id) =
         if cfg.build_cache.enabled && matches!(cfg.sandbox, SandboxConfig::Bwrap { .. }) {
@@ -5557,6 +5650,19 @@ async fn cmd_resume_one(
     write_private_atomic(&new_run_dir.join("resume.md"), resume_md.as_bytes())
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
 
+    // A resumed run keeps the shared context of its parent: stages receive it automatically.
+    let parent_context = parent_run_dir.join(CAMPAIGN_CONTEXT_ARTIFACT);
+    if parent_context.symlink_metadata().is_ok() {
+        let bytes = read_regular_bytes_nofollow(&parent_context, MAX_CAMPAIGN_CONTEXT_BYTES)
+            .map_err(|e| {
+                LoopError::err(format!(
+                    "falha ao copiar {CAMPAIGN_CONTEXT_ARTIFACT} de {parent_run_id}: {e:#}"
+                ))
+            })?;
+        write_private_atomic(&new_run_dir.join(CAMPAIGN_CONTEXT_ARTIFACT), &bytes)
+            .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    }
+
     let project_id = project_id_for_git_dir(&ws_meta.main_git_dir).ok();
     let (frozen_build_cache, frozen_build_cache_project_id) =
         if cfg.build_cache.enabled && matches!(cfg.sandbox, SandboxConfig::Bwrap { .. }) {
@@ -5909,7 +6015,9 @@ fn record_ticket_final(store: &OrchStore, st: &RunState) {
         mapped_status,
         unix_now_ms(),
     ) {
-        if mapped_status.is_macro_transition() {
+        // Only mirror the status the database actually kept: a terminal ticket is never
+        // regressed on disk even if the loop finished with a non-terminal verdict.
+        if mapped_status.is_macro_transition() && updated.status == mapped_status {
             if let Some(ref src) = updated.source_path {
                 let src_path = Path::new(src);
                 if src_path.is_file() {
@@ -9195,6 +9303,144 @@ mod tests {
         let updated = store.get_ticket("infra/01").unwrap().unwrap();
         assert_eq!(updated.status, TicketStatus::Running);
         assert_eq!(updated.last_verdict.as_deref(), Some("PAUSED"));
+    }
+
+    #[test]
+    fn terminal_ticket_status_survives_loop_finalization() {
+        use crate::tickets::{TicketPatch, TicketRecord, TicketStatus};
+
+        let tmp = TempDir::new().unwrap();
+        let feature_dir = tmp.path().join(".loops/tickets/infra");
+        std::fs::create_dir_all(&feature_dir).unwrap();
+        let source = feature_dir.join("03-merged.md");
+        std::fs::write(
+            &source,
+            "---\nid: \"03\"\ntitle: Merged\nstatus: merged\n---\nDone already.\n",
+        )
+        .unwrap();
+
+        let store = OrchStore::open(&tmp.path().join("orch.db")).unwrap();
+        let ticket = TicketRecord {
+            id: "infra/03".to_string(),
+            repo_root: tmp.path().to_string_lossy().to_string(),
+            feature: "infra".to_string(),
+            title: "Merged".to_string(),
+            status: TicketStatus::Ready,
+            blocked_by: vec![],
+            files: vec![],
+            workflow: Some("worker-reviewer".to_string()),
+            gate_cmds: vec![],
+            domain: vec![],
+            priority: "normal".to_string(),
+            source_path: Some(source.to_string_lossy().to_string()),
+            content_hash: None,
+            briefing_md: String::new(),
+            active_loop_run_id: None,
+            last_cycle: None,
+            last_stage: None,
+            last_verdict: None,
+            summary_md: None,
+            worktree_path: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        store.create_ticket(&ticket).unwrap();
+        store
+            .link_ticket_loop("infra/03", "run-terminal", None, 2)
+            .unwrap();
+        // The campaign merges the ticket while the loop run is still linked.
+        store
+            .update_ticket(
+                "infra/03",
+                &TicketPatch {
+                    status: Some(TicketStatus::Merged),
+                    ..Default::default()
+                },
+                3,
+            )
+            .unwrap();
+
+        for status in [RunStatus::Pass, RunStatus::Error, RunStatus::Cancelled] {
+            let mut state = sample_run_state(status);
+            state.run_id = "run-terminal".to_string();
+            record_ticket_final(&store, &state);
+
+            let db = store.get_ticket("infra/03").unwrap().unwrap();
+            assert_eq!(db.status, TicketStatus::Merged);
+            let frontmatter = std::fs::read_to_string(&source).unwrap();
+            assert!(frontmatter.contains("status: merged"), "{frontmatter}");
+            assert!(!frontmatter.contains("status: failed"), "{frontmatter}");
+            assert!(
+                !frontmatter.contains("status: needs_decision"),
+                "{frontmatter}"
+            );
+        }
+    }
+
+    #[test]
+    fn ticket_run_injects_feature_shared_context_into_every_stage() {
+        use crate::loops::artifacts::{CAMPAIGN_CONTEXT_ARTIFACT, MAX_CAMPAIGN_CONTEXT_BYTES};
+        use crate::tickets::{TicketRecord, TicketStatus};
+
+        let tmp = TempDir::new().unwrap();
+        let feature_dir = tmp.path().join(".loops/tickets/infra");
+        std::fs::create_dir_all(&feature_dir).unwrap();
+        std::fs::write(
+            feature_dir.join("_common.md"),
+            "# Regras da feature\nSempre rode `cargo fmt`.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            feature_dir.join("notes.md"),
+            "---\nkind: context\nstatus: not-a-status\n---\nNotas compartilhadas.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            feature_dir.join("01-task.md"),
+            "---\nid: \"01\"\ntitle: Task\nstatus: ready\n---\nDo the task.\n",
+        )
+        .unwrap();
+
+        let ticket = TicketRecord {
+            id: "infra/01".to_string(),
+            repo_root: tmp.path().to_string_lossy().to_string(),
+            feature: "infra".to_string(),
+            title: "Task".to_string(),
+            status: TicketStatus::Ready,
+            blocked_by: vec![],
+            files: vec![],
+            workflow: Some("worker-reviewer".to_string()),
+            gate_cmds: vec![],
+            domain: vec![],
+            priority: "normal".to_string(),
+            source_path: Some(feature_dir.join("01-task.md").to_string_lossy().to_string()),
+            content_hash: None,
+            briefing_md: String::new(),
+            active_loop_run_id: None,
+            last_cycle: None,
+            last_stage: None,
+            last_verdict: None,
+            summary_md: None,
+            worktree_path: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+
+        let run_dir = tmp.path().join("runs/r-context");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        assert!(write_campaign_context(&run_dir, &ticket).unwrap());
+
+        let rendered = std::fs::read_to_string(run_dir.join(CAMPAIGN_CONTEXT_ARTIFACT)).unwrap();
+        assert!(rendered.contains("Sempre rode `cargo fmt`"), "{rendered}");
+        assert!(rendered.contains("Notas compartilhadas"), "{rendered}");
+        assert!(!rendered.contains("Do the task"), "{rendered}");
+        assert!(rendered.len() <= MAX_CAMPAIGN_CONTEXT_BYTES);
+
+        // The engine treats it as a run-level read injected into every stage.
+        let reads = crate::loops::engine::run_level_reads(&run_dir);
+        assert!(reads
+            .iter()
+            .any(|(name, path)| name == CAMPAIGN_CONTEXT_ARTIFACT && path.is_file()));
     }
 
     #[test]
