@@ -648,7 +648,7 @@ fn init_twice_keeps_edited_files_and_does_not_touch_repo_gitignore() {
     let h = LoopHarness::new();
     let repo_gitignore_before = fs::read_to_string(h.repo.join(".gitignore")).unwrap();
 
-    let out1 = h.cmd().args(["loop", "init"]).output().unwrap();
+    let out1 = h.cmd().args(["loop", "init", "--global"]).output().unwrap();
     assert_eq!(out1.status.code(), Some(0), "{:?}", out1);
 
     let cfg_path = h.config_dir.join("loops.toml");
@@ -675,7 +675,7 @@ fn init_twice_keeps_edited_files_and_does_not_touch_repo_gitignore() {
     fs::write(&role_path, "# customized worker\n").unwrap();
     fs::write(&wf_path, "# customized workflow\n").unwrap();
 
-    let out2 = h.cmd().args(["loop", "init"]).output().unwrap();
+    let out2 = h.cmd().args(["loop", "init", "--global"]).output().unwrap();
     assert_eq!(out2.status.code(), Some(0));
     assert_eq!(fs::read_to_string(&cfg_path).unwrap(), custom_cfg);
     assert_eq!(
