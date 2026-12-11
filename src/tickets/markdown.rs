@@ -19,6 +19,7 @@ pub struct ParsedTicketFrontmatter {
     pub domain: Vec<String>,
     pub run_id: Option<String>,
     pub priority: Option<String>,
+    pub expected_build_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +156,17 @@ fn parse_inline_yaml_list(raw: &str) -> Result<Vec<String>> {
     Ok(items)
 }
 
+pub fn parse_duration_secs(raw: &str) -> Result<u64> {
+    let secs = crate::loops::config::parse_duration_secs(raw)?;
+    if secs == 0 || secs > crate::loops::workflow::MAX_TIMEOUT_SECS {
+        anyhow::bail!(
+            "'expected_build' deve estar entre 1 e {} segundos (recebido {secs})",
+            crate::loops::workflow::MAX_TIMEOUT_SECS
+        );
+    }
+    Ok(secs)
+}
+
 fn split_frontmatter(raw: &str) -> Result<(&str, &str)> {
     let normalized = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let mut offset = 0usize;
@@ -234,6 +246,11 @@ pub fn parse_ticket_markdown(raw: &str) -> Result<ParsedTicketMarkdown> {
             "workflow" | "loop" | "loop_profile" => fm.workflow = unquote_yaml_scalar(val_raw),
             "run_id" => fm.run_id = unquote_yaml_scalar(val_raw),
             "priority" => fm.priority = unquote_yaml_scalar(val_raw),
+            "expected_build" => {
+                if let Some(s) = unquote_yaml_scalar(val_raw) {
+                    fm.expected_build_secs = Some(parse_duration_secs(&s)?);
+                }
+            }
             "blocked_by" | "depends_on" => {
                 if val_trimmed.starts_with('[') {
                     fm.blocked_by.extend(parse_inline_yaml_list(val_raw)?);
@@ -1001,5 +1018,38 @@ Add glow shader.
             parsed.frontmatter.domain,
             vec!["godot-shaders", "gamedev-vfx"]
         );
+    }
+
+    #[test]
+    fn parses_expected_build_in_human_durations_and_seconds() {
+        let raw = r#"---
+id: "07"
+title: Long build
+status: ready
+expected_build: "15m"
+---
+## Goal
+Build it.
+"#;
+        let parsed = parse_ticket_markdown(raw).unwrap();
+        assert_eq!(parsed.frontmatter.expected_build_secs, Some(900));
+
+        let raw = raw.replace("\"15m\"", "900");
+        let parsed = parse_ticket_markdown(&raw).unwrap();
+        assert_eq!(parsed.frontmatter.expected_build_secs, Some(900));
+
+        let raw = raw.replace("900", "~");
+        let parsed = parse_ticket_markdown(&raw).unwrap();
+        assert_eq!(parsed.frontmatter.expected_build_secs, None);
+    }
+
+    #[test]
+    fn rejects_invalid_expected_build() {
+        for bad in ["\"0\"", "\"0s\"", "\"-5m\"", "\"invalid\""] {
+            let raw = format!(
+                "---\nid: \"07\"\ntitle: t\nstatus: ready\nexpected_build: {bad}\n---\nbody\n"
+            );
+            assert!(parse_ticket_markdown(&raw).is_err(), "should reject {bad}");
+        }
     }
 }

@@ -8,6 +8,7 @@ pub const DEFAULT_STAGE_TIMEOUT_SECS: u64 = 1800;
 pub const DEFAULT_STALL_SECS: u64 = 600;
 pub const DEFAULT_TOOL_STALL_SECS: u64 = 1200;
 pub const DEFAULT_MAX_DURATION_SECS: u64 = 7200;
+pub const DEFAULT_TOOL_EXTENSION_SLICE_SECS: u64 = 300;
 pub const MAX_FALLBACKS: usize = 5;
 pub const MAX_COMMAND_BYTES: usize = 4096;
 pub const DEFAULT_COMMAND_ARTIFACT_BYTES: usize = 16 * 1024;
@@ -16,6 +17,7 @@ pub const MAX_COMMAND_OUTPUT_BYTES: usize = 64 * 1024;
 pub const MAX_GATE_RETRIES: u32 = 10;
 const LIMIT_MAX_CYCLES: u64 = 20;
 const LIMIT_SECS: u64 = 7 * 24 * 3600;
+pub const MAX_TIMEOUT_SECS: u64 = LIMIT_SECS;
 
 pub const PRESET_WORKFLOWS: &[(&str, &str)] = &[
     (
@@ -53,7 +55,10 @@ const WORKFLOW_KEYS: &[&str] = &[
     "name",
     "description",
     "max_cycles",
+    "model_timeout",
     "stage_timeout_secs",
+    "tool_timeout_cap",
+    "tool_extension_slice",
     "stall_secs",
     "tool_stall_secs",
     "max_duration_secs",
@@ -70,7 +75,10 @@ const STAGE_KEYS: &[&str] = &[
     "checks",
     "gate_mode",
     "expect_fail",
+    "model_timeout",
     "timeout_secs",
+    "tool_timeout_cap",
+    "tool_extension_slice",
     "max_output_bytes",
     "gate_retries",
     "reads",
@@ -366,6 +374,24 @@ impl Stage {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StageTimeoutOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_timeout_cap_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_extension_slice_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveStageTimeouts {
+    pub model_timeout_secs: u64,
+    pub tool_timeout_cap_secs: u64,
+    pub tool_extension_slice_secs: u64,
+    pub max_duration_secs: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workflow {
     pub name: String,
@@ -375,12 +401,79 @@ pub struct Workflow {
     pub stall_secs: u64,
     pub tool_stall_secs: u64,
     pub max_duration_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_timeout_cap_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_extension_slice_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stage_timeouts: BTreeMap<String, StageTimeoutOverride>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub commit_on_pass: bool,
     pub stages: Vec<Stage>,
 }
 
+/// Formats a duration in seconds using the shortest human-readable unit.
+pub fn format_duration_secs(secs: u64) -> String {
+    if secs > 0 && secs.is_multiple_of(3600) {
+        format!("{}h", secs / 3600)
+    } else if secs > 0 && secs.is_multiple_of(60) {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
 impl Workflow {
+    /// Resolves the effective time budget for one stage, optionally widened by the ticket's
+    /// `expected_build`. `max_duration_secs` grows proportionally so the wider tool ceiling is
+    /// reachable, capped at [`MAX_TIMEOUT_SECS`].
+    pub fn effective_stage_timeouts(
+        &self,
+        stage_id: &str,
+        expected_build_secs: Option<u64>,
+    ) -> EffectiveStageTimeouts {
+        let stage = self.stages.iter().find(|s| s.id == stage_id);
+        let stage_override = self.stage_timeouts.get(stage_id);
+        let model_timeout_secs = stage_override
+            .and_then(|o| o.model_timeout_secs)
+            .or_else(|| stage.and_then(|s| s.timeout_secs))
+            .unwrap_or(self.stage_timeout_secs);
+        let base_cap_secs = stage_override
+            .and_then(|o| o.tool_timeout_cap_secs)
+            .or(self.tool_timeout_cap_secs)
+            .unwrap_or(model_timeout_secs)
+            .max(model_timeout_secs);
+        let tool_extension_slice_secs = stage_override
+            .and_then(|o| o.tool_extension_slice_secs)
+            .or(self.tool_extension_slice_secs)
+            .unwrap_or(DEFAULT_TOOL_EXTENSION_SLICE_SECS);
+
+        if let Some(expected) = expected_build_secs.filter(|&v| v > base_cap_secs) {
+            let effective_cap_secs = expected.min(MAX_TIMEOUT_SECS);
+            let scaled = (u128::from(self.max_duration_secs)
+                * u128::from(effective_cap_secs))
+                / u128::from(base_cap_secs.max(1));
+            let max_duration_secs = u64::try_from(scaled)
+                .unwrap_or(MAX_TIMEOUT_SECS)
+                .max(self.max_duration_secs)
+                .max(effective_cap_secs)
+                .min(MAX_TIMEOUT_SECS);
+            EffectiveStageTimeouts {
+                model_timeout_secs,
+                tool_timeout_cap_secs: effective_cap_secs,
+                tool_extension_slice_secs,
+                max_duration_secs,
+            }
+        } else {
+            EffectiveStageTimeouts {
+                model_timeout_secs,
+                tool_timeout_cap_secs: base_cap_secs,
+                tool_extension_slice_secs,
+                max_duration_secs: self.max_duration_secs,
+            }
+        }
+    }
+
     /// Injects extra gate commands into the first command-gate stage in this workflow.
     /// Returns `true` if a command-gate stage was found and updated (or commands were empty),
     /// or `false` if non-empty commands were provided but the workflow has no command-gate stage.
@@ -452,6 +545,9 @@ pub struct UnresolvedWorkflow {
     pub stall_secs: u64,
     pub tool_stall_secs: u64,
     pub max_duration_secs: u64,
+    pub tool_timeout_cap_secs: Option<u64>,
+    pub tool_extension_slice_secs: Option<u64>,
+    pub stage_timeouts: BTreeMap<String, StageTimeoutOverride>,
     pub commit_on_pass: bool,
     pub stages: Vec<UnresolvedStage>,
 }
@@ -647,6 +743,43 @@ fn read_positive_u64(
     }
 }
 
+fn read_opt_duration_secs(
+    table: &toml::map::Map<String, toml::Value>,
+    key: &str,
+    max: u64,
+    label: Option<&str>,
+    errors: &mut Vec<String>,
+) -> Option<u64> {
+    let value = table.get(key)?;
+    let parsed = match value {
+        toml::Value::Integer(v) => {
+            if *v <= 0 {
+                None
+            } else {
+                u64::try_from(*v).ok()
+            }
+        }
+        toml::Value::String(s) => crate::loops::config::parse_duration_secs(s).ok(),
+        _ => None,
+    };
+    let prefix = label.map_or_else(String::new, |l| format!("etapa '{l}': "));
+    match parsed {
+        Some(secs) if secs > 0 && secs <= max => Some(secs),
+        Some(secs) => {
+            errors.push(format!(
+                "{prefix}'{key}' deve estar entre 1 e {max} (recebido {secs})"
+            ));
+            None
+        }
+        None => {
+            errors.push(format!(
+                "{prefix}campo '{key}' deve ser uma duração (ex.: '30m') ou segundos inteiros"
+            ));
+            None
+        }
+    }
+}
+
 pub(crate) fn validate_fallback_and_escalate(
     label: &str,
     fallback: &[ModelChoice],
@@ -704,6 +837,9 @@ pub fn parse_workflow(raw: &str, defaults: &RoleDefaults) -> Result<Workflow, Ve
         stall_secs: unresolved.stall_secs,
         tool_stall_secs: unresolved.tool_stall_secs,
         max_duration_secs: unresolved.max_duration_secs,
+        tool_timeout_cap_secs: unresolved.tool_timeout_cap_secs,
+        tool_extension_slice_secs: unresolved.tool_extension_slice_secs,
+        stage_timeouts: unresolved.stage_timeouts,
         commit_on_pass: unresolved.commit_on_pass,
         stages: unresolved
             .stages
@@ -797,11 +933,49 @@ fn parse_workflow_inner(
         &mut errors,
     );
     let max_cycles = u32::try_from(max_cycles_u64).expect("bounded by LIMIT_MAX_CYCLES");
-    let stage_timeout_secs = read_positive_u64(
+    let stage_timeout_secs = {
+        let model_timeout = read_opt_duration_secs(
+            table,
+            "model_timeout",
+            LIMIT_SECS,
+            None,
+            &mut errors,
+        );
+        if model_timeout.is_some() && table.contains_key("stage_timeout_secs") {
+            errors.push(
+                "campos 'model_timeout' e 'stage_timeout_secs' são mutuamente exclusivos"
+                    .to_string(),
+            );
+        }
+        model_timeout.unwrap_or_else(|| {
+            read_positive_u64(
+                table,
+                "stage_timeout_secs",
+                DEFAULT_STAGE_TIMEOUT_SECS,
+                LIMIT_SECS,
+                &mut errors,
+            )
+        })
+    };
+    let tool_timeout_cap_secs = read_opt_duration_secs(
         table,
-        "stage_timeout_secs",
-        DEFAULT_STAGE_TIMEOUT_SECS,
+        "tool_timeout_cap",
         LIMIT_SECS,
+        None,
+        &mut errors,
+    );
+    if let Some(cap) = tool_timeout_cap_secs {
+        if cap < stage_timeout_secs {
+            errors.push(format!(
+                "'tool_timeout_cap' ({cap}) não pode ser menor que 'model_timeout' ({stage_timeout_secs})"
+            ));
+        }
+    }
+    let tool_extension_slice_secs = read_opt_duration_secs(
+        table,
+        "tool_extension_slice",
+        LIMIT_SECS,
+        None,
         &mut errors,
     );
     let stall_secs = read_positive_u64(
@@ -872,6 +1046,7 @@ fn parse_workflow_inner(
 
     let mut seen_ids = BTreeSet::new();
     let mut parsed_stages: Vec<ParsedStageMeta> = Vec::with_capacity(stage_tables.len());
+    let mut stage_timeouts: BTreeMap<String, StageTimeoutOverride> = BTreeMap::new();
 
     for (idx, st) in stage_tables.iter().enumerate() {
         let mut id_valid = true;
@@ -922,6 +1097,18 @@ fn parse_workflow_inner(
             }
         };
 
+        let stage_model_timeout = read_opt_duration_secs(
+            st,
+            "model_timeout",
+            LIMIT_SECS,
+            Some(&label),
+            &mut errors,
+        );
+        if stage_model_timeout.is_some() && st.contains_key("timeout_secs") {
+            errors.push(format!(
+                "etapa '{label}': 'model_timeout' e 'timeout_secs' são mutuamente exclusivos"
+            ));
+        }
         let timeout_secs = match st.get("timeout_secs") {
             None => None,
             Some(toml::Value::Integer(v)) => {
@@ -947,6 +1134,47 @@ fn parse_workflow_inner(
                 None
             }
         };
+        let timeout_secs = stage_model_timeout.or(timeout_secs);
+        let stage_tool_timeout_cap = read_opt_duration_secs(
+            st,
+            "tool_timeout_cap",
+            LIMIT_SECS,
+            Some(&label),
+            &mut errors,
+        );
+        if let Some(cap) = stage_tool_timeout_cap {
+            let model_timeout = timeout_secs.unwrap_or(stage_timeout_secs);
+            if cap < model_timeout {
+                errors.push(format!(
+                    "etapa '{label}': 'tool_timeout_cap' ({cap}) não pode ser menor que 'model_timeout' ({model_timeout})"
+                ));
+            }
+            if max_duration_secs > 0 && cap > max_duration_secs {
+                errors.push(format!(
+                    "etapa '{label}': 'tool_timeout_cap' ({cap}) não pode ser maior que 'max_duration_secs' ({max_duration_secs})"
+                ));
+            }
+        }
+        let stage_tool_extension_slice = read_opt_duration_secs(
+            st,
+            "tool_extension_slice",
+            LIMIT_SECS,
+            Some(&label),
+            &mut errors,
+        );
+        if stage_model_timeout.is_some()
+            || stage_tool_timeout_cap.is_some()
+            || stage_tool_extension_slice.is_some()
+        {
+            stage_timeouts.insert(
+                raw_id.clone(),
+                StageTimeoutOverride {
+                    model_timeout_secs: stage_model_timeout,
+                    tool_timeout_cap_secs: stage_tool_timeout_cap,
+                    tool_extension_slice_secs: stage_tool_extension_slice,
+                },
+            );
+        }
 
         let has_command = st.contains_key("command");
         let has_checks = st.contains_key("checks");
@@ -1667,6 +1895,9 @@ fn parse_workflow_inner(
             stall_secs,
             tool_stall_secs,
             max_duration_secs,
+            tool_timeout_cap_secs,
+            tool_extension_slice_secs,
+            stage_timeouts,
             commit_on_pass,
             stages: parsed_stages.into_iter().map(|m| m.stage).collect(),
         })
@@ -1809,6 +2040,45 @@ pub fn validate_loop_for_tui(
                 wf.stage_timeout_secs, wf.max_duration_secs
             ),
         });
+    }
+    if let Some(cap) = wf.tool_timeout_cap_secs {
+        if cap < wf.stage_timeout_secs {
+            report.errors.push(ValidationIssue {
+                code: "incoherent_timeouts".to_string(),
+                stage_id: None,
+                field: Some("tool_timeout_cap".to_string()),
+                message: format!(
+                    "limite 'tool_timeout_cap' ({cap}) não pode ser menor que 'model_timeout' ({})",
+                    wf.stage_timeout_secs
+                ),
+            });
+        }
+        if wf.max_duration_secs > 0 && cap > wf.max_duration_secs {
+            report.errors.push(ValidationIssue {
+                code: "incoherent_timeouts".to_string(),
+                stage_id: None,
+                field: Some("tool_timeout_cap".to_string()),
+                message: format!(
+                    "limite 'tool_timeout_cap' ({cap}) não pode ser maior que 'max_duration_secs' ({})",
+                    wf.max_duration_secs
+                ),
+            });
+        }
+    }
+    for (stage_id, override_cfg) in &wf.stage_timeouts {
+        if let Some(cap) = override_cfg.tool_timeout_cap_secs {
+            if wf.max_duration_secs > 0 && cap > wf.max_duration_secs {
+                report.errors.push(ValidationIssue {
+                    code: "incoherent_timeouts".to_string(),
+                    stage_id: Some(stage_id.clone()),
+                    field: Some("tool_timeout_cap".to_string()),
+                    message: format!(
+                        "etapa '{stage_id}': 'tool_timeout_cap' ({cap}) não pode ser maior que 'max_duration_secs' ({})",
+                        wf.max_duration_secs
+                    ),
+                });
+            }
+        }
     }
 
     for (idx, st) in wf.stages.iter().enumerate() {
@@ -3433,5 +3703,111 @@ on_retry = "implement"
             "expected reads_future_artifact when max_cycles=1: {:?}",
             rep_single.warnings
         );
+    }
+
+    #[test]
+    fn parses_model_timeout_tool_cap_and_extension_slice() {
+        let raw = r#"
+name = "budget"
+model_timeout = "30m"
+tool_timeout_cap = "60m"
+tool_extension_slice = "5m"
+max_duration_secs = 7200
+
+[[stages]]
+id = "watch"
+role = "worker"
+next = "gate"
+model_timeout = "20m"
+tool_timeout_cap = "40m"
+tool_extension_slice = "2m"
+
+[[stages]]
+id = "gate"
+command = "true"
+on_pass = "done"
+on_fail = "gate"
+"#;
+        let wf = parse_workflow(raw, &full_defaults()).unwrap();
+        assert_eq!(wf.stage_timeout_secs, 1800);
+        assert_eq!(wf.tool_timeout_cap_secs, Some(3600));
+        assert_eq!(wf.tool_extension_slice_secs, Some(300));
+        let watch = wf.stage_timeouts.get("watch").expect("stage override");
+        assert_eq!(watch.model_timeout_secs, Some(1200));
+        assert_eq!(watch.tool_timeout_cap_secs, Some(2400));
+        assert_eq!(watch.tool_extension_slice_secs, Some(120));
+        assert_eq!(wf.stages[0].timeout_secs, Some(1200));
+    }
+
+    #[test]
+    fn stage_timeout_secs_alias_still_works() {
+        let raw = r#"
+name = "legacy"
+stage_timeout_secs = 900
+
+[[stages]]
+id = "gate"
+command = "true"
+timeout_secs = 600
+on_pass = "done"
+on_fail = "gate"
+"#;
+        let wf = parse_workflow(raw, &full_defaults()).unwrap();
+        assert_eq!(wf.stage_timeout_secs, 900);
+        assert_eq!(wf.stages[0].timeout_secs, Some(600));
+        assert!(wf.stage_timeouts.is_empty());
+    }
+
+    #[test]
+    fn rejects_conflicting_or_incoherent_timeouts() {
+        let cases = [
+            (
+                "model + stage alias",
+                "name = \"w\"\nmodel_timeout = 60\nstage_timeout_secs = 60\n[[stages]]\nid = \"g\"\ncommand = \"true\"\non_pass = \"done\"\non_fail = \"g\"\n",
+            ),
+            (
+                "cap below model",
+                "name = \"w\"\nmodel_timeout = 120\ntool_timeout_cap = 60\n[[stages]]\nid = \"g\"\ncommand = \"true\"\non_pass = \"done\"\non_fail = \"g\"\n",
+            ),
+            (
+                "stage model + timeout alias",
+                "name = \"w\"\n[[stages]]\nid = \"g\"\ncommand = \"true\"\nmodel_timeout = 60\ntimeout_secs = 60\non_pass = \"done\"\non_fail = \"g\"\n",
+            ),
+        ];
+        for (name, raw) in cases {
+            let errs = parse_workflow(raw, &full_defaults()).unwrap_err();
+            assert!(!errs.is_empty(), "{name} should be rejected");
+        }
+    }
+
+    #[test]
+    fn effective_stage_timeouts_widen_with_expected_build() {
+        let raw = r#"
+name = "budget"
+model_timeout = "30m"
+tool_timeout_cap = "60m"
+tool_extension_slice = "5m"
+max_duration_secs = 7200
+
+[[stages]]
+id = "gate"
+command = "true"
+on_pass = "done"
+on_fail = "gate"
+"#;
+        let wf = parse_workflow(raw, &RoleDefaults::new()).unwrap();
+        let base = wf.effective_stage_timeouts("gate", None);
+        assert_eq!(base.model_timeout_secs, 1800);
+        assert_eq!(base.tool_timeout_cap_secs, 3600);
+        assert_eq!(base.tool_extension_slice_secs, 300);
+        assert_eq!(base.max_duration_secs, 7200);
+
+        let widened = wf.effective_stage_timeouts("gate", Some(5400));
+        assert_eq!(widened.tool_timeout_cap_secs, 5400);
+        assert_eq!(widened.max_duration_secs, 10_800);
+
+        let smaller = wf.effective_stage_timeouts("gate", Some(600));
+        assert_eq!(smaller.tool_timeout_cap_secs, 3600);
+        assert_eq!(smaller.max_duration_secs, 7200);
     }
 }

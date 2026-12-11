@@ -454,6 +454,7 @@ mod tests {
             stop: None,
             tool_silence: None,
             gate_retry: None,
+            tool_extensions: None,
         }
     }
 
