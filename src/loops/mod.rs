@@ -23,6 +23,7 @@ pub mod process;
 pub mod report;
 pub mod routing;
 pub mod sandbox;
+pub mod smoke;
 pub mod state;
 pub mod usage_report;
 pub mod verdict;

@@ -558,6 +558,7 @@ on_fail = "gate"
         cancel: Arc::new(AtomicBool::new(false)),
         allowed_files: Vec::new(),
         domain_skills: BTreeMap::new(),
+        routing_notices: Vec::new(),
     };
     let engine = Engine::new(
         cfg,
@@ -719,6 +720,7 @@ on_fail = "build"
         cancel: Arc::new(AtomicBool::new(false)),
         allowed_files: Vec::new(),
         domain_skills: BTreeMap::new(),
+        routing_notices: Vec::new(),
     };
     let runner1 = TimedHeavyRunner {
         work_dur: Duration::from_millis(1200),
@@ -747,6 +749,7 @@ on_fail = "build"
         cancel: Arc::new(AtomicBool::new(false)),
         allowed_files: Vec::new(),
         domain_skills: BTreeMap::new(),
+        routing_notices: Vec::new(),
     };
     let runner2 = TimedHeavyRunner {
         work_dur: Duration::from_millis(200),

@@ -576,6 +576,8 @@ pub fn resolve_workflow(
             tool_stall_secs: unresolved.tool_stall_secs,
             max_duration_secs: unresolved.max_duration_secs,
             commit_on_pass: unresolved.commit_on_pass,
+            smoke_gates: unresolved.smoke_gates,
+            run_smoke: unresolved.run_smoke,
             tool_timeout_cap_secs: None,
             tool_extension_slice_secs: None,
             stage_timeouts: BTreeMap::new(),

@@ -1,3 +1,4 @@
+use crate::loops::smoke::{self, SmokeGate};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -63,6 +64,7 @@ const WORKFLOW_KEYS: &[&str] = &[
     "tool_stall_secs",
     "max_duration_secs",
     "commit_on_pass",
+    "gate",
     "stages",
 ];
 
@@ -487,6 +489,13 @@ pub struct Workflow {
     pub stage_timeouts: BTreeMap<String, StageTimeoutOverride>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub commit_on_pass: bool,
+    /// `[[gate.smoke]]` entries: real execution of the built artifact.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub smoke_gates: Vec<SmokeGate>,
+    /// Set by `tchelvis loop run --smoke` (and for integration tickets); runs
+    /// `scope = "integration_only"` gates in this execution.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub run_smoke: bool,
     pub stages: Vec<Stage>,
 }
 
@@ -626,6 +635,8 @@ pub struct UnresolvedWorkflow {
     pub tool_extension_slice_secs: Option<u64>,
     pub stage_timeouts: BTreeMap<String, StageTimeoutOverride>,
     pub commit_on_pass: bool,
+    pub smoke_gates: Vec<SmokeGate>,
+    pub run_smoke: bool,
     pub stages: Vec<UnresolvedStage>,
 }
 
@@ -963,6 +974,8 @@ pub fn parse_workflow(raw: &str, defaults: &RoleDefaults) -> Result<Workflow, Ve
         tool_extension_slice_secs: unresolved.tool_extension_slice_secs,
         stage_timeouts: unresolved.stage_timeouts,
         commit_on_pass: unresolved.commit_on_pass,
+        smoke_gates: unresolved.smoke_gates,
+        run_smoke: unresolved.run_smoke,
         stages: unresolved
             .stages
             .into_iter()
@@ -1117,6 +1130,14 @@ fn parse_workflow_inner(
         Some(_) => {
             errors.push("campo 'commit_on_pass' do workflow deve ser booleano".to_string());
             false
+        }
+    };
+
+    let smoke_gates = match smoke::parse_gate(table.get("gate")) {
+        Ok(gates) => gates,
+        Err(mut errs) => {
+            errors.append(&mut errs);
+            Vec::new()
         }
     };
 
@@ -2050,6 +2071,8 @@ fn parse_workflow_inner(
             tool_extension_slice_secs,
             stage_timeouts,
             commit_on_pass,
+            smoke_gates,
+            run_smoke: false,
             stages: parsed_stages.into_iter().map(|m| m.stage).collect(),
         })
     } else {
@@ -3065,6 +3088,78 @@ verdict_gate = true
         );
         let text = errors(&with_limits("stall_secs = 0\ntool_stall_secs = 900"));
         assert!(!text.contains("tool_stall_secs"), "{text}");
+    }
+
+    #[test]
+    fn gate_smoke_parses_and_rejects_invalid_mode_combinations() {
+        let base = r#"
+name = "smoke-wf"
+stage_timeout_secs = 60
+stall_secs = 15
+max_duration_secs = 300
+
+[[stages]]
+id = "gate"
+command = "true"
+on_pass = "done"
+on_fail = "gate"
+"#;
+        let parse = |smoke: &str| {
+            let raw = format!("{base}\n{smoke}");
+            parse_workflow(&raw, &RoleDefaults::new())
+        };
+
+        let wf = parse(
+            r#"
+[[gate.smoke]]
+name = "binary"
+cmd = "./app --help"
+timeout = "2m"
+fail_on_stderr = ["panicked"]
+"#,
+        )
+        .expect("valid cmd smoke must parse");
+        assert_eq!(wf.smoke_gates.len(), 1);
+        assert_eq!(wf.smoke_gates[0].name, "binary");
+        assert!(!wf.run_smoke);
+
+        let wf = parse(
+            r#"
+[[gate.smoke]]
+name = "service"
+start_cmd = "./srv"
+health_cmd = "curl -fsS http://127.0.0.1:1/"
+ready_timeout = "5s"
+health_interval = "100ms"
+"#,
+        )
+        .expect("valid service smoke must parse");
+        assert!(matches!(
+            wf.smoke_gates[0].mode,
+            smoke::SmokeMode::Service { .. }
+        ));
+
+        for invalid in [
+            r#"
+[[gate.smoke]]
+name = "mixed"
+cmd = "true"
+start_cmd = "sleep 1"
+health_cmd = "true"
+"#,
+            r#"
+[[gate.smoke]]
+name = "half"
+start_cmd = "sleep 1"
+"#,
+            r#"
+[[gate.smoke]]
+name = "none"
+"#,
+        ] {
+            let errs = parse(invalid).expect_err("invalid smoke combination must fail");
+            assert!(errs.iter().any(|e| e.contains("gate.smoke")), "{errs:?}");
+        }
     }
 
     #[test]
