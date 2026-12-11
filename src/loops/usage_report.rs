@@ -2127,6 +2127,7 @@ mod tests {
             summary: "ok".to_string(),
             active_stage: None,
             routing_notices: Vec::new(),
+            scope_violation: None,
         }
     }
 

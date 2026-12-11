@@ -486,6 +486,7 @@ mod tests {
             active_stage: None,
             resumed_from: None,
             routing_notices: Vec::new(),
+            scope_violation: None,
         }
     }
 

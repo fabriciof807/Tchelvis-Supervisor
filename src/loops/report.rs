@@ -275,6 +275,43 @@ pub fn render_report_with_secrets(state: &RunState, dir: &Path, extra_secrets: &
         let _ = writeln!(out, "- **Resumo final:** {clean_summary}");
     }
 
+    if let Some(scope) = &state.scope_violation {
+        let stage = sanitize_line(&scope.stage_id, None, extra_secrets);
+        let violations: Vec<String> = scope
+            .violations
+            .iter()
+            .map(|path| format!("`{}`", sanitize_line(path, None, extra_secrets)))
+            .collect();
+        let _ = writeln!(out, "\n### Violação de escopo\n");
+        let _ = writeln!(out, "- **Etapa:** `{stage}`");
+        let _ = writeln!(
+            out,
+            "- **Arquivos fora de `files:`:** {}",
+            violations.join(", ")
+        );
+        if !scope.stat.trim().is_empty() {
+            let stat = sanitize_multiline(&scope.stat, extra_secrets);
+            let fence = fence_for(&stat);
+            let _ = writeln!(out, "\n**Diffstat dos arquivos excedentes:**\n");
+            let _ = writeln!(out, "{fence}text\n{stat}\n{fence}");
+        }
+        if !scope.diff_excerpt.trim().is_empty() {
+            let diff = sanitize_multiline(&scope.diff_excerpt, extra_secrets);
+            let fence = fence_for(&diff);
+            let _ = writeln!(out, "\n**Resumo do diff:**\n");
+            let _ = writeln!(out, "{fence}diff\n{diff}\n{fence}");
+        }
+        if !scope.suggestion.trim().is_empty() {
+            let suggestion = sanitize_multiline(&scope.suggestion, extra_secrets);
+            let fence = fence_for(&suggestion);
+            let _ = writeln!(
+                out,
+                "\n**Sugestão de patch para o frontmatter do ticket:**\n"
+            );
+            let _ = writeln!(out, "{fence}yaml\n{suggestion}\n{fence}");
+        }
+    }
+
     let _ = writeln!(out, "\n### Consumo total\n");
     let _ = writeln!(out, "- **Turnos:** {}", totals.turns.format_pt());
     let _ = writeln!(
@@ -867,6 +904,7 @@ mod tests {
             active_stage: None,
             resumed_from: None,
             routing_notices: Vec::new(),
+            scope_violation: None,
         };
 
         let md = render_report(&state, tmp.path());
@@ -939,6 +977,7 @@ mod tests {
             active_stage: None,
             resumed_from: None,
             routing_notices: Vec::new(),
+            scope_violation: None,
         };
         let md = render_report_with_secrets(&state, tmp.path(), &[secret]);
         assert!(!md.contains(secret), "secret leaked in report:\n{md}");
@@ -1067,6 +1106,7 @@ mod tests {
             active_stage: None,
             resumed_from: None,
             routing_notices: Vec::new(),
+            scope_violation: None,
         }
     }
 
@@ -1307,5 +1347,34 @@ mod tests {
             md.contains("- **Tipo de falha (`failure_kind`):** `review_rejected`"),
             "{md}"
         );
+    }
+
+    #[test]
+    fn report_renders_scope_violation_stat_diff_and_frontmatter_patch() {
+        use crate::loops::state::ScopeViolationDetail;
+        let tmp = TempDir::new().unwrap();
+        let mut state = rich_state();
+        state.status = RunStatus::Escalate;
+        state.failure_kind = Some(FailureKind::ScopeViolation);
+        state.scope_violation = Some(ScopeViolationDetail {
+            stage_id: "implement".to_string(),
+            allowed: vec!["src/**".to_string()],
+            violations: vec!["Cargo.toml".to_string(), "web/app.js".to_string()],
+            stat: " Cargo.toml | 2 +-\n web/app.js | 4 ++--\n 2 files changed".to_string(),
+            diff_excerpt: "diff --git a/Cargo.toml b/Cargo.toml\n+serde = \"1\"".to_string(),
+            suggestion: "files:\n  - src/**\n  - Cargo.toml\n  - web/app.js\n".to_string(),
+        });
+        let md = render_report(&state, tmp.path());
+        assert!(md.contains("### Violação de escopo"), "{md}");
+        assert!(md.contains("`Cargo.toml`"), "{md}");
+        assert!(md.contains("**Diffstat dos arquivos excedentes:**"), "{md}");
+        assert!(md.contains("2 files changed"), "{md}");
+        assert!(md.contains("**Resumo do diff:**"), "{md}");
+        assert!(md.contains("diff --git a/Cargo.toml"), "{md}");
+        assert!(
+            md.contains("**Sugestão de patch para o frontmatter do ticket:**"),
+            "{md}"
+        );
+        assert!(md.contains("  - web/app.js"), "{md}");
     }
 }

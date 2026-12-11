@@ -9047,6 +9047,7 @@ mod tests {
             active_stage: None,
             resumed_from: None,
             routing_notices: Vec::new(),
+            scope_violation: None,
         }
     }
 
@@ -9938,6 +9939,7 @@ mod tests {
             summary: "tudo certo".to_string(),
             active_stage: None,
             routing_notices: Vec::new(),
+            scope_violation: None,
         };
         let output = format_result(&state);
         let lines: Vec<&str> = output.lines().collect();
@@ -10263,6 +10265,7 @@ mod tests {
             summary: "resumo".to_string(),
             active_stage: None,
             routing_notices: Vec::new(),
+            scope_violation: None,
         }
     }
 

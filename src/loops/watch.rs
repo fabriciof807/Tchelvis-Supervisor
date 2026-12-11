@@ -336,6 +336,7 @@ mod tests {
             summary: String::new(),
             active_stage: None,
             routing_notices: Vec::new(),
+            scope_violation: None,
         };
         save_state(dir, &state).unwrap();
         state
