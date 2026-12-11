@@ -1,7 +1,7 @@
 use crate::loops::caches::CACHE_OVERLAYS_DIR_NAME;
 use crate::loops::config::{RetentionConfig, RetentionOnFinish};
 use crate::loops::state::RunStatus;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::ffi::CString;
@@ -459,6 +459,28 @@ pub fn remove_run_state_all(run_state_dir: &Path) -> Result<u64> {
     remove_tree_forcing_perms(run_state_dir)
         .with_context(|| format!("falha ao remover estado da execução {}", run_state_dir.display()))?;
     Ok(freed)
+}
+
+/// Removes a loop run's workspace and overlays while keeping its `orch.db` history. The run id is
+/// validated before touching the filesystem so a campaign cleanup can never escape
+/// `<state_dir>/loops/`.
+pub fn clean_run_state_after_merge(state_dir: &Path, run_id: &str) -> Result<Option<u64>> {
+    if run_id.is_empty()
+        || run_id.len() > 64
+        || !run_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        bail!("run_id inválido para limpeza pós-merge: '{run_id}'");
+    }
+    if !state_dir.is_dir() {
+        return Ok(None);
+    }
+    let run_state_dir = state_dir.join("loops").join(run_id);
+    if !run_state_dir.exists() {
+        return Ok(None);
+    }
+    remove_run_state_all(&run_state_dir).map(Some)
 }
 
 /// Applies `[retention].on_finish` immediately when a run finishes.

@@ -20,6 +20,8 @@ pub struct ParsedTicketFrontmatter {
     pub run_id: Option<String>,
     pub priority: Option<String>,
     pub expected_build_secs: Option<u64>,
+    /// `kind: integration` marks the final ticket of a campaign DAG.
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,6 +248,7 @@ pub fn parse_ticket_markdown(raw: &str) -> Result<ParsedTicketMarkdown> {
             "workflow" | "loop" | "loop_profile" => fm.workflow = unquote_yaml_scalar(val_raw),
             "run_id" => fm.run_id = unquote_yaml_scalar(val_raw),
             "priority" => fm.priority = unquote_yaml_scalar(val_raw),
+            "kind" => fm.kind = unquote_yaml_scalar(val_raw),
             "expected_build" => {
                 if let Some(s) = unquote_yaml_scalar(val_raw) {
                     fm.expected_build_secs = Some(parse_duration_secs(&s)?);
@@ -541,6 +544,12 @@ pub fn update_ticket_frontmatter_file(
             ..Default::default()
         },
     )
+}
+
+/// Writes a ticket status into its markdown frontmatter without touching other keys or the body.
+/// Campaigns use this after a successful auto-merge so the repository remains the source of truth.
+pub fn mark_ticket_status_file(path: &Path, status: TicketStatus) -> Result<()> {
+    update_ticket_frontmatter_file(path, Some(status), None)
 }
 
 pub fn patch_ticket_file(path: &Path, patch: &TicketFilePatch) -> Result<()> {

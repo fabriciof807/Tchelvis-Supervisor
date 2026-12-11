@@ -3,6 +3,7 @@ pub mod agy_notice;
 pub mod artifacts;
 pub mod build_cache;
 pub mod caches;
+pub mod campaign;
 pub mod cli;
 pub mod config;
 pub mod disk;
