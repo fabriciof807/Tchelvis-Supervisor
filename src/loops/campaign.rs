@@ -40,9 +40,10 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CampaignStatus {
+    #[default]
     Running,
     Paused,
     Completed,
@@ -66,12 +67,6 @@ impl CampaignStatus {
             self,
             Self::Completed | Self::NeedsDecision | Self::Cancelled
         )
-    }
-}
-
-impl Default for CampaignStatus {
-    fn default() -> Self {
-        Self::Running
     }
 }
 
@@ -590,6 +585,18 @@ impl CampaignEngine {
         let mut auto_resumes: BTreeMap<String, u32> = BTreeMap::new();
 
         loop {
+            if let Some(requested) = self.requested_campaign_status()? {
+                match requested {
+                    CampaignStatus::Paused => {
+                        report.paused_reason = Some("campanha pausada pela CLI".to_string());
+                        return self.finish(report, CampaignStatus::Paused);
+                    }
+                    CampaignStatus::Cancelled => {
+                        return self.finish(report, CampaignStatus::Cancelled);
+                    }
+                    _ => {}
+                }
+            }
             if let Some(latch) = self.blocking_latch(dispatcher)? {
                 report.paused_reason = Some(format!(
                     "despacho suspenso por pausa de infraestrutura (escopo {}): {}",
@@ -627,12 +634,7 @@ impl CampaignEngine {
             if wave.is_empty() {
                 // No runnable ticket and not all done: dependencies cannot progress without a
                 // decision (or the only remaining items already need one).
-                let status = if tickets.iter().any(|t| t.status == TicketStatus::Ready) {
-                    CampaignStatus::NeedsDecision
-                } else {
-                    CampaignStatus::NeedsDecision
-                };
-                return self.finish(report, status);
+                return self.finish(report, CampaignStatus::NeedsDecision);
             }
 
             let outcomes = self.dispatch_wave(dispatcher, &wave)?;
@@ -645,7 +647,7 @@ impl CampaignEngine {
                         if let Some(pause) = infra::classify_error(&message, None) {
                             self.reset_ticket_after_pause(ticket)?;
                             paused_reason = Some(pause.reason.clone());
-                            break;
+                            continue;
                         }
                         let decision =
                             self.mark_needs_decision(ticket, FailureKind::Infra, message.clone())?;
@@ -671,7 +673,7 @@ impl CampaignEngine {
                                     let message = format!("{err:#}");
                                     if let Some(pause) = infra::classify_error(&message, None) {
                                         paused_reason = Some(pause.reason.clone());
-                                        break;
+                                        continue;
                                     }
                                     let decision = self.mark_needs_decision(
                                         ticket,
@@ -694,7 +696,7 @@ impl CampaignEngine {
                     RunStatus::Paused => {
                         self.reset_ticket_after_pause(ticket)?;
                         paused_reason = Some(outcome.reason());
-                        break;
+                        continue;
                     }
                     RunStatus::Running => {
                         let decision = self.mark_needs_decision(
@@ -705,6 +707,24 @@ impl CampaignEngine {
                         report.decisions.push(decision);
                     }
                     RunStatus::Error | RunStatus::Escalate | RunStatus::Cancelled => {
+                        if outcome.status == RunStatus::Cancelled {
+                            match self.requested_campaign_status()? {
+                                Some(CampaignStatus::Paused) => {
+                                    // A wave runs concurrently: the other tickets already finished
+                                    // and `loop run` persisted them (a PASS becomes
+                                    // `needs_decision`). Keep draining this wave before finishing
+                                    // paused, otherwise a completed PASS stays unmerged and blocks
+                                    // the DAG on `campaign resume`. No new wave is dispatched
+                                    // because `paused_reason` returns after this loop.
+                                    paused_reason = Some("campanha pausada pela CLI".to_string());
+                                    continue;
+                                }
+                                Some(CampaignStatus::Cancelled) => {
+                                    return self.finish(report, CampaignStatus::Cancelled);
+                                }
+                                _ => {}
+                            }
+                        }
                         if outcome.failure_kind == Some(FailureKind::ToolTimeout) {
                             let count = auto_resumes.entry(ticket.id.clone()).or_insert(0);
                             if *count < self.config.auto_resume_tool_timeouts {
@@ -729,6 +749,16 @@ impl CampaignEngine {
                 return self.finish(report, CampaignStatus::Paused);
             }
         }
+    }
+
+    /// Status set outside this run loop (by `tchelvis campaign pause|stop`). `None` while the
+    /// durable row still says `running`, which is the normal case.
+    fn requested_campaign_status(&self) -> Result<Option<CampaignStatus>> {
+        let Some(record) = self.store.get_campaign(&self.record.id)? else {
+            return Ok(None);
+        };
+        let status = CampaignStatus::from_str(&record.status)?;
+        Ok((status != CampaignStatus::Running).then_some(status))
     }
 
     fn blocking_latch(&self, dispatcher: &dyn LoopDispatcher) -> Result<Option<PauseLatch>> {
@@ -1105,7 +1135,7 @@ impl CampaignEngine {
         mark_ticket_status_file(&path, status)?;
         if path.starts_with(worktree) {
             let rel = path.strip_prefix(worktree).expect("checked");
-            git_checked(&worktree, &["add", "--", &rel.to_string_lossy()])?;
+            git_checked(worktree, &["add", "--", &rel.to_string_lossy()])?;
             let commit = Command::new("git")
                 .arg("-C")
                 .arg(worktree)
@@ -1434,7 +1464,7 @@ fn sanitize_component(raw: &str) -> String {
     }
 }
 
-fn validate_campaign_id(raw: &str) -> Result<String> {
+pub fn validate_campaign_id(raw: &str) -> Result<String> {
     let id = raw.trim();
     if id.is_empty()
         || id.len() > 64
@@ -1600,6 +1630,37 @@ mod tests {
             }
             if self.timeout {
                 return Ok(LoopOutcome::tool_timeout(request.run_id.clone()));
+            }
+            let branch = self
+                .branches
+                .get(&request.ticket.id)
+                .cloned()
+                .unwrap_or_else(|| format!("loop/{}", request.ticket.id));
+            Ok(LoopOutcome::pass(request.run_id.clone(), branch))
+        }
+    }
+
+    struct PauseWaveDispatcher {
+        branches: BTreeMap<String, String>,
+        store: OrchStore,
+        pause_on: String,
+    }
+
+    impl LoopDispatcher for PauseWaveDispatcher {
+        fn dispatch(&self, request: &LoopDispatch) -> Result<LoopOutcome> {
+            if request.ticket.id == self.pause_on {
+                // Simulates `tchelvis campaign pause` while a parallel ticket already finished.
+                self.store.update_campaign(
+                    &request.campaign_id,
+                    CampaignStatus::Paused.as_str(),
+                    None,
+                    None,
+                    now_ms(),
+                )?;
+                return Ok(LoopOutcome::new(
+                    request.run_id.clone(),
+                    RunStatus::Cancelled,
+                ));
             }
             let branch = self
                 .branches
@@ -1787,7 +1848,7 @@ mod tests {
         // Cleanup removes the run workspace, keeping the DB row/history.
         assert!(!run_state.exists(), "merged run workspace must be cleaned");
         assert!(store.get_loop_run_history("run-pass-1").unwrap().is_some());
-        assert!(state.join("loops/run-pass-1").exists() == false);
+        assert!(!state.join("loops/run-pass-1").exists());
     }
 
     #[test]
@@ -2037,6 +2098,49 @@ mod tests {
         assert_eq!(
             store.get_campaign("camp-1").unwrap().unwrap().status,
             "completed"
+        );
+    }
+
+    #[test]
+    fn pause_keeps_processing_the_finished_wave_before_returning_paused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = init_repo(tmp.path());
+        let state = tmp.path().join("state");
+        let store = OrchStore::open_in_memory().unwrap();
+        let pass_branch = branch_commit(&repo, "loop/02", "b.txt", "b\n");
+        create_ticket(
+            &store,
+            &repo,
+            ticket("feat/01", TicketStatus::Ready, &[], &["a.txt"]),
+        );
+        create_ticket(
+            &store,
+            &repo,
+            ticket("feat/02", TicketStatus::Ready, &[], &["b.txt"]),
+        );
+
+        let mut engine = engine_with(&store, &repo, &state, 2, true);
+        let dispatcher = PauseWaveDispatcher {
+            branches: BTreeMap::from([("feat/02".to_string(), pass_branch)]),
+            store: store.clone(),
+            pause_on: "feat/01".to_string(),
+        };
+        let report = engine.run(&dispatcher).unwrap();
+        assert_eq!(report.status, CampaignStatus::Paused, "{report:?}");
+        assert_eq!(
+            report.merged,
+            vec!["feat/02"],
+            "a PASS that finished in the paused wave must still be merged: {report:?}"
+        );
+        assert_eq!(
+            store.get_ticket("feat/02").unwrap().unwrap().status,
+            TicketStatus::Merged,
+            "the parallel PASS must not stay needs_decision for `campaign resume`"
+        );
+        assert_eq!(
+            store.get_ticket("feat/01").unwrap().unwrap().status,
+            TicketStatus::Ready,
+            "the cancelled ticket stays retomável"
         );
     }
 
