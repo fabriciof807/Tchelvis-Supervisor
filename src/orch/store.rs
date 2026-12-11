@@ -3813,12 +3813,17 @@ impl OrchStore {
             tx.commit()?;
             return Ok(None);
         };
+        // Monotonic status guard: a loop finishing after the ticket already reached a
+        // terminal state must never regress it (merged/done/cancelled stay untouched).
         tx.execute(
             "UPDATE tickets
              SET last_cycle = ?2,
                  last_stage = ?3,
                  last_verdict = ?4,
-                 status = ?5,
+                 status = CASE
+                     WHEN status IN ('merged', 'done', 'cancelled') THEN status
+                     ELSE ?5
+                 END,
                  updated_at_ms = ?6
              WHERE id = ?1",
             params![
@@ -4408,6 +4413,88 @@ mod tests {
         let leg2 = store.get_ticket("legacy/t-2").unwrap().unwrap();
         assert_eq!(leg2.feature, "daily");
         assert_eq!(leg2.status, TicketStatus::Done);
+    }
+
+    #[test]
+    fn record_ticket_loop_final_never_regresses_terminal_status() {
+        let store = OrchStore::open_in_memory().unwrap();
+        let ticket = TicketRecord {
+            id: "feat/02".to_string(),
+            repo_root: "/repo".to_string(),
+            feature: "feat".to_string(),
+            title: "Already merged".to_string(),
+            status: TicketStatus::Ready,
+            blocked_by: vec![],
+            files: vec![],
+            workflow: Some("worker-reviewer".to_string()),
+            gate_cmds: vec![],
+            domain: vec![],
+            priority: "normal".to_string(),
+            source_path: None,
+            content_hash: None,
+            briefing_md: String::new(),
+            active_loop_run_id: None,
+            last_cycle: None,
+            last_stage: None,
+            last_verdict: None,
+            summary_md: None,
+            worktree_path: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        };
+        store.create_ticket(&ticket).unwrap();
+        store
+            .link_ticket_loop("feat/02", "loop_r2", None, 200)
+            .unwrap();
+        // The ticket reaches a terminal state while the loop is still linked (e.g. merge).
+        store
+            .update_ticket(
+                "feat/02",
+                &TicketPatch {
+                    status: Some(TicketStatus::Merged),
+                    ..Default::default()
+                },
+                250,
+            )
+            .unwrap();
+
+        for mapped in [
+            TicketStatus::NeedsDecision,
+            TicketStatus::Failed,
+            TicketStatus::Ready,
+        ] {
+            let updated = store
+                .record_ticket_loop_final("loop_r2", 3, Some("review"), "RETRY", mapped, 300)
+                .unwrap()
+                .unwrap();
+            assert_eq!(updated.status, TicketStatus::Merged);
+            assert_eq!(updated.last_cycle, Some(3));
+            assert_eq!(updated.last_verdict.as_deref(), Some("RETRY"));
+        }
+
+        // A terminal ticket reached through the generic patch path stays terminal too.
+        store
+            .update_ticket(
+                "feat/02",
+                &TicketPatch {
+                    status: Some(TicketStatus::Cancelled),
+                    ..Default::default()
+                },
+                400,
+            )
+            .unwrap();
+        let updated = store
+            .record_ticket_loop_final(
+                "loop_r2",
+                4,
+                Some("gate"),
+                "FAIL",
+                TicketStatus::Failed,
+                500,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.status, TicketStatus::Cancelled);
     }
 
     #[test]

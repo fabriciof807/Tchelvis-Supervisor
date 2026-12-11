@@ -1,4 +1,5 @@
 use crate::logging::redact_secrets;
+use crate::loops::artifacts::CAMPAIGN_CONTEXT_ARTIFACT;
 use crate::loops::report::sanitize_multiline;
 use crate::loops::state::{redact_loop_text, sanitize_single_line, Usage};
 use crate::loops::workflow::{Provider, Stage};
@@ -956,6 +957,16 @@ pub fn build_prompt(
         for name in available_reads {
             let _ = writeln!(out, "- `.tchelvis-loop/in/{name}`");
         }
+    }
+
+    if available_reads
+        .iter()
+        .any(|name| name == CAMPAIGN_CONTEXT_ARTIFACT)
+    {
+        let _ = writeln!(
+            out,
+            "\n`.tchelvis-loop/in/{CAMPAIGN_CONTEXT_ARTIFACT}` contém o contexto compartilhado da feature/campanha; leia-o antes de agir."
+        );
     }
 
     if stage.edits && is_retry {
