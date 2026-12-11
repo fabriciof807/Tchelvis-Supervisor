@@ -805,6 +805,50 @@ fn stop_snapshot(
     }
 }
 
+/// Samples the live process tree rooted at `root_pid` for a stop diagnostic.
+///
+/// Used by the interactive driver: it keeps the same `/proc` view of child tools
+/// that the one-shot monitor records, without owning the child's stdout.
+pub fn snapshot_process_tree(root_pid: i32, cwd: &Path) -> Vec<StopProcess> {
+    let stats = scan_proc_stats();
+    let root_start_ticks = stats
+        .iter()
+        .find(|st| st.pid == root_pid)
+        .map(|st| st.start_ticks);
+    let mut observed = HashMap::new();
+    let mut ctx = TreeContext {
+        root_pid,
+        root_start_ticks,
+        our_pid: std::process::id() as i32,
+        our_sid: unsafe { libc::getsid(0) },
+        cwd,
+        observed: &mut observed,
+    };
+    let live: HashSet<i32> = collect_tree_pids(&mut ctx).into_iter().collect();
+    let ticks_per_second = clock_ticks_per_second().max(1);
+    let now_ticks = boot_time_ticks();
+    let ticks_to_ms = |ticks: u64| ticks.saturating_mul(1000) / ticks_per_second;
+    let mut processes: Vec<(StopProcess, i32)> = live
+        .iter()
+        .filter_map(|pid| {
+            let st = stats.iter().find(|st| st.pid == *pid)?;
+            Some((
+                StopProcess {
+                    name: st.comm.clone(),
+                    age_ms: now_ticks
+                        .map_or(0, |now| ticks_to_ms(now.saturating_sub(st.start_ticks))),
+                    cpu_ms: ticks_to_ms(st.utime.saturating_add(st.stime)),
+                    after_last_output: false,
+                },
+                *pid,
+            ))
+        })
+        .collect();
+    processes.sort_by_key(|(process, pid)| (std::cmp::Reverse(process.cpu_ms), *pid));
+    processes.truncate(MAX_STOP_PROCESSES);
+    processes.into_iter().map(|(process, _)| process).collect()
+}
+
 fn reap_reparented(observed: &HashMap<i32, u64>, root_pid: i32) {
     for &pid in observed.keys() {
         if pid == root_pid || pid <= 0 {

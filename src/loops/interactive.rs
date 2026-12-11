@@ -17,10 +17,14 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 const ACP_CLIENT_NAME: &str = "tchelvis";
 const ACP_CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Bounded window to drain the CLI's remaining output and reap it after a turn.
+const SESSION_DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InteractiveProtocol {
@@ -37,6 +41,41 @@ pub enum InteractiveEvent {
     Activity { event: String },
     UsageUpdated(Usage),
     TurnComplete { usage: Usage, error: Option<String> },
+}
+
+/// Outcome of a bounded read from an interactive session.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InteractivePoll {
+    Event(InteractiveEvent),
+    Timeout,
+    Eof,
+}
+
+/// The slice of [`InteractiveSession`] the engine needs to drive a stage.
+///
+/// It is a trait so tests can inject a deterministic bidirectional adapter
+/// without spawning a provider CLI.
+pub trait InteractiveIo: Send {
+    fn send_message(&mut self, message: &str) -> Result<()>;
+    /// Waits at most `timeout` and never blocks the caller past it when the
+    /// session has a piped reader (see [`InteractiveSession::spawn`]).
+    fn poll_event(&mut self, timeout: Duration) -> Result<InteractivePoll>;
+    fn usage(&self) -> Usage;
+    fn tool_view(&self) -> ToolView;
+    fn stream_state(&self) -> StreamState;
+    fn finish(&self) -> AdapterResult;
+    fn finish_interrupted(&self) -> StreamState;
+    fn cancel(&mut self) -> Result<()>;
+    /// Whether a prompt was sent and its turn has not settled yet (including prompts
+    /// still queued behind a handshake).
+    fn has_active_turn(&self) -> bool;
+    /// Closes the child's stdin, drains the rest of its output and reaps it, so a
+    /// long-lived CLI exits cleanly once its turn is done.
+    fn shutdown(&mut self) -> Result<()>;
+    /// Root PID of the sandbox process, when this session spawned one.
+    fn child_pid(&self) -> Option<i32> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,12 +118,17 @@ impl Default for AcpState {
     }
 }
 
+enum InputSource {
+    Blocking(Box<dyn BufRead + Send>),
+    Channel(Receiver<String>),
+}
+
 pub struct InteractiveSession {
     provider: Provider,
     protocol: InteractiveProtocol,
     model: Option<String>,
     workspace: PathBuf,
-    reader: Box<dyn BufRead + Send>,
+    input: InputSource,
     writer: Option<Box<dyn Write + Send>>,
     child: Option<Child>,
     parser: Option<EventParser>,
@@ -96,8 +140,10 @@ pub struct InteractiveSession {
     last_event: Option<String>,
     next_id: u64,
     in_turn: bool,
+    settled_turns: u32,
     cancelled: bool,
     eof_reached: bool,
+    exit_status: Option<ExitStatus>,
     acp: AcpState,
 }
 
@@ -262,6 +308,38 @@ impl InteractiveSession {
         reader: Box<dyn BufRead + Send>,
         writer: Box<dyn Write + Send>,
     ) -> Result<Self> {
+        Self::new_with_input(
+            provider,
+            model,
+            workspace,
+            InputSource::Blocking(reader),
+            writer,
+        )
+    }
+
+    fn new_with_channel(
+        provider: Provider,
+        model: Option<&str>,
+        workspace: &Path,
+        reader: Receiver<String>,
+        writer: Box<dyn Write + Send>,
+    ) -> Result<Self> {
+        Self::new_with_input(
+            provider,
+            model,
+            workspace,
+            InputSource::Channel(reader),
+            writer,
+        )
+    }
+
+    fn new_with_input(
+        provider: Provider,
+        model: Option<&str>,
+        workspace: &Path,
+        input: InputSource,
+        writer: Box<dyn Write + Send>,
+    ) -> Result<Self> {
         let model = model.map(str::trim).filter(|m| !m.is_empty());
         if provider == Provider::Pi && model.is_none() {
             bail!("'pi' exige modelo no formato provedor/id");
@@ -272,7 +350,7 @@ impl InteractiveSession {
             protocol,
             model: model.map(str::to_string),
             workspace: workspace.to_path_buf(),
-            reader,
+            input,
             writer: Some(writer),
             child: None,
             parser: match provider {
@@ -288,8 +366,10 @@ impl InteractiveSession {
             last_event: None,
             next_id: 1,
             in_turn: false,
+            settled_turns: 0,
             cancelled: false,
             eof_reached: false,
+            exit_status: None,
             acp: AcpState::default(),
         };
         if protocol == InteractiveProtocol::Acp {
@@ -312,14 +392,15 @@ impl InteractiveSession {
         command
             .args(args)
             .current_dir(cwd)
+            // The sandbox supplies a sanitized environment; inheriting the host one would
+            // leak secrets and provider credentials into the child.
+            .env_clear()
+            .envs(env.iter().map(|(key, value)| (key, value)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             // `stderr` is never drained by the driver; null avoids a full pipe
             // blocking the child.
             .stderr(Stdio::null());
-        for (key, value) in env {
-            command.env(key, value);
-        }
         let mut child = command
             .spawn()
             .with_context(|| format!("falha ao iniciar '{}'", program.to_string_lossy()))?;
@@ -331,13 +412,21 @@ impl InteractiveSession {
             .stdin
             .take()
             .context("stdin do processo interativo indisponível")?;
-        let mut session = Self::new_with_io(
-            provider,
-            model,
-            cwd,
-            Box::new(std::io::BufReader::new(stdout)),
-            Box::new(stdin),
-        )?;
+        // A dedicated reader keeps `poll_event` bounded by the caller's timeout:
+        // the engine can emit a time warning even while the CLI is silent.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("interactive-reader".to_string())
+            .spawn(move || {
+                for line in std::io::BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { break };
+                    if sender.send(line).is_err() {
+                        break;
+                    }
+                }
+            })
+            .context("falha ao iniciar leitor do stream interativo")?;
+        let mut session = Self::new_with_channel(provider, model, cwd, receiver, Box::new(stdin))?;
         session.child = Some(child);
         Ok(session)
     }
@@ -400,17 +489,153 @@ impl InteractiveSession {
             if self.eof_reached {
                 return Ok(None);
             }
-            let mut line = String::new();
-            let read = self
-                .reader
-                .read_line(&mut line)
-                .context("falha ao ler o stream interativo")?;
-            if read == 0 {
+            let Some(line) = self.read_next_line()? else {
                 self.eof_reached = true;
                 return Ok(None);
-            }
+            };
             self.ingest_line(&line)?;
         }
+    }
+
+    /// Reads the next event without waiting longer than `timeout`.
+    ///
+    /// Sessions created by [`InteractiveSession::spawn`] use a reader thread and
+    /// honor the timeout; in-memory sessions created by
+    /// [`InteractiveSession::new_with_io`] decode their scripted lines eagerly.
+    pub fn poll_event(&mut self, timeout: Duration) -> Result<InteractivePoll> {
+        if let Some(event) = self.pending_events.pop_front() {
+            return Ok(InteractivePoll::Event(event));
+        }
+        if self.eof_reached {
+            return Ok(InteractivePoll::Eof);
+        }
+        if matches!(&self.input, InputSource::Blocking(_)) {
+            return match self.next_event()? {
+                Some(event) => Ok(InteractivePoll::Event(event)),
+                None => Ok(InteractivePoll::Eof),
+            };
+        }
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(InteractivePoll::Timeout);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let received = match &mut self.input {
+                InputSource::Channel(receiver) => receiver.recv_timeout(remaining),
+                InputSource::Blocking(_) => unreachable!("checked above"),
+            };
+            match received {
+                Ok(line) => {
+                    self.ingest_line(&line)?;
+                    if let Some(event) = self.pending_events.pop_front() {
+                        return Ok(InteractivePoll::Event(event));
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => return Ok(InteractivePoll::Timeout),
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.eof_reached = true;
+                    return Ok(InteractivePoll::Eof);
+                }
+            }
+        }
+    }
+
+    fn read_next_line(&mut self) -> Result<Option<String>> {
+        match &mut self.input {
+            InputSource::Blocking(reader) => {
+                let mut line = String::new();
+                let read = reader
+                    .read_line(&mut line)
+                    .context("falha ao ler o stream interativo")?;
+                Ok((read != 0).then_some(line))
+            }
+            InputSource::Channel(receiver) => Ok(receiver.recv().ok()),
+        }
+    }
+
+    pub fn child_pid(&self) -> Option<i32> {
+        self.child.as_ref().map(|child| child.id() as i32)
+    }
+
+    /// Whether a prompt was sent and its turn has not settled yet.
+    pub fn has_active_turn(&self) -> bool {
+        self.in_turn || !self.pending_prompts.is_empty()
+    }
+
+    /// Closes the child's stdin (EOF), drains the remaining output until EOF and
+    /// reaps the child, recording its exit status for [`InteractiveSession::finish`].
+    pub fn shutdown(&mut self) -> Result<()> {
+        if self.cancelled {
+            return Ok(());
+        }
+        self.close_input();
+        let deadline = Instant::now() + SESSION_DRAIN_GRACE;
+        loop {
+            if self.eof_reached {
+                break;
+            }
+            match self.poll_event(Duration::from_millis(20)) {
+                Ok(InteractivePoll::Eof) => {
+                    self.eof_reached = true;
+                    break;
+                }
+                Ok(InteractivePoll::Timeout) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                }
+                Ok(InteractivePoll::Event(_)) => {}
+                Err(_) => break,
+            }
+        }
+        self.reap_child(deadline);
+        Ok(())
+    }
+
+    fn close_input(&mut self) {
+        if let Some(mut writer) = self.writer.take() {
+            let _ = writer.flush();
+            // Dropping the writer closes the child's stdin (EOF).
+        }
+    }
+
+    fn reap_child(&mut self, deadline: Instant) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    self.exit_status = Some(status);
+                    return;
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        if let Ok(status) = child.wait() {
+                            self.exit_status = Some(status);
+                        }
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
+    fn exit_error(&self) -> Option<String> {
+        let status = self.exit_status.as_ref()?;
+        if status.success() {
+            return None;
+        }
+        Some(match status.code() {
+            Some(code) => format!("processo interativo retornou código de saída {code}"),
+            None => "processo interativo encerrado por sinal".to_string(),
+        })
     }
 
     pub fn cancel(&mut self) -> Result<()> {
@@ -506,8 +731,28 @@ impl InteractiveSession {
                     "opencode acp terminou sem resposta de 'session/prompt'".to_string()
                 }
             })
+        } else if let Some(error) = self.current_error() {
+            Some(error)
+        } else if !self.pending_prompts.is_empty() {
+            Some(match self.provider {
+                Provider::Claude => "claude terminou com prompt pendente".to_string(),
+                Provider::Agy => "agy terminou com prompt pendente".to_string(),
+                Provider::Pi => "pi terminou com prompt pendente".to_string(),
+                Provider::Opencode => {
+                    "opencode acp terminou antes de concluir o handshake".to_string()
+                }
+            })
+        } else if self.settled_turns == 0 {
+            Some(match self.provider {
+                Provider::Claude => "claude terminou sem concluir o turno".to_string(),
+                Provider::Agy => "agy terminou sem concluir o turno".to_string(),
+                Provider::Pi => "pi terminou sem concluir o turno".to_string(),
+                Provider::Opencode => {
+                    "opencode acp terminou sem concluir o turno".to_string()
+                }
+            })
         } else {
-            self.current_error()
+            self.exit_error()
         };
         AdapterResult { usage, error }
     }
@@ -639,6 +884,7 @@ impl InteractiveSession {
         let usage = merge_usage(&self.accumulated_usage, &result.usage);
         self.accumulated_usage = usage.clone();
         self.in_turn = false;
+        self.settled_turns = self.settled_turns.saturating_add(1);
         self.last_turn_error = result.error.clone();
         self.pending_events
             .push_back(InteractiveEvent::UsageUpdated(usage.clone()));
@@ -1051,6 +1297,7 @@ impl InteractiveSession {
     fn finish_acp_turn(&mut self, value: &Value) {
         self.in_turn = false;
         self.acp.active_prompt_id = None;
+        self.settled_turns = self.settled_turns.saturating_add(1);
         let mut error = value
             .get("error")
             .map(|err| sanitize_error_text(&error_message(err)));
@@ -1098,6 +1345,52 @@ impl InteractiveSession {
             .push_back(InteractiveEvent::UsageUpdated(usage.clone()));
         self.pending_events
             .push_back(InteractiveEvent::TurnComplete { usage, error });
+    }
+}
+
+impl InteractiveIo for InteractiveSession {
+    fn send_message(&mut self, message: &str) -> Result<()> {
+        InteractiveSession::send_message(self, message)
+    }
+
+    fn poll_event(&mut self, timeout: Duration) -> Result<InteractivePoll> {
+        InteractiveSession::poll_event(self, timeout)
+    }
+
+    fn usage(&self) -> Usage {
+        InteractiveSession::usage(self)
+    }
+
+    fn tool_view(&self) -> ToolView {
+        InteractiveSession::tool_view(self)
+    }
+
+    fn stream_state(&self) -> StreamState {
+        InteractiveSession::stream_state(self)
+    }
+
+    fn finish(&self) -> AdapterResult {
+        InteractiveSession::finish(self)
+    }
+
+    fn finish_interrupted(&self) -> StreamState {
+        InteractiveSession::finish_interrupted(self)
+    }
+
+    fn cancel(&mut self) -> Result<()> {
+        InteractiveSession::cancel(self)
+    }
+
+    fn has_active_turn(&self) -> bool {
+        InteractiveSession::has_active_turn(self)
+    }
+
+    fn shutdown(&mut self) -> Result<()> {
+        InteractiveSession::shutdown(self)
+    }
+
+    fn child_pid(&self) -> Option<i32> {
+        InteractiveSession::child_pid(self)
     }
 }
 
@@ -1862,5 +2155,124 @@ mod tests {
         s.cancel().unwrap();
         assert!(s.finish().error.is_none());
         assert!(s.cancel().is_ok());
+    }
+
+    #[test]
+    fn has_active_turn_tracks_pending_and_settled_prompts() {
+        let (mut s, buffer) = session(Provider::Opencode, None);
+        assert!(!s.has_active_turn());
+
+        // Queued behind the handshake: still an active turn.
+        s.send_message("primeiro prompt").unwrap();
+        assert!(s.has_active_turn());
+
+        ingest(
+            &mut s,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#,
+        );
+        ingest(
+            &mut s,
+            r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sid-1"}}"#,
+        );
+        assert!(s.has_active_turn(), "the dispatched prompt is in flight");
+
+        let prompt_id = frames(&buffer)
+            .iter()
+            .find_map(|frame| {
+                (frame.get("method").and_then(|v| v.as_str()) == Some("session/prompt"))
+                    .then(|| frame.get("id").and_then(|v| v.as_u64()))
+                    .flatten()
+            })
+            .expect("session/prompt frame");
+        ingest(
+            &mut s,
+            &format!(r#"{{"jsonrpc":"2.0","id":{prompt_id},"result":{{"stopReason":"end_turn"}}}}"#),
+        );
+        assert!(!s.has_active_turn());
+        assert!(s.finish().error.is_none());
+    }
+
+    #[test]
+    fn finish_rejects_a_session_that_died_before_its_turn() {
+        let (mut s, _buffer) = session(Provider::Opencode, None);
+        s.send_message("prompt").unwrap();
+        let error = s.finish().error.expect("premature death must be an error");
+        assert!(error.contains("handshake"), "{error}");
+
+        let (mut s, _buffer) = session(Provider::Claude, None);
+        s.in_turn = true;
+        let error = s.finish().error.expect("missing settled event must be an error");
+        assert!(error.contains("result"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_shutdown_closes_stdin_and_reaps_the_child() {
+        use std::io::Write as _;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let script_path = dir.path().join("fake-claude.sh");
+        {
+            let mut script = std::fs::File::create(&script_path).unwrap();
+            script
+                .write_all(
+                    b"#!/bin/sh\nread -r line\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\"}'\nprintf '%s\\n' '{\"type\":\"result\",\"num_turns\":1,\"is_error\":false}'\nwhile read -r line; do :; done\n",
+                )
+                .unwrap();
+        }
+        let argv = vec![OsString::from("/bin/sh"), script_path.into_os_string()];
+        let mut session = InteractiveSession::spawn(
+            &argv,
+            &[],
+            dir.path(),
+            Provider::Claude,
+            None,
+        )
+        .unwrap();
+        session.send_message("prompt").unwrap();
+
+        let mut saw_turn_complete = false;
+        for _ in 0..100 {
+            match session.poll_event(Duration::from_millis(50)).unwrap() {
+                InteractivePoll::Event(InteractiveEvent::TurnComplete { error, .. }) => {
+                    assert!(error.is_none(), "{error:?}");
+                    saw_turn_complete = true;
+                    break;
+                }
+                InteractivePoll::Event(_) => {}
+                InteractivePoll::Timeout => {}
+                InteractivePoll::Eof => break,
+            }
+        }
+        assert!(saw_turn_complete, "the fake CLI never completed its turn");
+        assert!(!session.has_active_turn());
+
+        // Closing stdin lets the fake CLI leave its read loop; `shutdown` must reap it and
+        // record a clean exit instead of leaving it behind.
+        session.shutdown().unwrap();
+        assert_eq!(session.exit_status.and_then(|status| status.code()), Some(0));
+        assert!(session.finish().error.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finish_validates_the_child_exit_status() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let (mut s, _buffer) = session(Provider::Claude, None);
+        s.send_message("prompt").unwrap();
+        ingest(
+            &mut s,
+            r#"{"type":"result","num_turns":1,"is_error":false}"#,
+        );
+        assert!(s.finish().error.is_none());
+
+        s.exit_status = Some(ExitStatus::from_raw(1 << 8));
+        let error = s.finish().error.expect("a nonzero child exit must be an error");
+        assert!(error.contains("código de saída 1"), "{error}");
+
+        s.exit_status = Some(ExitStatus::from_raw(0));
+        assert!(s.finish().error.is_none());
     }
 }
