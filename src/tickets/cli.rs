@@ -1,5 +1,6 @@
 use crate::config::CockpitPaths;
 use crate::orch::store::OrchStore;
+use crate::tickets::lint::{lint_tickets, render_lint_text, LintOptions};
 use crate::tickets::markdown::{
     materialize_ticket_file, sha256_hex, sync_repo_tickets, update_ticket_frontmatter_file,
 };
@@ -109,6 +110,15 @@ pub enum TicketCommands {
         /// Repository root path (defaults to current git repo or cwd)
         #[arg(long)]
         repo: Option<PathBuf>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate ticket scope, dependency graph and workflows before running
+    Lint {
+        /// Filter by feature name
+        #[arg(long)]
+        feature: Option<String>,
         /// Output JSON
         #[arg(long)]
         json: bool,
@@ -407,6 +417,41 @@ pub fn execute_ticket_command(cmd: TicketCommands, paths: &CockpitPaths) -> Resu
             }
             Ok(())
         }
+        TicketCommands::Lint { feature, json } => {
+            let repo_root = resolve_repo_root(None)?;
+            let repo_root_str = repo_root.to_string_lossy().to_string();
+            let all_tickets = store.list_tickets(Some(&repo_root_str), None, None)?;
+            let targets: Vec<TicketRecord> = match feature.as_deref() {
+                Some(feature) => all_tickets
+                    .iter()
+                    .filter(|ticket| ticket.feature == feature)
+                    .cloned()
+                    .collect(),
+                None => all_tickets.clone(),
+            };
+            let global_workflows_dir = paths.config_dir.join("loops/workflows");
+            let report = lint_tickets(
+                &targets,
+                &all_tickets,
+                &LintOptions {
+                    repo_root: &repo_root,
+                    global_workflows_dir: Some(&global_workflows_dir),
+                    suggestions: Some((&store, &repo_root_str)),
+                },
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", render_lint_text(&report));
+            }
+            if report.has_errors() {
+                bail!(
+                    "ticket lint encontrou {} erro(s) estrutural(is)",
+                    report.errors.len()
+                );
+            }
+            Ok(())
+        }
         TicketCommands::Delete { id } => {
             if store.delete_ticket(&id)? {
                 println!("Deleted ticket {id}");
@@ -455,5 +500,21 @@ mod tests {
                 "{sub} help:\n{help}"
             );
         }
+    }
+
+    #[test]
+    fn lint_accepts_feature_and_json() {
+        let cli = TestTicketCli::try_parse_from(["tchelvis", "lint", "--feature", "ui", "--json"])
+            .expect("lint parses");
+        match cli.cmd {
+            TicketCommands::Lint { feature, json } => {
+                assert_eq!(feature.as_deref(), Some("ui"));
+                assert!(json);
+            }
+            _ => panic!("expected lint subcommand"),
+        }
+        let help = subcommand_help("lint");
+        assert!(help.contains("--feature"), "{help}");
+        assert!(help.contains("--json"), "{help}");
     }
 }

@@ -21,8 +21,8 @@ use crate::loops::sandbox::{wrap_for_command, wrap_for_provider, Sandbox, Sandbo
 use crate::loops::smoke::{self, SmokeRequest, SmokeResult};
 use crate::loops::state::{
     redact_loop_text, sanitize_single_line, save_state, ActiveStage, CallerInfo, Execution,
-    FailureKind, RunState, RunStatus, StopDiagnostic, StopLimit, StopProcess, ToolSignal,
-    ToolSilence, ToolSource, Usage, LOOP_STATE_SCHEMA_VERSION,
+    FailureKind, RunState, RunStatus, ScopeViolationDetail, StopDiagnostic, StopLimit, StopProcess,
+    ToolSignal, ToolSilence, ToolSource, Usage, LOOP_STATE_SCHEMA_VERSION,
 };
 use crate::loops::usage_report::write_usage_report;
 use crate::loops::verdict::{parse_verdict, summary_line, MAX_SUMMARY_CHARS};
@@ -31,6 +31,7 @@ use crate::loops::workflow::{
     DEFAULT_COMMAND_ARTIFACT_BYTES,
 };
 use crate::loops::workspace::Workspace;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1116,7 +1117,155 @@ fn normalize_rel_path(raw: &str) -> &str {
     s
 }
 
-fn pattern_matches_path(path: &str, raw_pattern: &str) -> bool {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClassItem {
+    Char(char),
+    Range(char, char),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GlobToken {
+    Lit(char),
+    Any,
+    Star,
+    Class {
+        negated: bool,
+        items: Vec<ClassItem>,
+    },
+}
+
+/// Parses a glob class (`[abc]`, `[a-z]`, `[!abc]`) starting at `start` (the `[`).
+/// Returns the negation flag, its items and the index just past the closing `]`.
+fn parse_glob_class(chars: &[char], start: usize) -> Option<(bool, Vec<ClassItem>, usize)> {
+    if chars.get(start) != Some(&'[') {
+        return None;
+    }
+    let mut idx = start + 1;
+    let mut negated = false;
+    if matches!(chars.get(idx), Some('!') | Some('^')) {
+        negated = true;
+        idx += 1;
+    }
+    let content_start = idx;
+    while idx < chars.len() && chars[idx] != ']' {
+        idx += 1;
+    }
+    if idx == content_start || idx >= chars.len() {
+        return None;
+    }
+    let content = &chars[content_start..idx];
+    let mut items = Vec::with_capacity(content.len());
+    let mut c = 0;
+    while c < content.len() {
+        if c + 2 < content.len() && content[c + 1] == '-' {
+            items.push(ClassItem::Range(content[c], content[c + 2]));
+            c += 3;
+        } else {
+            items.push(ClassItem::Char(content[c]));
+            c += 1;
+        }
+    }
+    Some((negated, items, idx + 1))
+}
+
+fn class_accepts(negated: bool, items: &[ClassItem], ch: char) -> bool {
+    if ch == '/' {
+        return false;
+    }
+    let listed = items.iter().any(|item| match item {
+        ClassItem::Char(c) => *c == ch,
+        ClassItem::Range(start, end) => *start <= ch && ch <= *end,
+    });
+    listed != negated
+}
+
+fn class_has_any(negated: bool, items: &[ClassItem]) -> bool {
+    if negated {
+        return true;
+    }
+    !items.is_empty()
+}
+
+fn push_class_char(out: &mut String, ch: char) {
+    match ch {
+        '\\' | ']' | '[' | '^' => {
+            out.push('\\');
+            out.push(ch);
+        }
+        '-' => out.push_str("\\-"),
+        _ => out.push(ch),
+    }
+}
+
+fn class_to_regex(negated: bool, items: &[ClassItem]) -> String {
+    let mut out = String::from("[");
+    if negated {
+        // Never let a negated class cross a path separator.
+        out.push('^');
+        out.push('/');
+    }
+    for item in items {
+        match item {
+            ClassItem::Char(ch) => push_class_char(&mut out, *ch),
+            ClassItem::Range(start, end) => {
+                push_class_char(&mut out, *start);
+                out.push('-');
+                push_class_char(&mut out, *end);
+            }
+        }
+    }
+    out.push(']');
+    out
+}
+
+fn glob_to_regex(pattern: &str) -> String {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::from("^");
+    let mut idx = 0;
+    while idx < chars.len() {
+        match chars[idx] {
+            '*' => {
+                let start = idx;
+                while idx < chars.len() && chars[idx] == '*' {
+                    idx += 1;
+                }
+                if idx - start >= 2 {
+                    if chars.get(idx) == Some(&'/') {
+                        // `**/` may span zero or more directories.
+                        out.push_str("(?:.*/)?");
+                        idx += 1;
+                    } else {
+                        out.push_str(".*");
+                    }
+                } else {
+                    out.push_str("[^/]*");
+                }
+            }
+            '?' => {
+                out.push_str("[^/]");
+                idx += 1;
+            }
+            '[' => match parse_glob_class(&chars, idx) {
+                Some((negated, items, next)) => {
+                    out.push_str(&class_to_regex(negated, &items));
+                    idx = next;
+                }
+                None => {
+                    out.push_str("\\[");
+                    idx += 1;
+                }
+            },
+            ch => {
+                out.push_str(&regex::escape(&ch.to_string()));
+                idx += 1;
+            }
+        }
+    }
+    out.push('$');
+    out
+}
+
+pub(crate) fn pattern_matches_path(path: &str, raw_pattern: &str) -> bool {
     let pat = normalize_rel_path(raw_pattern);
     if pat.is_empty() {
         return false;
@@ -1124,18 +1273,256 @@ fn pattern_matches_path(path: &str, raw_pattern: &str) -> bool {
     if path == pat {
         return true;
     }
-    if let Some(prefix) = pat.strip_suffix("/**") {
-        let dir = prefix.trim_end_matches('/');
-        return !dir.is_empty() && path.starts_with(&format!("{dir}/"));
+    // A trailing slash means "the whole directory", preserving the historical `dir/` syntax.
+    let effective = if pat.ends_with('/') {
+        format!("{pat}**")
+    } else {
+        pat.to_string()
+    };
+    let regex = glob_to_regex(&effective);
+    Regex::new(&regex).is_ok_and(|re| re.is_match(path))
+}
+
+fn glob_segments(raw: &str) -> Vec<String> {
+    let pat = normalize_rel_path(raw);
+    if pat.is_empty() {
+        return Vec::new();
     }
-    if let Some(prefix) = pat.strip_suffix("/*") {
-        let dir = prefix.trim_end_matches('/');
-        return !dir.is_empty() && path.starts_with(&format!("{dir}/"));
+    let trailing_slash = pat.ends_with('/');
+    let trimmed = pat.trim_end_matches('/');
+    let mut segments: Vec<String> = trimmed
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_string)
+        .collect();
+    if trailing_slash {
+        segments.push("**".to_string());
     }
-    if pat.ends_with('/') {
-        return path.starts_with(pat);
+    segments
+}
+
+fn parse_segment_tokens(segment: &str) -> Vec<GlobToken> {
+    let chars: Vec<char> = segment.chars().collect();
+    let mut tokens = Vec::with_capacity(chars.len());
+    let mut idx = 0;
+    while idx < chars.len() {
+        match chars[idx] {
+            '*' => {
+                while idx < chars.len() && chars[idx] == '*' {
+                    idx += 1;
+                }
+                tokens.push(GlobToken::Star);
+            }
+            '?' => {
+                tokens.push(GlobToken::Any);
+                idx += 1;
+            }
+            '[' => match parse_glob_class(&chars, idx) {
+                Some((negated, items, next)) => {
+                    tokens.push(GlobToken::Class { negated, items });
+                    idx = next;
+                }
+                None => {
+                    tokens.push(GlobToken::Lit('['));
+                    idx += 1;
+                }
+            },
+            ch => {
+                tokens.push(GlobToken::Lit(ch));
+                idx += 1;
+            }
+        }
     }
-    false
+    tokens
+}
+
+fn token_can_consume_some(token: &GlobToken) -> bool {
+    match token {
+        GlobToken::Lit(ch) => *ch != '/',
+        GlobToken::Any | GlobToken::Star => true,
+        GlobToken::Class { negated, items } => class_has_any(*negated, items),
+    }
+}
+
+fn tokens_can_share_char(a: &GlobToken, b: &GlobToken) -> bool {
+    match (a, b) {
+        (GlobToken::Lit(ca), GlobToken::Lit(cb)) => ca == cb && *ca != '/',
+        (GlobToken::Lit(c), GlobToken::Any)
+        | (GlobToken::Any, GlobToken::Lit(c))
+        | (GlobToken::Lit(c), GlobToken::Star)
+        | (GlobToken::Star, GlobToken::Lit(c)) => *c != '/',
+        (GlobToken::Any, GlobToken::Any)
+        | (GlobToken::Any, GlobToken::Star)
+        | (GlobToken::Star, GlobToken::Any)
+        | (GlobToken::Star, GlobToken::Star) => true,
+        (GlobToken::Lit(c), GlobToken::Class { negated, items })
+        | (GlobToken::Class { negated, items }, GlobToken::Lit(c)) => {
+            class_accepts(*negated, items, *c)
+        }
+        (GlobToken::Any, GlobToken::Class { negated, items })
+        | (GlobToken::Class { negated, items }, GlobToken::Any)
+        | (GlobToken::Star, GlobToken::Class { negated, items })
+        | (GlobToken::Class { negated, items }, GlobToken::Star) => class_has_any(*negated, items),
+        (
+            GlobToken::Class {
+                negated: na,
+                items: ia,
+            },
+            GlobToken::Class {
+                negated: nb,
+                items: ib,
+            },
+        ) => {
+            let mut candidates =
+                String::from("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-");
+            for items in [ia, ib] {
+                for item in items {
+                    match item {
+                        ClassItem::Char(ch) => candidates.push(*ch),
+                        ClassItem::Range(start, end) => {
+                            let mut ch = *start;
+                            let mut seen = 0;
+                            while ch <= *end && seen < 256 {
+                                candidates.push(ch);
+                                let Some(next) = char::from_u32(ch as u32 + 1) else {
+                                    break;
+                                };
+                                ch = next;
+                                seen += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            candidates
+                .chars()
+                .any(|ch| class_accepts(*na, ia, ch) && class_accepts(*nb, ib, ch))
+        }
+    }
+}
+
+fn rest_matches_empty(tokens: &[GlobToken], from: usize) -> bool {
+    tokens[from..]
+        .iter()
+        .all(|token| matches!(token, GlobToken::Star))
+}
+
+fn segment_patterns_may_overlap(a: &str, b: &str) -> bool {
+    let a = parse_segment_tokens(a);
+    let b = parse_segment_tokens(b);
+    fn go(
+        a: &[GlobToken],
+        b: &[GlobToken],
+        i: usize,
+        j: usize,
+        failed: &mut BTreeSet<(usize, usize)>,
+    ) -> bool {
+        if failed.contains(&(i, j)) {
+            return false;
+        }
+        if i < a.len() && matches!(a[i], GlobToken::Star) && go(a, b, i + 1, j, failed) {
+            return true;
+        }
+        if j < b.len() && matches!(b[j], GlobToken::Star) && go(a, b, i, j + 1, failed) {
+            return true;
+        }
+        if i == a.len() && j == b.len() {
+            return true;
+        }
+        if i == a.len() {
+            return rest_matches_empty(b, j);
+        }
+        if j == b.len() {
+            return rest_matches_empty(a, i);
+        }
+
+        let a_star = matches!(a[i], GlobToken::Star);
+        let b_star = matches!(b[j], GlobToken::Star);
+        let next = if a_star && !b_star {
+            token_can_consume_some(&b[j]).then(|| (i, j + 1))
+        } else if b_star && !a_star {
+            token_can_consume_some(&a[i]).then(|| (i + 1, j))
+        } else if !a_star && !b_star {
+            tokens_can_share_char(&a[i], &b[j]).then(|| (i + 1, j + 1))
+        } else {
+            None
+        };
+        if next.is_some_and(|(ni, nj)| go(a, b, ni, nj, failed)) {
+            return true;
+        }
+        failed.insert((i, j));
+        false
+    }
+    go(&a, &b, 0, 0, &mut BTreeSet::new())
+}
+
+fn segments_may_overlap(a: &[String], b: &[String]) -> bool {
+    fn go(
+        a: &[String],
+        b: &[String],
+        i: usize,
+        j: usize,
+        failed: &mut BTreeSet<(usize, usize)>,
+    ) -> bool {
+        if i == a.len() && j == b.len() {
+            return true;
+        }
+        if failed.contains(&(i, j)) {
+            return false;
+        }
+        if i == a.len() {
+            let rest = &b[j..];
+            if rest.iter().all(|segment| segment == "**") {
+                return true;
+            }
+            failed.insert((i, j));
+            return false;
+        }
+        if j == b.len() {
+            let rest = &a[i..];
+            if rest.iter().all(|segment| segment == "**") {
+                return true;
+            }
+            failed.insert((i, j));
+            return false;
+        }
+
+        let a_globstar = a[i] == "**";
+        let b_globstar = b[j] == "**";
+        let candidates: Vec<(usize, usize)> = if a_globstar {
+            vec![(i + 1, j), (i, j + 1)]
+        } else if b_globstar {
+            vec![(i, j + 1), (i + 1, j)]
+        } else if segment_patterns_may_overlap(&a[i], &b[j]) {
+            vec![(i + 1, j + 1)]
+        } else {
+            Vec::new()
+        };
+        if candidates
+            .into_iter()
+            .any(|(ni, nj)| go(a, b, ni, nj, failed))
+        {
+            return true;
+        }
+        failed.insert((i, j));
+        false
+    }
+    go(a, b, 0, 0, &mut BTreeSet::new())
+}
+
+/// Whether two `files:` patterns can match at least one common path.
+pub(crate) fn patterns_may_overlap(a: &str, b: &str) -> bool {
+    let pa = normalize_rel_path(a);
+    let pb = normalize_rel_path(b);
+    if pa.is_empty() || pb.is_empty() {
+        return false;
+    }
+    if pa == pb {
+        return true;
+    }
+    let sa = glob_segments(pa);
+    let sb = glob_segments(pb);
+    segments_may_overlap(&sa, &sb)
 }
 
 pub(crate) fn find_scope_violations(changed: &[String], allowed: &[String]) -> Vec<String> {
@@ -1158,6 +1545,73 @@ pub(crate) fn find_scope_violations(changed: &[String], allowed: &[String]) -> V
         }
     }
     violations
+}
+
+const MAX_SCOPE_STAT_CHARS: usize = 4_000;
+const MAX_SCOPE_DIFF_CHARS: usize = 2_000;
+
+fn truncate_chars(text: &str, max_chars: usize, marker: &str) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push_str(marker);
+    out
+}
+
+fn yaml_scalar(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-' | '+' | '@'))
+    {
+        value.to_string()
+    } else {
+        serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""))
+    }
+}
+
+fn scope_files_suggestion(allowed: &[String], violations: &[String]) -> String {
+    let mut files: Vec<&str> = Vec::new();
+    for file in allowed.iter().chain(violations.iter()) {
+        let file = file.trim();
+        if !file.is_empty() && !files.contains(&file) {
+            files.push(file);
+        }
+    }
+    let mut out = String::from("files:\n");
+    for file in files {
+        out.push_str("  - ");
+        out.push_str(&yaml_scalar(file));
+        out.push('\n');
+    }
+    out
+}
+
+fn scope_diff_excerpt(diff: &str, violations: &[String], max_chars: usize) -> String {
+    let mut selected = String::new();
+    let mut include = false;
+    for line in diff.lines() {
+        if let Some(header) = line.strip_prefix("diff --git ") {
+            include = violations.iter().any(|path| {
+                header.contains(&format!("a/{path}")) || header.contains(&format!("b/{path}"))
+            });
+        }
+        if include {
+            selected.push_str(line);
+            selected.push('\n');
+        }
+    }
+    let excerpt = if selected.trim().is_empty() {
+        diff
+    } else {
+        selected.as_str()
+    };
+    truncate_chars(
+        excerpt.trim_end(),
+        max_chars,
+        "\n[tchelvis: diff truncado]\n",
+    )
 }
 
 pub type FinalHook = Box<dyn FnOnce(&RunState) + Send>;
@@ -1738,6 +2192,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             active_stage: None,
             resumed_from: self.resumed_from.clone(),
             routing_notices: self.config.routing_notices.clone(),
+            scope_violation: None,
         };
 
         let shared = Mutex::new(SharedState {
@@ -3368,11 +3823,44 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                     let violations =
                                         find_scope_violations(&changed, &self.config.allowed_files);
                                     if !violations.is_empty() {
-                                        current_tree = Some(new_tree);
+                                        current_tree = Some(new_tree.clone());
+                                        let stat = truncate_chars(
+                                            self.workspace
+                                                .diff_stat(&new_tree, &violations)
+                                                .unwrap_or_default()
+                                                .trim(),
+                                            MAX_SCOPE_STAT_CHARS,
+                                            "\n[tchelvis: stat truncado]\n",
+                                        );
+                                        let diff_excerpt = scope_diff_excerpt(
+                                            &self.workspace.diff(&new_tree).unwrap_or_default(),
+                                            &violations,
+                                            MAX_SCOPE_DIFF_CHARS,
+                                        );
+                                        let suggestion = scope_files_suggestion(
+                                            &self.config.allowed_files,
+                                            &violations,
+                                        );
+                                        {
+                                            let mut guard =
+                                                shared.lock().unwrap_or_else(|e| e.into_inner());
+                                            guard.state.scope_violation =
+                                                Some(ScopeViolationDetail {
+                                                    stage_id: stage.id.clone(),
+                                                    allowed: self.config.allowed_files.clone(),
+                                                    violations: violations.clone(),
+                                                    stat: stat.clone(),
+                                                    diff_excerpt: diff_excerpt.clone(),
+                                                    suggestion: suggestion.clone(),
+                                                });
+                                        }
                                         let msg = format!(
-                                            "etapa '{}' alterou arquivos fora do escopo permitido (owns/files): {}",
+                                            "etapa '{}' alterou arquivos fora do escopo permitido (owns/files): {}. --stat: {}. Sugestão para `files:` no frontmatter: {}. Resumo do diff: {}",
                                             stage.id,
-                                            violations.join(", ")
+                                            violations.join(", "),
+                                            stat.replace('\n', " | "),
+                                            suggestion.replace('\n', " | "),
+                                            diff_excerpt.replace('\n', " | "),
                                         );
                                         push_exec("SCOPE_VIOLATION", None, Some(msg.clone()));
                                         end_run_with_kind(
@@ -3808,6 +4296,10 @@ mod tests {
 
         fn changed_files(&self, _tree: &str) -> Result<Vec<String>> {
             Ok(self.current_files.keys().cloned().collect())
+        }
+
+        fn diff_stat(&self, _tree: &str, paths: &[String]) -> Result<String> {
+            Ok(paths.iter().map(|path| format!("{path} | 1 +\n")).collect())
         }
 
         fn publish(&mut self, tree: &str, message: &str) -> Result<()> {
@@ -8224,6 +8716,23 @@ on_fail = "implement"
         assert_eq!(state.executions.len(), 1);
         assert_eq!(state.executions[0].outcome, "SCOPE_VIOLATION");
         assert!(state.reason.as_deref().unwrap_or("").contains("outside.rs"));
+        let detail = state.scope_violation.as_ref().expect("scope detail");
+        assert_eq!(detail.violations, vec!["outside.rs".to_string()]);
+        assert!(detail.stat.contains("outside.rs"), "{}", detail.stat);
+        assert!(
+            detail.diff_excerpt.contains("tree-"),
+            "{}",
+            detail.diff_excerpt
+        );
+        assert!(
+            detail.suggestion.contains("files:"),
+            "{}",
+            detail.suggestion
+        );
+        assert!(detail.suggestion.contains("outside.rs"));
+        let reason = state.reason.as_deref().unwrap_or("");
+        assert!(reason.contains("--stat"), "{reason}");
+        assert!(reason.contains("files:"), "{reason}");
 
         assert_eq!(
             find_scope_violations(
@@ -8232,6 +8741,74 @@ on_fail = "implement"
             ),
             vec![".gitattributes".to_string()]
         );
+    }
+
+    #[test]
+    fn scope_globs_match_nested_paths_and_keep_git_metadata_blocked() {
+        let allowed = vec![
+            "src/**/mod_*.rs".to_string(),
+            "assets/**".to_string(),
+            "docs/*.md".to_string(),
+        ];
+        assert!(find_scope_violations(
+            &[
+                "src/ui/mod_hud.rs".to_string(),
+                "src/mod_root.rs".to_string(),
+                "assets/sprites/hero.png".to_string(),
+                "docs/readme.md".to_string(),
+            ],
+            &allowed,
+        )
+        .is_empty());
+        assert_eq!(
+            find_scope_violations(
+                &[
+                    "Cargo.toml".to_string(),
+                    "docs/nested/readme.md".to_string(),
+                ],
+                &allowed,
+            ),
+            vec![
+                "Cargo.toml".to_string(),
+                "docs/nested/readme.md".to_string()
+            ]
+        );
+        assert_eq!(
+            find_scope_violations(
+                &[
+                    ".gitattributes".to_string(),
+                    "crates/ui/.gitmodules".to_string(),
+                    "src/ui/mod_ok.rs".to_string(),
+                ],
+                &["**".to_string()],
+            ),
+            vec![
+                ".gitattributes".to_string(),
+                "crates/ui/.gitmodules".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn scope_globs_support_question_marks_and_classes() {
+        assert!(find_scope_violations(
+            &["src/a1.rs".to_string(), "src/b2.rs".to_string()],
+            &["src/[ab]?.rs".to_string()],
+        )
+        .is_empty());
+        assert_eq!(
+            find_scope_violations(&["src/c3.rs".to_string()], &["src/[ab]?.rs".to_string()]),
+            vec!["src/c3.rs".to_string()]
+        );
+    }
+
+    #[test]
+    fn file_pattern_overlap_detects_parallel_scope_conflicts() {
+        assert!(patterns_may_overlap("src/**", "src/ui/mod_hud.rs"));
+        assert!(patterns_may_overlap("src/**/mod_*.rs", "src/mod_hud.rs"));
+        assert!(patterns_may_overlap("src/a*", "src/*b"));
+        assert!(!patterns_may_overlap("src/**", "assets/**"));
+        assert!(!patterns_may_overlap("src/*.rs", "src/ui/*.rs"));
     }
 
     #[test]

@@ -374,6 +374,23 @@ pub struct ActiveStage {
     pub started_at_ms: i64,
 }
 
+/// Files edited outside the ticket's `files:` scope, with the evidence the report
+/// needs to make the fix obvious: diffstat, a bounded diff excerpt and a ready-to-paste
+/// `files:` frontmatter block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeViolationDetail {
+    pub stage_id: String,
+    #[serde(default)]
+    pub allowed: Vec<String>,
+    pub violations: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stat: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub diff_excerpt: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub suggestion: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(from = "RunStateRaw")]
 pub struct RunState {
@@ -422,6 +439,9 @@ pub struct RunState {
     /// Evidence-based model demotions applied before this run started.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routing_notices: Vec<RoutingNotice>,
+    /// Actionable detail for a `scope_violation`; absent for every other failure kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_violation: Option<ScopeViolationDetail>,
 }
 
 /// Deserialization mirror of [`RunState`], so a legacy `DISK_LOW` status can normalize
@@ -470,6 +490,8 @@ struct RunStateRaw {
     resumed_from: Option<String>,
     #[serde(default)]
     routing_notices: Vec<RoutingNotice>,
+    #[serde(default)]
+    scope_violation: Option<ScopeViolationDetail>,
 }
 
 impl From<RunStateRaw> for RunState {
@@ -501,6 +523,7 @@ impl From<RunStateRaw> for RunState {
             active_stage: raw.active_stage,
             resumed_from: raw.resumed_from,
             routing_notices: raw.routing_notices,
+            scope_violation: raw.scope_violation,
         };
         if state.status == RunStatus::Paused && state.failure_kind.is_none() {
             state.failure_kind = Some(FailureKind::Infra);
@@ -973,6 +996,7 @@ mod tests {
             active_stage: None,
             resumed_from: None,
             routing_notices: Vec::new(),
+            scope_violation: None,
         }
     }
 
