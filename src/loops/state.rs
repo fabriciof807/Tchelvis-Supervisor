@@ -357,6 +357,9 @@ pub struct Execution {
     pub stop: Option<StopDiagnostic>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_silence: Option<ToolSilence>,
+    /// Tool-timeout extensions granted while a child process kept making progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_extensions: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_retry: Option<u32>,
 }
@@ -1044,6 +1047,7 @@ mod tests {
                 stop: None,
                 tool_silence: None,
                 gate_retry: None,
+                tool_extensions: None,
             },
             Execution {
                 cycle: 1,
@@ -1072,6 +1076,7 @@ mod tests {
                 stop: None,
                 tool_silence: None,
                 gate_retry: None,
+                tool_extensions: None,
             },
         ];
 
@@ -1203,6 +1208,7 @@ mod tests {
             stop: None,
             tool_silence: None,
             gate_retry: None,
+            tool_extensions: None,
         });
         let dir = tempfile::tempdir().unwrap();
         save_state(dir.path(), &modern).unwrap();
@@ -1330,6 +1336,7 @@ mod tests {
             stop: Some(wedged_stop()),
             tool_silence: None,
             gate_retry: None,
+            tool_extensions: None,
         });
 
         let json = serde_json::to_string(&state).unwrap();
@@ -1404,6 +1411,7 @@ mod tests {
                 source: ToolSource::Events,
             }),
             gate_retry: None,
+            tool_extensions: None,
         });
 
         let json = serde_json::to_string(&state).unwrap();
@@ -1593,6 +1601,7 @@ mod tests {
             stop: None,
             tool_silence: None,
             gate_retry: Some(2),
+            tool_extensions: None,
         });
         let json = serde_json::to_string(&state).unwrap();
         assert!(json.contains("\"gate_retry\":2"), "{json}");
@@ -1639,6 +1648,7 @@ mod tests {
             stop: None,
             tool_silence: None,
             gate_retry: None,
+            tool_extensions: None,
         }
     }
 

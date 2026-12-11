@@ -7661,6 +7661,9 @@ mod tests {
             tool_stall_secs: 1200,
             max_duration_secs: 600,
             commit_on_pass: false,
+            tool_timeout_cap_secs: None,
+            tool_extension_slice_secs: None,
+            stage_timeouts: BTreeMap::new(),
             stages: vec![stage(provider)],
         };
         let install = Ok(PiInstall {
@@ -7789,6 +7792,9 @@ mod tests {
             tool_stall_secs: 1200,
             max_duration_secs: 600,
             commit_on_pass: false,
+            tool_timeout_cap_secs: None,
+            tool_extension_slice_secs: None,
+            stage_timeouts: BTreeMap::new(),
             stages: vec![stage],
         };
         let install = Ok(PiInstall {
@@ -7851,6 +7857,9 @@ mod tests {
             tool_stall_secs: 1200,
             max_duration_secs: 600,
             commit_on_pass: false,
+            tool_timeout_cap_secs: None,
+            tool_extension_slice_secs: None,
+            stage_timeouts: BTreeMap::new(),
             stages: vec![stage],
         };
         let install = Ok(PiInstall {
@@ -8108,6 +8117,9 @@ mod tests {
             tool_stall_secs: 1200,
             max_duration_secs: 300,
             commit_on_pass: false,
+            tool_timeout_cap_secs: None,
+            tool_extension_slice_secs: None,
+            stage_timeouts: BTreeMap::new(),
             stages: vec![
                 Stage {
                     id: "implement".to_string(),
@@ -8178,6 +8190,9 @@ mod tests {
             tool_stall_secs: 1200,
             max_duration_secs: 300,
             commit_on_pass: false,
+            tool_timeout_cap_secs: None,
+            tool_extension_slice_secs: None,
+            stage_timeouts: BTreeMap::new(),
             stages: vec![
                 Stage {
                     id: "implement".to_string(),
@@ -8262,6 +8277,9 @@ mod tests {
             tool_stall_secs: 1200,
             max_duration_secs: 300,
             commit_on_pass: false,
+            tool_timeout_cap_secs: None,
+            tool_extension_slice_secs: None,
+            stage_timeouts: BTreeMap::new(),
             stages: vec![
                 Stage {
                     id: "implement".to_string(),
@@ -8641,6 +8659,9 @@ mod tests {
             tool_stall_secs: DEFAULT_TOOL_STALL_SECS,
             max_duration_secs: DEFAULT_MAX_DURATION_SECS,
             commit_on_pass: false,
+            tool_timeout_cap_secs: None,
+            tool_extension_slice_secs: None,
+            stage_timeouts: BTreeMap::new(),
             stages: vec![
                 Stage {
                     id: "implement".to_string(),
@@ -8738,6 +8759,7 @@ mod tests {
                 stop: None,
                 tool_silence: None,
                 gate_retry: None,
+                tool_extensions: None,
             }],
             files: Vec::new(),
             summary: "resumo".to_string(),

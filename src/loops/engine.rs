@@ -8,7 +8,7 @@ use crate::loops::heavy_queue::{AcquireOutcome, HeavyQueue};
 use crate::loops::models::ModelSource;
 use crate::loops::preflight::ProbeRecord;
 use crate::loops::process::{
-    run_process_diagnosed, Clock, Limits, Outcome, StopSnapshot, ToolWatch,
+    run_process_with_budget, Clock, Limits, Outcome, StopSnapshot, ToolTimeoutBudget, ToolWatch,
 };
 use crate::loops::report::{render_report_with_secrets, sanitize_multiline};
 use crate::loops::sandbox::{wrap_for_command, wrap_for_provider, Sandbox};
@@ -20,7 +20,8 @@ use crate::loops::state::{
 use crate::loops::usage_report::write_usage_report;
 use crate::loops::verdict::{parse_verdict, summary_line, MAX_SUMMARY_CHARS};
 use crate::loops::workflow::{
-    GateMode, ModelChoice, Provider, Stage, Workflow, DEFAULT_COMMAND_ARTIFACT_BYTES,
+    format_duration_secs, EffectiveStageTimeouts, GateMode, ModelChoice, Provider, Stage, Workflow,
+    DEFAULT_COMMAND_ARTIFACT_BYTES,
 };
 use crate::loops::workspace::Workspace;
 use std::cell::RefCell;
@@ -95,6 +96,15 @@ pub struct StageRequest<'a> {
 
 pub trait StageRunner {
     fn run(&mut self, req: StageRequest<'_>) -> StageResult;
+
+    /// Same as [`StageRunner::run`], with a tool-timeout budget the runner may extend.
+    fn run_with_budget(
+        &mut self,
+        req: StageRequest<'_>,
+        _budget: Option<&mut ToolTimeoutBudget>,
+    ) -> StageResult {
+        self.run(req)
+    }
 }
 
 pub trait EvidenceRecorder {
@@ -134,6 +144,7 @@ impl<'a> ProcessStageRunner<'a> {
         req: &StageRequest<'_>,
         command: &str,
         extra_refs: &[&str],
+        budget: Option<&mut ToolTimeoutBudget>,
     ) -> StageResult {
         let sandboxed = match wrap_for_command(self.sandbox, command, req.workspace) {
             Ok(s) => s,
@@ -156,7 +167,7 @@ impl<'a> ProcessStageRunner<'a> {
             stall: req.limits.timeout,
         };
         let mut stop_snapshot: Option<StopSnapshot> = None;
-        let proc_res = run_process_diagnosed(
+        let proc_res = run_process_with_budget(
             sandboxed,
             b"",
             req.log_path,
@@ -176,6 +187,7 @@ impl<'a> ProcessStageRunner<'a> {
                 }
             },
             None,
+            budget,
             &mut stop_snapshot,
         );
 
@@ -254,15 +266,19 @@ impl<'a> ProcessStageRunner<'a> {
     }
 }
 
-impl<'a> StageRunner for ProcessStageRunner<'a> {
-    fn run(&mut self, req: StageRequest<'_>) -> StageResult {
+impl<'a> ProcessStageRunner<'a> {
+    fn run_inner(
+        &mut self,
+        req: StageRequest<'_>,
+        budget: Option<&mut ToolTimeoutBudget>,
+    ) -> StageResult {
         let extra_refs: Vec<&str> = self.extra_secrets.iter().map(|s| s.as_str()).collect();
         if let Some(cmd_str) = req
             .command_override
             .or(req.stage.command.as_deref())
             .or_else(|| req.stage.checks.first().map(String::as_str))
         {
-            return self.run_command_stage(&req, cmd_str, &extra_refs);
+            return self.run_command_stage(&req, cmd_str, &extra_refs, budget);
         }
 
         let choice = req.choice.clone().unwrap_or_else(|| ModelChoice {
@@ -317,7 +333,7 @@ impl<'a> StageRunner for ProcessStageRunner<'a> {
         };
 
         let mut stop_snapshot: Option<StopSnapshot> = None;
-        let proc_res = run_process_diagnosed(
+        let proc_res = run_process_with_budget(
             sandboxed,
             &cmd.stdin,
             req.log_path,
@@ -338,6 +354,7 @@ impl<'a> StageRunner for ProcessStageRunner<'a> {
                 }
             },
             Some(&mut tool_watch),
+            budget,
             &mut stop_snapshot,
         );
         let tool_silence = tool_watch.silence;
@@ -441,6 +458,20 @@ impl<'a> StageRunner for ProcessStageRunner<'a> {
                 tool_silence,
             },
         }
+    }
+}
+
+impl<'a> StageRunner for ProcessStageRunner<'a> {
+    fn run(&mut self, req: StageRequest<'_>) -> StageResult {
+        self.run_inner(req, None)
+    }
+
+    fn run_with_budget(
+        &mut self,
+        req: StageRequest<'_>,
+        budget: Option<&mut ToolTimeoutBudget>,
+    ) -> StageResult {
+        self.run_inner(req, budget)
     }
 }
 
@@ -683,6 +714,38 @@ pub struct Engine<W: Workspace, R: StageRunner, C: Clock> {
     disk_guard: Option<(u64, PathBuf, Arc<dyn DiskSpaceProbe>)>,
     heavy_queue: Option<Arc<dyn HeavyQueue>>,
     cold_cache: bool,
+    expected_build_secs: Option<u64>,
+}
+
+fn append_stage_budget_prompt(
+    prompt: &mut String,
+    budget: &EffectiveStageTimeouts,
+    expected_build_secs: Option<u64>,
+) {
+    use std::fmt::Write as _;
+    let _ = writeln!(prompt, "\n## Orçamento da etapa");
+    let _ = writeln!(
+        prompt,
+        "- `model_timeout`: {} ({}s)",
+        format_duration_secs(budget.model_timeout_secs),
+        budget.model_timeout_secs
+    );
+    let _ = writeln!(
+        prompt,
+        "- `tool_timeout_cap`: {} ({}s) (extensões em fatias de {} / {}s enquanto ferramentas/processos filhos progredirem)",
+        format_duration_secs(budget.tool_timeout_cap_secs),
+        budget.tool_timeout_cap_secs,
+        format_duration_secs(budget.tool_extension_slice_secs),
+        budget.tool_extension_slice_secs
+    );
+    if let Some(expected) = expected_build_secs {
+        let _ = writeln!(
+            prompt,
+            "- `expected_build`: {} ({}s)",
+            format_duration_secs(expected),
+            expected
+        );
+    }
 }
 
 fn sanitize_text(raw: &str, max_chars: Option<usize>, extra_secrets: &[&str]) -> String {
@@ -945,7 +1008,15 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             disk_guard: None,
             heavy_queue: None,
             cold_cache: false,
+            expected_build_secs: None,
         }
+    }
+
+    /// Widens the stage tool ceiling when the ticket declares how long its build is expected to
+    /// take (`expected_build` in the frontmatter).
+    pub fn with_expected_build_secs(mut self, secs: Option<u64>) -> Self {
+        self.expected_build_secs = secs;
+        self
     }
 
     pub fn with_disk_guard(
@@ -1223,7 +1294,20 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             let mut passed_gates: Vec<PassedGate> = Vec::new();
             let mut gate_retries_used: BTreeMap<String, u32> = BTreeMap::new();
             let mut last_gate_failure: BTreeMap<String, String> = BTreeMap::new();
-            let max_dur_ms = self.config.workflow.max_duration_secs.saturating_mul(1000);
+            let max_dur_ms = self
+                .config
+                .workflow
+                .stages
+                .iter()
+                .map(|s| {
+                    self.config
+                        .workflow
+                        .effective_stage_timeouts(&s.id, self.expected_build_secs)
+                        .max_duration_secs
+                })
+                .max()
+                .unwrap_or(self.config.workflow.max_duration_secs)
+                .saturating_mul(1000);
             let stall_ms = self.config.workflow.stall_secs.saturating_mul(1000);
             let mut total_queued_ms: u64 = 0;
 
@@ -1309,10 +1393,11 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     None
                 };
 
-                let stage_timeout_ms = stage
-                    .timeout_secs
-                    .unwrap_or(self.config.workflow.stage_timeout_secs)
-                    .saturating_mul(1000);
+                let effective_timeouts = self
+                    .config
+                    .workflow
+                    .effective_stage_timeouts(&stage.id, self.expected_build_secs);
+                let stage_timeout_ms = effective_timeouts.model_timeout_secs.saturating_mul(1000);
 
                 if stage.is_command() {
                     let checks_to_run: Vec<String> = stage
@@ -1410,24 +1495,41 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
 
                         let stage_started_now = self.clock.now_ms();
                         let chk_started_mono = self.clock.monotonic_ms();
-                        let result = self.runner.run(StageRequest {
-                            run_id: &self.config.run_id,
-                            cycle: current_cycle,
-                            exec_seq,
-                            stage,
-                            command_override: Some(cmd_str.as_str()),
-                            choice: None,
-                            workspace: self.workspace.path(),
-                            prompt: "",
-                            log_path: &log_path,
-                            limits: Limits {
-                                timeout: Duration::from_millis(chk_timeout_ms),
-                                stall: Duration::from_millis(chk_timeout_ms),
+                        let chk_cap_ms = effective_timeouts
+                            .tool_timeout_cap_secs
+                            .saturating_mul(1000)
+                            .saturating_sub(stage_elapsed)
+                            .min(loop_remaining)
+                            .max(chk_timeout_ms);
+                        let mut budget = ToolTimeoutBudget::new(
+                            Duration::from_millis(chk_cap_ms),
+                            Duration::from_millis(
+                                effective_timeouts.tool_extension_slice_secs.saturating_mul(1000),
+                            ),
+                        );
+                        let result = self.runner.run_with_budget(
+                            StageRequest {
+                                run_id: &self.config.run_id,
+                                cycle: current_cycle,
+                                exec_seq,
+                                stage,
+                                command_override: Some(cmd_str.as_str()),
+                                choice: None,
+                                workspace: self.workspace.path(),
+                                prompt: "",
+                                log_path: &log_path,
+                                limits: Limits {
+                                    timeout: Duration::from_millis(chk_timeout_ms),
+                                    stall: Duration::from_millis(chk_timeout_ms),
+                                },
+                                tool_stall: Duration::from_millis(chk_timeout_ms),
+                                cancel: &self.config.cancel,
+                                pulse: &pulse,
                             },
-                            tool_stall: Duration::from_millis(chk_timeout_ms),
-                            cancel: &self.config.cancel,
-                            pulse: &pulse,
-                        });
+                            Some(&mut budget),
+                        );
+                        let tool_extensions = (budget.extensions_granted > 0)
+                            .then_some(budget.extensions_granted);
                         let stage_finished_now = self.clock.now_ms();
                         let stage_duration_ms =
                             self.clock.monotonic_ms().saturating_sub(chk_started_mono);
@@ -1461,6 +1563,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                         .map(|stop| sanitize_stop(stop, extra_secrets)),
                                     tool_silence: None,
                                     gate_retry,
+                                    tool_extensions,
                                 });
                             };
 
@@ -1952,12 +2055,17 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
 
                 let is_retry =
                     current_cycle > 1 || gate_retries_used.values().any(|&v| v > 0);
-                let prompt = build_prompt(
+                let mut prompt = build_prompt(
                     role_text,
                     stage,
                     &available_reads,
                     &passed_gates,
                     is_retry,
+                );
+                append_stage_budget_prompt(
+                    &mut prompt,
+                    &effective_timeouts,
+                    self.expected_build_secs,
                 );
                 let (candidates, escalated_from_cycle) =
                     select_stage_candidates(stage, current_cycle, &failed_models_in_run);
@@ -1973,6 +2081,8 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     started_now: i64,
                     finished_now: i64,
                     duration_ms: u64,
+                    tool_extensions: Option<u32>,
+                    tool_active_at_timeout: bool,
                 }
 
                 let mut prev_failed_display: Option<String> = None;
@@ -2016,29 +2126,46 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         .saturating_sub(total_queued_ms);
                     let attempt_remaining = max_dur_ms.saturating_sub(attempt_elapsed);
                     let attempt_timeout_ms = stage_timeout_ms.min(attempt_remaining);
+                    let attempt_cap_ms = effective_timeouts
+                        .tool_timeout_cap_secs
+                        .saturating_mul(1000)
+                        .min(attempt_remaining)
+                        .max(attempt_timeout_ms);
+                    let mut budget = ToolTimeoutBudget::new(
+                        Duration::from_millis(attempt_cap_ms),
+                        Duration::from_millis(
+                            effective_timeouts.tool_extension_slice_secs.saturating_mul(1000),
+                        ),
+                    );
                     let stage_started_now = self.clock.now_ms();
                     let stage_started_mono = self.clock.monotonic_ms();
 
-                    let result = self.runner.run(StageRequest {
-                        run_id: &self.config.run_id,
-                        cycle: current_cycle,
-                        exec_seq,
-                        stage,
-                        command_override: None,
-                        choice: Some(choice.clone()),
-                        workspace: self.workspace.path(),
-                        prompt: &prompt,
-                        log_path: &log_path,
-                        limits: Limits {
-                            timeout: Duration::from_millis(attempt_timeout_ms),
-                            stall: Duration::from_millis(stall_ms),
+                    let result = self.runner.run_with_budget(
+                        StageRequest {
+                            run_id: &self.config.run_id,
+                            cycle: current_cycle,
+                            exec_seq,
+                            stage,
+                            command_override: None,
+                            choice: Some(choice.clone()),
+                            workspace: self.workspace.path(),
+                            prompt: &prompt,
+                            log_path: &log_path,
+                            limits: Limits {
+                                timeout: Duration::from_millis(attempt_timeout_ms),
+                                stall: Duration::from_millis(stall_ms),
+                            },
+                            tool_stall: Duration::from_millis(
+                                self.config.workflow.tool_stall_secs.saturating_mul(1000),
+                            ),
+                            cancel: &self.config.cancel,
+                            pulse: &pulse,
                         },
-                        tool_stall: Duration::from_millis(
-                            self.config.workflow.tool_stall_secs.saturating_mul(1000),
-                        ),
-                        cancel: &self.config.cancel,
-                        pulse: &pulse,
-                    });
+                        Some(&mut budget),
+                    );
+                    let tool_extensions =
+                        (budget.extensions_granted > 0).then_some(budget.extensions_granted);
+                    let tool_active_at_timeout = budget.tool_active_at_timeout;
 
                     let stage_finished_now = self.clock.now_ms();
                     let stage_duration_ms =
@@ -2087,6 +2214,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                 .map(|stop| sanitize_stop(stop, extra_secrets)),
                             tool_silence: result.tool_silence,
                             gate_retry: None,
+                            tool_extensions,
                         });
                         drop(guard);
                         end_run(RunStatus::Error, Some(err), None);
@@ -2129,6 +2257,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                 stop: result.stop.map(|stop| sanitize_stop(stop, extra_secrets)),
                                 tool_silence: result.tool_silence,
                                 gate_retry: None,
+                                tool_extensions,
                             });
                         }
 
@@ -2176,6 +2305,8 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         started_now: stage_started_now,
                         finished_now: stage_finished_now,
                         duration_ms: stage_duration_ms,
+                        tool_extensions,
+                        tool_active_at_timeout,
                     });
                     break;
                 }
@@ -2193,6 +2324,8 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     started_now: stage_started_now,
                     finished_now: stage_finished_now,
                     duration_ms: stage_duration_ms,
+                    tool_extensions,
+                    tool_active_at_timeout,
                 }) = settled_attempt
                 else {
                     break;
@@ -2241,6 +2374,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         log_file: Some(log_rel.clone()),
                         tool_silence: result.tool_silence,
                         gate_retry: None,
+                        tool_extensions,
                     });
                 };
 
@@ -2280,10 +2414,12 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     }
                     StageOutcome::TimedOut => {
                         let total_elapsed = self.clock.monotonic_ms().saturating_sub(start_mono_ms);
-                        let timeout_kind = if result
-                            .stop
-                            .as_ref()
-                            .is_some_and(StopDiagnostic::has_open_tool)
+                        let timeout_kind = if tool_active_at_timeout
+                            || tool_extensions.is_some()
+                            || result
+                                .stop
+                                .as_ref()
+                                .is_some_and(StopDiagnostic::has_open_tool)
                         {
                             FailureKind::ToolTimeout
                         } else {
@@ -2872,6 +3008,37 @@ mod tests {
                 .pop_front()
                 .expect("unexpected extra stage execution in ScriptedRunner");
             action(&req)
+        }
+    }
+
+    struct BudgetProbeRunner {
+        seen: Arc<Mutex<Vec<(u64, u64, String)>>>,
+        extensions: u32,
+        tool_active: bool,
+    }
+
+    impl StageRunner for BudgetProbeRunner {
+        fn run(&mut self, _req: StageRequest<'_>) -> StageResult {
+            StageResult::default()
+        }
+
+        fn run_with_budget(
+            &mut self,
+            req: StageRequest<'_>,
+            budget: Option<&mut ToolTimeoutBudget>,
+        ) -> StageResult {
+            let budget = budget.expect("engine passes a tool budget to the runner");
+            self.seen.lock().unwrap().push((
+                req.limits.timeout.as_millis() as u64,
+                budget.cap.as_millis() as u64,
+                req.prompt.to_string(),
+            ));
+            budget.extensions_granted = self.extensions;
+            budget.tool_active_at_timeout = self.tool_active;
+            StageResult {
+                outcome: StageOutcome::TimedOut,
+                ..StageResult::default()
+            }
         }
     }
 
@@ -6473,5 +6640,38 @@ on_fail = "implement"
         let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
         assert_eq!(state.status, RunStatus::Pass);
         assert_eq!(state.current_cycle, 2);
+    }
+
+    #[test]
+    fn expected_build_widens_the_tool_budget_and_the_prompt() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let runner = BudgetProbeRunner {
+            seen: Arc::clone(&seen),
+            extensions: 2,
+            tool_active: true,
+        };
+        let state = Engine::new(
+            make_config(&tmp, wrc_workflow(1)),
+            ws,
+            runner,
+            FakeClock::new(),
+        )
+        .with_expected_build_secs(Some(900))
+        .run();
+
+        assert_eq!(state.status, RunStatus::Escalate);
+        assert_eq!(state.failure_kind, Some(FailureKind::ToolTimeout));
+        assert_eq!(state.executions[0].tool_extensions, Some(2));
+
+        let seen = seen.lock().unwrap();
+        let (model_timeout_ms, cap_ms, prompt) = &seen[0];
+        assert_eq!(*model_timeout_ms, 60_000);
+        assert_eq!(*cap_ms, 900_000);
+        assert!(prompt.contains("## Orçamento da etapa"), "{prompt}");
+        assert!(prompt.contains("`model_timeout`: 1m (60s)"), "{prompt}");
+        assert!(prompt.contains("`tool_timeout_cap`: 15m (900s)"), "{prompt}");
+        assert!(prompt.contains("`expected_build`: 15m (900s)"), "{prompt}");
     }
 }

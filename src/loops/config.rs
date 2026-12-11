@@ -1,6 +1,7 @@
-use crate::loops::workflow::RoleDefaults;
+use crate::loops::workflow::{RoleDefaults, Workflow, MAX_TIMEOUT_SECS};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 pub const DEFAULT_MAX_CONCURRENT: u32 = 2;
@@ -305,17 +306,252 @@ pub enum DirtyTreeCheck {
     FromHead,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ProjectStageTimeoutConfig {
+    #[serde(default)]
+    pub model_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub tool_timeout_cap_secs: Option<u64>,
+    #[serde(default)]
+    pub tool_extension_slice_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProjectTimeoutsConfig {
+    pub defaults: ProjectStageTimeoutConfig,
+    pub stages: BTreeMap<String, ProjectStageTimeoutConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ProjectLoopsConfig {
-    #[serde(default)]
     pub dirty_tree_policy: Option<DirtyTreePolicy>,
-    #[serde(default)]
     pub dirty_tree_ignore: Option<Vec<String>>,
-    #[serde(default)]
     pub build_cache: Option<ProjectBuildCacheConfig>,
-    #[serde(default)]
     pub caches: Option<ProjectCachesConfig>,
+    pub timeouts: ProjectTimeoutsConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum TomlDuration {
+    Int(i64),
+    Str(String),
+}
+
+impl TomlDuration {
+    fn from_toml(key: &str, value: &toml::Value) -> Result<Self> {
+        match value {
+            toml::Value::Integer(v) => Ok(Self::Int(*v)),
+            toml::Value::String(s) => Ok(Self::Str(s.clone())),
+            _ => bail!(
+                "campo '{key}' deve ser uma duração (ex.: '30m') ou segundos inteiros"
+            ),
+        }
+    }
+
+    fn to_secs(&self, key: &str) -> Result<u64> {
+        let secs = match self {
+            Self::Int(v) => u64::try_from(*v)
+                .map_err(|_| anyhow::anyhow!("duração inválida em '{key}': {v}"))?,
+            Self::Str(s) => parse_duration_secs(s)?,
+        };
+        if secs == 0 || secs > MAX_TIMEOUT_SECS {
+            bail!("duração em '{key}' deve estar entre 1 e {MAX_TIMEOUT_SECS} (recebido {secs})");
+        }
+        Ok(secs)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProjectLoopsConfig {
+    #[serde(default)]
+    dirty_tree_policy: Option<DirtyTreePolicy>,
+    #[serde(default)]
+    dirty_tree_ignore: Option<Vec<String>>,
+    #[serde(default)]
+    build_cache: Option<ProjectBuildCacheConfig>,
+    #[serde(default)]
+    caches: Option<ProjectCachesConfig>,
+    #[serde(default)]
+    model_timeout: Option<TomlDuration>,
+    #[serde(default)]
+    stage_timeout_secs: Option<TomlDuration>,
+    #[serde(default)]
+    tool_timeout_cap: Option<TomlDuration>,
+    #[serde(default)]
+    tool_extension_slice: Option<TomlDuration>,
+    #[serde(default)]
+    stages: Option<toml::Value>,
+}
+
+fn parse_stage_timeout_config(
+    label: &str,
+    table: &toml::map::Map<String, toml::Value>,
+) -> Result<ProjectStageTimeoutConfig> {
+    let mut model_timeout = None;
+    let mut explicit_model_timeout = false;
+    let mut timeout_alias = false;
+    let mut tool_timeout_cap = None;
+    let mut tool_extension_slice = None;
+    for (key, value) in table {
+        let dur = TomlDuration::from_toml(key, value)?;
+        match key.as_str() {
+            "model_timeout" => {
+                explicit_model_timeout = true;
+                model_timeout = Some(dur.to_secs(key)?);
+            }
+            "stage_timeout_secs" | "timeout_secs" => {
+                timeout_alias = true;
+                if model_timeout.is_none() {
+                    model_timeout = Some(dur.to_secs(key)?);
+                }
+            }
+            "tool_timeout_cap" => tool_timeout_cap = Some(dur.to_secs(key)?),
+            "tool_extension_slice" => tool_extension_slice = Some(dur.to_secs(key)?),
+            other => bail!("chave desconhecida em '{label}': '{other}'"),
+        }
+    }
+    if explicit_model_timeout && timeout_alias {
+        bail!("'model_timeout' e 'stage_timeout_secs'/'timeout_secs' são mutuamente exclusivos em '{label}'");
+    }
+    if let (Some(cap), Some(model)) = (tool_timeout_cap, model_timeout) {
+        if cap < model {
+            bail!("'tool_timeout_cap' ({cap}) não pode ser menor que 'model_timeout' ({model}) em '{label}'");
+        }
+    }
+    Ok(ProjectStageTimeoutConfig {
+        model_timeout_secs: model_timeout,
+        tool_timeout_cap_secs: tool_timeout_cap,
+        tool_extension_slice_secs: tool_extension_slice,
+    })
+}
+
+pub fn parse_project_loops_config(raw: &str) -> Result<ProjectLoopsConfig> {
+    let parsed: RawProjectLoopsConfig = toml::from_str(raw)?;
+    if parsed.model_timeout.is_some() && parsed.stage_timeout_secs.is_some() {
+        bail!("'model_timeout' e 'stage_timeout_secs' são mutuamente exclusivos");
+    }
+    let mut defaults = ProjectStageTimeoutConfig {
+        model_timeout_secs: parsed
+            .model_timeout
+            .as_ref()
+            .map(|d| d.to_secs("model_timeout"))
+            .transpose()?
+            .or(parsed
+                .stage_timeout_secs
+                .as_ref()
+                .map(|d| d.to_secs("stage_timeout_secs"))
+                .transpose()?),
+        tool_timeout_cap_secs: parsed
+            .tool_timeout_cap
+            .as_ref()
+            .map(|d| d.to_secs("tool_timeout_cap"))
+            .transpose()?,
+        tool_extension_slice_secs: parsed
+            .tool_extension_slice
+            .as_ref()
+            .map(|d| d.to_secs("tool_extension_slice"))
+            .transpose()?,
+    };
+
+    let mut stages = BTreeMap::new();
+    let mut stages_has_model_timeout = false;
+    if let Some(value) = parsed.stages {
+        let table = value
+            .as_table()
+            .ok_or_else(|| anyhow::anyhow!("[stages] deve ser uma tabela"))?;
+        for (key, value) in table {
+            if value.is_table() {
+                let cfg = parse_stage_timeout_config(&format!("stages.{key}"), value.as_table().expect("checked"))?;
+                stages.insert(key.clone(), cfg);
+                continue;
+            }
+            let dur = TomlDuration::from_toml(key, value)?;
+            match key.as_str() {
+                "model_timeout" | "stage_timeout_secs" => {
+                    if stages_has_model_timeout {
+                        bail!("'model_timeout' e 'stage_timeout_secs' são mutuamente exclusivos em [stages]");
+                    }
+                    stages_has_model_timeout = true;
+                    defaults.model_timeout_secs = Some(dur.to_secs(key)?);
+                }
+                "tool_timeout_cap" => defaults.tool_timeout_cap_secs = Some(dur.to_secs(key)?),
+                "tool_extension_slice" => {
+                    defaults.tool_extension_slice_secs = Some(dur.to_secs(key)?);
+                }
+                other => bail!("chave desconhecida em [stages]: '{other}'"),
+            }
+        }
+    }
+    if let (Some(cap), Some(model)) = (defaults.tool_timeout_cap_secs, defaults.model_timeout_secs)
+    {
+        if cap < model {
+            bail!("'tool_timeout_cap' ({cap}) não pode ser menor que 'model_timeout' ({model})");
+        }
+    }
+
+    Ok(ProjectLoopsConfig {
+        dirty_tree_policy: parsed.dirty_tree_policy,
+        dirty_tree_ignore: parsed.dirty_tree_ignore,
+        build_cache: parsed.build_cache,
+        caches: parsed.caches,
+        timeouts: ProjectTimeoutsConfig { defaults, stages },
+    })
+}
+
+/// Applies `.loops/config.toml` timeout defaults and per-stage overrides to a parsed workflow.
+/// `[stages.<id>]` wins over `[stages]`, which wins over the config top level and the workflow.
+pub fn apply_project_timeouts(wf: &mut Workflow, project: &ProjectLoopsConfig) -> Result<()> {
+    let defaults = &project.timeouts.defaults;
+    if let Some(secs) = defaults.model_timeout_secs {
+        wf.stage_timeout_secs = secs;
+    }
+    if let Some(secs) = defaults.tool_timeout_cap_secs {
+        wf.tool_timeout_cap_secs = Some(secs);
+    }
+    if let Some(secs) = defaults.tool_extension_slice_secs {
+        wf.tool_extension_slice_secs = Some(secs);
+    }
+    if let Some(cap) = wf.tool_timeout_cap_secs {
+        if cap < wf.stage_timeout_secs {
+            bail!(
+                "'tool_timeout_cap' ({cap}) não pode ser menor que 'model_timeout' ({})",
+                wf.stage_timeout_secs
+            );
+        }
+    }
+
+    for (stage_id, cfg) in &project.timeouts.stages {
+        let entry = wf.stage_timeouts.entry(stage_id.clone()).or_default();
+        if let Some(secs) = cfg.model_timeout_secs {
+            entry.model_timeout_secs = Some(secs);
+        }
+        if let Some(secs) = cfg.tool_timeout_cap_secs {
+            entry.tool_timeout_cap_secs = Some(secs);
+        }
+        if let Some(secs) = cfg.tool_extension_slice_secs {
+            entry.tool_extension_slice_secs = Some(secs);
+        }
+        let model_timeout = entry
+            .model_timeout_secs
+            .or_else(|| {
+                wf.stages
+                    .iter()
+                    .find(|s| &s.id == stage_id)
+                    .and_then(|s| s.timeout_secs)
+            })
+            .unwrap_or(wf.stage_timeout_secs);
+        if let Some(cap) = entry.tool_timeout_cap_secs {
+            if cap < model_timeout {
+                bail!(
+                    "etapa '{stage_id}': 'tool_timeout_cap' ({cap}) não pode ser menor que 'model_timeout' ({model_timeout})"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -872,7 +1108,7 @@ pub fn load_project_loops_config(repo_root: &Path) -> Result<Option<ProjectLoops
             });
         }
     };
-    let mut parsed: ProjectLoopsConfig = toml::from_str(&raw)
+    let mut parsed = parse_project_loops_config(&raw)
         .with_context(|| format!("configuração inválida em {}", cfg_path.display()))?;
     if let Some(paths) = &parsed.dirty_tree_ignore {
         let normalized = paths
@@ -1580,5 +1816,91 @@ warm_cmds = [
         )
         .unwrap();
         assert!(load_project_loops_config(dir.path()).is_err());
+    }
+
+    #[test]
+    fn parses_project_timeouts_with_stage_precedence() {
+        let raw = r#"
+model_timeout = "30m"
+tool_timeout_cap = "60m"
+tool_extension_slice = "5m"
+
+[stages]
+model_timeout = "20m"
+tool_timeout_cap = "40m"
+tool_extension_slice = "4m"
+
+[stages.implement]
+model_timeout = "10m"
+tool_timeout_cap = "25m"
+tool_extension_slice = "1m"
+"#;
+        let proj = parse_project_loops_config(raw).unwrap();
+        assert_eq!(proj.timeouts.defaults.model_timeout_secs, Some(1200));
+        assert_eq!(proj.timeouts.defaults.tool_timeout_cap_secs, Some(2400));
+        assert_eq!(proj.timeouts.defaults.tool_extension_slice_secs, Some(240));
+        let implement = &proj.timeouts.stages["implement"];
+        assert_eq!(implement.model_timeout_secs, Some(600));
+        assert_eq!(implement.tool_timeout_cap_secs, Some(1500));
+        assert_eq!(implement.tool_extension_slice_secs, Some(60));
+
+        let mut wf = crate::loops::workflow::parse_workflow(
+            r#"
+name = "w"
+stage_timeout_secs = 1800
+max_duration_secs = 7200
+
+[[stages]]
+id = "implement"
+command = "true"
+on_pass = "done"
+on_fail = "implement"
+"#,
+            &crate::loops::workflow::RoleDefaults::new(),
+        )
+        .unwrap();
+        apply_project_timeouts(&mut wf, &proj).unwrap();
+        assert_eq!(wf.stage_timeout_secs, 1200);
+        assert_eq!(wf.tool_timeout_cap_secs, Some(2400));
+        assert_eq!(wf.tool_extension_slice_secs, Some(240));
+        assert_eq!(
+            wf.stage_timeouts["implement"].model_timeout_secs,
+            Some(600)
+        );
+        assert_eq!(
+            wf.stage_timeouts["implement"].tool_timeout_cap_secs,
+            Some(1500)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_project_timeouts() {
+        for raw in [
+            "model_timeout = \"0s\"\n",
+            "model_timeout = \"30m\"\nstage_timeout_secs = 60\n",
+            "tool_timeout_cap = \"30m\"\nmodel_timeout = \"60m\"\n",
+            "[stages]\nbogus = 1\n",
+        ] {
+            assert!(parse_project_loops_config(raw).is_err(), "{raw:?}");
+        }
+
+        let mut wf = crate::loops::workflow::parse_workflow(
+            r#"
+name = "w"
+stage_timeout_secs = 60
+max_duration_secs = 300
+
+[[stages]]
+id = "gate"
+command = "true"
+on_pass = "done"
+on_fail = "gate"
+"#,
+            &crate::loops::workflow::RoleDefaults::new(),
+        )
+        .unwrap();
+        let raw = "tool_timeout_cap = \"30s\"\n";
+        let proj = parse_project_loops_config(raw).unwrap();
+        assert!(apply_project_timeouts(&mut wf, &proj).is_err());
     }
 }
