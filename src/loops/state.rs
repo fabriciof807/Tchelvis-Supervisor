@@ -391,6 +391,72 @@ pub struct ScopeViolationDetail {
     pub suggestion: String,
 }
 
+/// Build-system agnostic "work redone" counters. They make the real gain of the caches
+/// and of resume observable without parsing any compiler-specific log.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReworkMetrics {
+    /// How many `command`/gate stage executions were reruns of a stage already run.
+    pub command_stage_reruns: u64,
+    /// Cache components reused by the run (`build_cache`, `[caches]`, resume inheritance).
+    pub cache_hits: u64,
+    /// Cache components configured but not reusable by the run.
+    pub cache_misses: u64,
+    /// Runs that had to build without any warm cache.
+    pub cold_builds: u64,
+    /// Times the engine had to advance to a new cycle to retry the same work.
+    pub cycle_retries: u64,
+    /// How many resumed runs precede this one in its resume chain (0 for a fresh run).
+    pub resume_chain_depth: u64,
+}
+
+impl ReworkMetrics {
+    pub fn is_zero(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Marks one execution of a `command`/gate stage that had already run in this run.
+    pub fn record_command_stage_rerun(&mut self) {
+        self.command_stage_reruns = self.command_stage_reruns.saturating_add(1);
+    }
+
+    /// Recomputes the counters that can be derived from the execution list, preserving
+    /// the cache/resume values seeded by the caller.
+    pub fn refresh_derived(
+        &mut self,
+        executions: &[Execution],
+        start_cycle: u32,
+        current_cycle: u32,
+    ) {
+        let mut seen_command_stages: Vec<(&str, &str)> = Vec::new();
+        self.command_stage_reruns = 0;
+        for exec in executions.iter().filter(|exec| exec.provider.is_none()) {
+            let key = (
+                exec.stage_id.as_str(),
+                exec.command.as_deref().unwrap_or_default(),
+            );
+            if seen_command_stages.contains(&key) {
+                self.record_command_stage_rerun();
+            } else {
+                seen_command_stages.push(key);
+            }
+        }
+        self.cycle_retries = current_cycle.saturating_sub(start_cycle) as u64;
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.command_stage_reruns = self
+            .command_stage_reruns
+            .saturating_add(other.command_stage_reruns);
+        self.cache_hits = self.cache_hits.saturating_add(other.cache_hits);
+        self.cache_misses = self.cache_misses.saturating_add(other.cache_misses);
+        self.cold_builds = self.cold_builds.saturating_add(other.cold_builds);
+        self.cycle_retries = self.cycle_retries.saturating_add(other.cycle_retries);
+        self.resume_chain_depth = self
+            .resume_chain_depth
+            .saturating_add(other.resume_chain_depth);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(from = "RunStateRaw")]
 pub struct RunState {
@@ -439,6 +505,9 @@ pub struct RunState {
     /// Evidence-based model demotions applied before this run started.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routing_notices: Vec<RoutingNotice>,
+    /// Build-system agnostic work-redone counters for this run.
+    #[serde(default)]
+    pub rework: ReworkMetrics,
     /// Actionable detail for a `scope_violation`; absent for every other failure kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_violation: Option<ScopeViolationDetail>,
@@ -491,6 +560,8 @@ struct RunStateRaw {
     #[serde(default)]
     routing_notices: Vec<RoutingNotice>,
     #[serde(default)]
+    rework: ReworkMetrics,
+    #[serde(default)]
     scope_violation: Option<ScopeViolationDetail>,
 }
 
@@ -523,6 +594,7 @@ impl From<RunStateRaw> for RunState {
             active_stage: raw.active_stage,
             resumed_from: raw.resumed_from,
             routing_notices: raw.routing_notices,
+            rework: raw.rework,
             scope_violation: raw.scope_violation,
         };
         if state.status == RunStatus::Paused && state.failure_kind.is_none() {
@@ -996,6 +1068,7 @@ mod tests {
             active_stage: None,
             resumed_from: None,
             routing_notices: Vec::new(),
+            rework: ReworkMetrics::default(),
             scope_violation: None,
         }
     }
@@ -1143,12 +1216,74 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("state.json.tmp"), "corrupt leftover").unwrap();
 
-        let state = sample_state(RunStatus::Pass);
+        let mut state = sample_state(RunStatus::Pass);
+        state.rework = ReworkMetrics {
+            command_stage_reruns: 3,
+            cache_hits: 2,
+            cache_misses: 1,
+            cold_builds: 1,
+            cycle_retries: 2,
+            resume_chain_depth: 4,
+        };
         save_state(dir.path(), &state).unwrap();
         assert!(!dir.path().join("state.json.tmp").exists());
 
         let loaded = load_state(dir.path()).unwrap();
         assert_eq!(loaded, state);
+        assert_eq!(loaded.rework.command_stage_reruns, 3);
+        assert_eq!(loaded.rework.resume_chain_depth, 4);
+    }
+
+    #[test]
+    fn rework_metrics_derive_command_reruns_and_cycle_retries_without_losing_seeded_cache() {
+        let command_exec = |cycle: u32, stage: &str, command: &str| Execution {
+            cycle,
+            stage_id: stage.to_string(),
+            role: "command".to_string(),
+            provider: None,
+            model: None,
+            model_source: None,
+            command: Some(command.to_string()),
+            fallback_from: None,
+            escalated_from_cycle: None,
+            started_at_ms: 1,
+            finished_at_ms: Some(2),
+            duration_ms: 1,
+            usage: Usage::default(),
+            verdict: None,
+            outcome: "PASS".to_string(),
+            error: None,
+            log_file: None,
+            stop: None,
+            tool_silence: None,
+            gate_retry: None,
+            tool_extensions: None,
+        };
+        let mut rework = ReworkMetrics {
+            cache_hits: 5,
+            cache_misses: 2,
+            cold_builds: 1,
+            resume_chain_depth: 3,
+            ..ReworkMetrics::default()
+        };
+        rework.refresh_derived(
+            &[
+                command_exec(1, "gate", "cargo test"),
+                command_exec(1, "gate", "cargo test"),
+                command_exec(2, "gate", "cargo test"),
+                // Another check of the same gate invocation is not a rerun.
+                command_exec(1, "gate", "cargo clippy"),
+                command_exec(1, "smoke", "smoke.sh"),
+            ],
+            1,
+            2,
+        );
+        assert_eq!(rework.command_stage_reruns, 2);
+        assert_eq!(rework.cycle_retries, 1);
+        assert_eq!(rework.cache_hits, 5);
+        assert_eq!(rework.cache_misses, 2);
+        assert_eq!(rework.cold_builds, 1);
+        assert_eq!(rework.resume_chain_depth, 3);
     }
 
     #[test]

@@ -1,5 +1,7 @@
 use crate::loops::report::{escape_table_cell, format_duration_ms, sanitize_line};
-use crate::loops::state::{sum_usage, CostTotal, Execution, RunState, StopLimit, Total};
+use crate::loops::state::{
+    sum_usage, CostTotal, Execution, ReworkMetrics, RunState, StopLimit, Total,
+};
 use crate::orch::store::{LoopRunHistoryRecord, LoopStageExecutionRecord, OrchStore};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
@@ -793,6 +795,18 @@ pub struct StatsRow {
     pub escalates: usize,
     pub fallbacks: usize,
     pub stalls: StallBreakdown,
+    #[serde(default)]
+    pub command_stage_reruns: u64,
+    #[serde(default)]
+    pub cache_hits: u64,
+    #[serde(default)]
+    pub cache_misses: u64,
+    #[serde(default)]
+    pub cold_builds: u64,
+    #[serde(default)]
+    pub cycle_retries: u64,
+    #[serde(default)]
+    pub resume_chain_depth: u64,
 }
 
 impl StatsRow {
@@ -813,7 +827,26 @@ impl StatsRow {
             escalates: 0,
             fallbacks: 0,
             stalls: StallBreakdown::default(),
+            command_stage_reruns: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+            cold_builds: 0,
+            cycle_retries: 0,
+            resume_chain_depth: 0,
         }
+    }
+
+    fn record_rework(&mut self, rework: &ReworkMetrics) {
+        self.command_stage_reruns = self
+            .command_stage_reruns
+            .saturating_add(rework.command_stage_reruns);
+        self.cache_hits = self.cache_hits.saturating_add(rework.cache_hits);
+        self.cache_misses = self.cache_misses.saturating_add(rework.cache_misses);
+        self.cold_builds = self.cold_builds.saturating_add(rework.cold_builds);
+        self.cycle_retries = self.cycle_retries.saturating_add(rework.cycle_retries);
+        self.resume_chain_depth = self
+            .resume_chain_depth
+            .saturating_add(rework.resume_chain_depth);
     }
 
     fn record_execution(&mut self, exec: &UsageExecutionJson) {
@@ -1023,6 +1056,7 @@ pub struct StatsRun {
     pub duration_ms: u64,
     /// Cycles consumed by the run, used by the cost-benefit report.
     pub cycles: u32,
+    pub rework: ReworkMetrics,
     pub executions: Vec<UsageExecutionJson>,
 }
 
@@ -1037,6 +1071,7 @@ fn stats_run_from_report(report: &UsageReportJson) -> StatsRun {
         started_at_ms: run_started_at_ms(report),
         duration_ms: report.summary.total_duration_ms,
         cycles: report.summary.current_cycle,
+        rework: ReworkMetrics::default(),
         executions: report.executions.clone(),
     }
 }
@@ -1106,6 +1141,11 @@ fn stats_run_from_history(
             .or_else(|| parse_run_id_timestamp_ms(&history.run_id)),
         duration_ms: history.duration_ms,
         cycles: history.current_cycle,
+        rework: history
+            .rework_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default(),
         executions: executions.iter().map(usage_execution_from_stage).collect(),
     }
 }
@@ -1341,6 +1381,8 @@ pub fn compute_loop_stats_with_filter(
             _ => {}
         }
 
+        totals.record_rework(&run.rework);
+
         match by {
             StatsGroupBy::Workflow
             | StatsGroupBy::FailureKind
@@ -1354,6 +1396,7 @@ pub fn compute_loop_stats_with_filter(
                 if is_pass {
                     row.pass_runs += 1;
                 }
+                row.record_rework(&run.rework);
                 for exec in &executions {
                     row.record_execution(exec);
                     totals.record_execution(exec);
@@ -1376,6 +1419,7 @@ pub fn compute_loop_stats_with_filter(
                         if is_pass {
                             row.pass_runs += 1;
                         }
+                        row.record_rework(&run.rework);
                     }
                 }
             }
@@ -1460,7 +1504,7 @@ pub fn render_loop_stats_table(stats: &LoopStats) -> String {
         _ => StatsGroupBy::Workflow.column_header(),
     };
 
-    let format_cells = |row: &StatsRow| -> [String; 10] {
+    let format_cells = |row: &StatsRow| -> [String; 11] {
         [
             row.key.clone(),
             format!("{}/{}", row.pass_runs, row.runs),
@@ -1478,6 +1522,15 @@ pub fn render_loop_stats_table(stats: &LoopStats) -> String {
                 "{}/{}/{}",
                 row.stalls.stall, row.stalls.tool_stall, row.stalls.zero_output
             ),
+            format!(
+                "{}/{}/{}/{}/{}/{}",
+                row.command_stage_reruns,
+                row.cache_hits,
+                row.cache_misses,
+                row.cold_builds,
+                row.cycle_retries,
+                row.resume_chain_depth
+            ),
         ]
     };
 
@@ -1492,12 +1545,13 @@ pub fn render_loop_stats_table(stats: &LoopStats) -> String {
         "Duração".to_string(),
         "G/E/F".to_string(),
         "Stalls (S/T/Z)".to_string(),
+        "Rework (R/H/M/C/Y/D)".to_string(),
     ];
 
-    let mut table_rows: Vec<[String; 10]> = stats.rows.iter().map(format_cells).collect();
+    let mut table_rows: Vec<[String; 11]> = stats.rows.iter().map(format_cells).collect();
     let total_cells = format_cells(&stats.totals);
 
-    let mut widths = [0usize; 10];
+    let mut widths = [0usize; 11];
     for (i, h) in headers.iter().enumerate() {
         widths[i] = widths[i].max(h.chars().count());
     }
@@ -1507,7 +1561,7 @@ pub fn render_loop_stats_table(stats: &LoopStats) -> String {
         }
     }
 
-    let write_line = |out: &mut String, cols: &[String; 10]| {
+    let write_line = |out: &mut String, cols: &[String; 11]| {
         for (i, col) in cols.iter().enumerate() {
             if i > 0 {
                 out.push_str("  ");
@@ -1544,6 +1598,17 @@ pub fn render_loop_stats_table(stats: &LoopStats) -> String {
         "\nStalls: stall={}, tool_stall={}, zero_output={}",
         stats.totals.stalls.stall, stats.totals.stalls.tool_stall, stats.totals.stalls.zero_output,
     );
+    let rework = &stats.totals;
+    let _ = writeln!(
+        out,
+        "Rework: command_stage_reruns={}, cache_hits={}, cache_misses={}, cold_builds={}, cycle_retries={}, resume_chain_depth={}",
+        rework.command_stage_reruns,
+        rework.cache_hits,
+        rework.cache_misses,
+        rework.cold_builds,
+        rework.cycle_retries,
+        rework.resume_chain_depth,
+    );
 
     out
 }
@@ -1572,7 +1637,8 @@ pub fn render_loop_stats_csv(stats: &LoopStats) -> String {
     out.push_str(
         "group_by,key,runs,pass_runs,executions,turns,input_tokens,output_tokens,\
          cache_read_tokens,cache_hit_pct,cost_usd,duration_ms,gate_retries,escalates,\
-         fallbacks,stalls_stall,stalls_tool_stall,stalls_zero_output\n",
+         fallbacks,stalls_stall,stalls_tool_stall,stalls_zero_output,command_stage_reruns,\
+         cache_hits,cache_misses,cold_builds,cycle_retries,resume_chain_depth\n",
     );
     let render = |row: &StatsRow, out: &mut String| {
         let cache = row
@@ -1599,6 +1665,12 @@ pub fn render_loop_stats_csv(stats: &LoopStats) -> String {
             row.stalls.stall.to_string(),
             row.stalls.tool_stall.to_string(),
             row.stalls.zero_output.to_string(),
+            row.command_stage_reruns.to_string(),
+            row.cache_hits.to_string(),
+            row.cache_misses.to_string(),
+            row.cold_builds.to_string(),
+            row.cycle_retries.to_string(),
+            row.resume_chain_depth.to_string(),
         ];
         out.push_str(&csv_row(&fields));
     };
@@ -2127,6 +2199,7 @@ mod tests {
             summary: "ok".to_string(),
             active_stage: None,
             routing_notices: Vec::new(),
+            rework: Default::default(),
             scope_violation: None,
         }
     }
@@ -2977,6 +3050,72 @@ mod tests {
     }
 
     #[test]
+    fn stats_aggregate_and_render_rework_metrics() {
+        let mut first = stats_run("run-rw1", "PASS", None, 1_000, 1, Vec::new());
+        first.rework = ReworkMetrics {
+            command_stage_reruns: 2,
+            cache_hits: 3,
+            cache_misses: 1,
+            cold_builds: 1,
+            cycle_retries: 1,
+            resume_chain_depth: 2,
+        };
+        let mut second = stats_run(
+            "run-rw2",
+            "ERROR",
+            Some("gate_failed"),
+            1_000,
+            1,
+            Vec::new(),
+        );
+        second.rework = ReworkMetrics {
+            command_stage_reruns: 1,
+            cache_hits: 2,
+            cache_misses: 2,
+            cold_builds: 0,
+            cycle_retries: 2,
+            resume_chain_depth: 3,
+        };
+        let stats = compute_loop_stats_with_filter(
+            &[first, second],
+            &StatsFilter::default(),
+            None,
+            StatsGroupBy::Workflow,
+        );
+
+        assert_eq!(stats.totals.command_stage_reruns, 3);
+        assert_eq!(stats.totals.cache_hits, 5);
+        assert_eq!(stats.totals.cache_misses, 3);
+        assert_eq!(stats.totals.cold_builds, 1);
+        assert_eq!(stats.totals.cycle_retries, 3);
+        assert_eq!(stats.totals.resume_chain_depth, 5);
+        let row = stats.rows.iter().find(|row| row.key == "wf").unwrap();
+        assert_eq!(row.command_stage_reruns, 3);
+        assert_eq!(row.cache_hits, 5);
+
+        let table = render_loop_stats_table(&stats);
+        assert!(table.contains("Rework (R/H/M/C/Y/D)"), "{table}");
+        assert!(
+            table.contains(
+                "Rework: command_stage_reruns=3, cache_hits=5, cache_misses=3, cold_builds=1, cycle_retries=3, resume_chain_depth=5"
+            ),
+            "{table}"
+        );
+
+        let csv = render_loop_stats_csv(&stats);
+        assert!(csv.contains("command_stage_reruns"), "{csv}");
+        assert!(
+            csv.contains("3,5,3,1,3,5"),
+            "rework counters missing from TOTAL row: {csv}"
+        );
+
+        let json = serde_json::to_value(&stats).unwrap();
+        assert_eq!(json["totals"]["command_stage_reruns"], 3);
+        assert_eq!(json["totals"]["cache_hits"], 5);
+        assert_eq!(json["totals"]["resume_chain_depth"], 5);
+    }
+
+    #[test]
     fn parse_until_ms_accepts_dates_rfc3339_and_rejects_invalid() {
         let end_of_day = parse_until_ms("2026-12-01").unwrap();
         let midday = parse_until_ms("2026-12-01T12:00:00Z").unwrap();
@@ -3002,6 +3141,7 @@ mod tests {
             started_at_ms: Some(1_000),
             duration_ms,
             cycles,
+            rework: ReworkMetrics::default(),
             executions: execs,
         }
     }

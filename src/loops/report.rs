@@ -1,9 +1,10 @@
 use crate::loops::artifacts::MAX_ARTIFACT_BYTES;
 use crate::loops::state::{
-    redact_loop_text, sanitize_single_line, sum_usage, Execution, RunState, StopLimit,
+    redact_loop_text, sanitize_single_line, sum_usage, Execution, RunState, RunStatus, StopLimit,
 };
 use crate::loops::verdict::MAX_SUMMARY_CHARS;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::ffi::CString;
 use std::fmt::Write as _;
 use std::fs::File;
@@ -174,6 +175,98 @@ fn fence_for(content: &str) -> String {
         }
     }
     "`".repeat(max_run + 1)
+}
+
+/// One row of the chronological timeline shared by `loop report` and `loop inspect`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineEntry {
+    pub cycle: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_retry: Option<u32>,
+    pub stage_id: String,
+    pub role: String,
+    pub provider_model: String,
+    pub outcome: String,
+    pub duration_ms: u64,
+    pub tool_extensions: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalated_from_cycle: Option<u32>,
+}
+
+impl TimelineEntry {
+    pub fn cycle_label(&self) -> String {
+        match self.gate_retry {
+            Some(n) => format!("{} (g{n})", self.cycle),
+            None => self.cycle.to_string(),
+        }
+    }
+}
+
+pub fn timeline_entries(state: &RunState, extra_secrets: &[&str]) -> Vec<TimelineEntry> {
+    state
+        .executions
+        .iter()
+        .map(|exec| {
+            let provider_model = match (exec.provider, exec.model.as_deref()) {
+                (Some(p), Some(m)) if !m.trim().is_empty() => {
+                    format!("{p}:{}", sanitize_line(m, None, extra_secrets))
+                }
+                (Some(p), _) => p.as_str().to_string(),
+                (None, _) => exec
+                    .command
+                    .as_deref()
+                    .map(|c| sanitize_line(c, Some(80), extra_secrets))
+                    .filter(|c| !c.is_empty())
+                    .unwrap_or_else(|| "command".to_string()),
+            };
+            TimelineEntry {
+                cycle: exec.cycle,
+                gate_retry: exec.gate_retry,
+                stage_id: sanitize_line(&exec.stage_id, None, extra_secrets),
+                role: sanitize_line(&exec.role, None, extra_secrets),
+                provider_model,
+                outcome: sanitize_line(&exec.outcome, None, extra_secrets),
+                duration_ms: exec.duration_ms,
+                tool_extensions: exec.tool_extensions.unwrap_or(0),
+                fallback_from: exec
+                    .fallback_from
+                    .as_deref()
+                    .map(|value| sanitize_line(value, None, extra_secrets)),
+                escalated_from_cycle: exec.escalated_from_cycle,
+            }
+        })
+        .collect()
+}
+
+fn render_rework_section(state: &RunState) -> String {
+    let rework = &state.rework;
+    let mut out = String::new();
+    let _ = writeln!(out, "\n## Trabalho refeito\n");
+    let _ = writeln!(
+        out,
+        "- **Etapas `command`/gate reexecutadas:** {}",
+        rework.command_stage_reruns
+    );
+    let _ = writeln!(
+        out,
+        "- **Cache:** {} hit(s), {} miss(es), {} build(s) a frio",
+        rework.cache_hits,
+        rework.cache_misses,
+        rework.cold_builds
+    );
+    let _ = writeln!(
+        out,
+        "- **Retries de ciclo:** {}",
+        rework.cycle_retries
+    );
+    let _ = writeln!(
+        out,
+        "- **Profundidade da cadeia de resume:** {}",
+        rework.resume_chain_depth
+    );
+    out
 }
 
 pub fn render_report(state: &RunState, dir: &Path) -> String {
@@ -400,15 +493,17 @@ pub fn render_report_with_secrets(state: &RunState, dir: &Path, extra_secrets: &
         }
     }
 
+    out.push_str(&render_rework_section(state));
+
     let _ = writeln!(out, "\n## Linha do tempo\n");
     if state.executions.is_empty() {
         let _ = writeln!(out, "(nenhuma etapa executada)");
     } else {
         let _ = writeln!(
             out,
-            "| Ciclo | Estágio | Role | Provider | Modelo | Origem | Turnos | Tokens (In / Out / Cache) | Custo | Duração | Resultado |"
+            "| Ciclo | Estágio | Role | Provider | Modelo | Origem | Turnos | Tokens (In / Out / Cache) | Custo | Duração | Resultado | Extensões |"
         );
-        let _ = writeln!(out, "|---|---|---|---|---|---|---|---|---|---|---|");
+        let _ = writeln!(out, "|---|---|---|---|---|---|---|---|---|---|---|---|");
         for exec in &state.executions {
             let stage_id = escape_table_cell(&sanitize_line(&exec.stage_id, None, extra_secrets));
             let role = escape_table_cell(&sanitize_line(&exec.role, None, extra_secrets));
@@ -473,9 +568,13 @@ pub fn render_report_with_secrets(state: &RunState, dir: &Path, extra_secrets: &
                 Some(n) => format!("{} (g{n})", exec.cycle),
                 None => exec.cycle.to_string(),
             };
+            let extensions = match exec.tool_extensions.unwrap_or(0) {
+                0 => "-".to_string(),
+                n => format!("+{n}"),
+            };
             let _ = writeln!(
                 out,
-                "| {} | `{}` | {} | {} | {} | {} | {} | {} / {} / {} | {} | {} | {} |",
+                "| {} | `{}` | {} | {} | {} | {} | {} | {} / {} / {} | {} | {} | {} | {} |",
                 cycle_label,
                 stage_id,
                 role,
@@ -488,9 +587,49 @@ pub fn render_report_with_secrets(state: &RunState, dir: &Path, extra_secrets: &
                 tok_cache,
                 cost,
                 dur,
-                outcome
+                outcome,
+                extensions
             );
         }
+    }
+
+    let gate_retries = state
+        .executions
+        .iter()
+        .filter(|exec| exec.gate_retry.is_some())
+        .count();
+    let fallbacks = state
+        .executions
+        .iter()
+        .filter(|exec| exec.fallback_from.is_some())
+        .count();
+    let escalates = state
+        .executions
+        .iter()
+        .filter(|exec| exec.escalated_from_cycle.is_some())
+        .count();
+    let extensions_total: u64 = state
+        .executions
+        .iter()
+        .map(|exec| u64::from(exec.tool_extensions.unwrap_or(0)))
+        .sum();
+    let _ = writeln!(
+        out,
+        "\n- **Extensões de timeout concedidas:** {extensions_total}"
+    );
+    let _ = writeln!(
+        out,
+        "- **Retries/fallbacks:** gate_retries={gate_retries}, fallbacks={fallbacks}, escalates={escalates}"
+    );
+    if state.status == RunStatus::Paused {
+        let reason = state
+            .reason
+            .as_deref()
+            .map(|r| sanitize_line(r, None, extra_secrets))
+            .unwrap_or_else(|| "motivo não registrado".to_string());
+        let _ = writeln!(out, "- **Pausas (PAUSED):** run pausada — {reason}");
+    } else {
+        let _ = writeln!(out, "- **Pausas (PAUSED):** nenhuma");
     }
 
     let model_changes: Vec<&Execution> = state
@@ -672,8 +811,8 @@ pub fn render_report_with_secrets(state: &RunState, dir: &Path, extra_secrets: &
 mod tests {
     use super::*;
     use crate::loops::state::{
-        CallerInfo, Execution, FailureKind, RunStatus, StopDiagnostic, StopLimit, StopProcess,
-        ToolSignal, ToolSilence, ToolSource, Usage, LOOP_STATE_SCHEMA_VERSION,
+        CallerInfo, Execution, FailureKind, StopDiagnostic, StopLimit, StopProcess, ToolSignal,
+        ToolSilence, ToolSource, Usage, LOOP_STATE_SCHEMA_VERSION,
     };
 
     fn stopped_state(
@@ -904,6 +1043,7 @@ mod tests {
             active_stage: None,
             resumed_from: None,
             routing_notices: Vec::new(),
+            rework: Default::default(),
             scope_violation: None,
         };
 
@@ -977,6 +1117,7 @@ mod tests {
             active_stage: None,
             resumed_from: None,
             routing_notices: Vec::new(),
+            rework: Default::default(),
             scope_violation: None,
         };
         let md = render_report_with_secrets(&state, tmp.path(), &[secret]);
@@ -1106,6 +1247,7 @@ mod tests {
             active_stage: None,
             resumed_from: None,
             routing_notices: Vec::new(),
+            rework: Default::default(),
             scope_violation: None,
         }
     }
@@ -1309,6 +1451,50 @@ mod tests {
                 "c1-g10-gate.log",
                 "c1-review.md",
             ]
+        );
+    }
+
+    #[test]
+    fn report_renders_rework_timeline_extensions_and_pauses() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = rich_state();
+        state.status = RunStatus::Paused;
+        state.failure_kind = Some(FailureKind::Infra);
+        state.reason = Some("sem espaço em disco".to_string());
+        state.executions[0].tool_extensions = Some(2);
+        state.rework = crate::loops::state::ReworkMetrics {
+            command_stage_reruns: 4,
+            cache_hits: 5,
+            cache_misses: 2,
+            cold_builds: 1,
+            cycle_retries: 3,
+            resume_chain_depth: 2,
+        };
+
+        let md = render_report(&state, tmp.path());
+        assert!(md.contains("## Trabalho refeito"), "{md}");
+        assert!(
+            md.contains("**Etapas `command`/gate reexecutadas:** 4"),
+            "{md}"
+        );
+        assert!(
+            md.contains("**Cache:** 5 hit(s), 2 miss(es), 1 build(s) a frio"),
+            "{md}"
+        );
+        assert!(md.contains("**Retries de ciclo:** 3"), "{md}");
+        assert!(
+            md.contains("**Profundidade da cadeia de resume:** 2"),
+            "{md}"
+        );
+        assert!(md.contains("| Resultado | Extensões |"), "{md}");
+        assert!(md.contains("| +2 |"), "{md}");
+        assert!(
+            md.contains("**Extensões de timeout concedidas:** 2"),
+            "{md}"
+        );
+        assert!(
+            md.contains("**Pausas (PAUSED):** run pausada — sem espaço em disco"),
+            "{md}"
         );
     }
 
