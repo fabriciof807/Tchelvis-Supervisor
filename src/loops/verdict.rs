@@ -77,7 +77,10 @@ mod tests {
             Some(Verdict::Escalate)
         );
         assert_eq!(parse_verdict("`verdict: pass`"), Some(Verdict::Pass));
-        assert_eq!(parse_verdict("`verdict: escalate`"), Some(Verdict::Escalate));
+        assert_eq!(
+            parse_verdict("`verdict: escalate`"),
+            Some(Verdict::Escalate)
+        );
         assert_eq!(
             parse_verdict("Tudo conferido.\nVERDICT: PASS\n\n   \n"),
             Some(Verdict::Pass)

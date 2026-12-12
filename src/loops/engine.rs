@@ -3053,53 +3053,52 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         let max_bytes = stage
                             .max_output_bytes
                             .unwrap_or(DEFAULT_COMMAND_ARTIFACT_BYTES);
-                        let content_res: anyhow::Result<String> = if is_legacy_single
-                            && check_records.len() == 1
-                            && !stage.expect_fail
-                        {
-                            let rec = &check_records[0];
-                            capture_command_artifact(
-                                &rec.log_path,
-                                &rec.log_rel,
-                                max_bytes,
-                                extra_secrets,
-                            )
-                        } else {
-                            let mut parts = Vec::with_capacity(check_records.len());
-                            for rec in &check_records {
-                                let header = match (rec.passed, stage.expect_fail) {
-                                    (true, false) => format!("=== [PASS] {} ===", rec.command),
-                                    (true, true) => format!(
-                                        "=== [PASS expect_fail exit {}] {} ===",
-                                        rec.exit_code, rec.command
-                                    ),
-                                    (false, false) => format!(
-                                        "=== [FAIL exit {}] {} ===",
-                                        rec.exit_code, rec.command
-                                    ),
-                                    (false, true) => format!(
-                                        "=== [FAIL expect_fail got exit 0] {} ===",
-                                        rec.command
-                                    ),
-                                };
-                                let clean_body = sanitize_multiline(&rec.raw_log, extra_secrets);
-                                if clean_body.is_empty() {
-                                    parts.push(header);
-                                } else {
-                                    parts.push(format!("{header}\n{clean_body}"));
+                        let content_res: anyhow::Result<String> =
+                            if is_legacy_single && check_records.len() == 1 && !stage.expect_fail {
+                                let rec = &check_records[0];
+                                capture_command_artifact(
+                                    &rec.log_path,
+                                    &rec.log_rel,
+                                    max_bytes,
+                                    extra_secrets,
+                                )
+                            } else {
+                                let mut parts = Vec::with_capacity(check_records.len());
+                                for rec in &check_records {
+                                    let header = match (rec.passed, stage.expect_fail) {
+                                        (true, false) => format!("=== [PASS] {} ===", rec.command),
+                                        (true, true) => format!(
+                                            "=== [PASS expect_fail exit {}] {} ===",
+                                            rec.exit_code, rec.command
+                                        ),
+                                        (false, false) => format!(
+                                            "=== [FAIL exit {}] {} ===",
+                                            rec.exit_code, rec.command
+                                        ),
+                                        (false, true) => format!(
+                                            "=== [FAIL expect_fail got exit 0] {} ===",
+                                            rec.command
+                                        ),
+                                    };
+                                    let clean_body =
+                                        sanitize_multiline(&rec.raw_log, extra_secrets);
+                                    if clean_body.is_empty() {
+                                        parts.push(header);
+                                    } else {
+                                        parts.push(format!("{header}\n{clean_body}"));
+                                    }
                                 }
-                            }
-                            let consolidated = parts.join("\n\n");
-                            let last_rel = check_records
-                                .last()
-                                .map(|r| r.log_rel.as_str())
-                                .unwrap_or("logs/");
-                            Ok(truncate_sanitized_artifact(
-                                &consolidated,
-                                last_rel,
-                                max_bytes,
-                            ))
-                        };
+                                let consolidated = parts.join("\n\n");
+                                let last_rel = check_records
+                                    .last()
+                                    .map(|r| r.log_rel.as_str())
+                                    .unwrap_or("logs/");
+                                Ok(truncate_sanitized_artifact(
+                                    &consolidated,
+                                    last_rel,
+                                    max_bytes,
+                                ))
+                            };
 
                         match content_res {
                             Ok(content) => {

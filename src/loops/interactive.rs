@@ -764,9 +764,7 @@ impl InteractiveSession {
                 Provider::Claude => "claude terminou sem concluir o turno".to_string(),
                 Provider::Agy => "agy terminou sem concluir o turno".to_string(),
                 Provider::Pi => "pi terminou sem concluir o turno".to_string(),
-                Provider::Opencode => {
-                    "opencode acp terminou sem concluir o turno".to_string()
-                }
+                Provider::Opencode => "opencode acp terminou sem concluir o turno".to_string(),
             })
         } else {
             self.exit_error()
@@ -2203,7 +2201,9 @@ mod tests {
             .expect("session/prompt frame");
         ingest(
             &mut s,
-            &format!(r#"{{"jsonrpc":"2.0","id":{prompt_id},"result":{{"stopReason":"end_turn"}}}}"#),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":{prompt_id},"result":{{"stopReason":"end_turn"}}}}"#
+            ),
         );
         assert!(!s.has_active_turn());
         assert!(s.finish().error.is_none());
@@ -2218,7 +2218,10 @@ mod tests {
 
         let (mut s, _buffer) = session(Provider::Claude, None);
         s.in_turn = true;
-        let error = s.finish().error.expect("missing settled event must be an error");
+        let error = s
+            .finish()
+            .error
+            .expect("missing settled event must be an error");
         assert!(error.contains("result"), "{error}");
     }
 
@@ -2239,14 +2242,8 @@ mod tests {
                 .unwrap();
         }
         let argv = vec![OsString::from("/bin/sh"), script_path.into_os_string()];
-        let mut session = InteractiveSession::spawn(
-            &argv,
-            &[],
-            dir.path(),
-            Provider::Claude,
-            None,
-        )
-        .unwrap();
+        let mut session =
+            InteractiveSession::spawn(&argv, &[], dir.path(), Provider::Claude, None).unwrap();
         session.send_message("prompt").unwrap();
 
         let mut saw_turn_complete = false;
@@ -2268,7 +2265,10 @@ mod tests {
         // Closing stdin lets the fake CLI leave its read loop; `shutdown` must reap it and
         // record a clean exit instead of leaving it behind.
         session.shutdown().unwrap();
-        assert_eq!(session.exit_status.and_then(|status| status.code()), Some(0));
+        assert_eq!(
+            session.exit_status.and_then(|status| status.code()),
+            Some(0)
+        );
         assert!(session.finish().error.is_none());
     }
 
@@ -2286,7 +2286,10 @@ mod tests {
         assert!(s.finish().error.is_none());
 
         s.exit_status = Some(ExitStatus::from_raw(1 << 8));
-        let error = s.finish().error.expect("a nonzero child exit must be an error");
+        let error = s
+            .finish()
+            .error
+            .expect("a nonzero child exit must be an error");
         assert!(error.contains("código de saída 1"), "{error}");
 
         s.exit_status = Some(ExitStatus::from_raw(0));

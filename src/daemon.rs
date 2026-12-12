@@ -1,19 +1,19 @@
 use crate::config::{CockpitConfig, CockpitPaths};
 use crate::herdr::{parse_hc_event_line, FleetTracker, HerdrClient};
-use crate::runtime::polling::PollingEventSource;
-use crate::runtime::select::select_runtime;
-use crate::runtime::Multiplexer;
-use std::sync::Arc;
 use crate::model::{IpcOp, IpcRequest};
 use crate::orch::delivery::{DeliveryScheduler, ScheduleOutcome};
 use crate::orch::reconciler::OrchReconciler;
 use crate::orch::store::OrchStore;
+use crate::runtime::polling::PollingEventSource;
+use crate::runtime::select::select_runtime;
+use crate::runtime::Multiplexer;
 use anyhow::{bail, Context, Result};
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -371,7 +371,15 @@ async fn run_daemon_with_herdr(
     idle_timeout: Duration,
 ) -> Result<()> {
     let runtime: Arc<dyn Multiplexer> = Arc::new(herdr.clone());
-    run_daemon_with_runtime(cfg, paths, custom_socket, runtime, Some(herdr), idle_timeout).await
+    run_daemon_with_runtime(
+        cfg,
+        paths,
+        custom_socket,
+        runtime,
+        Some(herdr),
+        idle_timeout,
+    )
+    .await
 }
 
 pub async fn run_daemon_with_runtime(

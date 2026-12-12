@@ -146,11 +146,7 @@ fn builtin_profile_toml(name: &str) -> Option<&'static str> {
 }
 
 fn validate_profile_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains("..")
-    {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
         bail!("invalid runtime profile name '{name}'");
     }
     Ok(())
@@ -163,17 +159,24 @@ pub fn load_profile(name: &str, config_dir: Option<&Path>) -> Result<RuntimeProf
         let override_path = dir.join("runtimes").join(format!("{name}.toml"));
         if override_path.is_file() {
             let content = std::fs::read_to_string(&override_path).with_context(|| {
-                format!("failed to read runtime profile override {}", override_path.display())
+                format!(
+                    "failed to read runtime profile override {}",
+                    override_path.display()
+                )
             })?;
             return toml::from_str(&content).with_context(|| {
-                format!("failed to parse runtime profile override {}", override_path.display())
+                format!(
+                    "failed to parse runtime profile override {}",
+                    override_path.display()
+                )
             });
         }
     }
 
-    let raw = builtin_profile_toml(name)
-        .ok_or_else(|| anyhow!("unknown runtime profile '{name}'"))?;
-    toml::from_str(raw).with_context(|| format!("failed to parse built-in runtime profile '{name}'"))
+    let raw =
+        builtin_profile_toml(name).ok_or_else(|| anyhow!("unknown runtime profile '{name}'"))?;
+    toml::from_str(raw)
+        .with_context(|| format!("failed to parse built-in runtime profile '{name}'"))
 }
 
 #[cfg(test)]

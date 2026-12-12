@@ -216,7 +216,6 @@ fn watch_one(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::Pane;
     use crate::loops::state::{
         load_state, save_state, CallerInfo, RunState, RunStatus, LOOP_STATE_SCHEMA_VERSION,
     };
@@ -225,6 +224,7 @@ mod tests {
         DispatchContext, DispatchStatus, OrchRun, OrchTask, PointerState,
         RunStatus as OrchRunStatus, TaskStatus,
     };
+    use crate::runtime::Pane;
     use rusqlite::Connection;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};

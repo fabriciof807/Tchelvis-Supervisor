@@ -107,9 +107,7 @@ fn install_file_if_absent(src: &Path, dst: &Path) -> Result<bool> {
     if fs::symlink_metadata(dst).is_ok() {
         return Ok(false);
     }
-    let parent = dst
-        .parent()
-        .context("destino sem diretório pai")?;
+    let parent = dst.parent().context("destino sem diretório pai")?;
     fs::create_dir_all(parent)?;
 
     let file_name = dst
@@ -283,7 +281,10 @@ fn promote_cargo_registry_cache(
     let mut host_index = BTreeMap::new();
     collect_cargo_index_checksums(&home_dir.join(".cargo/registry/index"), &mut host_index);
     let mut overlay_index = BTreeMap::new();
-    collect_cargo_index_checksums(&overlay_cargo_upper.join("registry/index"), &mut overlay_index);
+    collect_cargo_index_checksums(
+        &overlay_cargo_upper.join("registry/index"),
+        &mut overlay_index,
+    );
     let lock_checksums = collect_cargo_lock_checksums(workspace);
 
     let mut stack = vec![PathBuf::new()];
@@ -562,7 +563,9 @@ fn promote_npm_cacache(
             continue;
         }
         let dst = dst_dir.join(&rel_path);
-        let size = fs::symlink_metadata(&full_src).map(|m| m.len()).unwrap_or(0);
+        let size = fs::symlink_metadata(&full_src)
+            .map(|m| m.len())
+            .unwrap_or(0);
         match install_file_if_absent(&full_src, &dst) {
             Ok(true) => {
                 report.promoted_files += 1;
@@ -875,7 +878,10 @@ mod tests {
         assert_eq!(report.rejected_unverified, 1);
 
         let dst_cache = home.join(".cargo/registry/cache/index.crates.io-abc");
-        assert_eq!(fs::read(dst_cache.join("foo-1.0.0.crate")).unwrap(), good_bytes);
+        assert_eq!(
+            fs::read(dst_cache.join("foo-1.0.0.crate")).unwrap(),
+            good_bytes
+        );
         assert!(!dst_cache.join("bad-2.0.0.crate").exists());
         assert!(!dst_cache.join("unknown-0.1.0.crate").exists());
         assert!(!home.join(".cargo/registry/src").exists());

@@ -367,12 +367,23 @@ pub fn run_command(
             detach,
         } => {
             let id = validate_campaign_id(&campaign)?;
-            let options = options_for(repo, state_dir, &id, max_parallel, auto_merge, from_ref.clone())?;
+            let options = options_for(
+                repo,
+                state_dir,
+                &id,
+                max_parallel,
+                auto_merge,
+                from_ref.clone(),
+            )?;
             let repo_canon = fs::canonicalize(repo)
                 .unwrap_or_else(|_| repo.to_path_buf())
                 .to_string_lossy()
                 .to_string();
-            let tickets = store.list_tickets(Some(repo_canon.as_str()), Some(options.feature.as_str()), None)?;
+            let tickets = store.list_tickets(
+                Some(repo_canon.as_str()),
+                Some(options.feature.as_str()),
+                None,
+            )?;
             let cycles = crate::tickets::detect_ticket_cycles(&tickets);
             if !cycles.is_empty() {
                 let formatted: Vec<String> = cycles.iter().map(|c| c.join(" -> ")).collect();
@@ -1234,7 +1245,10 @@ mod tests {
         let state = tmp.path().join("state");
         fs::create_dir_all(&repo).unwrap();
         fs::create_dir_all(&state).unwrap();
-        let repo_canon = fs::canonicalize(&repo).unwrap().to_string_lossy().to_string();
+        let repo_canon = fs::canonicalize(&repo)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
         let store = OrchStore::open_in_memory().unwrap();
         for (id, dep) in [("cyc/01", "cyc/02"), ("cyc/02", "cyc/01")] {
             store
@@ -1322,9 +1336,19 @@ mod tests {
             created_at_ms: 1,
             updated_at_ms: 1,
         };
-        store.create_ticket(&mk("feat/01", TicketStatus::Running, Some("run-live"))).unwrap();
-        store.create_ticket(&mk("feat/02", TicketStatus::NeedsDecision, Some("run-done"))).unwrap();
-        store.create_ticket(&mk("feat/03", TicketStatus::Failed, Some("run-fail"))).unwrap();
+        store
+            .create_ticket(&mk("feat/01", TicketStatus::Running, Some("run-live")))
+            .unwrap();
+        store
+            .create_ticket(&mk(
+                "feat/02",
+                TicketStatus::NeedsDecision,
+                Some("run-done"),
+            ))
+            .unwrap();
+        store
+            .create_ticket(&mk("feat/03", TicketStatus::Failed, Some("run-fail")))
+            .unwrap();
 
         let record = CampaignRecord {
             id: "feat".into(),

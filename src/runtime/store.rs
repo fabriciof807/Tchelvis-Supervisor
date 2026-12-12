@@ -670,7 +670,9 @@ mod tests {
         let t1 = store.ensure_seen("command", "25769803802", 10_000).unwrap();
         assert_eq!(t1, 10_000);
 
-        store.mark_finished("command", "25769803802", 12_000).unwrap();
+        store
+            .mark_finished("command", "25769803802", 12_000)
+            .unwrap();
         let t2 = store.ensure_seen("command", "25769803802", 15_000).unwrap();
         assert_eq!(t2, 10_000);
 

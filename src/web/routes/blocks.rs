@@ -1,6 +1,4 @@
-use crate::loops::workflow::{
-    is_valid_slug, serialize_gate_template, GateMode, GateTemplate,
-};
+use crate::loops::workflow::{is_valid_slug, serialize_gate_template, GateMode, GateTemplate};
 use crate::web::dto::WorkspaceStateDto;
 use crate::web::routes::{atomic_write, run_blocking, RouteError};
 use crate::web::state::{build_workspace_state, WebAppState};

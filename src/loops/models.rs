@@ -1018,14 +1018,8 @@ ladder = ["pi:opencode-go/model-a", "claude:sonnet"]
             },
         );
         let unres = parse_workflow_unresolved(&wf_two_stage(None, None, None)).unwrap();
-        let res = resolve_workflow(
-            unres,
-            WorkflowOrigin::Preset,
-            &[],
-            Some(&project),
-            &global,
-        )
-        .unwrap();
+        let res =
+            resolve_workflow(unres, WorkflowOrigin::Preset, &[], Some(&project), &global).unwrap();
         assert_eq!(res.stages[0].source, ModelSource::ProjectStage);
         assert_eq!(
             res.stages[0].choice.as_ref().unwrap().display(),

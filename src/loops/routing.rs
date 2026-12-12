@@ -83,7 +83,6 @@ fn failure_kind_from_db(raw: Option<&str>) -> Option<FailureKind> {
     })
 }
 
-
 fn is_success(record: &StageExecutionHistoryRecord) -> bool {
     matches!(record.outcome.as_str(), "OK" | "PASS")
 }

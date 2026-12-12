@@ -851,11 +851,12 @@ impl<'a, G: PipelineGitOps, E: PipelineLoopExecutor> PipelineRunner<'a, G, E> {
                     save_pipeline_state(run_dir, state)?;
                 }
                 RunStatus::Error | RunStatus::Escalate | RunStatus::Paused => {
-                    let (outcome_status, policy) = if matches!(result.status, RunStatus::Error | RunStatus::Paused) {
-                        (StepOutcomeStatus::Error, step.on_error)
-                    } else {
-                        (StepOutcomeStatus::Escalate, step.on_escalate)
-                    };
+                    let (outcome_status, policy) =
+                        if matches!(result.status, RunStatus::Error | RunStatus::Paused) {
+                            (StepOutcomeStatus::Error, step.on_error)
+                        } else {
+                            (StepOutcomeStatus::Escalate, step.on_escalate)
+                        };
                     state.steps[idx].status = outcome_status;
                     match policy {
                         FailurePolicy::Pause => {

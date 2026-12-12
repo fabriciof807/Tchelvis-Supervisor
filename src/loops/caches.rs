@@ -267,7 +267,13 @@ pub fn clone_file_cow(src: &Path, dst: &Path) -> io::Result<(CloneMethod, u64)> 
 
     #[cfg(target_os = "linux")]
     {
-        let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE as libc::Ioctl, src_file.as_raw_fd()) };
+        let rc = unsafe {
+            libc::ioctl(
+                dst_file.as_raw_fd(),
+                FICLONE as libc::Ioctl,
+                src_file.as_raw_fd(),
+            )
+        };
         if rc == 0 {
             method = CloneMethod::Reflink;
         } else {
@@ -314,11 +320,7 @@ pub fn probe_reflink_supported(src_dir: &Path, dst_dir: &Path) -> bool {
                 .mode(0o600)
                 .open(&dst_probe)?;
             let rc = unsafe {
-                libc::ioctl(
-                    dst_f.as_raw_fd(),
-                    FICLONE as libc::Ioctl,
-                    src_f.as_raw_fd(),
-                )
+                libc::ioctl(dst_f.as_raw_fd(), FICLONE as libc::Ioctl, src_f.as_raw_fd())
             };
             Ok(rc == 0)
         })();
@@ -355,8 +357,8 @@ fn clone_tree_cow_inner(src: &Path, dst: &Path, stats: &mut CloneStats) -> Resul
     fs::create_dir_all(dst)
         .with_context(|| format!("falha ao criar diretório {}", dst.display()))?;
 
-    for entry in fs::read_dir(src)
-        .with_context(|| format!("falha ao ler diretório {}", src.display()))?
+    for entry in
+        fs::read_dir(src).with_context(|| format!("falha ao ler diretório {}", src.display()))?
     {
         let entry = entry?;
         let sp = entry.path();
@@ -380,7 +382,11 @@ fn clone_tree_cow_inner(src: &Path, dst: &Path, stats: &mut CloneStats) -> Resul
             stats.symlinks_cloned += 1;
         } else if ft.is_file() {
             let (method, sz) = clone_file_cow(&sp, &dp).with_context(|| {
-                format!("falha ao clonar arquivo {} -> {}", sp.display(), dp.display())
+                format!(
+                    "falha ao clonar arquivo {} -> {}",
+                    sp.display(),
+                    dp.display()
+                )
             })?;
             stats.files_cloned += 1;
             stats.bytes_cloned = stats.bytes_cloned.saturating_add(sz);
@@ -397,11 +403,7 @@ fn clone_tree_cow_inner(src: &Path, dst: &Path, stats: &mut CloneStats) -> Resul
 
 /// Merges an optional read-only `lower` directory and a writable `upper` overlay directory
 /// into `dst`, honoring overlayfs whiteouts (char device 0:0) and using CoW reflinks.
-pub fn merge_overlay_tree(
-    lower: Option<&Path>,
-    upper: &Path,
-    dst: &Path,
-) -> Result<CloneStats> {
+pub fn merge_overlay_tree(lower: Option<&Path>, upper: &Path, dst: &Path) -> Result<CloneStats> {
     let mut stats = CloneStats::default();
     if let Some(low) = lower {
         if low.is_dir() {
@@ -688,11 +690,7 @@ pub fn seed_workspace_caches(
             seeded_paths.push(rel.clone());
         } else {
             let st = clone_tree_cow(&src, &dst).with_context(|| {
-                format!(
-                    "falha ao clonar cache '{}' para {}",
-                    rel,
-                    dst.display()
-                )
+                format!("falha ao clonar cache '{}' para {}", rel, dst.display())
             })?;
             clone_stats.merge(&st);
             seeded_paths.push(rel.clone());
@@ -892,13 +890,8 @@ pub fn clone_caches_from_parent_run(
         }
         let src = parent_workspace.join(rel);
         if src.is_dir() {
-            let st = clone_tree_cow(&src, &dst).with_context(|| {
-                format!(
-                    "falha ao herdar cache '{}' de {}",
-                    rel,
-                    src.display()
-                )
-            })?;
+            let st = clone_tree_cow(&src, &dst)
+                .with_context(|| format!("falha ao herdar cache '{}' de {}", rel, src.display()))?;
             report.stats.merge(&st);
             report.inherited_paths.push(rel.clone());
         }
@@ -1151,14 +1144,9 @@ mod tests {
         fs::create_dir_all(p_state.join("home-overlay/00/work")).unwrap();
         fs::create_dir_all(&n_ws).unwrap();
 
-        let rep = clone_caches_from_parent_run(
-            &p_ws,
-            &p_state,
-            &n_ws,
-            &n_state,
-            &["build".to_string()],
-        )
-        .unwrap();
+        let rep =
+            clone_caches_from_parent_run(&p_ws, &p_state, &n_ws, &n_state, &["build".to_string()])
+                .unwrap();
         assert!(rep.any_inherited());
         assert_eq!(rep.inherited_paths, vec!["build"]);
         assert!(rep.inherited_target_overlay);

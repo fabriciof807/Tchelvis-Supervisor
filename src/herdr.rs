@@ -1,9 +1,9 @@
 use crate::model::{sanitize_terminal_text, AgentLifecycle, AttentionState, BlockedKind};
-pub use crate::runtime::{GuardedSendMode, GuardedSendOutcome};
 use crate::runtime::{
     BoxFuture, Capabilities, Multiplexer, Pane, PaneEvent, ProgramState, ProgramStatus,
     RuntimeError, RuntimeInfo, SpawnRequest,
 };
+pub use crate::runtime::{GuardedSendMode, GuardedSendOutcome};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -391,12 +391,15 @@ impl HcTerminal {
 impl From<HcStatus> for ProgramStatus {
     fn from(s: HcStatus) -> Self {
         let state = ProgramState::from_str_lossy(&s.state).unwrap_or(ProgramState::Idle);
-        let kind = s.kind.as_deref().map(|k| match k.trim().to_ascii_lowercase().as_str() {
-            "auth" => BlockedKind::Auth,
-            "permission" => BlockedKind::Permission,
-            "question" => BlockedKind::Question,
-            _ => BlockedKind::Unknown,
-        });
+        let kind = s
+            .kind
+            .as_deref()
+            .map(|k| match k.trim().to_ascii_lowercase().as_str() {
+                "auth" => BlockedKind::Auth,
+                "permission" => BlockedKind::Permission,
+                "question" => BlockedKind::Question,
+                _ => BlockedKind::Unknown,
+            });
         ProgramStatus {
             state,
             kind,
@@ -431,15 +434,11 @@ impl From<HcTerminal> for Pane {
                 Some(ps)
             }
         });
-        let (
-            first_message_sent,
-            first_message_started,
-            first_message_turn,
-            first_message_reason,
-        ) = match term.first_message {
-            Some(fm) => (Some(fm.sent), fm.started, fm.turn, fm.reason),
-            None => (None, None, None, None),
-        };
+        let (first_message_sent, first_message_started, first_message_turn, first_message_reason) =
+            match term.first_message {
+                Some(fm) => (Some(fm.sent), fm.started, fm.turn, fm.reason),
+                None => (None, None, None, None),
+            };
         Pane {
             id: term.address,
             name: term.name,
@@ -659,13 +658,11 @@ impl FleetTracker {
                     "foreground" => {
                         if let Ok(fg) = serde_json::from_value::<HcForeground>(data) {
                             let entry =
-                                self.terminals
-                                    .entry(addr.clone())
-                                    .or_insert_with(|| Pane {
-                                        id: addr,
-                                        state_raw: "live".into(),
-                                        ..Default::default()
-                                    });
+                                self.terminals.entry(addr.clone()).or_insert_with(|| Pane {
+                                    id: addr,
+                                    state_raw: "live".into(),
+                                    ..Default::default()
+                                });
                             entry.foreground_name = fg.name;
                             entry.foreground_argv = fg.argv;
                             entry.foreground_cwd = fg.cwd;
@@ -675,14 +672,11 @@ impl FleetTracker {
                         false
                     }
                     "status" => {
-                        let entry =
-                            self.terminals
-                                .entry(addr.clone())
-                                .or_insert_with(|| Pane {
-                                    id: addr.clone(),
-                                    state_raw: "live".into(),
-                                    ..Default::default()
-                                });
+                        let entry = self.terminals.entry(addr.clone()).or_insert_with(|| Pane {
+                            id: addr.clone(),
+                            state_raw: "live".into(),
+                            ..Default::default()
+                        });
                         if data.is_null() {
                             entry.status = None;
                         } else if let Ok(st) = serde_json::from_value::<HcStatus>(data) {
@@ -729,13 +723,11 @@ impl FleetTracker {
                         if let Ok(labels) = serde_json::from_value::<BTreeMap<String, String>>(data)
                         {
                             let entry =
-                                self.terminals
-                                    .entry(addr.clone())
-                                    .or_insert_with(|| Pane {
-                                        id: addr,
-                                        state_raw: "live".into(),
-                                        ..Default::default()
-                                    });
+                                self.terminals.entry(addr.clone()).or_insert_with(|| Pane {
+                                    id: addr,
+                                    state_raw: "live".into(),
+                                    ..Default::default()
+                                });
                             entry.labels = labels;
                             return true;
                         }
@@ -1689,12 +1681,7 @@ impl Multiplexer for HerdrClient {
         mode: GuardedSendMode,
         timeout: Duration,
     ) -> BoxFuture<'a, Option<GuardedSendOutcome>> {
-        Box::pin(async move {
-            Some(
-                self.send_guarded_with_mode(id, text, mode, timeout)
-                    .await,
-            )
-        })
+        Box::pin(async move { Some(self.send_guarded_with_mode(id, text, mode, timeout).await) })
     }
 }
 

@@ -165,10 +165,7 @@ fn serialize_loop_to_toml(input: &LoopTomlInput) -> Result<String, RouteError> {
         out.push_str("\n[[stages]]\n");
         out.push_str(&format!("id = {}\n", toml_quote(&st.id)));
         let is_gate = st.is_gate
-            || st
-                .command
-                .as_deref()
-                .is_some_and(|c| !c.trim().is_empty())
+            || st.command.as_deref().is_some_and(|c| !c.trim().is_empty())
             || !st.checks.is_empty();
 
         if is_gate {
