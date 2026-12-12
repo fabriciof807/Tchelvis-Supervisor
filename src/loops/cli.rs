@@ -18,11 +18,10 @@ use crate::loops::caches::{
 };
 use crate::loops::config::{
     allow_unsandboxed_warning, build_cache_warning, check_home_ro_does_not_reach,
-    effective_max_project_size_bytes, load_project_loops_config,
-    parse_loops_config, BuildCacheConfig, BuildCachePromote,
-    DirtyTreeCheck, LoopsConfig, PreflightConfig, PreflightMode, ProjectCachesConfig,
-    RetentionConfig, RoutingConfig, SandboxConfig, DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_HEAVY,
-    DEFAULT_WARN_BEFORE_TIMEOUT_SECS,
+    effective_max_project_size_bytes, load_project_loops_config, parse_loops_config,
+    BuildCacheConfig, BuildCachePromote, DirtyTreeCheck, LoopsConfig, PreflightConfig,
+    PreflightMode, ProjectCachesConfig, RetentionConfig, RoutingConfig, SandboxConfig,
+    DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_HEAVY, DEFAULT_WARN_BEFORE_TIMEOUT_SECS,
 };
 use crate::loops::disk::{
     apply_on_finish_retention, check_min_free_disk, format_bytes_human, free_disk_bytes,
@@ -7525,12 +7524,10 @@ fn check_project_size_quota(
         )));
     }
     if used.saturating_mul(10) >= limit.saturating_mul(9) {
+        let percent = format!("{:.0}%", (used as f64 / limit as f64) * 100.0);
         eprintln!(
             "aviso: projeto em {} da cota de disco ({} de {}); considere rodar 'tchelvis loop gc'",
-            format!(
-                "{:.0}%",
-                (used as f64 / limit as f64) * 100.0
-            ),
+            percent,
             format_bytes_human(used),
             format_bytes_human(limit)
         );
@@ -10424,7 +10421,10 @@ mod tests {
         )
         .unwrap();
 
-        assert!(!workspace.exists(), "merged ticket must release its run state");
+        assert!(
+            !workspace.exists(),
+            "merged ticket must release its run state"
+        );
         assert!(store.get_loop(run_id).unwrap().is_some());
         assert_eq!(
             store.get_ticket(&ticket.id).unwrap().unwrap().status,
@@ -10447,10 +10447,16 @@ mod tests {
         store.register_loop(&reg).unwrap();
         let state = paths.state_dir.join("loops").join(run_id);
         fs::create_dir_all(state.join("workspace/target")).unwrap();
-        fs::write(state.join("workspace/target/blob.bin"), vec![7u8; 64 * 1024]).unwrap();
+        fs::write(
+            state.join("workspace/target/blob.bin"),
+            vec![7u8; 64 * 1024],
+        )
+        .unwrap();
 
-        let mut retention = RetentionConfig::default();
-        retention.max_project_size_bytes = Some(1024);
+        let mut retention = RetentionConfig {
+            max_project_size_bytes: Some(1024),
+            ..Default::default()
+        };
         let err = check_project_size_quota(&paths, &retention, &repo, None).unwrap_err();
         assert!(err.message.contains("max_project_size"), "{}", err.message);
         assert!(
@@ -11002,14 +11008,9 @@ mod tests {
     fn loop_run_parses_smoke_flag() {
         use clap::Parser;
 
-        let parsed =
-            TestLoopCli::try_parse_from(["loop", "run", "wf", "task", "--smoke"]).unwrap();
-        assert!(matches!(
-            parsed.cmd,
-            LoopCommands::Run { smoke: true, .. }
-        ));
-        let default =
-            TestLoopCli::try_parse_from(["loop", "run", "wf", "task"]).unwrap();
+        let parsed = TestLoopCli::try_parse_from(["loop", "run", "wf", "task", "--smoke"]).unwrap();
+        assert!(matches!(parsed.cmd, LoopCommands::Run { smoke: true, .. }));
+        let default = TestLoopCli::try_parse_from(["loop", "run", "wf", "task"]).unwrap();
         assert!(matches!(
             default.cmd,
             LoopCommands::Run { smoke: false, .. }

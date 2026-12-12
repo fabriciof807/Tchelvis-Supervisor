@@ -1562,7 +1562,11 @@ timeout = "5s"
             .parse()
             .unwrap();
         assert!(
-            !crate::loops::watch::ProcTable::is_alive(&crate::loops::watch::LinuxProcTable, pid, None),
+            !crate::loops::watch::ProcTable::is_alive(
+                &crate::loops::watch::LinuxProcTable,
+                pid,
+                None
+            ),
             "background child {pid} survived after start_cmd exited"
         );
     }

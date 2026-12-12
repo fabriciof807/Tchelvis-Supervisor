@@ -252,15 +252,9 @@ fn render_rework_section(state: &RunState) -> String {
     let _ = writeln!(
         out,
         "- **Cache:** {} hit(s), {} miss(es), {} build(s) a frio",
-        rework.cache_hits,
-        rework.cache_misses,
-        rework.cold_builds
+        rework.cache_hits, rework.cache_misses, rework.cold_builds
     );
-    let _ = writeln!(
-        out,
-        "- **Retries de ciclo:** {}",
-        rework.cycle_retries
-    );
+    let _ = writeln!(out, "- **Retries de ciclo:** {}", rework.cycle_retries);
     let _ = writeln!(
         out,
         "- **Profundidade da cadeia de resume:** {}",

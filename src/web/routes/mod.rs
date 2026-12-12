@@ -45,13 +45,7 @@ impl From<anyhow::Error> for RouteError {
 }
 
 pub fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
-    (
-        status,
-        Json(ApiError {
-            error: msg.into(),
-        }),
-    )
-        .into_response()
+    (status, Json(ApiError { error: msg.into() })).into_response()
 }
 
 pub async fn run_blocking<T, F>(f: F) -> Result<T, Response>
@@ -132,15 +126,8 @@ pub fn atomic_write(path: &Path, content: &[u8]) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("path has no parent directory: {}", path.display()))?;
     fs::create_dir_all(parent)?;
 
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    let tmp_name = format!(
-        ".{file_name}.tmp.{}.{}",
-        std::process::id(),
-        unix_now_ms()
-    );
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp_name = format!(".{file_name}.tmp.{}.{}", std::process::id(), unix_now_ms());
     let tmp_path = parent.join(tmp_name);
 
     if let Err(err) = fs::write(&tmp_path, content) {

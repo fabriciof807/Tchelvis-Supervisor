@@ -821,13 +821,7 @@ impl BwrapSandbox {
     ) -> Result<SandboxedCommand> {
         let env_pairs = current_env_pairs();
         let clean_env = build_clean_env(&self.env_pass, &env_pairs);
-        self.wrap_clean_opts_display(
-            argv,
-            workspace,
-            clean_env,
-            self.command_network,
-            x11_dir,
-        )
+        self.wrap_clean_opts_display(argv, workspace, clean_env, self.command_network, x11_dir)
     }
 
     fn wrap_clean_opts_display(
@@ -1041,26 +1035,28 @@ impl BwrapSandbox {
                             upper.display()
                         )
                     })?;
-                    fs::set_permissions(&upper, fs::Permissions::from_mode(0o700))
-                        .with_context(|| {
+                    fs::set_permissions(&upper, fs::Permissions::from_mode(0o700)).with_context(
+                        || {
                             format!(
                                 "falha ao ajustar permissões do build_cache em {}",
                                 upper.display()
                             )
-                        })?;
+                        },
+                    )?;
                     fs::create_dir_all(&work).with_context(|| {
                         format!(
                             "falha ao criar diretório work do build_cache em {}",
                             work.display()
                         )
                     })?;
-                    fs::set_permissions(&work, fs::Permissions::from_mode(0o700))
-                        .with_context(|| {
+                    fs::set_permissions(&work, fs::Permissions::from_mode(0o700)).with_context(
+                        || {
                             format!(
                                 "falha ao ajustar permissões do build_cache em {}",
                                 work.display()
                             )
-                        })?;
+                        },
+                    )?;
                     wrapped.push(OsString::from("--overlay-src"));
                     wrapped.push(lower.into_os_string());
                     wrapped.push(OsString::from("--overlay"));
@@ -1076,13 +1072,14 @@ impl BwrapSandbox {
                             upper.display()
                         )
                     })?;
-                    fs::set_permissions(&upper, fs::Permissions::from_mode(0o700))
-                        .with_context(|| {
+                    fs::set_permissions(&upper, fs::Permissions::from_mode(0o700)).with_context(
+                        || {
                             format!(
                                 "falha ao ajustar permissões do build_cache em {}",
                                 upper.display()
                             )
-                        })?;
+                        },
+                    )?;
                     wrapped.push(OsString::from("--bind"));
                     wrapped.push(upper.into_os_string());
                     wrapped.push(bc.mount_point.as_os_str().to_os_string());
@@ -3126,7 +3123,7 @@ mod tests {
         let bind_pos = with_display
             .argv
             .windows(2)
-            .position(|w| w[0] == OsString::from("--ro-bind-try") && w[1] == x11.as_os_str())
+            .position(|w| w[0] == "--ro-bind-try" && w[1] == x11.as_os_str())
             .expect("x11 bind");
         assert!(tmpfs_pos < bind_pos, "X11 bind must follow the /tmp tmpfs");
 
@@ -3315,14 +3312,13 @@ mod tests {
 
         // 2. No lower + overlay_root -> --bind upper mount_point.
         let cold_root = state.join("loops/run-cold/target-overlay");
-        let sb_cold = BwrapSandbox::new(vec![], vec![], state.clone()).with_build_cache(
-            BuildCacheMount {
+        let sb_cold =
+            BwrapSandbox::new(vec![], vec![], state.clone()).with_build_cache(BuildCacheMount {
                 env_var: "CUSTOM_TARGET_DIR".into(),
                 mount_point: mount_point.clone(),
                 lower_dir: None,
                 overlay_root: Some(cold_root.clone()),
-            },
-        );
+            });
         let cmd_cold = sb_cold.wrap_with_env(&argv, &ws, &env).unwrap();
         assert!(cmd_cold.argv.windows(3).any(|w| w
             == [
@@ -3340,14 +3336,13 @@ mod tests {
         );
 
         // 3. Lower + no overlay_root -> --overlay-src / --tmp-overlay.
-        let sb_tmp = BwrapSandbox::new(vec![], vec![], state.clone()).with_build_cache(
-            BuildCacheMount {
+        let sb_tmp =
+            BwrapSandbox::new(vec![], vec![], state.clone()).with_build_cache(BuildCacheMount {
                 env_var: "CARGO_TARGET_DIR".into(),
                 mount_point: mount_point.clone(),
                 lower_dir: Some(lower.clone()),
                 overlay_root: None,
-            },
-        );
+            });
         let cmd_tmp = sb_tmp.wrap_with_env(&argv, &ws, &env).unwrap();
         assert!(cmd_tmp.argv.windows(4).any(|w| w
             == [
@@ -3393,14 +3388,13 @@ mod tests {
         let mount = PathBuf::from(crate::loops::build_cache::BUILD_CACHE_MOUNT_POINT);
         let env = [("HOME", home.to_str().unwrap()), ("PATH", "/usr/bin:/bin")];
 
-        let sb_a = BwrapSandbox::new(vec![], vec![], state.clone()).with_build_cache(
-            BuildCacheMount {
+        let sb_a =
+            BwrapSandbox::new(vec![], vec![], state.clone()).with_build_cache(BuildCacheMount {
                 env_var: "CARGO_TARGET_DIR".into(),
                 mount_point: mount.clone(),
                 lower_dir: Some(lower.clone()),
                 overlay_root: Some(ov_a.clone()),
-            },
-        );
+            });
         let sb_b = BwrapSandbox::new(vec![], vec![], state).with_build_cache(BuildCacheMount {
             env_var: "CARGO_TARGET_DIR".into(),
             mount_point: mount,
@@ -3417,14 +3411,22 @@ mod tests {
 
         let cmd_a = sb_a
             .wrap_command_with_env(
-                &[OsString::from("/bin/sh"), OsString::from("-c"), OsString::from(script_a)],
+                &[
+                    OsString::from("/bin/sh"),
+                    OsString::from("-c"),
+                    OsString::from(script_a),
+                ],
                 &ws_a,
                 &env,
             )
             .unwrap();
         let cmd_b = sb_b
             .wrap_command_with_env(
-                &[OsString::from("/bin/sh"), OsString::from("-c"), OsString::from(script_b)],
+                &[
+                    OsString::from("/bin/sh"),
+                    OsString::from("-c"),
+                    OsString::from(script_b),
+                ],
                 &ws_b,
                 &env,
             )
@@ -3451,12 +3453,26 @@ mod tests {
 
         let out_a = h_a.join().unwrap();
         let out_b = h_b.join().unwrap();
-        assert!(out_a.status.success(), "run A failed: {}", String::from_utf8_lossy(&out_a.stderr));
-        assert!(out_b.status.success(), "run B failed: {}", String::from_utf8_lossy(&out_b.stderr));
+        assert!(
+            out_a.status.success(),
+            "run A failed: {}",
+            String::from_utf8_lossy(&out_a.stderr)
+        );
+        assert!(
+            out_b.status.success(),
+            "run B failed: {}",
+            String::from_utf8_lossy(&out_b.stderr)
+        );
         assert!(!lower.join("only-a.txt").exists());
         assert!(!lower.join("only-b.txt").exists());
-        assert_eq!(fs::read_to_string(ov_a.join("upper/only-a.txt")).unwrap(), "from-a");
-        assert_eq!(fs::read_to_string(ov_b.join("upper/only-b.txt")).unwrap(), "from-b");
+        assert_eq!(
+            fs::read_to_string(ov_a.join("upper/only-a.txt")).unwrap(),
+            "from-a"
+        );
+        assert_eq!(
+            fs::read_to_string(ov_b.join("upper/only-b.txt")).unwrap(),
+            "from-b"
+        );
         assert!(!ov_a.join("upper/only-b.txt").exists());
         assert!(!ov_b.join("upper/only-a.txt").exists());
     }

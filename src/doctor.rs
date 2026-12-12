@@ -1,10 +1,10 @@
 use crate::assets::{asset_sha256, CLAUDE_HOOK_SH, SHELL_SH};
 use crate::config::{CockpitConfig, CockpitPaths};
 use crate::logging::redact_secrets;
-use crate::runtime::select::select_runtime;
 use crate::orch::preamble::{
     orchestration_opencode_command_markdown, orchestration_skill_file_markdown, ORCH_SKILL_NAME,
 };
+use crate::runtime::select::select_runtime;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -125,7 +125,11 @@ pub async fn run_doctor(
         let (available, detail) = caps.diagnose();
         checks.push(DoctorCheck {
             name: "smoke_display".into(),
-            status: if available { "ok".into() } else { "warn".into() },
+            status: if available {
+                "ok".into()
+            } else {
+                "warn".into()
+            },
             detail,
         });
     }

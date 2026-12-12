@@ -1171,10 +1171,9 @@ impl Workspace for GitWorkspace {
                     excludes_path.display()
                 )
             })?;
-            add_cmd.arg("-c").arg(format!(
-                "core.excludesFile={}",
-                excludes_path.display()
-            ));
+            add_cmd
+                .arg("-c")
+                .arg(format!("core.excludesFile={}", excludes_path.display()));
         }
         add_cmd.args(["add", "-A", "--", ".", ":!.tchelvis-loop"]);
         run_git_checked(add_cmd, "falha no snapshot (git add)")?;

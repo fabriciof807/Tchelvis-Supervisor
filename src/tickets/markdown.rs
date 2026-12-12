@@ -613,7 +613,10 @@ pub fn patch_ticket_file(path: &Path, patch: &TicketFilePatch) -> Result<()> {
             .blocked_by
             .as_ref()
             .map(|v| (&["blocked_by", "depends_on"][..], list(v))),
-        patch.files.as_ref().map(|v| (&["files", "owns"][..], list(v))),
+        patch
+            .files
+            .as_ref()
+            .map(|v| (&["files", "owns"][..], list(v))),
         patch.workflow.as_ref().map(|v| {
             (
                 &["workflow", "loop", "loop_profile"][..],

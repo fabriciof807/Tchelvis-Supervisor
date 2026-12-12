@@ -1857,9 +1857,7 @@ pub fn compute_cost_benefit(
             | StatsGroupBy::Project
             | StatsGroupBy::Campaign => {
                 let key = run_group_key(run, by);
-                let row = rows_map
-                    .entry(key.clone())
-                    .or_default();
+                let row = rows_map.entry(key.clone()).or_default();
                 row.add_run(is_pass, run.duration_ms, run.cycles);
                 row.add_failure(run.failure_kind.as_deref());
                 for exec in &executions {
@@ -1877,15 +1875,11 @@ pub fn compute_cost_benefit(
                         entry.2 = true;
                     }
                     let failure = exec_failure_label(exec).map(str::to_string);
-                    let row = rows_map
-                        .entry(execution_group_key(exec, by))
-                        .or_default();
+                    let row = rows_map.entry(execution_group_key(exec, by)).or_default();
                     row.add_failure(failure.as_deref());
                 }
                 for (key, (_duration, cost, cost_seen)) in per_run {
-                    let row = rows_map
-                        .entry(key.clone())
-                        .or_default();
+                    let row = rows_map.entry(key.clone()).or_default();
                     row.add_run(is_pass, run.duration_ms, run.cycles);
                     if cost_seen {
                         row.add_cost(Some(cost));

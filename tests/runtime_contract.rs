@@ -19,7 +19,10 @@ async fn run_contract_suite(mux: &dyn Multiplexer, workdir: &Path) {
         })
         .await
         .expect("spawn should succeed");
-    assert!(!spawned.id.is_empty(), "spawned pane id should be non-empty");
+    assert!(
+        !spawned.id.is_empty(),
+        "spawned pane id should be non-empty"
+    );
 
     let panes = mux.list().await.expect("list should succeed");
     assert!(
@@ -46,9 +49,7 @@ async fn run_contract_suite(mux: &dyn Multiplexer, workdir: &Path) {
         );
     }
 
-    mux.close(&spawned.id)
-        .await
-        .expect("close should succeed");
+    mux.close(&spawned.id).await.expect("close should succeed");
 
     let panes_after = mux.list().await.expect("list after close should succeed");
     let still_live = panes_after

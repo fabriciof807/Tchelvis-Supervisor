@@ -13,12 +13,13 @@ use crate::loops::workflow::{
 };
 use crate::orch::store::OrchStore;
 use crate::tui::launch::{ProcessSpawner, Spawner};
-use crate::tui::projects::{canonical_or_normalized, discover_projects, project_of_run, ProjectKey};
+use crate::tui::projects::{
+    canonical_or_normalized, discover_projects, project_of_run, ProjectKey,
+};
 use crate::web::dto::{
-    AssistantMessageDto, GateTemplateDefDto, LoopDefDto, LoopRunRecordDto,
-    LoopStageExecutionDto, LoopValidationReportDto, ProjectInfoDto, RoleDefDto, RunLogEntryDto,
-    StageDefDto, ValidationIssueDto, WorkflowDefDto, WorkflowRunStateDto, WorkflowStepDefDto,
-    WorkspaceStateDto,
+    AssistantMessageDto, GateTemplateDefDto, LoopDefDto, LoopRunRecordDto, LoopStageExecutionDto,
+    LoopValidationReportDto, ProjectInfoDto, RoleDefDto, RunLogEntryDto, StageDefDto,
+    ValidationIssueDto, WorkflowDefDto, WorkflowRunStateDto, WorkflowStepDefDto, WorkspaceStateDto,
 };
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -94,8 +95,12 @@ pub fn build_workspace_state(state: &WebAppState) -> Result<WorkspaceStateDto> {
 
     let ticket_roots: Vec<String> = tickets.iter().map(|t| t.repo_root.clone()).collect();
     let run_dirs: Vec<String> = raw_runs.iter().map(|r| r.dir.clone()).collect();
-    let configured_projects: Vec<PathBuf> =
-        state.config.projects.iter().map(|p| p.path.clone()).collect();
+    let configured_projects: Vec<PathBuf> = state
+        .config
+        .projects
+        .iter()
+        .map(|p| p.path.clone())
+        .collect();
 
     let projects = discover_projects(
         &canonical_current,
@@ -278,7 +283,7 @@ fn read_capped_utf8(path: &Path, max_bytes: usize) -> Option<String> {
             break;
         }
         total += n;
-        if total >= max_bytes + 1 {
+        if total > max_bytes {
             break;
         }
     }

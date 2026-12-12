@@ -273,9 +273,7 @@ pub fn parse_size_bytes(raw: &str) -> Result<u64> {
     if s.is_empty() {
         bail!("tamanho vazio");
     }
-    let split = s
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(s.len());
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let (num_str, unit_raw) = s.split_at(split);
     if num_str.is_empty() {
         bail!("tamanho inválido '{raw}'");
@@ -307,9 +305,7 @@ pub fn parse_duration_secs(raw: &str) -> Result<u64> {
     if s.is_empty() {
         bail!("duração vazia");
     }
-    let split = s
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(s.len());
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let (num_str, unit_raw) = s.split_at(split);
     if num_str.is_empty() {
         bail!("duração inválida '{raw}'");
@@ -433,11 +429,7 @@ impl Default for CampaignAutoMergeConfig {
 impl CampaignAutoMergeConfig {
     /// Refuses branches a campaign must never write to and fills in the campaign branch when
     /// `into` is omitted. The returned branch is already normalized (no `refs/heads/`).
-    pub fn effective_into(
-        &self,
-        campaign_id: &str,
-        integration_prefix: &str,
-    ) -> Result<String> {
+    pub fn effective_into(&self, campaign_id: &str, integration_prefix: &str) -> Result<String> {
         let prefix = normalize_integration_prefix(integration_prefix)?;
         let raw = self
             .into
@@ -521,7 +513,11 @@ pub fn normalize_integration_prefix(raw: &str) -> Result<String> {
     if trimmed.is_empty() || trimmed.contains('\0') {
         bail!("prefixo de integração inválido: '{raw}'");
     }
-    if trimmed == "main" || trimmed == "master" || trimmed == "refs/heads/main" || trimmed == "refs/heads/master" {
+    if trimmed == "main"
+        || trimmed == "master"
+        || trimmed == "refs/heads/main"
+        || trimmed == "refs/heads/master"
+    {
         bail!("prefixo de integração não pode apontar para main/master: '{raw}'");
     }
     let candidate = trimmed
@@ -547,9 +543,7 @@ pub fn validate_integration_branch(raw: &str, integration_prefix: &str) -> Resul
     }
     validate_git_branch_component(branch)?;
     if !branch.starts_with(&prefix) || branch.len() == prefix.len() {
-        bail!(
-            "branch de integração '{branch}' está fora do prefixo configurado '{prefix}'"
-        );
+        bail!("branch de integração '{branch}' está fora do prefixo configurado '{prefix}'");
     }
     Ok(branch.to_string())
 }
@@ -559,9 +553,7 @@ fn validate_git_branch_component(branch: &str) -> Result<()> {
         bail!("branch git inválida: '{branch}'");
     }
     if branch.contains(|c: char| {
-        c.is_whitespace()
-            || c.is_control()
-            || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        c.is_whitespace() || c.is_control() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
     }) || branch.contains("..")
         || branch.contains("@{")
         || branch == "."
@@ -648,9 +640,7 @@ impl TomlDuration {
         match value {
             toml::Value::Integer(v) => Ok(Self::Int(*v)),
             toml::Value::String(s) => Ok(Self::Str(s.clone())),
-            _ => bail!(
-                "campo '{key}' deve ser uma duração (ex.: '30m') ou segundos inteiros"
-            ),
+            _ => bail!("campo '{key}' deve ser uma duração (ex.: '30m') ou segundos inteiros"),
         }
     }
 
@@ -787,7 +777,10 @@ pub fn parse_project_loops_config(raw: &str) -> Result<ProjectLoopsConfig> {
             .ok_or_else(|| anyhow::anyhow!("[stages] deve ser uma tabela"))?;
         for (key, value) in table {
             if value.is_table() {
-                let cfg = parse_stage_timeout_config(&format!("stages.{key}"), value.as_table().expect("checked"))?;
+                let cfg = parse_stage_timeout_config(
+                    &format!("stages.{key}"),
+                    value.as_table().expect("checked"),
+                )?;
                 stages.insert(key.clone(), cfg);
                 continue;
             }
@@ -1295,7 +1288,9 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
                 bail!("valor desconhecido em [sandbox.build_cache].promote: '{other}' (use 'on_pass' ou 'manual')")
             }
         };
-        let max_size_gb = raw_bc.max_size_gb.unwrap_or(DEFAULT_BUILD_CACHE_MAX_SIZE_GB);
+        let max_size_gb = raw_bc
+            .max_size_gb
+            .unwrap_or(DEFAULT_BUILD_CACHE_MAX_SIZE_GB);
         if !(1..=MAX_BUILD_CACHE_MAX_SIZE_GB).contains(&max_size_gb) {
             bail!(
                 "'max_size_gb' em [sandbox.build_cache] deve ficar entre 1 e {MAX_BUILD_CACHE_MAX_SIZE_GB}"
@@ -1334,29 +1329,30 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
         };
         let keep_escalated_for_secs = match raw_ret.keep_escalated_for.as_deref() {
             None => DEFAULT_KEEP_ESCALATED_SECS,
-            Some(s) => parse_duration_secs(s)
-                .with_context(|| format!("valor inválido em [retention].keep_escalated_for: '{s}'"))?,
+            Some(s) => parse_duration_secs(s).with_context(|| {
+                format!("valor inválido em [retention].keep_escalated_for: '{s}'")
+            })?,
         };
-        let max_total_size_bytes = match raw_ret.max_total_size.as_deref() {
-            None => None,
-            Some(s) => Some(
-                parse_size_bytes(s)
-                    .with_context(|| format!("valor inválido em [retention].max_total_size: '{s}'"))?,
-            ),
-        };
+        let max_total_size_bytes =
+            match raw_ret.max_total_size.as_deref() {
+                None => None,
+                Some(s) => Some(parse_size_bytes(s).with_context(|| {
+                    format!("valor inválido em [retention].max_total_size: '{s}'")
+                })?),
+            };
         let max_project_size_bytes = match raw_ret.max_project_size.as_deref() {
             None => None,
             Some(s) => Some(parse_size_bytes(s).with_context(|| {
                 format!("valor inválido em [retention].max_project_size: '{s}'")
             })?),
         };
-        let min_free_disk_bytes = match raw_ret.min_free_disk.as_deref() {
-            None => None,
-            Some(s) => Some(
-                parse_size_bytes(s)
-                    .with_context(|| format!("valor inválido em [retention].min_free_disk: '{s}'"))?,
-            ),
-        };
+        let min_free_disk_bytes =
+            match raw_ret.min_free_disk.as_deref() {
+                None => None,
+                Some(s) => Some(parse_size_bytes(s).with_context(|| {
+                    format!("valor inválido em [retention].min_free_disk: '{s}'")
+                })?),
+            };
         RetentionConfig {
             on_finish,
             keep_escalated_for_secs,
@@ -2303,7 +2299,10 @@ post_merge_gate = ["cargo test --lib"]
         assert_eq!(campaign.auto_resume_tool_timeouts, Some(2));
         let policy = campaign.auto_merge.unwrap();
         assert!(policy.enabled);
-        assert_eq!(policy.effective_into("camp-1", "integration/").unwrap(), "integration/camp-1");
+        assert_eq!(
+            policy.effective_into("camp-1", "integration/").unwrap(),
+            "integration/camp-1"
+        );
         assert!(policy.requires(AUTO_MERGE_GATE_GREEN));
         assert!(policy.requires(AUTO_MERGE_REVIEW_APPROVED));
         assert!(policy.requires(AUTO_MERGE_SCOPE_OK));
@@ -2315,10 +2314,14 @@ post_merge_gate = ["cargo test --lib"]
 
     #[test]
     fn campaign_auto_merge_refuses_main_master_and_branches_outside_the_prefix() {
-        for into in ["main", "master", "refs/heads/main", "release/1.0", "integration"] {
-            let raw = format!(
-                "[campaign.auto_merge]\nenabled = true\ninto = \"{into}\"\n"
-            );
+        for into in [
+            "main",
+            "master",
+            "refs/heads/main",
+            "release/1.0",
+            "integration",
+        ] {
+            let raw = format!("[campaign.auto_merge]\nenabled = true\ninto = \"{into}\"\n");
             assert!(
                 parse_project_loops_config(&raw).is_err(),
                 "into={into:?} must be refused"
@@ -2388,10 +2391,7 @@ on_fail = "implement"
         assert_eq!(wf.stage_timeout_secs, 1200);
         assert_eq!(wf.tool_timeout_cap_secs, Some(2400));
         assert_eq!(wf.tool_extension_slice_secs, Some(240));
-        assert_eq!(
-            wf.stage_timeouts["implement"].model_timeout_secs,
-            Some(600)
-        );
+        assert_eq!(wf.stage_timeouts["implement"].model_timeout_secs, Some(600));
         assert_eq!(
             wf.stage_timeouts["implement"].tool_timeout_cap_secs,
             Some(1500)
@@ -2497,10 +2497,7 @@ clean_on_merge = false
         )
         .unwrap();
         let project_ret = project.retention.as_ref().unwrap();
-        assert_eq!(
-            project_ret.max_project_size_bytes,
-            Some(1024 * 1024 * 1024)
-        );
+        assert_eq!(project_ret.max_project_size_bytes, Some(1024 * 1024 * 1024));
         assert_eq!(project_ret.clean_on_merge, Some(false));
 
         assert_eq!(
@@ -2517,5 +2514,4 @@ clean_on_merge = false
         assert!(parse_loops_config("[retention]\nmax_project_size = \"0\"\n").is_err());
         assert!(parse_project_loops_config("[retention]\nmax_project_size = \"bad\"\n").is_err());
     }
-
 }

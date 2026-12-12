@@ -201,7 +201,10 @@ fn warm_project_cache_and_resume_do_not_recompile_cargo_dependencies() {
         .output()
         .expect("cargo build resumed");
     let stderr_res = String::from_utf8_lossy(&out_res.stderr);
-    assert!(out_res.status.success(), "resume build failed:\n{stderr_res}");
+    assert!(
+        out_res.status.success(),
+        "resume build failed:\n{stderr_res}"
+    );
     assert!(
         !stderr_res.contains("Compiling itoa"),
         "itoa must NOT recompile after resume inherits parent cache:\n{stderr_res}"
@@ -467,7 +470,12 @@ fn on_finish_caches_preserves_logs_report_and_branch_and_git_workspace_excludes_
     let branch_ok = Command::new("git")
         .arg("-C")
         .arg(&repo)
-        .args(["show-ref", "--verify", "--quiet", "refs/heads/loop/test-run-1"])
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/loop/test-run-1",
+        ])
         .status()
         .unwrap()
         .success();
@@ -580,11 +588,7 @@ on_fail = "gate"
     assert_eq!(state.status.exit_code(), 5);
     assert_eq!(state.failure_kind, Some(FailureKind::Infra));
     assert!(state.executions.is_empty());
-    assert!(state
-        .reason
-        .as_deref()
-        .unwrap_or("")
-        .contains("DISK_LOW"));
+    assert!(state.reason.as_deref().unwrap_or("").contains("DISK_LOW"));
 }
 
 struct TimedHeavyRunner {
@@ -697,12 +701,10 @@ on_fail = "build"
     )
     .unwrap();
 
-    let queue1 = Arc::new(
-        FlockHeavyQueue::new(&state_dir, 1).with_poll_interval(Duration::from_millis(15)),
-    );
-    let queue2 = Arc::new(
-        FlockHeavyQueue::new(&state_dir, 1).with_poll_interval(Duration::from_millis(15)),
-    );
+    let queue1 =
+        Arc::new(FlockHeavyQueue::new(&state_dir, 1).with_poll_interval(Duration::from_millis(15)));
+    let queue2 =
+        Arc::new(FlockHeavyQueue::new(&state_dir, 1).with_poll_interval(Duration::from_millis(15)));
 
     let run1_dir = tmp.path().join("run1");
     let ws1_dir = tmp.path().join("ws1");
@@ -790,7 +792,12 @@ on_fail = "build"
     let st1 = h1.join().unwrap();
     let st2 = h2.join().unwrap();
 
-    assert_eq!(st1.status, RunStatus::Pass, "run 1 failed: {:?}", st1.reason);
+    assert_eq!(
+        st1.status,
+        RunStatus::Pass,
+        "run 1 failed: {:?}",
+        st1.reason
+    );
     assert_eq!(
         st2.status,
         RunStatus::Pass,
@@ -891,7 +898,10 @@ cache_key_cmd = "sha256sum Cargo.lock"
         caches.warm_cmds,
         vec!["cargo build --workspace --all-targets"]
     );
-    assert_eq!(caches.cache_key_cmd.as_deref(), Some("sha256sum Cargo.lock"));
+    assert_eq!(
+        caches.cache_key_cmd.as_deref(),
+        Some("sha256sum Cargo.lock")
+    );
 
     // Verify `NoSandbox` can compute cache key via `compute_cache_key`
     let sb = NoSandbox::new(vec![], vec![]);
@@ -1107,8 +1117,16 @@ min_free_disk = "1M"
         .to_string();
 
     // Logs & report preserved, while workspace/build_out was cleaned by `on_finish = "caches"`!
-    assert!(repo.join(".loops/runs").join(&run_id).join("report.md").is_file());
-    assert!(repo.join(".loops/runs").join(&run_id).join("state.json").is_file());
+    assert!(repo
+        .join(".loops/runs")
+        .join(&run_id)
+        .join("report.md")
+        .is_file());
+    assert!(repo
+        .join(".loops/runs")
+        .join(&run_id)
+        .join("state.json")
+        .is_file());
     assert!(
         !state_dir
             .join("loops")

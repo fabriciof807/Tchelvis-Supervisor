@@ -229,11 +229,7 @@ mod fiemap {
 /// Attempts to query btrfs compressed disk usage via `compsize -b <path>`.
 /// Returns `Some((disk_usage_bytes, uncompressed_bytes))` on success.
 fn try_compsize_bytes(path: &Path) -> Option<(u64, u64)> {
-    let out = Command::new("compsize")
-        .arg("-b")
-        .arg(path)
-        .output()
-        .ok()?;
+    let out = Command::new("compsize").arg("-b").arg(path).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -405,8 +401,7 @@ fn is_safe_workspace_rel_path(rel: &str) -> bool {
     if p.is_absolute() || rel.is_empty() {
         return false;
     }
-    p.components()
-        .all(|c| matches!(c, Component::Normal(_)))
+    p.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
 /// Lists all cache/overlay directories belonging to a run under `run_state_dir`.
@@ -456,8 +451,12 @@ pub fn remove_run_state_all(run_state_dir: &Path) -> Result<u64> {
         return Ok(0);
     }
     let freed = measure_path_disk_usage(run_state_dir).reclaimable_bytes;
-    remove_tree_forcing_perms(run_state_dir)
-        .with_context(|| format!("falha ao remover estado da execução {}", run_state_dir.display()))?;
+    remove_tree_forcing_perms(run_state_dir).with_context(|| {
+        format!(
+            "falha ao remover estado da execução {}",
+            run_state_dir.display()
+        )
+    })?;
     Ok(freed)
 }
 
@@ -612,7 +611,10 @@ pub fn run_gc(
                         let freed = if dry_run {
                             item.cache_reclaim_bytes
                         } else {
-                            remove_run_caches_only(&item.cand.run_state_dir, &item.cand.cache_paths)?
+                            remove_run_caches_only(
+                                &item.cand.run_state_dir,
+                                &item.cand.cache_paths,
+                            )?
                         };
                         item.caches_removed = true;
                         item.current_disk_bytes = item.current_disk_bytes.saturating_sub(freed);
@@ -657,7 +659,12 @@ pub fn run_gc(
             let mut order: Vec<usize> = (0..tracked.len())
                 .filter(|&i| !tracked[i].cand.is_active && !tracked[i].paused_protected)
                 .collect();
-            order.sort_by_key(|&i| (tracked[i].escalated_protected, tracked[i].cand.created_at_ms));
+            order.sort_by_key(|&i| {
+                (
+                    tracked[i].escalated_protected,
+                    tracked[i].cand.created_at_ms,
+                )
+            });
 
             for idx in order {
                 if current_total <= limit {
@@ -708,10 +715,7 @@ pub fn run_gc(
             else {
                 continue;
             };
-            let mut project_total: u64 = idxs
-                .iter()
-                .map(|&i| tracked[i].current_disk_bytes)
-                .sum();
+            let mut project_total: u64 = idxs.iter().map(|&i| tracked[i].current_disk_bytes).sum();
             if project_total <= limit {
                 continue;
             }
@@ -719,7 +723,12 @@ pub fn run_gc(
                 .into_iter()
                 .filter(|&i| !tracked[i].cand.is_active && !tracked[i].paused_protected)
                 .collect();
-            order.sort_by_key(|&i| (tracked[i].escalated_protected, tracked[i].cand.created_at_ms));
+            order.sort_by_key(|&i| {
+                (
+                    tracked[i].escalated_protected,
+                    tracked[i].cand.created_at_ms,
+                )
+            });
 
             // First pass: remove regenerable caches from every candidate run before touching
             // any workspace, so a project can be brought under quota without deleting state
@@ -885,8 +894,8 @@ mod tests {
     #[test]
     fn min_free_disk_guard_blocks_when_below_threshold() {
         let probe = FixedDiskProbe(15 * 1024 * 1024 * 1024);
-        let err = check_min_free_disk(&probe, Path::new("/tmp"), 20 * 1024 * 1024 * 1024)
-            .unwrap_err();
+        let err =
+            check_min_free_disk(&probe, Path::new("/tmp"), 20 * 1024 * 1024 * 1024).unwrap_err();
         assert!(err.to_string().contains("DISK_LOW"));
         assert!(err.to_string().contains("15.00 GiB"));
         assert!(err.to_string().contains("20.00 GiB"));
@@ -953,13 +962,8 @@ mod tests {
         };
 
         // `on_finish` must not touch a paused run.
-        let res = apply_on_finish_retention(
-            &state,
-            RunStatus::Paused,
-            &ret,
-            &["target".into()],
-        )
-        .unwrap();
+        let res =
+            apply_on_finish_retention(&state, RunStatus::Paused, &ret, &["target".into()]).unwrap();
         assert!(res.is_none());
         assert!(state.join("workspace/src/main.rs").is_file());
         assert!(state.join("workspace/target/debug/bin").is_file());
@@ -1034,7 +1038,7 @@ mod tests {
                 run_id: "active-run".into(),
                 status: "RUNNING".into(),
                 is_active: true,
-                created_at_ms: now_ms - 1 * hour_ms,
+                created_at_ms: now_ms - hour_ms,
                 run_state_dir: d_active.clone(),
                 cache_paths: vec!["target".into()],
                 project_root: None,
