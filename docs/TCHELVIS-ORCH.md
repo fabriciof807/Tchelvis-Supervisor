@@ -170,18 +170,23 @@ anything.
 
 | Command | Purpose |
 | :--- | :--- |
-| `loop check <loop>` | Validate loop, config, sandbox and model plan. Spends no tokens. `--live` also probes models; `--use stage=cli[:model]` tests overrides. |
-| `loop run [loop] [prompt] --detach` | Start the run in a background terminal and print `RUN_ID` (`<loop>` is optional when `--ticket` or `--input-file` defines `workflow:`). `--ticket <id>` binds a ticket from `orch.db` (loading its briefing and `gate_cmds`); `--gate-cmd <cmd>` injects extra gate commands; `--input-file <path>` reads the task from a file; `--caller <term>` / `TCHELVIS_CALLER` sets who to notify; `--from-head` ignores uncommitted changes; `--from-ref <ref>` starts from a specific branch/commit; `--strict` requires a clean working tree (overrides `dirty_tree_policy`); `--max-cycles <N>` sets the cycle cap; `--use stage=cli[:model]` overrides a model; `--commit-on-pass` commits the loop branch only on `PASS`. Exit codes without `--detach`: `0` PASS, `1` ERROR, `2` usage, `3` ESCALATE, `4` CANCELLED. |
-| `loop resume <run_id>` | Create a new immutable run from a non-`PASS` run (`ESCALATE`, `ERROR`, `STALLED`, `CANCELLED`), reusing its saved branch and artifacts. Supports `--extra-cycles <N>` / `--max-cycles <M>`, `--from-stage <stage>`, `--use ...`, `--note "..."` / `--note-file <path>`, `--caller <term>`, and `--detach`. Refuses `PASS` (use `loop run --from-ref <branch>` instead). |
-| `loop list --active` | Show runs still in progress. `--runs` shows all recorded runs. |
-| `loop status [run_id] --json` | Current or final state (`PASS`, `ERROR`, `ESCALATE`, `CANCELLED`). |
+| `loop check <loop>` | Validate loop, config, sandbox and model plan. Spends no tokens. `--live` also probes models; `--use stage=cli[:model]` tests overrides; `--interactive` checks that the providers expose the structured protocol. |
+| `loop run [loop] [prompt] --detach` | Start the run in a background terminal and print `RUN_ID` (`<loop>` is optional when `--ticket` or `--input-file` defines `workflow:`). `--ticket <id>` binds a ticket from `orch.db` (loading its briefing, `files:`, `expected_build`, shared context and `gate_cmds`); `--gate-cmd <cmd>` injects extra gate commands; `--input-file <path>` reads the task from a file; `--caller <term>` / `TCHELVIS_CALLER` sets who to notify; `--from-head` ignores uncommitted changes; `--from-ref <ref>` starts from a specific branch/commit; `--strict` requires a clean working tree (overrides `dirty_tree_policy`); `--max-cycles <N>` sets the cycle cap; `--use stage=cli[:model]` overrides a model; `--interactive` uses structured long-lived sessions; `--smoke` also runs `integration_only` smoke gates; `--commit-on-pass` commits the loop branch only on `PASS`. Exit codes without `--detach`: `0` PASS, `1` ERROR, `2` usage, `3` ESCALATE, `4` CANCELLED, `5` PAUSED. |
+| `loop resume <run_id>` | Create a new immutable run from a non-`PASS` run (`ESCALATE`, `ERROR`, `STALLED`, `PAUSED`, `CANCELLED`), reusing its saved branch and artifacts. Supports `--extra-cycles <N>` / `--max-cycles <M>`, `--from-stage <stage>`, `--use ...`, `--note "..."` / `--note-file <path>`, `--interactive`, `--caller <term>`, and `--detach`. Refuses `PASS` (use `loop run --from-ref <branch>` instead). With `--all-paused` (no run id), revalidates disk, sandbox and provider credentials, clears the verified infrastructure latches and resumes every paused run. |
+| `loop list --active` | Show runs still in progress. `--runs` shows all recorded runs; `--all` includes every project and orphan runs whose origin worktree is gone. |
+| `loop status [run_id] --json` | Current or final state (`PASS`, `ERROR`, `ESCALATE`, `CANCELLED`, `PAUSED`). |
 | `loop inspect [run_id] [--json]` | Detailed diagnostics: reason, `stop_hint`, preserved artifacts, logs, and whether the run is resumable. |
 | `loop logs [run_id] [--stage <id>] [--json]` | Sanitized per-stage logs (plain text or structured JSON). |
 | `loop result [run_id] [--json \| --yaml]` | The five-line summary or compact structured receipt. |
 | `loop report [run_id]` | The full sanitized `report.md`. |
-| `loop stats [--since <date>] [--by workflow\|provider\|model] [--json]` | Aggregate usage, cost, cache hits, and stalls from `.loops/loop-usage/`. |
+| `loop stats [--since <date>] [--by workflow\|provider\|model] [--json \| --csv]` | Aggregate durable usage, cost, cache hits, stalls and rework from `orch.db` across projects. Filters: `--until`, `--project`, `--campaign`, `--workflow`, `--model`, `--status`, `--failure-kind`; `--by` accepts `workflow`, `provider`, `model`, `failure_kind`, `project` or `campaign`; `--cost-benefit` reports PASS rate, median duration, average cycles and cost per PASS. Legacy `.loops/loop-usage/` reports are imported when present. |
 | `loop stop [run_id]` | Cancel an active run. Without an ID, the only active one in the current repository. |
-| `loop clean [run_id] --yes` | Delete finished run directories and clones. Keeps `loop/*` branches. |
+| `loop watch [run_id]` | Follow a running loop live: active stage, detected tool, heartbeat, `model_timeout`/`tool_timeout_cap` budget and the last log lines. Read-only. |
+| `loop clean [run_id] --yes [--purge]` | Delete finished run directories and clones. Keeps `loop/*` branches and history; `--purge` also removes the run records from `orch.db`. |
+
+### `loop init`: local vs global
+
+`tchelvis loop init` initializes only `<repo>/.loops/` (the default and `--local`) and warns when `~/.config/tchelvis/loops.toml` is missing. `tchelvis loop init --global` creates or verifies `~/.config/tchelvis/loops.toml` (`0600`, asking before overwriting) and also initializes `<repo>/.loops/` when the current directory is inside a git repository.
 
 ### Safety limits
 
@@ -212,6 +217,176 @@ anything.
   ones from `HOME` (`agy` gets the session bus, so no separate loop login).
 - **Models from the repository need confirmation.** Use
   `tchelvis loop models confirm <loop>` when running with `--detach`.
+
+### Failures, `PAUSED` and infrastructure pauses
+
+A non-`PASS` run records one closed `failure_kind` in `state.json`:
+`tool_timeout`, `model_timeout`, `stalled`, `scope_violation`, `gate_failed`,
+`review_rejected`, `infra` or `cancelled`. `DISK_LOW` no longer exists as a
+status: disk and other environmental trouble ends the run as `PAUSED` (exit
+code `5`, the historical `DISK_LOW` code), and legacy `state.json` files still
+load. `PAUSED` is not a failed ticket and is never reclaimed by retention.
+
+Auth, quota, disk, sandbox and network errors are classified as infrastructure
+and open a scoped pause latch in `orch.db` (`global` or `provider:<name>`). A
+new dispatch that matches a latch is refused before creating a workspace, sandbox
+or model call; a campaign wave pauses instead of marking tickets failed. After
+fixing the environment, run:
+
+```bash
+# Revalidates disk, sandbox and provider credentials, clears the verified latches
+# and resumes every PAUSED run.
+tchelvis loop resume --all-paused
+```
+
+Every dispatch performs a disk preflight before starting, using the
+configured floor and, for `loop resume --all-paused`, the average disk per run
+across all paused candidates.
+
+### Timeouts and structured sessions
+
+- `model_timeout` is the time the model itself may spend on a stage; the older
+  `stage_timeout_secs` / `timeout_secs` names remain read aliases.
+- `tool_timeout_cap` is the hard ceiling while a tool is open, and
+  `tool_extension_slice` is the size of each extension. `tool_timeout_cap` may
+  not be lower than `model_timeout`.
+- `tool_stall_secs` keeps extending a stage while a tool is active.
+- A ticket frontmatter `expected_build` (e.g. `expected_build: 45m`) widens the
+  tool ceiling for that ticket's stages and scales `max_duration_secs`
+  proportionally, so a real build is not mistaken for a stall.
+
+These keys are accepted in the loop TOML (top level and per stage in
+`[stages.<id>]`) and as defaults or per-stage overrides in
+`<repo>/.loops/config.toml`. `tchelvis loop watch` shows the active stage's
+elapsed time against both budgets.
+
+`--interactive` (on `loop run` and `loop resume`) drives LLM stages as
+long-lived structured sessions instead of a one-shot PTY: `stream-json` for
+`claude`/`agy`, `rpc` for `pi` and `acp` (JSON-RPC 2.0) for `opencode`. This
+allows a proactive remaining-time warning to be injected mid-turn; all
+adapters keep the same usage, tool and stop-diagnostic telemetry.
+
+### Smoke gates, scope and shared context
+
+`[[gate.smoke]]` in `~/.config/tchelvis/loops.toml` runs the built artifact for
+real and is inherited by every loop:
+
+```toml
+[[gate.smoke]]
+name = "http-health"
+start_cmd = "./target/debug/app --port 0"
+health_cmd = "curl -fsS http://127.0.0.1:8080/health"
+ready_timeout = "30s"
+health_interval = "500ms"
+fail_on_stderr = ["panic"]
+display = "virtual"      # own Xvfb; never the host display
+scope = "integration_only"
+```
+
+`cmd = "..."` checks `expect_exit`; `start_cmd` + `health_cmd` starts a service,
+probes it until healthy and always tears it down (SIGTERM, then SIGKILL), so no
+process or port survives the gate. A missing `Xvfb` is `NOT_RUN` and never a
+silent pass; `tchelvis doctor` reports the capability. `scope =
+"integration_only"` gates run only with `loop run --smoke` or when the ticket
+has `kind: integration`.
+
+Tickets now support:
+
+- full globs in `files:` (`src/**/*.rs`, `docs/*.md`, `[a-z]*`), used for scope
+  checks and for parallel overlap detection;
+- `tchelvis ticket lint [--feature <name>] [--json]`, which reports scope
+  conflicts, dependency cycles, missing workflows and (from history) suggests a
+  cheaper loop when a small ticket requests a large one;
+- `_common.md` and sibling files with `kind: context`, injected as shared
+  feature context into every stage of a `--ticket` run and never indexed as
+  tickets;
+- a monotonic status guard: a late loop result never regresses a ticket already
+  `merged`, `done` or `cancelled`.
+
+### Campaigns: a ticket DAG on `integration/<campaign>`
+
+`tchelvis campaign` runs a feature's ticket DAG in dependency waves, reusing the
+same loop engine on a dedicated `integration/<campaign>` worktree:
+
+| Command | Effect |
+| :--- | :--- |
+| `campaign run <campaign> [--max-parallel N] [--auto-merge] [--from-ref <ref>] [--interactive] [--detach]` | Start the campaign; tickets are grouped by the campaign's feature |
+| `campaign status [campaign] [--json]` | Show one campaign or list all campaigns for this repository |
+| `campaign pause <campaign>` / `campaign resume <campaign>` | Pause and stop active loops / resume from persisted DAG state |
+| `campaign stop <campaign>` | Cancel the campaign and stop active loops |
+
+Defaults live under `[campaign]` in `.loops/config.toml`:
+
+```toml
+[campaign]
+max_parallel = 3
+integration_prefix = "integration/"
+auto_resume_tool_timeouts = 1
+
+[campaign.auto_merge]
+enabled = true
+into = "integration/<campaign>"   # must start with integration_prefix; main/master refused
+require = ["gate_green", "review_approved", "scope_ok", "no_conflicts"]
+mark_ticket = "merged"             # or "done"
+post_merge_gate = ["cargo test"]
+clean_workspace_on_merge = true
+allow_unsandboxed_auto_merge = false
+```
+
+Auto-merge is opt-in and never pushes. `--auto-merge` enables the configured
+policy for one run; each `PASS` must satisfy every `require` prerequisite, and a
+conflict or out-of-scope diff becomes `needs_decision` instead of a silent
+merge. A `tool_timeout` is retried up to `auto_resume_tool_timeouts` times
+before the ticket needs a decision. Campaign state and decisions stay in
+`orch.db`.
+
+### History, quotas and cleanup
+
+Loop history and usage are durable in `orch.db` (`loop_runs` and
+`loop_stage_executions`), so `loop stats` works outside a repository, aggregates
+multiple projects and can filter by project or campaign. `loop clean` removes
+run directories but keeps this history; `loop clean --purge` removes the
+records too.
+
+Retention under `[retention]` in `~/.config/tchelvis/loops.toml` accepts
+`on_finish`, `keep_escalated_for`, `max_total_size`, `max_project_size`
+(`max_project_size_bytes` alias), `min_free_disk` and `clean_on_merge`.
+`<repo>/.loops/config.toml` may override only `max_project_size` and
+`clean_on_merge`:
+
+```toml
+[retention]
+max_project_size = "60G"
+clean_on_merge = true
+```
+
+`loop gc` enforces the quotas (caches first, then the oldest finished
+workspace), `loop du` reports real usage, reclaimable bytes and age, and
+`clean_on_merge` reclaims a `PASS` workspace as soon as its ticket becomes
+`merged`/`done`. Orphan runs from a deleted worktree stay visible in
+`loop list --runs` as `[órfã: worktree ausente]` and remain measurable and
+cleanable. `loop report` and `loop inspect` also include the chronological
+timeline and the "Trabalho refeito" counters (command reruns, cache hit/miss,
+cold builds, cycle retries, resume-chain depth).
+
+### Evidence-based routing
+
+A stage can declare a `ladder` instead of a single model:
+
+```toml
+[[stages]]
+id = "implement"
+role = "worker"
+ladder = ["claude:sonnet", "agy:gemini", "opencode"]
+```
+
+The first entry is the primary model and the rest compile to automatic cycle
+escalations (`from_cycle = 2`, `3`, ...); `ladder` is mutually exclusive with
+`escalate`. With `[routing] auto_demote = true` (default `false`), a primary
+that accumulates `consecutive_failures` (default `3`) non-infrastructure
+failures within `window_hours` (default `24`) is demoted to the first model
+explicitly approved in its `fallback` list. Infrastructure and cancellation are
+ignored, and the change is reported in `state.json`/`report.md`.
 
 ## Chained workflows (`tchelvis workflow`)
 
@@ -272,6 +447,13 @@ Known limits:
 - **A worker stopped without reporting.** Run `tchelvis orch status --run <run_id>`,
   then follow `send -> retry -> stop`. Attach to its terminal (`hc attach` on Herdr,
   or your multiplexer's attach command) to see what it is doing.
+- **A loop ended as `PAUSED`.** This is infrastructure, not a failed ticket:
+  fix credentials/quota/disk/sandbox and run `tchelvis loop resume --all-paused`.
+  `loop inspect` shows the `failure_kind` and the recorded reason.
+- **A campaign stopped before finishing the DAG.** `tchelvis campaign status
+  <campaign>` shows the decisions; `pause`/`resume` preserve the DAG state in
+  `orch.db`. A ticket marked `needs_decision` waits for you, and a paused wave
+  resumes without re-running finished tickets.
 - **The loop terminal is not shown as a tab.** Loop terminals are background
   terminals named `loop-<RUN_ID>` (managed by Herdr `hc` or your configured
   multiplexer). They have no pane. Check active and
@@ -283,7 +465,7 @@ Known limits:
 
 ## Related
 
-- Reference: `tchelvis orch --help`, `tchelvis loop --help`, `tchelvis workflow --help`.
+- Reference: `tchelvis orch --help`, `tchelvis loop --help`, `tchelvis workflow --help`, `tchelvis campaign --help`.
 - Terminology: [`GLOSSARY.md`](../GLOSSARY.md) and [`docs/migrations/2026-12-loops-layout.md`](migrations/2026-12-loops-layout.md).
 - Design of the loop engine: `docs/superpowers/specs/2026-11-23-loop-engine-design.md`.
 - Main README: [`README.md`](../README.md).
