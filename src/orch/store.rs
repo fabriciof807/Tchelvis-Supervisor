@@ -4794,7 +4794,10 @@ mod tests {
             started_at_ms: Some(1_000),
             finished_at_ms: Some(2_500),
             duration_ms: 1_500,
-            rework_json: None,
+            rework_json: Some(
+                r#"{"command_stage_reruns":2,"cache_hits":3,"cache_misses":1,"cold_builds":0,"cycle_retries":1,"resume_chain_depth":2}"#
+                    .to_string(),
+            ),
             cleaned_at_ms: None,
         };
         store.record_loop_run_history(&history).unwrap();

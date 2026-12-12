@@ -23,8 +23,8 @@ use crate::loops::sandbox::{wrap_for_command, wrap_for_provider, Sandbox, Sandbo
 use crate::loops::smoke::{self, SmokeRequest, SmokeResult};
 use crate::loops::state::{
     redact_loop_text, sanitize_single_line, save_state, ActiveStage, CallerInfo, Execution,
-    FailureKind, RunState, RunStatus, ScopeViolationDetail, StopDiagnostic, StopLimit, StopProcess,
-    ToolSignal, ToolSilence, ToolSource, Usage, LOOP_STATE_SCHEMA_VERSION,
+    FailureKind, ReworkMetrics, RunState, RunStatus, ScopeViolationDetail, StopDiagnostic,
+    StopLimit, StopProcess, ToolSignal, ToolSilence, ToolSource, Usage, LOOP_STATE_SCHEMA_VERSION,
 };
 use crate::loops::usage_report::write_usage_report;
 use crate::loops::verdict::{parse_verdict, summary_line, MAX_SUMMARY_CHARS};
@@ -1648,6 +1648,7 @@ pub struct Engine<W: Workspace, R: StageRunner, C: Clock> {
     disk_guard: Option<(u64, PathBuf, Arc<dyn DiskSpaceProbe>)>,
     heavy_queue: Option<Arc<dyn HeavyQueue>>,
     cold_cache: bool,
+    rework: ReworkMetrics,
     expected_build_secs: Option<u64>,
     infra_pause_sink: Option<Box<dyn InfraPauseSink>>,
 }
@@ -2094,6 +2095,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             disk_guard: None,
             heavy_queue: None,
             cold_cache: false,
+            rework: ReworkMetrics::default(),
             expected_build_secs: None,
             infra_pause_sink: None,
         }
@@ -2119,6 +2121,13 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
     pub fn with_heavy_queue(mut self, queue: Arc<dyn HeavyQueue>, cold_cache: bool) -> Self {
         self.heavy_queue = Some(queue);
         self.cold_cache = cold_cache;
+        self
+    }
+
+    /// Seeds the work-redone counters measured by the caller (cache reuse, resume depth).
+    /// The engine adds the counters it can derive from the execution list.
+    pub fn with_rework_metrics(mut self, metrics: ReworkMetrics) -> Self {
+        self.rework = metrics;
         self
     }
 
@@ -2170,6 +2179,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
         self.start_stage = start_stage;
         self.resumed_from = Some(resumed_from);
         self.parent_branch = parent_branch;
+        self.rework.resume_chain_depth = self.rework.resume_chain_depth.max(1);
         self
     }
 
@@ -2207,6 +2217,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             active_stage: None,
             resumed_from: self.resumed_from.clone(),
             routing_notices: self.config.routing_notices.clone(),
+            rework: self.rework,
             scope_violation: None,
         };
 
@@ -4135,6 +4146,11 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
         let finished_now = self.clock.now_ms();
         final_state.finished_at_ms = Some(finished_now);
         final_state.heartbeat_at_ms = finished_now;
+        final_state.rework.refresh_derived(
+            &final_state.executions,
+            self.start_cycle,
+            final_state.current_cycle,
+        );
 
         let report_md =
             render_report_with_secrets(&final_state, &self.config.run_dir, extra_secrets);
@@ -8185,9 +8201,23 @@ on_fail = "implement"
 
         let cfg = make_config(&tmp, wf);
         let run_dir = cfg.run_dir.clone();
-        let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
+        let state = Engine::new(cfg, ws, runner, FakeClock::new())
+            .with_rework_metrics(ReworkMetrics {
+                cache_hits: 4,
+                cache_misses: 1,
+                cold_builds: 1,
+                resume_chain_depth: 2,
+                ..ReworkMetrics::default()
+            })
+            .run();
         assert_eq!(state.status, RunStatus::Pass);
         assert_eq!(state.current_cycle, 2);
+        assert_eq!(state.rework.command_stage_reruns, 3);
+        assert_eq!(state.rework.cycle_retries, 1);
+        assert_eq!(state.rework.cache_hits, 4);
+        assert_eq!(state.rework.cache_misses, 1);
+        assert_eq!(state.rework.cold_builds, 1);
+        assert_eq!(state.rework.resume_chain_depth, 2);
         assert!(run_dir.join("c1-g1-gate.log").is_file());
         assert!(run_dir.join("c1-g2-gate.log").is_file());
         assert!(run_dir.join("c1-gate.log").is_file());

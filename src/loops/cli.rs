@@ -45,6 +45,9 @@ use crate::loops::heavy_queue::FlockHeavyQueue;
 use crate::loops::home_promote::{promote_home_downloads, prune_regenerable_home_overlay_dirs};
 use crate::loops::infra::{self, InfraPause, InfraPauseSink, PauseLatch};
 use crate::loops::inspect::{build_logs_json, build_run_inspect, render_run_inspect_human};
+use crate::loops::live_watch::{
+    detect_running_tools, load_watch_config, read_log_tail, watch_loop, WatchOptions,
+};
 use crate::loops::models::{
     check_project_models_references, is_confirmed, load_project_models_from_repo, parse_use_flag,
     record_confirmation, resolve_workflow, write_default_in_toml_file, ModelChoice, ModelSource,
@@ -65,7 +68,7 @@ use crate::loops::sandbox::{
 use crate::loops::state::{
     build_result_receipt, format_result, format_result_json, format_result_yaml, load_state,
     redact_loop_text, result_line_one, sanitize_single_line, CallerInfo, FailureKind,
-    ResultReceipt, RunState, RunStatus, Usage,
+    ResultReceipt, ReworkMetrics, RunState, RunStatus, Usage,
 };
 use crate::loops::usage_report::{
     compute_cost_benefit, compute_loop_stats_with_filter, load_stats_runs, parse_since_ms,
@@ -350,6 +353,11 @@ pub enum LoopCommands {
     },
     /// Show the generated report.md for a run
     Report {
+        /// Run ID (optional; uses the most recent run if omitted)
+        run_id: Option<String>,
+    },
+    /// Follow a running loop live: active stage, tool, time budget and last log lines
+    Watch {
         /// Run ID (optional; uses the most recent run if omitted)
         run_id: Option<String>,
     },
@@ -5929,6 +5937,32 @@ fn project_root_for_frozen(frozen: &FrozenRunConfig) -> Option<String> {
         .filter(|p| !p.is_empty())
 }
 
+/// How many resumed runs precede `parent_run_id`. New runs start at 0; a child of a
+/// fresh parent is depth 1. Best effort: missing history still counts the direct parent.
+fn resume_chain_depth_for(paths: &CockpitPaths, parent_run_id: Option<&str>) -> u64 {
+    let Some(parent) = parent_run_id else {
+        return 0;
+    };
+    let Ok(store) = OrchStore::open(&paths.orch_db_file()) else {
+        return 1;
+    };
+    let Ok(Some(rec)) = store.get_loop_run_history(parent) else {
+        return 1;
+    };
+    if let Some(raw) = rec.rework_json.as_deref() {
+        if let Ok(metrics) = serde_json::from_str::<ReworkMetrics>(raw) {
+            return metrics.resume_chain_depth.saturating_add(1);
+        }
+    }
+    store
+        .get_loop(parent)
+        .ok()
+        .flatten()
+        .and_then(|rec| load_state(Path::new(&rec.dir)).ok())
+        .map(|state| state.rework.resume_chain_depth.saturating_add(1))
+        .unwrap_or(1)
+}
+
 /// Persists the structured, secret-redacted summary of a finished run and all of its
 /// stage executions in `orch.db`, so `loop result`/`loop stats` survive `loop clean`.
 fn record_loop_durable_history(
@@ -5969,7 +6003,7 @@ fn record_loop_durable_history(
         started_at_ms: Some(st.started_at_ms),
         finished_at_ms: st.finished_at_ms,
         duration_ms,
-        rework_json: None,
+        rework_json: serde_json::to_string(&st.rework).ok(),
         cleaned_at_ms: None,
     };
     let _ = store.record_loop_run_history(&history);
@@ -6073,6 +6107,13 @@ fn record_ticket_final(store: &OrchStore, st: &RunState) {
             }
         }
     }
+}
+
+/// The outcome of a configured project cache for the rework counters: `Some(true)` for a hit,
+/// `Some(false)` for a miss and `None` when nothing is counted. An inherited cache was already
+/// seeded by the parent, so this run skips `seed_workspace_caches` and must not count it again.
+fn project_cache_outcome(configured: bool, inherited: bool, warm: bool) -> Option<bool> {
+    (configured && !inherited).then_some(warm)
 }
 
 async fn run_frozen_engine_with_cancel(
@@ -6252,6 +6293,43 @@ async fn run_frozen_engine_with_cancel(
                 .is_some_and(|l| l.is_warm());
         let cold_cache = caches_configured && !has_warm_cache;
 
+        let mut rework = ReworkMetrics {
+            cold_builds: u64::from(cold_cache),
+            resume_chain_depth: resume_chain_depth_for(
+                &sandbox_paths,
+                frozen.resumed_from.as_deref(),
+            ),
+            ..ReworkMetrics::default()
+        };
+        if active_build_cache_cfg.is_some() {
+            if active_cache_lease
+                .as_ref()
+                .is_some_and(|lease| lease.lower_target.is_some())
+            {
+                rework.cache_hits = rework.cache_hits.saturating_add(1);
+            } else {
+                rework.cache_misses = rework.cache_misses.saturating_add(1);
+            }
+        }
+        // Inherited caches are not cloned again, so `project_cache_lease` stays empty. Counting that
+        // as a miss would penalize resume; the inheritance itself is counted as a hit below.
+        if let Some(warm) = project_cache_outcome(
+            project_caches_cfg.is_some(),
+            frozen.inherited_caches,
+            project_cache_lease
+                .as_ref()
+                .is_some_and(|lease| lease.is_warm()),
+        ) {
+            if warm {
+                rework.cache_hits = rework.cache_hits.saturating_add(1);
+            } else {
+                rework.cache_misses = rework.cache_misses.saturating_add(1);
+            }
+        }
+        if frozen.inherited_caches {
+            rework.cache_hits = rework.cache_hits.saturating_add(1);
+        }
+
         let sandbox: Box<dyn Sandbox + Sync> = sandbox_from_config_full(
             &frozen.sandbox,
             &frozen.env_pass,
@@ -6312,6 +6390,7 @@ async fn run_frozen_engine_with_cancel(
                 Arc::new(FlockHeavyQueue::new(&sandbox_paths.state_dir, max_heavy)),
                 cold_cache,
             )
+            .with_rework_metrics(rework)
             .with_infra_pause_sink(StoreInfraPauseSink {
                 db_path: orch_db_for_pause,
             })
@@ -7043,6 +7122,42 @@ fn cmd_logs(
         println!("{}", for_terminal(&String::from_utf8_lossy(&raw), &extra));
     }
     Ok(())
+}
+
+fn cmd_watch(paths: &CockpitPaths, run_id: Option<&str>) -> Result<(), LoopError> {
+    let (id, run_dir) = find_run_dir(run_id, paths)?;
+    if run_dir_missing(&run_dir) {
+        let rec = registered_run(&id, paths)?;
+        return Err(LoopError::err(removed_records_message(
+            &rec.run_id,
+            &rec.status,
+        )));
+    }
+    let extra = secrets_of_run(&run_dir);
+    let extra_refs: Vec<&str> = extra.iter().map(String::as_str).collect();
+    let run_dir_for_state = run_dir.clone();
+    let run_dir_for_tools = run_dir.clone();
+    let options = WatchOptions::default();
+
+    watch_loop(
+        &run_dir,
+        &options,
+        &extra_refs,
+        move || {
+            load_reconciled_state(paths, &run_dir_for_state).map_err(|e| anyhow::anyhow!("{e:#}"))
+        },
+        read_log_tail,
+        move |state| {
+            let config = load_watch_config(&run_dir_for_tools).ok().flatten();
+            detect_running_tools(state, config.as_ref())
+        },
+        |rendered| {
+            print!("{rendered}");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        },
+    )
+    .map(|_| ())
+    .map_err(|e| LoopError::err(format!("{e:#}")))
 }
 
 fn cmd_report(paths: &CockpitPaths, run_id: Option<&str>) -> Result<(), LoopError> {
@@ -8312,6 +8427,7 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
             json,
         } => cmd_logs(paths, run_id.as_deref(), stage.as_deref(), json).map(|()| EXIT_PASS),
         LoopCommands::Report { run_id } => cmd_report(paths, run_id.as_deref()).map(|()| EXIT_PASS),
+        LoopCommands::Watch { run_id } => cmd_watch(paths, run_id.as_deref()).map(|()| EXIT_PASS),
         LoopCommands::Stop { run_id } => cmd_stop(paths, run_id.as_deref()).map(|()| EXIT_PASS),
         LoopCommands::Clean { run_id, yes, purge } => {
             cmd_clean(paths, run_id.as_deref(), yes, purge).map(|()| EXIT_PASS)
@@ -9271,6 +9387,7 @@ mod tests {
             active_stage: None,
             resumed_from: None,
             routing_notices: Vec::new(),
+            rework: Default::default(),
             scope_violation: None,
         }
     }
@@ -10474,6 +10591,7 @@ mod tests {
             summary: "tudo certo".to_string(),
             active_stage: None,
             routing_notices: Vec::new(),
+            rework: Default::default(),
             scope_violation: None,
         };
         let output = format_result(&state);
@@ -10486,6 +10604,20 @@ mod tests {
     struct TestLoopCli {
         #[command(subcommand)]
         cmd: LoopCommands,
+    }
+
+    #[test]
+    fn cli_parses_watch_with_optional_run_id() {
+        use clap::Parser;
+        let with_id =
+            TestLoopCli::try_parse_from(["loop", "watch", "20261211-210000-wa7c"]).unwrap();
+        assert!(matches!(
+            with_id.cmd,
+            LoopCommands::Watch { run_id: Some(ref id) } if id == "20261211-210000-wa7c"
+        ));
+
+        let latest = TestLoopCli::try_parse_from(["loop", "watch"]).unwrap();
+        assert!(matches!(latest.cmd, LoopCommands::Watch { run_id: None }));
     }
 
     #[test]
@@ -10800,6 +10932,7 @@ mod tests {
             summary: "resumo".to_string(),
             active_stage: None,
             routing_notices: Vec::new(),
+            rework: Default::default(),
             scope_violation: None,
         }
     }
@@ -11641,6 +11774,14 @@ mod tests {
     }
 
     #[test]
+    fn inherited_project_caches_are_not_counted_as_a_miss() {
+        assert_eq!(project_cache_outcome(true, true, false), None);
+        assert_eq!(project_cache_outcome(true, false, true), Some(true));
+        assert_eq!(project_cache_outcome(true, false, false), Some(false));
+        assert_eq!(project_cache_outcome(false, false, true), None);
+    }
+
+    #[test]
     fn durable_history_redacts_secrets_and_persists_stage_usage() {
         let store = OrchStore::open_in_memory().unwrap();
         let secret = "sk-super-secret";
@@ -11659,6 +11800,14 @@ mod tests {
             cost_usd: Some(0.01),
         };
         state.executions[0].verdict = Some(crate::loops::verdict::Verdict::Pass);
+        state.rework = ReworkMetrics {
+            command_stage_reruns: 2,
+            cache_hits: 3,
+            cache_misses: 1,
+            cold_builds: 0,
+            cycle_retries: 1,
+            resume_chain_depth: 2,
+        };
 
         record_loop_durable_history(
             &store,
@@ -11681,6 +11830,16 @@ mod tests {
         assert_eq!(history.files, vec!["src/a.rs"]);
         assert_eq!(history.branch.as_deref(), Some("loop/wf-r-parent"));
         assert_eq!(history.commit_sha.as_deref(), Some("abc1234"));
+        let rework: ReworkMetrics = serde_json::from_str(
+            history
+                .rework_json
+                .as_deref()
+                .expect("rework_json persisted"),
+        )
+        .unwrap();
+        assert_eq!(rework.command_stage_reruns, 2);
+        assert_eq!(rework.cache_hits, 3);
+        assert_eq!(rework.resume_chain_depth, 2);
         let stored_text = format!(
             "{} {} {:?}",
             history.summary.as_deref().unwrap_or(""),

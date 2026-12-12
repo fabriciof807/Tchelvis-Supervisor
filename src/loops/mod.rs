@@ -16,6 +16,7 @@ pub mod home_promote;
 pub mod infra;
 pub mod inspect;
 pub mod interactive;
+pub mod live_watch;
 pub mod models;
 pub mod pipeline;
 pub mod preflight;

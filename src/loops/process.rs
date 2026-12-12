@@ -503,6 +503,14 @@ fn read_proc_stat(pid: i32) -> Option<ProcStat> {
     parse_proc_stat(pid, &raw)
 }
 
+/// Whether `pid` is still the same live (non-zombie) process that was recorded. When the caller
+/// knows the start ticks, they are compared too so a reused PID is never taken for the original.
+pub fn process_matches_start_ticks(pid: i32, expected_start_ticks: Option<u64>) -> bool {
+    read_proc_stat(pid).is_some_and(|stat| {
+        stat.state != 'Z' && expected_start_ticks.is_none_or(|ticks| stat.start_ticks == ticks)
+    })
+}
+
 fn clock_ticks_per_second() -> u64 {
     // SAFETY: sysconf only reads a system constant.
     let value = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
@@ -2353,6 +2361,16 @@ mod tests {
         assert_eq!(out.unwrap(), Outcome::Exited(0));
         let used = cpu_ms() - before;
         assert!(used < 700, "monitor used {used} ms of CPU in 2 s");
+    }
+
+    #[test]
+    fn process_start_ticks_reject_pid_reuse_and_missing_processes() {
+        let pid = std::process::id() as i32;
+        let ticks = read_proc_stat(pid).unwrap().start_ticks;
+        assert!(process_matches_start_ticks(pid, None));
+        assert!(process_matches_start_ticks(pid, Some(ticks)));
+        assert!(!process_matches_start_ticks(pid, Some(ticks + 1)));
+        assert!(!process_matches_start_ticks(-1, None));
     }
 
     #[test]
