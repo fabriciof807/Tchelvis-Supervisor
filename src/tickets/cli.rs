@@ -1,5 +1,10 @@
 use crate::config::CockpitPaths;
+use crate::loops::config::{
+    effective_clean_on_merge, load_project_loops_config, parse_loops_config, RetentionConfig,
+};
+use crate::loops::disk::clean_run_state_after_merge;
 use crate::orch::store::OrchStore;
+use crate::tickets::lint::{lint_tickets, render_lint_text, LintOptions};
 use crate::tickets::markdown::{
     materialize_ticket_file, sha256_hex, sync_repo_tickets, update_ticket_frontmatter_file,
 };
@@ -113,6 +118,15 @@ pub enum TicketCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Validate ticket scope, dependency graph and workflows before running
+    Lint {
+        /// Filter by feature name
+        #[arg(long)]
+        feature: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Delete a ticket from orch.db
     Delete {
         /// Ticket ID
@@ -124,6 +138,59 @@ pub enum TicketCommands {
         #[arg(long)]
         json: bool,
     },
+}
+
+fn load_retention_config(paths: &CockpitPaths) -> RetentionConfig {
+    let cfg_path = paths.config_dir.join("loops.toml");
+    fs::read_to_string(cfg_path)
+        .ok()
+        .and_then(|raw| parse_loops_config(&raw).ok())
+        .map(|cfg| cfg.retention)
+        .unwrap_or_default()
+}
+
+/// With `[retention].clean_on_merge = true`, marking a ticket `merged` removes the linked
+/// run's workspace and overlays while its history stays in `orch.db`.
+fn clean_run_state_on_merge(
+    store: &OrchStore,
+    paths: &CockpitPaths,
+    ticket: &TicketRecord,
+    now_ms: i64,
+) {
+    let Some(run_id) = ticket.active_loop_run_id.as_deref() else {
+        return;
+    };
+    let global = load_retention_config(paths);
+    let project_cfg = (!ticket.repo_root.is_empty())
+        .then(|| Path::new(&ticket.repo_root))
+        .and_then(|root| load_project_loops_config(root).ok().flatten());
+    if !effective_clean_on_merge(&global, project_cfg.as_ref()) {
+        return;
+    }
+    let run = match store.get_loop(run_id) {
+        Ok(Some(run)) => run,
+        Ok(None) => return,
+        Err(err) => {
+            eprintln!("aviso: falha ao ler a execução '{run_id}' para limpeza pós-merge: {err:#}");
+            return;
+        }
+    };
+    if run.status != "PASS" {
+        return;
+    }
+    match clean_run_state_after_merge(&paths.state_dir, run_id) {
+        Ok(Some(freed)) => {
+            let _ = store.mark_loop_cleaned(run_id, now_ms);
+            eprintln!(
+                "Limpeza pós-merge: workspace da execução {run_id} removido ({})",
+                crate::loops::disk::format_bytes_human(freed)
+            );
+        }
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!("aviso: falha na limpeza pós-merge da execução '{run_id}': {err:#}");
+        }
+    }
 }
 
 fn resolve_repo_root(explicit: Option<&PathBuf>) -> Result<PathBuf> {
@@ -374,6 +441,9 @@ pub fn execute_ticket_command(cmd: TicketCommands, paths: &CockpitPaths) -> Resu
                     }
                 }
             }
+            if parsed_status == Some(TicketStatus::Merged) {
+                clean_run_state_on_merge(&store, paths, &updated, now_ms);
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&updated)?);
             } else {
@@ -407,6 +477,41 @@ pub fn execute_ticket_command(cmd: TicketCommands, paths: &CockpitPaths) -> Resu
             }
             Ok(())
         }
+        TicketCommands::Lint { feature, json } => {
+            let repo_root = resolve_repo_root(None)?;
+            let repo_root_str = repo_root.to_string_lossy().to_string();
+            let all_tickets = store.list_tickets(Some(&repo_root_str), None, None)?;
+            let targets: Vec<TicketRecord> = match feature.as_deref() {
+                Some(feature) => all_tickets
+                    .iter()
+                    .filter(|ticket| ticket.feature == feature)
+                    .cloned()
+                    .collect(),
+                None => all_tickets.clone(),
+            };
+            let global_workflows_dir = paths.config_dir.join("loops/workflows");
+            let report = lint_tickets(
+                &targets,
+                &all_tickets,
+                &LintOptions {
+                    repo_root: &repo_root,
+                    global_workflows_dir: Some(&global_workflows_dir),
+                    suggestions: Some((&store, &repo_root_str)),
+                },
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", render_lint_text(&report));
+            }
+            if report.has_errors() {
+                bail!(
+                    "ticket lint encontrou {} erro(s) estrutural(is)",
+                    report.errors.len()
+                );
+            }
+            Ok(())
+        }
         TicketCommands::Delete { id } => {
             if store.delete_ticket(&id)? {
                 println!("Deleted ticket {id}");
@@ -431,6 +536,7 @@ pub fn execute_ticket_command(cmd: TicketCommands, paths: &CockpitPaths) -> Resu
 mod tests {
     use super::*;
     use clap::{CommandFactory, Parser};
+    use tempfile::TempDir;
 
     #[derive(Parser)]
     struct TestTicketCli {
@@ -455,5 +561,158 @@ mod tests {
                 "{sub} help:\n{help}"
             );
         }
+    }
+
+    #[test]
+    fn lint_accepts_feature_and_json() {
+        let cli = TestTicketCli::try_parse_from(["tchelvis", "lint", "--feature", "ui", "--json"])
+            .expect("lint parses");
+        match cli.cmd {
+            TicketCommands::Lint { feature, json } => {
+                assert_eq!(feature.as_deref(), Some("ui"));
+                assert!(json);
+            }
+            _ => panic!("expected lint subcommand"),
+        }
+        let help = subcommand_help("lint");
+        assert!(help.contains("--feature"), "{help}");
+        assert!(help.contains("--json"), "{help}");
+    }
+
+    fn ticket_for_run(repo: &Path, run_id: &str) -> TicketRecord {
+        TicketRecord {
+            id: format!("feature/{run_id}"),
+            repo_root: repo.display().to_string(),
+            feature: "feature".to_string(),
+            title: "Ticket".to_string(),
+            status: TicketStatus::Merged,
+            blocked_by: Vec::new(),
+            files: Vec::new(),
+            workflow: None,
+            gate_cmds: Vec::new(),
+            domain: Vec::new(),
+            priority: "normal".to_string(),
+            source_path: None,
+            content_hash: None,
+            briefing_md: String::new(),
+            active_loop_run_id: Some(run_id.to_string()),
+            last_cycle: None,
+            last_stage: None,
+            last_verdict: None,
+            summary_md: None,
+            worktree_path: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        }
+    }
+
+    fn register_run(store: &OrchStore, repo: &Path, run_id: &str, status: &str) {
+        let run_dir = repo.join(".loops/runs").join(run_id);
+        fs::create_dir_all(&run_dir).unwrap();
+        store
+            .register_loop(&crate::orch::store::LoopRunRecord {
+                run_id: run_id.to_string(),
+                dir: run_dir.display().to_string(),
+                workflow: "worker-reviewer".to_string(),
+                status: status.to_string(),
+                caller_terminal: None,
+                caller_created_ms: None,
+                engine_pid: None,
+                engine_start_ticks: None,
+                orch_run_id: None,
+                notify_state: "none".to_string(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn clean_on_merge_removes_pass_workspace_and_keeps_history() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let paths = CockpitPaths {
+            home_dir: tmp.path().to_path_buf(),
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            state_dir: tmp.path().join("state"),
+            runtime_dir: tmp.path().join("runtime"),
+        };
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(
+            paths.config_dir.join("loops.toml"),
+            "[retention]\nclean_on_merge = true\n",
+        )
+        .unwrap();
+        let store = OrchStore::open(&paths.orch_db_file()).unwrap();
+
+        register_run(&store, &repo, "run-pass", "PASS");
+        let pass_state = paths.state_dir.join("loops/run-pass");
+        fs::create_dir_all(pass_state.join("workspace/src")).unwrap();
+        fs::create_dir_all(pass_state.join("home-overlay")).unwrap();
+        fs::write(pass_state.join("workspace/src/main.rs"), "fn main() {}").unwrap();
+
+        register_run(&store, &repo, "run-error", "ERROR");
+        let error_state = paths.state_dir.join("loops/run-error");
+        fs::create_dir_all(error_state.join("workspace")).unwrap();
+
+        clean_run_state_on_merge(&store, &paths, &ticket_for_run(&repo, "run-pass"), 2);
+        assert!(!pass_state.exists(), "PASS workspace must be cleaned");
+        assert!(
+            store.get_loop("run-pass").unwrap().is_some(),
+            "loop history must remain in orch.db"
+        );
+
+        clean_run_state_on_merge(&store, &paths, &ticket_for_run(&repo, "run-error"), 3);
+        assert!(
+            error_state.exists(),
+            "a non-PASS run must not be cleaned on merge"
+        );
+    }
+
+    #[test]
+    fn clean_on_merge_honors_project_override_and_default_off() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".loops")).unwrap();
+        let paths = CockpitPaths {
+            home_dir: tmp.path().to_path_buf(),
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            state_dir: tmp.path().join("state"),
+            runtime_dir: tmp.path().join("runtime"),
+        };
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(
+            paths.config_dir.join("loops.toml"),
+            "[retention]\nclean_on_merge = false\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join(".loops/config.toml"),
+            "[retention]\nclean_on_merge = true\n",
+        )
+        .unwrap();
+        let store = OrchStore::open(&paths.orch_db_file()).unwrap();
+        register_run(&store, &repo, "run-pass", "PASS");
+        let state = paths.state_dir.join("loops/run-pass");
+        fs::create_dir_all(state.join("workspace")).unwrap();
+
+        clean_run_state_on_merge(&store, &paths, &ticket_for_run(&repo, "run-pass"), 2);
+        assert!(!state.exists(), "project override must enable the cleanup");
+
+        // The default is off: without any override the linked run is left untouched.
+        register_run(&store, &repo, "run-default", "PASS");
+        let default_state = paths.state_dir.join("loops/run-default");
+        fs::create_dir_all(default_state.join("workspace")).unwrap();
+        fs::remove_file(repo.join(".loops/config.toml")).unwrap();
+        fs::write(
+            paths.config_dir.join("loops.toml"),
+            "[retention]\nclean_on_merge = false\n",
+        )
+        .unwrap();
+        clean_run_state_on_merge(&store, &paths, &ticket_for_run(&repo, "run-default"), 2);
+        assert!(default_state.exists());
     }
 }

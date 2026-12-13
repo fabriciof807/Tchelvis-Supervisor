@@ -34,11 +34,7 @@ pub enum AcquireOutcome {
 }
 
 pub trait HeavyQueue: Send + Sync {
-    fn acquire(
-        &self,
-        cancel: &AtomicBool,
-        on_wait: &dyn Fn(),
-    ) -> Result<AcquireOutcome>;
+    fn acquire(&self, cancel: &AtomicBool, on_wait: &dyn Fn()) -> Result<AcquireOutcome>;
 }
 
 /// Cross-process and cross-thread FIFO heavy-stage semaphore backed by `flock(2)`.
@@ -84,8 +80,9 @@ impl FlockHeavyQueue {
             }
             let err = io::Error::last_os_error();
             if err.kind() != io::ErrorKind::WouldBlock {
-                return Err(err)
-                    .with_context(|| format!("falha ao adquirir slot pesado {}", slot_path.display()));
+                return Err(err).with_context(|| {
+                    format!("falha ao adquirir slot pesado {}", slot_path.display())
+                });
             }
         }
         Ok(None)
@@ -137,11 +134,7 @@ impl Drop for WaiterTicket {
 }
 
 impl HeavyQueue for FlockHeavyQueue {
-    fn acquire(
-        &self,
-        cancel: &AtomicBool,
-        on_wait: &dyn Fn(),
-    ) -> Result<AcquireOutcome> {
+    fn acquire(&self, cancel: &AtomicBool, on_wait: &dyn Fn()) -> Result<AcquireOutcome> {
         let waiters_dir = self.queue_dir.join("waiters");
         fs::create_dir_all(&waiters_dir).with_context(|| {
             format!(
@@ -167,8 +160,9 @@ impl HeavyQueue for FlockHeavyQueue {
         let rc = unsafe { libc::flock(waiter_file.as_raw_fd(), libc::LOCK_EX) };
         if rc != 0 {
             let _ = fs::remove_file(&waiter_path);
-            return Err(io::Error::last_os_error())
-                .with_context(|| format!("falha ao travar ticket de fila {}", waiter_path.display()));
+            return Err(io::Error::last_os_error()).with_context(|| {
+                format!("falha ao travar ticket de fila {}", waiter_path.display())
+            });
         }
         let _ticket = WaiterTicket {
             path: waiter_path,
@@ -199,7 +193,9 @@ mod tests {
     #[test]
     fn max_heavy_one_serializes_concurrent_acquirers_and_respects_cancel() {
         let tmp = TempDir::new().unwrap();
-        let q1 = Arc::new(FlockHeavyQueue::new(tmp.path(), 1).with_poll_interval(Duration::from_millis(15)));
+        let q1 = Arc::new(
+            FlockHeavyQueue::new(tmp.path(), 1).with_poll_interval(Duration::from_millis(15)),
+        );
         let q2 = Arc::clone(&q1);
         let cancel1 = Arc::new(AtomicBool::new(false));
         let cancel2 = Arc::new(AtomicBool::new(false));
@@ -225,7 +221,10 @@ mod tests {
         );
 
         drop(g1);
-        assert!(t.join().unwrap(), "second acquirer must proceed after release");
+        assert!(
+            t.join().unwrap(),
+            "second acquirer must proceed after release"
+        );
 
         // Verify cancellation while queued
         let g3 = match q1.acquire(&cancel1, &|| {}).unwrap() {

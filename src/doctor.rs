@@ -1,10 +1,10 @@
 use crate::assets::{asset_sha256, CLAUDE_HOOK_SH, SHELL_SH};
 use crate::config::{CockpitConfig, CockpitPaths};
 use crate::logging::redact_secrets;
-use crate::runtime::select::select_runtime;
 use crate::orch::preamble::{
     orchestration_opencode_command_markdown, orchestration_skill_file_markdown, ORCH_SKILL_NAME,
 };
+use crate::runtime::select::select_runtime;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -116,6 +116,21 @@ pub async fn run_doctor(
             name: "hooks".into(),
             status: "not_installed".into(),
             detail: "Run `tchelvis setup` to install hook scripts".into(),
+        });
+    }
+
+    // 2b. Check smoke gate display capabilities (`[[gate.smoke]] display = "virtual"`).
+    {
+        let caps = crate::loops::smoke::DisplayCapabilities::detect();
+        let (available, detail) = caps.diagnose();
+        checks.push(DoctorCheck {
+            name: "smoke_display".into(),
+            status: if available {
+                "ok".into()
+            } else {
+                "warn".into()
+            },
+            detail,
         });
     }
 
@@ -256,6 +271,33 @@ pub async fn run_doctor(
 mod tests {
     use super::*;
     use crate::setup::{run_setup, SetupOptions};
+
+    #[tokio::test]
+    async fn doctor_reports_smoke_display_capabilities() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let paths = CockpitPaths {
+            home_dir: home.to_path_buf(),
+            config_dir: home.join(".config/tchelvis"),
+            data_dir: home.join(".local/share/tchelvis"),
+            state_dir: home.join(".local/state/tchelvis"),
+            runtime_dir: home.join(".local/state/tchelvis/run"),
+        };
+        paths.ensure_dirs().unwrap();
+        let cfg = CockpitConfig::default();
+        let report = run_doctor(&cfg, &paths, None).await.unwrap();
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "smoke_display")
+            .expect("smoke_display check present");
+        assert!(matches!(check.status.as_str(), "ok" | "warn"));
+        assert!(
+            check.detail.contains("Xvfb") || check.detail.contains("xvfb"),
+            "{}",
+            check.detail
+        );
+    }
 
     #[tokio::test]
     async fn doctor_reports_orch_skill_install_state() {

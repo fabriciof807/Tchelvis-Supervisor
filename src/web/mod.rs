@@ -21,7 +21,10 @@ use std::sync::Arc;
 pub fn build_router(state: Arc<WebAppState>) -> Router {
     Router::new()
         .route("/api/state", get(get_state_handler))
-        .route("/api/tickets/sync", post(routes::tickets::sync_tickets_handler))
+        .route(
+            "/api/tickets/sync",
+            post(routes::tickets::sync_tickets_handler),
+        )
         .route("/api/tickets", post(routes::tickets::create_ticket_handler))
         .route(
             "/api/tickets/{*id}",
@@ -59,10 +62,7 @@ pub fn build_router(state: Arc<WebAppState>) -> Router {
             "/api/blocks/gates/{name}",
             put(routes::blocks::update_gate_handler),
         )
-        .route(
-            "/api/assistant/chat",
-            post(routes::assistant::chat_handler),
-        )
+        .route("/api/assistant/chat", post(routes::assistant::chat_handler))
         .route(
             "/api/assistant/apply",
             post(routes::assistant::apply_handler),
@@ -158,10 +158,7 @@ pub async fn run_web_server(
 ) -> Result<()> {
     let cwd = std::env::current_dir().context("failed resolving current directory")?;
     let git_info = resolve_git_workspace(&cwd.to_string_lossy());
-    let repo_root = git_info
-        .repo_root
-        .map(PathBuf::from)
-        .unwrap_or(cwd);
+    let repo_root = git_info.repo_root.map(PathBuf::from).unwrap_or(cwd);
     let db_path = paths.orch_db_file();
     let state = Arc::new(WebAppState::new(
         repo_root,
@@ -388,13 +385,7 @@ mod tests {
         let paths = CockpitPaths::resolve_from_env(tmp.path()).unwrap();
         let cfg = CockpitConfig::default();
         let spawner = Arc::new(FakeSpawner::default());
-        let mut st = WebAppState::new(
-            repo_root,
-            db_path,
-            paths,
-            cfg,
-            "127.0.0.1".to_string(),
-        );
+        let mut st = WebAppState::new(repo_root, db_path, paths, cfg, "127.0.0.1".to_string());
         st.spawner = spawner.clone();
         (Arc::new(st), spawner)
     }
@@ -402,9 +393,7 @@ mod tests {
     fn post_json(url: &str, body: &Value) -> (u16, Value) {
         match ureq::post(url).send_json(body.clone()) {
             Ok(resp) => (resp.status(), resp.into_json::<Value>().unwrap()),
-            Err(ureq::Error::Status(code, resp)) => {
-                (code, resp.into_json::<Value>().unwrap())
-            }
+            Err(ureq::Error::Status(code, resp)) => (code, resp.into_json::<Value>().unwrap()),
             Err(other) => panic!("unexpected ureq error: {other}"),
         }
     }
@@ -412,9 +401,7 @@ mod tests {
     fn patch_json(url: &str, body: &Value) -> (u16, Value) {
         match ureq::request("PATCH", url).send_json(body.clone()) {
             Ok(resp) => (resp.status(), resp.into_json::<Value>().unwrap()),
-            Err(ureq::Error::Status(code, resp)) => {
-                (code, resp.into_json::<Value>().unwrap())
-            }
+            Err(ureq::Error::Status(code, resp)) => (code, resp.into_json::<Value>().unwrap()),
             Err(other) => panic!("unexpected ureq error: {other}"),
         }
     }
@@ -422,9 +409,7 @@ mod tests {
     fn put_json(url: &str, body: &Value) -> (u16, Value) {
         match ureq::put(url).send_json(body.clone()) {
             Ok(resp) => (resp.status(), resp.into_json::<Value>().unwrap()),
-            Err(ureq::Error::Status(code, resp)) => {
-                (code, resp.into_json::<Value>().unwrap())
-            }
+            Err(ureq::Error::Status(code, resp)) => (code, resp.into_json::<Value>().unwrap()),
             Err(other) => panic!("unexpected ureq error: {other}"),
         }
     }
@@ -432,9 +417,7 @@ mod tests {
     fn delete_req(url: &str) -> (u16, Value) {
         match ureq::delete(url).call() {
             Ok(resp) => (resp.status(), resp.into_json::<Value>().unwrap()),
-            Err(ureq::Error::Status(code, resp)) => {
-                (code, resp.into_json::<Value>().unwrap())
-            }
+            Err(ureq::Error::Status(code, resp)) => (code, resp.into_json::<Value>().unwrap()),
             Err(other) => panic!("unexpected ureq error: {other}"),
         }
     }
@@ -453,7 +436,10 @@ mod tests {
 
         let addr = spawn_test_server(state).await;
         let (status, json) = tokio::task::spawn_blocking(move || {
-            post_json(&format!("http://{addr}/api/tickets/sync"), &serde_json::json!({}))
+            post_json(
+                &format!("http://{addr}/api/tickets/sync"),
+                &serde_json::json!({}),
+            )
         })
         .await
         .unwrap();
@@ -560,7 +546,10 @@ mod tests {
 
         let addr = spawn_test_server(state).await;
         let (sync_status, _) = tokio::task::spawn_blocking(move || {
-            post_json(&format!("http://{addr}/api/tickets/sync"), &serde_json::json!({}))
+            post_json(
+                &format!("http://{addr}/api/tickets/sync"),
+                &serde_json::json!({}),
+            )
         })
         .await
         .unwrap();
@@ -611,7 +600,11 @@ mod tests {
         let inside_dir = state.repo_root.join(".loops/tickets/core");
         std::fs::create_dir_all(&inside_dir).unwrap();
         let inside_file = inside_dir.join("01-del.md");
-        std::fs::write(&inside_file, "---\nid: \"01-del\"\ntitle: \"Del\"\nstatus: ready\n---\n").unwrap();
+        std::fs::write(
+            &inside_file,
+            "---\nid: \"01-del\"\ntitle: \"Del\"\nstatus: ready\n---\n",
+        )
+        .unwrap();
         store
             .create_ticket(&crate::tickets::TicketRecord {
                 id: "core/01-del".to_string(),
@@ -673,7 +666,11 @@ mod tests {
         store
             .register_loop(&crate::orch::store::LoopRunRecord {
                 run_id: "run-active-1".to_string(),
-                dir: tmp.path().join("run-active-1").to_string_lossy().to_string(),
+                dir: tmp
+                    .path()
+                    .join("run-active-1")
+                    .to_string_lossy()
+                    .to_string(),
                 workflow: "implement-gate-review".to_string(),
                 status: "RUNNING".to_string(),
                 caller_terminal: None,
@@ -903,10 +900,7 @@ mod tests {
             calls[0].1,
             vec!["loop", "run", "my-loop", "--ticket", "ux/01-launch"]
         );
-        assert_eq!(
-            calls[1].1,
-            vec!["loop", "run", "my-loop", "Build it"]
-        );
+        assert_eq!(calls[1].1, vec!["loop", "run", "my-loop", "Build it"]);
         assert_eq!(calls[2].1, vec!["loop", "stop", "run-123_abc"]);
     }
 
@@ -995,7 +989,10 @@ mod tests {
 
         let updated_toml = std::fs::read_to_string(&wf_path).unwrap();
         let parsed_updated = parse_pipeline_toml(&updated_toml).unwrap();
-        assert_eq!(parsed_updated.description.as_deref(), Some("Updated workflow"));
+        assert_eq!(
+            parsed_updated.description.as_deref(),
+            Some("Updated workflow")
+        );
         assert_eq!(parsed_updated.steps.len(), 2);
         assert_eq!(parsed_updated.steps[0].loop_name, "planner");
         assert_eq!(
@@ -1211,13 +1208,7 @@ mod tests {
         )
         .to_string();
 
-        let mut st = WebAppState::new(
-            repo_root,
-            db_path,
-            paths,
-            cfg,
-            "127.0.0.1".to_string(),
-        );
+        let mut st = WebAppState::new(repo_root, db_path, paths, cfg, "127.0.0.1".to_string());
         st.llm_factory = Arc::new(move |_cfg, _key| {
             Box::new(FakeLlmClient {
                 reply: fake_reply.clone(),
@@ -1248,8 +1239,20 @@ mod tests {
         .unwrap();
         assert_eq!(c1, 200, "POST /api/assistant/chat failed: {c1_json}");
         assert!(c1_json["message"].is_null());
-        assert_eq!(c1_json["state"]["pending_actions"].as_array().unwrap().len(), 1);
-        assert_eq!(c1_json["state"]["assistant_messages"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            c1_json["state"]["pending_actions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            c1_json["state"]["assistant_messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
 
         // Apply pending actions -> 200, ticket persisted, pending_actions cleared
         let (a1, a1_json) = tokio::task::spawn_blocking(move || {
@@ -1261,7 +1264,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(a1, 200, "POST /api/assistant/apply failed: {a1_json}");
-        assert_eq!(a1_json["state"]["pending_actions"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            a1_json["state"]["pending_actions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
         let tickets = a1_json["state"]["tickets"].as_array().unwrap();
         assert!(tickets.iter().any(|t| t["id"] == "auth/01"));
 
@@ -1296,7 +1305,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(d1, 200, "POST /api/assistant/discard failed: {d1_json}");
-        assert_eq!(d1_json["state"]["pending_actions"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            d1_json["state"]["pending_actions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
 
         // Clear history -> assistant_messages empty
         let (clr, clr_json) = tokio::task::spawn_blocking(move || {
@@ -1308,6 +1323,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(clr, 200, "POST /api/assistant/clear failed: {clr_json}");
-        assert_eq!(clr_json["state"]["assistant_messages"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            clr_json["state"]["assistant_messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
     }
 }

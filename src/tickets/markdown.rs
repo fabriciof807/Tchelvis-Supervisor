@@ -19,6 +19,9 @@ pub struct ParsedTicketFrontmatter {
     pub domain: Vec<String>,
     pub run_id: Option<String>,
     pub priority: Option<String>,
+    pub expected_build_secs: Option<u64>,
+    /// `kind: integration` marks the final ticket of a campaign DAG.
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +158,17 @@ fn parse_inline_yaml_list(raw: &str) -> Result<Vec<String>> {
     Ok(items)
 }
 
+pub fn parse_duration_secs(raw: &str) -> Result<u64> {
+    let secs = crate::loops::config::parse_duration_secs(raw)?;
+    if secs == 0 || secs > crate::loops::workflow::MAX_TIMEOUT_SECS {
+        anyhow::bail!(
+            "'expected_build' deve estar entre 1 e {} segundos (recebido {secs})",
+            crate::loops::workflow::MAX_TIMEOUT_SECS
+        );
+    }
+    Ok(secs)
+}
+
 fn split_frontmatter(raw: &str) -> Result<(&str, &str)> {
     let normalized = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let mut offset = 0usize;
@@ -177,6 +191,29 @@ fn split_frontmatter(raw: &str) -> Result<(&str, &str)> {
         offset += line.len();
     }
     bail!("missing closing '---' YAML frontmatter delimiter");
+}
+
+/// True when the markdown frontmatter declares `kind: context`, i.e. the file is
+/// shared feature context rather than a ticket to be indexed.
+pub fn declares_shared_context(raw: &str) -> bool {
+    let Ok((fm_text, _)) = split_frontmatter(raw) else {
+        return false;
+    };
+    for raw_line in fm_text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        if key.trim() == "kind"
+            && unquote_yaml_scalar(value).is_some_and(|kind| kind.eq_ignore_ascii_case("context"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn parse_ticket_markdown(raw: &str) -> Result<ParsedTicketMarkdown> {
@@ -234,6 +271,12 @@ pub fn parse_ticket_markdown(raw: &str) -> Result<ParsedTicketMarkdown> {
             "workflow" | "loop" | "loop_profile" => fm.workflow = unquote_yaml_scalar(val_raw),
             "run_id" => fm.run_id = unquote_yaml_scalar(val_raw),
             "priority" => fm.priority = unquote_yaml_scalar(val_raw),
+            "kind" => fm.kind = unquote_yaml_scalar(val_raw),
+            "expected_build" => {
+                if let Some(s) = unquote_yaml_scalar(val_raw) {
+                    fm.expected_build_secs = Some(parse_duration_secs(&s)?);
+                }
+            }
             "blocked_by" | "depends_on" => {
                 if val_trimmed.starts_with('[') {
                     fm.blocked_by.extend(parse_inline_yaml_list(val_raw)?);
@@ -345,7 +388,15 @@ fn collect_feature_markdown_files(base_dir: &Path, out: &mut Vec<(Option<String>
         let mut md_files: Vec<PathBuf> = files
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("md"))
+            .filter(|p| {
+                p.is_file()
+                    && p.extension().and_then(|e| e.to_str()) == Some("md")
+                    // `_common.md` and other underscore-prefixed files are shared context,
+                    // not tickets: never parse or index them.
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| !n.starts_with('_'))
+            })
             .collect();
         md_files.sort();
         for f in md_files {
@@ -401,6 +452,11 @@ pub fn sync_repo_tickets(
                 continue;
             }
         };
+        // Files explicitly marked as shared context (`kind: context`) are not tickets,
+        // even when other frontmatter keys would fail ticket parsing.
+        if declares_shared_context(&raw) {
+            continue;
+        }
         let parsed = match parse_ticket_markdown(&raw) {
             Ok(p) => p,
             Err(err) => {
@@ -526,6 +582,12 @@ pub fn update_ticket_frontmatter_file(
     )
 }
 
+/// Writes a ticket status into its markdown frontmatter without touching other keys or the body.
+/// Campaigns use this after a successful auto-merge so the repository remains the source of truth.
+pub fn mark_ticket_status_file(path: &Path, status: TicketStatus) -> Result<()> {
+    update_ticket_frontmatter_file(path, Some(status), None)
+}
+
 pub fn patch_ticket_file(path: &Path, patch: &TicketFilePatch) -> Result<()> {
     let raw = fs::read_to_string(path)
         .with_context(|| format!("failed reading ticket file {}", path.display()))?;
@@ -551,7 +613,10 @@ pub fn patch_ticket_file(path: &Path, patch: &TicketFilePatch) -> Result<()> {
             .blocked_by
             .as_ref()
             .map(|v| (&["blocked_by", "depends_on"][..], list(v))),
-        patch.files.as_ref().map(|v| (&["files", "owns"][..], list(v))),
+        patch
+            .files
+            .as_ref()
+            .map(|v| (&["files", "owns"][..], list(v))),
         patch.workflow.as_ref().map(|v| {
             (
                 &["workflow", "loop", "loop_profile"][..],
@@ -924,6 +989,43 @@ Body here.
     }
 
     #[test]
+    fn sync_skips_shared_context_files_without_warnings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        fs::create_dir_all(repo.join(".loops/tickets/ui")).unwrap();
+
+        // `_common.md` is plain shared context and has no frontmatter at all.
+        fs::write(
+            repo.join(".loops/tickets/ui/_common.md"),
+            "# Contexto compartilhado\nUse Rust 2021.\n",
+        )
+        .unwrap();
+        // A sibling explicitly marked as context is skipped by frontmatter, not by name.
+        fs::write(
+            repo.join(".loops/tickets/ui/notes.md"),
+            "---\nkind: context\nstatus: not-a-status\n---\nNotas da feature.\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join(".loops/tickets/ui/01-real.md"),
+            "---\nid: \"01\"\ntitle: Real\nstatus: ready\n---\nDo it.\n",
+        )
+        .unwrap();
+
+        let store = OrchStore::open_in_memory().unwrap();
+        let report = sync_repo_tickets(&store, repo, 1_000).unwrap();
+        assert!(
+            report.warnings.is_empty(),
+            "warnings: {:?}",
+            report.warnings
+        );
+        assert_eq!(report.created, 1);
+        assert!(store.get_ticket("ui/01").unwrap().is_some());
+        assert!(store.get_ticket("ui/_common").unwrap().is_none());
+        assert!(store.get_ticket("ui/notes").unwrap().is_none());
+    }
+
+    #[test]
     fn sync_repo_tickets_indexes_canonical_and_legacy_and_preserves_live_state() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path();
@@ -1001,5 +1103,38 @@ Add glow shader.
             parsed.frontmatter.domain,
             vec!["godot-shaders", "gamedev-vfx"]
         );
+    }
+
+    #[test]
+    fn parses_expected_build_in_human_durations_and_seconds() {
+        let raw = r#"---
+id: "07"
+title: Long build
+status: ready
+expected_build: "15m"
+---
+## Goal
+Build it.
+"#;
+        let parsed = parse_ticket_markdown(raw).unwrap();
+        assert_eq!(parsed.frontmatter.expected_build_secs, Some(900));
+
+        let raw = raw.replace("\"15m\"", "900");
+        let parsed = parse_ticket_markdown(&raw).unwrap();
+        assert_eq!(parsed.frontmatter.expected_build_secs, Some(900));
+
+        let raw = raw.replace("900", "~");
+        let parsed = parse_ticket_markdown(&raw).unwrap();
+        assert_eq!(parsed.frontmatter.expected_build_secs, None);
+    }
+
+    #[test]
+    fn rejects_invalid_expected_build() {
+        for bad in ["\"0\"", "\"0s\"", "\"-5m\"", "\"invalid\""] {
+            let raw = format!(
+                "---\nid: \"07\"\ntitle: t\nstatus: ready\nexpected_build: {bad}\n---\nbody\n"
+            );
+            assert!(parse_ticket_markdown(&raw).is_err(), "should reject {bad}");
+        }
     }
 }

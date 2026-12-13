@@ -1,4 +1,5 @@
 use crate::logging::redact_secrets;
+use crate::loops::artifacts::CAMPAIGN_CONTEXT_ARTIFACT;
 use crate::loops::report::sanitize_multiline;
 use crate::loops::state::{redact_loop_text, sanitize_single_line, Usage};
 use crate::loops::workflow::{Provider, Stage};
@@ -139,7 +140,7 @@ pub fn command(p: Provider, model: Option<&str>, prompt: &str) -> Result<Adapter
     }
 }
 
-fn sanitize_error_text(raw: &str) -> String {
+pub(crate) fn sanitize_error_text(raw: &str) -> String {
     let single = sanitize_single_line(raw, None);
     let redacted = redact_secrets(&single);
     if redacted.is_empty() {
@@ -212,6 +213,10 @@ pub struct EventParser {
     pi_retry_failed: Option<String>,
     pi_settled: bool,
     pi_aborted: bool,
+    /// `pi --mode rpc` closes a turn at `agent_end` (when it is not retrying)
+    /// instead of requiring the one-shot `agent_settled` event.
+    pi_rpc: bool,
+    pi_agent_ended: bool,
     last_event: Option<String>,
     open_tools: Vec<(String, String)>,
 }
@@ -249,8 +254,48 @@ impl EventParser {
             pi_retry_failed: None,
             pi_settled: false,
             pi_aborted: false,
+            pi_rpc: false,
+            pi_agent_ended: false,
             last_event: None,
             open_tools: Vec::new(),
+        }
+    }
+
+    /// Parser for the bidirectional `pi --mode rpc` stream, where a turn ends
+    /// with `agent_end` as soon as `pi` stops retrying.
+    pub(crate) fn new_pi_rpc() -> Self {
+        let mut parser = Self::new(Provider::Pi);
+        parser.pi_rpc = true;
+        parser
+    }
+
+    /// Whether the current turn already emitted its closing event, without
+    /// consuming the parser (the interactive driver keeps reading after it).
+    pub(crate) fn is_turn_settled(&self) -> bool {
+        match self.provider {
+            Provider::Claude | Provider::Agy => self.saw_result,
+            Provider::Pi => self.pi_settled || (self.pi_rpc && self.pi_agent_ended),
+            Provider::Opencode => false,
+        }
+    }
+
+    /// Non-consuming snapshot of the current stream state, including the live
+    /// usage accumulated so far (e.g. partial `pi` tokens between message ends).
+    pub(crate) fn snapshot_state(&self) -> StreamState {
+        let running_tools = match self.provider {
+            Provider::Opencode => None,
+            _ => Some(
+                self.open_tools
+                    .iter()
+                    .map(|(_, name)| name.clone())
+                    .collect(),
+            ),
+        };
+        StreamState {
+            last_event: self.last_event.clone(),
+            running_tools,
+            usage: self.computed_usage(),
+            error: self.error.clone(),
         }
     }
 
@@ -468,6 +513,12 @@ impl EventParser {
                 self.pi_settled = true;
                 self.pi_aborted = val.get("aborted").and_then(|v| v.as_bool()) == Some(true);
             }
+            Some("agent_end")
+                if self.pi_rpc && val.get("willRetry").and_then(|v| v.as_bool()) != Some(true) =>
+            {
+                self.pi_agent_ended = true;
+                self.pi_aborted = val.get("aborted").and_then(|v| v.as_bool()) == Some(true);
+            }
             _ => {}
         }
     }
@@ -614,43 +665,46 @@ impl EventParser {
         }
     }
 
-    fn apply_usage(&mut self) {
+    fn computed_usage(&self) -> Usage {
+        let mut usage = self.usage.clone();
         match self.provider {
             Provider::Claude => {}
             Provider::Agy => {
-                self.usage.turns = (self.agy_turns > 0).then_some(self.agy_turns);
+                usage.turns = (self.agy_turns > 0).then_some(self.agy_turns);
             }
             Provider::Opencode => {
                 if self.opencode_steps > 0 {
-                    self.usage.turns = Some(self.opencode_steps);
-                    self.usage.input_tokens = (self.opencode_in_seen == self.opencode_steps)
+                    usage.turns = Some(self.opencode_steps);
+                    usage.input_tokens = (self.opencode_in_seen == self.opencode_steps)
                         .then_some(self.opencode_in_sum);
-                    self.usage.output_tokens = (self.opencode_out_seen == self.opencode_steps)
+                    usage.output_tokens = (self.opencode_out_seen == self.opencode_steps)
                         .then_some(self.opencode_out_sum);
-                    self.usage.cache_read_tokens = (self.opencode_cache_seen
-                        == self.opencode_steps)
+                    usage.cache_read_tokens = (self.opencode_cache_seen == self.opencode_steps)
                         .then_some(self.opencode_cache_sum);
-                    self.usage.cost_usd = (self.opencode_cost_seen == self.opencode_steps)
+                    usage.cost_usd = (self.opencode_cost_seen == self.opencode_steps)
                         .then_some(self.opencode_cost_sum);
                 }
             }
             Provider::Pi => {
                 if self.pi_turns > 0 {
-                    self.usage.turns = Some(self.pi_turns);
+                    usage.turns = Some(self.pi_turns);
                 }
                 if self.pi_assistant_msgs > 0 {
                     let responses = self.pi_assistant_msgs;
-                    self.usage.input_tokens =
-                        (self.pi_in_seen == responses).then_some(self.pi_in_sum);
-                    self.usage.output_tokens =
+                    usage.input_tokens = (self.pi_in_seen == responses).then_some(self.pi_in_sum);
+                    usage.output_tokens =
                         (self.pi_out_seen == responses).then_some(self.pi_out_sum);
-                    self.usage.cache_read_tokens =
+                    usage.cache_read_tokens =
                         (self.pi_cache_seen == responses).then_some(self.pi_cache_sum);
-                    self.usage.cost_usd =
-                        (self.pi_cost_seen == responses).then_some(self.pi_cost_sum);
+                    usage.cost_usd = (self.pi_cost_seen == responses).then_some(self.pi_cost_sum);
                 }
             }
         }
+        usage
+    }
+
+    fn apply_usage(&mut self) {
+        self.usage = self.computed_usage();
     }
 
     pub fn tool_view(&self) -> ToolView {
@@ -710,11 +764,12 @@ impl EventParser {
                 Provider::Opencode => {}
                 Provider::Pi => {
                     let stop = self.pi_last_stop.clone();
-                    error = if self.pi_settled && self.pi_aborted {
+                    let settled = self.pi_settled || self.pi_agent_ended;
+                    error = if settled && self.pi_aborted {
                         Some("pi abortou a execução".to_string())
                     } else if stop.as_deref() == Some("length") {
                         Some("resposta truncada no limite de saída".to_string())
-                    } else if !self.pi_settled {
+                    } else if !settled {
                         Some("pi terminou sem evento 'agent_settled'".to_string())
                     } else {
                         None
@@ -902,6 +957,16 @@ pub fn build_prompt(
         for name in available_reads {
             let _ = writeln!(out, "- `.tchelvis-loop/in/{name}`");
         }
+    }
+
+    if available_reads
+        .iter()
+        .any(|name| name == CAMPAIGN_CONTEXT_ARTIFACT)
+    {
+        let _ = writeln!(
+            out,
+            "\n`.tchelvis-loop/in/{CAMPAIGN_CONTEXT_ARTIFACT}` contém o contexto compartilhado da feature/campanha; leia-o antes de agir."
+        );
     }
 
     if stage.edits && is_retry {

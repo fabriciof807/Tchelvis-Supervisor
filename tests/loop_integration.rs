@@ -648,7 +648,7 @@ fn init_twice_keeps_edited_files_and_does_not_touch_repo_gitignore() {
     let h = LoopHarness::new();
     let repo_gitignore_before = fs::read_to_string(h.repo.join(".gitignore")).unwrap();
 
-    let out1 = h.cmd().args(["loop", "init"]).output().unwrap();
+    let out1 = h.cmd().args(["loop", "init", "--global"]).output().unwrap();
     assert_eq!(out1.status.code(), Some(0), "{:?}", out1);
 
     let cfg_path = h.config_dir.join("loops.toml");
@@ -675,7 +675,7 @@ fn init_twice_keeps_edited_files_and_does_not_touch_repo_gitignore() {
     fs::write(&role_path, "# customized worker\n").unwrap();
     fs::write(&wf_path, "# customized workflow\n").unwrap();
 
-    let out2 = h.cmd().args(["loop", "init"]).output().unwrap();
+    let out2 = h.cmd().args(["loop", "init", "--global"]).output().unwrap();
     assert_eq!(out2.status.code(), Some(0));
     assert_eq!(fs::read_to_string(&cfg_path).unwrap(), custom_cfg);
     assert_eq!(
@@ -3296,12 +3296,85 @@ fn cleaned_run_commands_report_removed_records_and_preserve_unstarted_message() 
     );
     assert_eq!(val.get("status").and_then(|v| v.as_str()), Some("PASS"));
 
+    // The structured history in orch.db still answers result/stats after clean.
     let res = h.cmd().args(["loop", "result", &run_id]).output().unwrap();
     assert_eq!(res.status.code(), Some(0));
     let res_stdout = String::from_utf8_lossy(&res.stdout);
     assert_eq!(res_stdout.lines().count(), 5, "{res_stdout}");
-    assert!(res_stdout.contains(&expected_removed), "{res_stdout}");
-    assert!(res_stdout.contains("PASS"), "{res_stdout}");
+    assert!(res_stdout.contains("STATUS: PASS"), "{res_stdout}");
+    assert!(res_stdout.contains("RESUMO: Reviewed OK"), "{res_stdout}");
+    assert!(
+        res_stdout.contains("BRANCH: loop/worker-reviewer-"),
+        "{res_stdout}"
+    );
+
+    let res_json = h
+        .cmd()
+        .args(["loop", "result", &run_id, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(res_json.status.code(), Some(0));
+    let res_val: serde_json::Value = serde_json::from_slice(&res_json.stdout).unwrap();
+    assert_eq!(res_val.get("status").and_then(|v| v.as_str()), Some("PASS"));
+    assert_eq!(
+        res_val.get("summary").and_then(|v| v.as_str()),
+        Some("Reviewed OK")
+    );
+    assert!(res_val
+        .get("branch")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .starts_with("loop/worker-reviewer-"));
+    assert!(res_val
+        .get("files")
+        .and_then(|v| v.as_array())
+        .is_some_and(|f| f.iter().any(|p| p.as_str() == Some("agent_work.txt"))));
+
+    let stats_after_clean = h.cmd().args(["loop", "stats", "--json"]).output().unwrap();
+    assert_eq!(stats_after_clean.status.code(), Some(0));
+    let stats_val: serde_json::Value = serde_json::from_slice(&stats_after_clean.stdout).unwrap();
+    assert_eq!(
+        stats_val.get("total_runs").and_then(|v| v.as_u64()),
+        Some(1)
+    );
+    assert!(
+        stats_val
+            .get("totals")
+            .and_then(|v| v.get("executions"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            > 0
+    );
+
+    let csv = h.cmd().args(["loop", "stats", "--csv"]).output().unwrap();
+    assert_eq!(csv.status.code(), Some(0));
+    let csv_out = String::from_utf8_lossy(&csv.stdout);
+    assert!(csv_out.starts_with("group_by,key,runs,"), "{csv_out}");
+
+    // --purge removes the structured records too, and the run disappears from stats.
+    let purge = h
+        .cmd()
+        .args(["loop", "clean", &run_id, "--purge", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(purge.status.code(), Some(0), "{purge:?}");
+
+    let gone = h.cmd().args(["loop", "result", &run_id]).output().unwrap();
+    assert_eq!(gone.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&gone.stderr).contains("não encontrada"),
+        "{}",
+        String::from_utf8_lossy(&gone.stderr)
+    );
+
+    let stats_after_purge = h.cmd().args(["loop", "stats", "--json"]).output().unwrap();
+    assert_eq!(stats_after_purge.status.code(), Some(0));
+    let purged_val: serde_json::Value = serde_json::from_slice(&stats_after_purge.stdout).unwrap();
+    assert_eq!(
+        purged_val.get("total_runs").and_then(|v| v.as_u64()),
+        Some(0),
+        "{purged_val}"
+    );
 
     // Existing directory WITHOUT state.json must NEVER say "removidos"
     let unstarted_dir = h.repo.join(".loops/runs/unstarted-1");
@@ -4740,11 +4813,7 @@ fn foreground_no_caller_warns_and_inspect_reports_caller_and_notify_state() {
     assert_eq!(rec.caller_terminal, None);
     assert_eq!(rec.notify_state, "none");
 
-    let inspect_human = h
-        .cmd()
-        .args(["loop", "inspect", &run_id])
-        .output()
-        .unwrap();
+    let inspect_human = h.cmd().args(["loop", "inspect", &run_id]).output().unwrap();
     assert_eq!(inspect_human.status.code(), Some(0));
     let human_str = String::from_utf8_lossy(&inspect_human.stdout);
     assert!(
@@ -4762,8 +4831,7 @@ fn foreground_no_caller_warns_and_inspect_reports_caller_and_notify_state() {
         .output()
         .unwrap();
     assert_eq!(inspect_json_out.status.code(), Some(0));
-    let inspect_json: serde_json::Value =
-        serde_json::from_slice(&inspect_json_out.stdout).unwrap();
+    let inspect_json: serde_json::Value = serde_json::from_slice(&inspect_json_out.stdout).unwrap();
     assert!(inspect_json.get("caller").is_none());
     assert_eq!(inspect_json["notify_state"], "none");
 }
@@ -4817,11 +4885,7 @@ fn foreground_caller_flag_and_env_record_caller_notify_and_show_in_inspect() {
     assert_eq!(rec.caller_terminal.as_deref(), Some("t1"));
     assert_eq!(rec.notify_state, "pending");
 
-    let inspect_human = h
-        .cmd()
-        .args(["loop", "inspect", &run_id])
-        .output()
-        .unwrap();
+    let inspect_human = h.cmd().args(["loop", "inspect", &run_id]).output().unwrap();
     assert_eq!(inspect_human.status.code(), Some(0));
     let human_str = String::from_utf8_lossy(&inspect_human.stdout);
     assert!(human_str.contains("Caller: t1"), "got:\n{human_str}");
@@ -4834,8 +4898,7 @@ fn foreground_caller_flag_and_env_record_caller_notify_and_show_in_inspect() {
         .output()
         .unwrap();
     assert_eq!(inspect_json_out.status.code(), Some(0));
-    let inspect_json: serde_json::Value =
-        serde_json::from_slice(&inspect_json_out.stdout).unwrap();
+    let inspect_json: serde_json::Value = serde_json::from_slice(&inspect_json_out.stdout).unwrap();
     assert_eq!(inspect_json["caller"], "t1");
     assert_eq!(inspect_json["notify_state"], "pending");
 

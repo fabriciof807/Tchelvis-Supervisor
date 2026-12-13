@@ -1,4 +1,5 @@
 pub mod cli;
+pub mod lint;
 pub mod markdown;
 
 use serde::{Deserialize, Serialize};

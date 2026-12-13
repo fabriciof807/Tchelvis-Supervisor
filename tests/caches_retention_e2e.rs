@@ -23,7 +23,7 @@ use tchelvis::loops::heavy_queue::FlockHeavyQueue;
 use tchelvis::loops::home_promote::promote_home_downloads;
 use tchelvis::loops::process::SystemClock;
 use tchelvis::loops::sandbox::{BwrapSandbox, NoSandbox};
-use tchelvis::loops::state::{RunStatus, Usage};
+use tchelvis::loops::state::{FailureKind, RunStatus, Usage};
 use tchelvis::loops::workflow::parse_workflow;
 use tchelvis::loops::workspace::{GitWorkspace, Workspace};
 use tempfile::TempDir;
@@ -201,7 +201,10 @@ fn warm_project_cache_and_resume_do_not_recompile_cargo_dependencies() {
         .output()
         .expect("cargo build resumed");
     let stderr_res = String::from_utf8_lossy(&out_res.stderr);
-    assert!(out_res.status.success(), "resume build failed:\n{stderr_res}");
+    assert!(
+        out_res.status.success(),
+        "resume build failed:\n{stderr_res}"
+    );
     assert!(
         !stderr_res.contains("Compiling itoa"),
         "itoa must NOT recompile after resume inherits parent cache:\n{stderr_res}"
@@ -444,7 +447,9 @@ fn on_finish_caches_preserves_logs_report_and_branch_and_git_workspace_excludes_
         on_finish: RetentionOnFinish::Caches,
         keep_escalated_for_secs: 48 * 3600,
         max_total_size_bytes: None,
+        max_project_size_bytes: None,
         min_free_disk_bytes: None,
+        clean_on_merge: false,
     };
     let freed = apply_on_finish_retention(
         &run_state,
@@ -465,7 +470,12 @@ fn on_finish_caches_preserves_logs_report_and_branch_and_git_workspace_excludes_
     let branch_ok = Command::new("git")
         .arg("-C")
         .arg(&repo)
-        .args(["show-ref", "--verify", "--quiet", "refs/heads/loop/test-run-1"])
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/loop/test-run-1",
+        ])
         .status()
         .unwrap()
         .success();
@@ -513,7 +523,7 @@ impl StageRunner for PanicIfCalledRunner {
 
 /// Criterion 7:
 /// When free disk is below `min_free_disk`, execution does not start / aborts before any stage
-/// with `RunStatus::DiskLow` (`DISK_LOW`) and a clear reason.
+/// with `RunStatus::Paused` (`PAUSED`, exit code 5) and a clear reason.
 #[test]
 fn engine_aborts_before_stage_with_disk_low_status_when_below_min_free_disk() {
     let tmp = TempDir::new().unwrap();
@@ -542,7 +552,7 @@ on_fail = "gate"
     let err = check_min_free_disk(&probe, tmp.path(), 20 * 1024 * 1024 * 1024).unwrap_err();
     assert!(err.to_string().contains("DISK_LOW"));
 
-    // 2. Engine pre-stage check aborts with RunStatus::DiskLow without ever calling StageRunner
+    // 2. Engine pre-stage check aborts with RunStatus::Paused without ever calling StageRunner
     let cfg = EngineConfig {
         run_id: "disk-low-run".into(),
         workflow: wf,
@@ -558,6 +568,7 @@ on_fail = "gate"
         cancel: Arc::new(AtomicBool::new(false)),
         allowed_files: Vec::new(),
         domain_skills: BTreeMap::new(),
+        routing_notices: Vec::new(),
     };
     let engine = Engine::new(
         cfg,
@@ -572,14 +583,12 @@ on_fail = "gate"
     );
 
     let state = engine.run();
-    assert_eq!(state.status, RunStatus::DiskLow);
-    assert_eq!(state.status.as_str(), "DISK_LOW");
+    assert_eq!(state.status, RunStatus::Paused);
+    assert_eq!(state.status.as_str(), "PAUSED");
+    assert_eq!(state.status.exit_code(), 5);
+    assert_eq!(state.failure_kind, Some(FailureKind::Infra));
     assert!(state.executions.is_empty());
-    assert!(state
-        .reason
-        .as_deref()
-        .unwrap_or("")
-        .contains("DISK_LOW"));
+    assert!(state.reason.as_deref().unwrap_or("").contains("DISK_LOW"));
 }
 
 struct TimedHeavyRunner {
@@ -692,12 +701,10 @@ on_fail = "build"
     )
     .unwrap();
 
-    let queue1 = Arc::new(
-        FlockHeavyQueue::new(&state_dir, 1).with_poll_interval(Duration::from_millis(15)),
-    );
-    let queue2 = Arc::new(
-        FlockHeavyQueue::new(&state_dir, 1).with_poll_interval(Duration::from_millis(15)),
-    );
+    let queue1 =
+        Arc::new(FlockHeavyQueue::new(&state_dir, 1).with_poll_interval(Duration::from_millis(15)));
+    let queue2 =
+        Arc::new(FlockHeavyQueue::new(&state_dir, 1).with_poll_interval(Duration::from_millis(15)));
 
     let run1_dir = tmp.path().join("run1");
     let ws1_dir = tmp.path().join("ws1");
@@ -717,6 +724,7 @@ on_fail = "build"
         cancel: Arc::new(AtomicBool::new(false)),
         allowed_files: Vec::new(),
         domain_skills: BTreeMap::new(),
+        routing_notices: Vec::new(),
     };
     let runner1 = TimedHeavyRunner {
         work_dur: Duration::from_millis(1200),
@@ -745,6 +753,7 @@ on_fail = "build"
         cancel: Arc::new(AtomicBool::new(false)),
         allowed_files: Vec::new(),
         domain_skills: BTreeMap::new(),
+        routing_notices: Vec::new(),
     };
     let runner2 = TimedHeavyRunner {
         work_dur: Duration::from_millis(200),
@@ -783,7 +792,12 @@ on_fail = "build"
     let st1 = h1.join().unwrap();
     let st2 = h2.join().unwrap();
 
-    assert_eq!(st1.status, RunStatus::Pass, "run 1 failed: {:?}", st1.reason);
+    assert_eq!(
+        st1.status,
+        RunStatus::Pass,
+        "run 1 failed: {:?}",
+        st1.reason
+    );
     assert_eq!(
         st2.status,
         RunStatus::Pass,
@@ -884,7 +898,10 @@ cache_key_cmd = "sha256sum Cargo.lock"
         caches.warm_cmds,
         vec!["cargo build --workspace --all-targets"]
     );
-    assert_eq!(caches.cache_key_cmd.as_deref(), Some("sha256sum Cargo.lock"));
+    assert_eq!(
+        caches.cache_key_cmd.as_deref(),
+        Some("sha256sum Cargo.lock")
+    );
 
     // Verify `NoSandbox` can compute cache key via `compute_cache_key`
     let sb = NoSandbox::new(vec![], vec![]);
@@ -904,7 +921,9 @@ cache_key_cmd = "sha256sum Cargo.lock"
         on_finish: RetentionOnFinish::None,
         keep_escalated_for_secs: 48 * 3600,
         max_total_size_bytes: Some(80 * 1024),
+        max_project_size_bytes: None,
         min_free_disk_bytes: None,
+        clean_on_merge: false,
     };
     let rep = run_gc(
         &[
@@ -915,6 +934,8 @@ cache_key_cmd = "sha256sum Cargo.lock"
                 created_at_ms: 1_000,
                 run_state_dir: r_old.clone(),
                 cache_paths: vec!["target".into()],
+                project_root: None,
+                max_project_size_bytes: None,
             },
             GcRunCandidate {
                 run_id: "r-new".into(),
@@ -923,6 +944,8 @@ cache_key_cmd = "sha256sum Cargo.lock"
                 created_at_ms: 2_000,
                 run_state_dir: r_new.clone(),
                 cache_paths: vec!["target".into()],
+                project_root: None,
+                max_project_size_bytes: None,
             },
         ],
         &gc_ret,
@@ -1094,8 +1117,16 @@ min_free_disk = "1M"
         .to_string();
 
     // Logs & report preserved, while workspace/build_out was cleaned by `on_finish = "caches"`!
-    assert!(repo.join(".loops/runs").join(&run_id).join("report.md").is_file());
-    assert!(repo.join(".loops/runs").join(&run_id).join("state.json").is_file());
+    assert!(repo
+        .join(".loops/runs")
+        .join(&run_id)
+        .join("report.md")
+        .is_file());
+    assert!(repo
+        .join(".loops/runs")
+        .join(&run_id)
+        .join("state.json")
+        .is_file());
     assert!(
         !state_dir
             .join("loops")

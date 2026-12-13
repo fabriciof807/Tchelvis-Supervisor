@@ -3,7 +3,7 @@
 Direction, milestone order, and dependencies. Behavior details and acceptance criteria for each
 milestone belong in its own spec/plan when the milestone starts.
 
-_Last updated: 2026-12-04_
+_Last updated: 2026-12-12_
 
 ## Dependency graph
 
@@ -30,9 +30,9 @@ and an on-demand relay daemon (`tchelvis daemon`): **Orchestrator & Loops** (`M6
 | M5a | Rename to `tchelvis` + release pipeline | — | **Done** — `v0.2.0` published 2026-11-16 |
 | M5b | Distribution: AUR, Homebrew (Linux) | M5a | Planned |
 | M6 | Delegator mode: multi-agent orchestration (`tchelvis orch`, [design](docs/designs/m6-orchestration.md)) | — | **Implemented** |
-| M11 | Declarative multi-agent loops (`tchelvis loop`, [design](docs/superpowers/specs/2026-11-23-loop-engine-design.md)) | M12 | **Phase A & B core implemented**; remaining Phase B & Incus planned |
+| M11 | Declarative multi-agent loops (`tchelvis loop`, [design](docs/superpowers/specs/2026-11-23-loop-engine-design.md)) | M12 | **Phase A & B core implemented + reliability campaign (waves 1–4) delivered**; remaining Phase B & Incus planned |
 | M12 | v2 Pruning & Slim Daemon (TUI-first architecture) | M6 | **Done** |
-| M13 | Unified Tickets + DAG (`tchelvis ticket` in `orch.db`) | M12 | **Done** |
+| M13 | Unified Tickets + DAG (`tchelvis ticket` in `orch.db`) | M12 | **Done** — reliability additions (`ticket lint`, glob scope, shared context, monotonic status) delivered |
 | M14 | Interactive Ratatui TUI (`tchelvis tui`) | M13, M11 | **Done** |
 | M15 | On-Demand LLM Assistant (`tchelvis assistant` + `[3] Assistant` tab) | M13, M14 | **Phase A Done**; Phase B durable history done (single 1000-message SQLite history); sessions/compaction planned |
 | M16 | Multiplexer-agnostic terminal runtime ([design](docs/superpowers/specs/2026-12-07-multiplexer-agnostic-runtime-design.md)) | M6, M12 | **Phases 1–4 Implemented**; experimental profile verification & optional native `tmux` planned |
@@ -71,7 +71,7 @@ Design: [M6 spec](docs/designs/m6-orchestration.md).
   a worker returns to its prompt without `worker_done`, exits/errors out, or remains `blocked` on a
   prompt.
 
-### M11 — Declarative multi-agent loops (Phase A & B core implemented; remaining Phase B & Incus planned)
+### M11 — Declarative multi-agent loops (Phase A & B core + reliability campaign delivered; remaining Phase B & Incus planned)
 Chained loops are now **Workflows** (`tchelvis workflow`, formerly the hidden "pipeline"), stored in
 `.loops/workflows/`; loops moved to `.loops/loops/` ([migration](docs/migrations/2026-12-loops-layout.md)).
 `tchelvis loop`: a fixed engine runs headless worker/reviewer/critic and deterministic `command`
@@ -103,6 +103,27 @@ through symlink-safe `.tchelvis-loop/{in,out}` directories. Design:
   - Configurable `dirty_tree_policy` (`ignore_paths` | `strict` | `from_head`), `.loops/config.toml`
     overrides, `--strict` / `--from-head`, ticket binding (`--ticket <id>`), repeatable `--gate-cmd`,
     and cycle-aware artifact validator.
+- **Reliability campaign (waves 1–4) delivered:**
+  - **Setup & commands.** `loop init` distinguishes `--local` (default) from `--global`; `loop list
+    --all` covers every project and orphan runs; `loop watch` follows a running loop; `loop resume
+    --all-paused` retakes infrastructure pauses; `loop clean --purge` also removes `orch.db` records.
+  - **Failure model.** Closed `FailureKind` in `state.json`; `DISK_LOW` unified into `PAUSED` (exit
+    code `5`); auth/quota/disk/sandbox/network failures open scoped pause latches, block new
+    dispatches and pause campaign waves; each dispatch checks disk before starting.
+  - **Timeouts & sessions.** `model_timeout` separated from `tool_timeout_cap`
+    (`tool_extension_slice`), ticket `expected_build` widens the tool ceiling, and `--interactive`
+    drives `stream-json` / `rpc` / `acp` structured sessions with mid-turn warnings.
+  - **History & cleanup.** Durable `loop_runs`/`loop_stage_executions` in `orch.db`, multi-project
+    `loop stats` with filters, `--json`/`--csv` and `--cost-benefit`, per-project
+    `max_project_size`, `clean_on_merge`, orphan-run management and `loop du`/`loop gc`.
+  - **Orchestration.** `tchelvis campaign` (`run`/`status`/`pause`/`resume`/`stop`) executes ticket
+    DAGs in waves on `integration/<campaign>`, with the opt-in `[campaign.auto_merge]` policy and
+    safe merge prerequisites.
+  - **Quality gates.** Evidence-based routing (`ladder`, opt-in `[routing] auto_demote`) and
+    cost-benefit stats; `[[gate.smoke]]` with `cmd` or `start_cmd`+`health_cmd`,
+    `fail_on_stderr`, owned `Xvfb` and `scope`; report timeline and "Trabalho refeito" counters.
+  - **Tickets.** Full globs in `files:`, `tchelvis ticket lint`, `_common.md` / `kind: context`
+    shared context injection and the monotonic status guard.
 - **Remaining planned items (Phase B / C):**
   - `loop run --continue <run-id> [--note <file>] [--max-cycles <n>]` (chained run via
     `parent_run_id`).
@@ -130,11 +151,14 @@ Removed v1 subsystems that added runtime weight and tight coupling to Herdr Desk
 
 ### M13 — Unified Tickets + DAG (Done)
 `tchelvis ticket` backed by a unified `tickets` table in `orch.db`:
-- Full CLI lifecycle (`list`, `show`, `create`, `update`, `sync`, `delete`, `migrate-legacy`).
+- Full CLI lifecycle (`list`, `show`, `create`, `update`, `sync`, `delete`, `migrate-legacy`, `lint`).
 - Bidirectional Markdown frontmatter sync with canonical `.loops/tickets/<feature>/NN-<slug>.md`
   plus `.tickets/` and legacy `tickets/T-*.md` compatibility.
 - Automatic one-time migration from `~/.local/state/tchelvis/daily_tasks.json`.
 - Direct integration with `tchelvis loop run --ticket <id>` and `gate_cmds` injection.
+- **Reliability additions:** full globs in `files:` for scope/overlap checks, `ticket lint`,
+  `_common.md` / `kind: context` shared context injection, `expected_build`, `kind: integration`,
+  and the monotonic status guard that prevents a late loop result from regressing a terminal ticket.
 
 ### M14 — Interactive Ratatui TUI (Done)
 `tchelvis tui`: keyboard- and mouse-friendly terminal dashboard with three top-level tabs:

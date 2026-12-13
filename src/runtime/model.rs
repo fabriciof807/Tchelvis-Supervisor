@@ -347,9 +347,7 @@ impl Pane {
             };
             if exit_code.unwrap_or(0) != 0 {
                 return AttentionState::Error {
-                    message: reason
-                        .map(sanitize_terminal_text)
-                        .filter(|m| !m.is_empty()),
+                    message: reason.map(sanitize_terminal_text).filter(|m| !m.is_empty()),
                 };
             }
             return AttentionState::Done { message: None };

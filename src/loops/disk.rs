@@ -1,9 +1,9 @@
 use crate::loops::caches::CACHE_OVERLAYS_DIR_NAME;
 use crate::loops::config::{RetentionConfig, RetentionOnFinish};
 use crate::loops::state::RunStatus;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::CString;
 use std::fmt;
 use std::fs::{self, File};
@@ -229,11 +229,7 @@ mod fiemap {
 /// Attempts to query btrfs compressed disk usage via `compsize -b <path>`.
 /// Returns `Some((disk_usage_bytes, uncompressed_bytes))` on success.
 fn try_compsize_bytes(path: &Path) -> Option<(u64, u64)> {
-    let out = Command::new("compsize")
-        .arg("-b")
-        .arg(path)
-        .output()
-        .ok()?;
+    let out = Command::new("compsize").arg("-b").arg(path).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -405,8 +401,7 @@ fn is_safe_workspace_rel_path(rel: &str) -> bool {
     if p.is_absolute() || rel.is_empty() {
         return false;
     }
-    p.components()
-        .all(|c| matches!(c, Component::Normal(_)))
+    p.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
 /// Lists all cache/overlay directories belonging to a run under `run_state_dir`.
@@ -456,9 +451,35 @@ pub fn remove_run_state_all(run_state_dir: &Path) -> Result<u64> {
         return Ok(0);
     }
     let freed = measure_path_disk_usage(run_state_dir).reclaimable_bytes;
-    remove_tree_forcing_perms(run_state_dir)
-        .with_context(|| format!("falha ao remover estado da execução {}", run_state_dir.display()))?;
+    remove_tree_forcing_perms(run_state_dir).with_context(|| {
+        format!(
+            "falha ao remover estado da execução {}",
+            run_state_dir.display()
+        )
+    })?;
     Ok(freed)
+}
+
+/// Removes a loop run's workspace and overlays while keeping its `orch.db` history. The run id is
+/// validated before touching the filesystem so a campaign cleanup can never escape
+/// `<state_dir>/loops/`.
+pub fn clean_run_state_after_merge(state_dir: &Path, run_id: &str) -> Result<Option<u64>> {
+    if run_id.is_empty()
+        || run_id.len() > 64
+        || !run_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        bail!("run_id inválido para limpeza pós-merge: '{run_id}'");
+    }
+    if !state_dir.is_dir() {
+        return Ok(None);
+    }
+    let run_state_dir = state_dir.join("loops").join(run_id);
+    if !run_state_dir.exists() {
+        return Ok(None);
+    }
+    remove_run_state_all(&run_state_dir).map(Some)
 }
 
 /// Applies `[retention].on_finish` immediately when a run finishes.
@@ -470,6 +491,11 @@ pub fn apply_on_finish_retention(
     cache_paths: &[String],
 ) -> Result<Option<u64>> {
     if retention.on_finish == RetentionOnFinish::None {
+        return Ok(None);
+    }
+    // A paused run must keep its workspace, partial branch, and caches so it can be resumed
+    // after the infrastructure problem is fixed.
+    if status == RunStatus::Paused {
         return Ok(None);
     }
     if status == RunStatus::Escalate && retention.keep_escalated_for_secs > 0 {
@@ -490,6 +516,10 @@ pub struct GcRunCandidate {
     pub created_at_ms: i64,
     pub run_state_dir: PathBuf,
     pub cache_paths: Vec<String>,
+    /// Project that owns the run (`<repo>`), used by `max_project_size`.
+    pub project_root: Option<String>,
+    /// Effective per-project quota, already including the `.loops/config.toml` override.
+    pub max_project_size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -515,8 +545,9 @@ pub struct GcReport {
     pub remaining_total_bytes: u64,
 }
 
-/// Applies retention policy (`on_finish`, `keep_escalated_for`, `max_total_size`) across all runs.
-/// Never touches active runs. When `dry_run` is true, computes actions without deleting anything.
+/// Applies retention policy (`on_finish`, `keep_escalated_for`, `max_total_size`,
+/// `max_project_size`) across all runs. Never touches active runs or paused runs.
+/// When `dry_run` is true, computes actions without deleting anything.
 pub fn run_gc(
     candidates: &[GcRunCandidate],
     retention: &RetentionConfig,
@@ -535,6 +566,7 @@ pub fn run_gc(
         cache_reclaim_bytes: u64,
         all_reclaim_bytes: u64,
         escalated_protected: bool,
+        paused_protected: bool,
     }
 
     let mut tracked: Vec<Tracked<'_>> = candidates
@@ -556,6 +588,7 @@ pub fn run_gc(
                 cache_reclaim_bytes: cache_reclaim,
                 all_reclaim_bytes: total_usage.reclaimable_bytes,
                 escalated_protected,
+                paused_protected: c.status == "PAUSED",
             }
         })
         .collect();
@@ -563,7 +596,7 @@ pub fn run_gc(
     // Pass 1: apply `on_finish` + `keep_escalated_for` TTL.
     if retention.on_finish != RetentionOnFinish::None {
         for item in &mut tracked {
-            if item.cand.is_active || item.escalated_protected {
+            if item.cand.is_active || item.escalated_protected || item.paused_protected {
                 continue;
             }
             let reason = if item.cand.status == "ESCALATE" {
@@ -578,7 +611,10 @@ pub fn run_gc(
                         let freed = if dry_run {
                             item.cache_reclaim_bytes
                         } else {
-                            remove_run_caches_only(&item.cand.run_state_dir, &item.cand.cache_paths)?
+                            remove_run_caches_only(
+                                &item.cand.run_state_dir,
+                                &item.cand.cache_paths,
+                            )?
                         };
                         item.caches_removed = true;
                         item.current_disk_bytes = item.current_disk_bytes.saturating_sub(freed);
@@ -621,9 +657,14 @@ pub fn run_gc(
     if let Some(limit) = retention.max_total_size_bytes {
         if current_total > limit {
             let mut order: Vec<usize> = (0..tracked.len())
-                .filter(|&i| !tracked[i].cand.is_active)
+                .filter(|&i| !tracked[i].cand.is_active && !tracked[i].paused_protected)
                 .collect();
-            order.sort_by_key(|&i| (tracked[i].escalated_protected, tracked[i].cand.created_at_ms));
+            order.sort_by_key(|&i| {
+                (
+                    tracked[i].escalated_protected,
+                    tracked[i].cand.created_at_ms,
+                )
+            });
 
             for idx in order {
                 if current_total <= limit {
@@ -650,6 +691,112 @@ pub fn run_gc(
                 }
             }
         }
+    }
+
+    // Pass 3: enforce `max_project_size_bytes` per project. Caches go first; if a project is
+    // still over its quota, the oldest finished run's workspace is removed as well.
+    let has_project_limits = retention.max_project_size_bytes.is_some()
+        || candidates
+            .iter()
+            .any(|c| c.max_project_size_bytes.is_some());
+    if has_project_limits {
+        let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (idx, item) in tracked.iter().enumerate() {
+            if let Some(root) = item.cand.project_root.as_deref() {
+                groups.entry(root).or_default().push(idx);
+            }
+        }
+        for (project_root, idxs) in groups {
+            let Some(limit) = idxs
+                .iter()
+                .filter_map(|&i| tracked[i].cand.max_project_size_bytes)
+                .next()
+                .or(retention.max_project_size_bytes)
+            else {
+                continue;
+            };
+            let mut project_total: u64 = idxs.iter().map(|&i| tracked[i].current_disk_bytes).sum();
+            if project_total <= limit {
+                continue;
+            }
+            let mut order: Vec<usize> = idxs
+                .into_iter()
+                .filter(|&i| !tracked[i].cand.is_active && !tracked[i].paused_protected)
+                .collect();
+            order.sort_by_key(|&i| {
+                (
+                    tracked[i].escalated_protected,
+                    tracked[i].cand.created_at_ms,
+                )
+            });
+
+            // First pass: remove regenerable caches from every candidate run before touching
+            // any workspace, so a project can be brought under quota without deleting state
+            // when clearing all caches already suffices.
+            for &idx in &order {
+                if project_total <= limit {
+                    break;
+                }
+                let item = &mut tracked[idx];
+                if item.all_removed || item.caches_removed {
+                    continue;
+                }
+                let freed = if dry_run {
+                    item.cache_reclaim_bytes
+                } else {
+                    remove_run_caches_only(&item.cand.run_state_dir, &item.cand.cache_paths)?
+                };
+                item.caches_removed = true;
+                item.current_disk_bytes = item.current_disk_bytes.saturating_sub(freed);
+                item.all_reclaim_bytes = item.all_reclaim_bytes.saturating_sub(freed);
+                project_total = project_total.saturating_sub(freed);
+                total_freed = total_freed.saturating_add(freed);
+                actions.push(GcAction {
+                    run_id: item.cand.run_id.clone(),
+                    action: GcActionKind::RemoveCaches,
+                    reason: format!(
+                        "max_project_size ({}, {})",
+                        format_bytes_human(limit),
+                        project_root
+                    ),
+                    estimated_freed_bytes: freed,
+                });
+            }
+
+            // Second pass: only if the project is still over quota after all caches were
+            // removed do we delete complete run workspaces (oldest first).
+            for &idx in &order {
+                if project_total <= limit {
+                    break;
+                }
+                let item = &mut tracked[idx];
+                if item.all_removed {
+                    continue;
+                }
+                let freed = if dry_run {
+                    item.all_reclaim_bytes
+                } else {
+                    remove_run_state_all(&item.cand.run_state_dir)?
+                };
+                item.all_removed = true;
+                item.caches_removed = true;
+                item.current_disk_bytes = 0;
+                item.all_reclaim_bytes = 0;
+                project_total = project_total.saturating_sub(freed);
+                total_freed = total_freed.saturating_add(freed);
+                actions.push(GcAction {
+                    run_id: item.cand.run_id.clone(),
+                    action: GcActionKind::RemoveAllState,
+                    reason: format!(
+                        "max_project_size ({}, {})",
+                        format_bytes_human(limit),
+                        project_root
+                    ),
+                    estimated_freed_bytes: freed,
+                });
+            }
+        }
+        current_total = tracked.iter().map(|t| t.current_disk_bytes).sum();
     }
 
     Ok(GcReport {
@@ -747,8 +894,8 @@ mod tests {
     #[test]
     fn min_free_disk_guard_blocks_when_below_threshold() {
         let probe = FixedDiskProbe(15 * 1024 * 1024 * 1024);
-        let err = check_min_free_disk(&probe, Path::new("/tmp"), 20 * 1024 * 1024 * 1024)
-            .unwrap_err();
+        let err =
+            check_min_free_disk(&probe, Path::new("/tmp"), 20 * 1024 * 1024 * 1024).unwrap_err();
         assert!(err.to_string().contains("DISK_LOW"));
         assert!(err.to_string().contains("15.00 GiB"));
         assert!(err.to_string().contains("20.00 GiB"));
@@ -774,7 +921,9 @@ mod tests {
             on_finish: RetentionOnFinish::Caches,
             keep_escalated_for_secs: 48 * 3600,
             max_total_size_bytes: None,
+            max_project_size_bytes: None,
             min_free_disk_bytes: None,
+            clean_on_merge: false,
         };
 
         // Escalated run keeps caches while TTL > 0
@@ -792,6 +941,48 @@ mod tests {
         assert!(!state.join("home-overlay").exists());
         assert!(!state.join("target-overlay").exists());
         assert!(state.join("workspace/src/main.rs").is_file());
+    }
+
+    #[test]
+    fn paused_runs_keep_workspace_and_caches_through_retention_and_gc() {
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("paused-run");
+        fs::create_dir_all(state.join("workspace/src")).unwrap();
+        fs::create_dir_all(state.join("workspace/target/debug")).unwrap();
+        fs::write(state.join("workspace/src/main.rs"), b"fn main() {}").unwrap();
+        fs::write(state.join("workspace/target/debug/bin"), vec![0u8; 8192]).unwrap();
+
+        let ret = RetentionConfig {
+            on_finish: RetentionOnFinish::All,
+            keep_escalated_for_secs: 0,
+            max_total_size_bytes: Some(0),
+            max_project_size_bytes: None,
+            min_free_disk_bytes: None,
+            clean_on_merge: false,
+        };
+
+        // `on_finish` must not touch a paused run.
+        let res =
+            apply_on_finish_retention(&state, RunStatus::Paused, &ret, &["target".into()]).unwrap();
+        assert!(res.is_none());
+        assert!(state.join("workspace/src/main.rs").is_file());
+        assert!(state.join("workspace/target/debug/bin").is_file());
+
+        // Neither GC pass may reclaim a paused run, even over the total-size limit.
+        let cands = vec![GcRunCandidate {
+            run_id: "paused-run".into(),
+            status: "PAUSED".into(),
+            is_active: false,
+            created_at_ms: 0,
+            run_state_dir: state.clone(),
+            cache_paths: vec!["target".into()],
+            project_root: None,
+            max_project_size_bytes: None,
+        }];
+        let report = run_gc(&cands, &ret, 1_000_000, false).unwrap();
+        assert!(report.actions.is_empty());
+        assert!(state.join("workspace/src/main.rs").is_file());
+        assert!(state.join("workspace/target/debug/bin").is_file());
     }
 
     #[test]
@@ -820,6 +1011,8 @@ mod tests {
                 created_at_ms: now_ms - 10 * hour_ms,
                 run_state_dir: d_old_pass.clone(),
                 cache_paths: vec!["target".into()],
+                project_root: None,
+                max_project_size_bytes: None,
             },
             GcRunCandidate {
                 run_id: "esc-fresh".into(),
@@ -828,6 +1021,8 @@ mod tests {
                 created_at_ms: now_ms - 2 * hour_ms,
                 run_state_dir: d_esc_fresh.clone(),
                 cache_paths: vec!["target".into()],
+                project_root: None,
+                max_project_size_bytes: None,
             },
             GcRunCandidate {
                 run_id: "esc-expired".into(),
@@ -836,14 +1031,18 @@ mod tests {
                 created_at_ms: now_ms - 72 * hour_ms,
                 run_state_dir: d_esc_expired.clone(),
                 cache_paths: vec!["target".into()],
+                project_root: None,
+                max_project_size_bytes: None,
             },
             GcRunCandidate {
                 run_id: "active-run".into(),
                 status: "RUNNING".into(),
                 is_active: true,
-                created_at_ms: now_ms - 1 * hour_ms,
+                created_at_ms: now_ms - hour_ms,
                 run_state_dir: d_active.clone(),
                 cache_paths: vec!["target".into()],
+                project_root: None,
+                max_project_size_bytes: None,
             },
         ];
 
@@ -851,7 +1050,9 @@ mod tests {
             on_finish: RetentionOnFinish::Caches,
             keep_escalated_for_secs: 48 * 3600,
             max_total_size_bytes: None,
+            max_project_size_bytes: None,
             min_free_disk_bytes: None,
+            clean_on_merge: false,
         };
 
         // Dry run removes nothing
@@ -867,6 +1068,126 @@ mod tests {
         assert!(!d_esc_expired.join("workspace/target").exists());
         assert!(d_esc_fresh.join("workspace/target/blob.bin").is_file());
         assert!(d_active.join("workspace/target/blob.bin").is_file());
+    }
+
+    #[test]
+    fn gc_enforces_project_quota_from_candidate_override() {
+        let tmp = TempDir::new().unwrap();
+        let now_ms = 1_000_000_000_000i64;
+        let make_run = |id: &str| {
+            let dir = tmp.path().join(id);
+            fs::create_dir_all(dir.join("workspace/target")).unwrap();
+            fs::write(dir.join("workspace/target/blob.bin"), vec![7u8; 64 * 1024]).unwrap();
+            dir
+        };
+
+        let a_old = make_run("a-old");
+        let a_new = make_run("a-new");
+        let b_old = make_run("b-old");
+        let cand = |run_id: &str, dir: &Path, created: i64, project: &str, limit: Option<u64>| {
+            GcRunCandidate {
+                run_id: run_id.into(),
+                status: "PASS".into(),
+                is_active: false,
+                created_at_ms: created,
+                run_state_dir: dir.to_path_buf(),
+                cache_paths: vec!["target".into()],
+                project_root: Some(project.into()),
+                max_project_size_bytes: limit,
+            }
+        };
+        let cands = vec![
+            cand("a-old", &a_old, 1_000, "/repo-a", Some(80 * 1024)),
+            cand("a-new", &a_new, 2_000, "/repo-a", Some(80 * 1024)),
+            cand("b-old", &b_old, 500, "/repo-b", Some(1024 * 1024)),
+        ];
+
+        // The global limit is absent; only the project override drives the action.
+        let ret = RetentionConfig::default();
+        let report = run_gc(&cands, &ret, now_ms, false).unwrap();
+        assert_eq!(report.actions.len(), 1, "{report:?}");
+        let action = &report.actions[0];
+        assert_eq!(action.run_id, "a-old");
+        assert_eq!(action.action, GcActionKind::RemoveCaches);
+        assert!(action.reason.contains("max_project_size"), "{action:?}");
+        assert!(!a_old.join("workspace/target").exists());
+        assert!(a_new.join("workspace/target/blob.bin").is_file());
+        assert!(b_old.join("workspace/target/blob.bin").is_file());
+    }
+
+    #[test]
+    fn gc_project_quota_removes_caches_from_every_run_before_any_workspace() {
+        let tmp = TempDir::new().unwrap();
+        let make_run = |id: &str, created: i64| {
+            let dir = tmp.path().join(id);
+            fs::create_dir_all(dir.join("workspace/src")).unwrap();
+            fs::create_dir_all(dir.join("workspace/target")).unwrap();
+            fs::write(dir.join("workspace/src/main.rs"), b"fn main() {}").unwrap();
+            fs::write(dir.join("workspace/target/blob.bin"), vec![7u8; 256 * 1024]).unwrap();
+            GcRunCandidate {
+                run_id: id.into(),
+                status: "PASS".into(),
+                is_active: false,
+                created_at_ms: created,
+                run_state_dir: dir,
+                cache_paths: vec!["target".into()],
+                project_root: Some("/repo".into()),
+                max_project_size_bytes: Some(16 * 1024),
+            }
+        };
+        let a = make_run("a-old", 1_000);
+        let b = make_run("b-new", 2_000);
+        let a_dir = a.run_state_dir.clone();
+        let b_dir = b.run_state_dir.clone();
+        let cands = vec![a, b];
+
+        let report = run_gc(&cands, &RetentionConfig::default(), 1_000, false).unwrap();
+
+        // Clearing every run's caches already brings the project under quota, so no
+        // workspace may be deleted.
+        assert!(
+            report
+                .actions
+                .iter()
+                .all(|a| a.action == GcActionKind::RemoveCaches),
+            "{report:?}"
+        );
+        assert_eq!(report.actions.len(), 2, "{report:?}");
+        assert!(!a_dir.join("workspace/target").exists());
+        assert!(!b_dir.join("workspace/target").exists());
+        assert!(a_dir.join("workspace/src/main.rs").is_file());
+        assert!(b_dir.join("workspace/src/main.rs").is_file());
+    }
+
+    #[test]
+    fn gc_project_quota_removes_workspace_when_caches_are_not_enough() {
+        let tmp = TempDir::new().unwrap();
+        let run = tmp.path().join("run");
+        fs::create_dir_all(run.join("workspace/src")).unwrap();
+        fs::create_dir_all(run.join("workspace/target")).unwrap();
+        fs::write(run.join("workspace/src/main.rs"), b"fn main() {}").unwrap();
+        fs::write(run.join("workspace/target/blob.bin"), vec![7u8; 64 * 1024]).unwrap();
+
+        let cands = vec![GcRunCandidate {
+            run_id: "run".into(),
+            status: "PASS".into(),
+            is_active: false,
+            created_at_ms: 1,
+            run_state_dir: run.clone(),
+            cache_paths: vec!["target".into()],
+            project_root: Some("/repo".into()),
+            max_project_size_bytes: Some(1),
+        }];
+        let ret = RetentionConfig::default();
+        let report = run_gc(&cands, &ret, 1_000, false).unwrap();
+        assert!(
+            report
+                .actions
+                .iter()
+                .any(|a| a.action == GcActionKind::RemoveAllState),
+            "{report:?}"
+        );
+        assert!(!run.exists());
     }
 
     #[test]

@@ -387,12 +387,7 @@ impl CommandRuntime {
         &self.profile
     }
 
-    pub fn classify_stderr(
-        &self,
-        program: &str,
-        status: ExitStatus,
-        stderr: &str,
-    ) -> RuntimeError {
+    pub fn classify_stderr(&self, program: &str, status: ExitStatus, stderr: &str) -> RuntimeError {
         let trimmed = stderr.trim();
         for re in &self.server_down_res {
             if re.is_match(stderr) {
@@ -432,9 +427,7 @@ impl CommandRuntime {
         let expanded = expand_args(&step.cmd, vars);
         let mut argv = Vec::with_capacity(self.profile.prefix.len() + expanded.len());
         argv.extend(self.profile.prefix.iter().cloned());
-        if !self.profile.prefix.is_empty()
-            && expanded.first() == self.profile.prefix.first()
-        {
+        if !self.profile.prefix.is_empty() && expanded.first() == self.profile.prefix.first() {
             argv.extend(expanded.into_iter().skip(1));
         } else {
             argv.extend(expanded);
@@ -459,16 +452,19 @@ impl CommandRuntime {
             cmd.stdin(Stdio::null());
         }
 
-        let mut child = cmd.spawn().map_err(|err| {
-            RuntimeError::Other(anyhow!("failed to spawn '{}': {err}", program))
-        })?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| RuntimeError::Other(anyhow!("failed to spawn '{}': {err}", program)))?;
 
         if let Some(stdin_tmpl) = &step.stdin {
             let stdin_data = expand_stdin(stdin_tmpl, vars);
             if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(stdin_data.as_bytes()).await.map_err(|err| {
-                    RuntimeError::Other(anyhow!("failed writing stdin to '{}': {err}", program))
-                })?;
+                stdin
+                    .write_all(stdin_data.as_bytes())
+                    .await
+                    .map_err(|err| {
+                        RuntimeError::Other(anyhow!("failed writing stdin to '{}': {err}", program))
+                    })?;
                 stdin.shutdown().await.map_err(|err| {
                     RuntimeError::Other(anyhow!("failed closing stdin of '{}': {err}", program))
                 })?;
@@ -772,7 +768,11 @@ mod tests {
 
     #[test]
     fn expand_args_empty_argv_expands_to_zero_args() {
-        let template = vec!["spawn".to_string(), "--".to_string(), "{argv...}".to_string()];
+        let template = vec![
+            "spawn".to_string(),
+            "--".to_string(),
+            "{argv...}".to_string(),
+        ];
         let vars = TemplateVars::default();
         assert_eq!(expand_args(&template, &vars), vec!["spawn", "--"]);
     }
@@ -916,12 +916,8 @@ mod tests {
         fields.insert("command".to_string(), "/program".to_string());
         fields.insert("dead".to_string(), "/exited".to_string());
 
-        let panes = parse_json_panes(
-            stdout,
-            &["/sessions/*/tabs/*/blocks", "/detached"],
-            &fields,
-        )
-        .expect("parse nested tern ls");
+        let panes = parse_json_panes(stdout, &["/sessions/*/tabs/*/blocks", "/detached"], &fields)
+            .expect("parse nested tern ls");
         assert_eq!(panes.len(), 3);
         assert_eq!(panes[0].id, "25769803802");
         assert_eq!(panes[0].name.as_deref(), Some("coord"));
@@ -958,10 +954,7 @@ mod tests {
                 .unwrap(),
             "25769803802"
         );
-        assert_eq!(
-            rt.extract_spawn_id(r#"{"block":{"id":99}}"#).unwrap(),
-            "99"
-        );
+        assert_eq!(rt.extract_spawn_id(r#"{"block":{"id":99}}"#).unwrap(), "99");
         assert_eq!(rt.extract_spawn_id(r#"{"block":42}"#).unwrap(), "42");
         assert_eq!(rt.extract_spawn_id(r#"{"id":"b7"}"#).unwrap(), "b7");
         assert!(rt.extract_spawn_id(r#"{"other":1}"#).is_err());

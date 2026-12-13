@@ -354,7 +354,8 @@ impl Multiplexer for RuntimeService {
             let allow_shim_status = self.status_shim == StatusShimMode::Always;
             let live_ids: Vec<String> = panes.iter().map(|p| p.id.clone()).collect();
             let now_ms = chrono::Utc::now().timestamp_millis();
-            let _ = store.reconcile_missing(backend, &live_ids, now_ms, PANE_STORE_RECONCILE_TTL_MS);
+            let _ =
+                store.reconcile_missing(backend, &live_ids, now_ms, PANE_STORE_RECONCILE_TTL_MS);
 
             if let Ok(records) = store.list_panes(backend) {
                 let by_id: HashMap<String, PaneRecord> = records
@@ -603,7 +604,10 @@ mod tests {
 
     #[test]
     fn parse_env_runtime_spec_handles_herdr_and_command_profiles() {
-        assert_eq!(parse_env_runtime_spec("herdr").unwrap(), RuntimeChoice::Herdr);
+        assert_eq!(
+            parse_env_runtime_spec("herdr").unwrap(),
+            RuntimeChoice::Herdr
+        );
         assert_eq!(
             parse_env_runtime_spec("command:tmux").unwrap(),
             RuntimeChoice::Command("tmux".to_string())

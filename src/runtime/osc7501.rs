@@ -90,7 +90,9 @@ impl Osc7501Parser {
                 }
                 State::Payload => {
                     if b == 0x07 {
-                        if !self.exceeded && PREFIX_TOTAL_BYTES + self.buf.len() + 1 <= MAX_SEQUENCE_BYTES {
+                        if !self.exceeded
+                            && PREFIX_TOTAL_BYTES + self.buf.len() < MAX_SEQUENCE_BYTES
+                        {
                             if let Some(ev) = parse_payload(&self.buf) {
                                 events.push(ev);
                             }
@@ -111,7 +113,9 @@ impl Osc7501Parser {
                 }
                 State::PayloadEsc => {
                     if b == b'\\' {
-                        if !self.exceeded && PREFIX_TOTAL_BYTES + self.buf.len() + 2 <= MAX_SEQUENCE_BYTES {
+                        if !self.exceeded
+                            && PREFIX_TOTAL_BYTES + self.buf.len() + 2 <= MAX_SEQUENCE_BYTES
+                        {
                             if let Some(ev) = parse_payload(&self.buf) {
                                 events.push(ev);
                             }
@@ -202,10 +206,8 @@ fn parse_payload(payload: &[u8]) -> Option<Osc7501Event> {
                     app = Some(val.to_string());
                 }
             }
-            "title" => {
-                if val.len() > MAX_TITLE_BYTES {
-                    return None;
-                }
+            "title" if val.len() > MAX_TITLE_BYTES => {
+                return None;
             }
             _ => {}
         }

@@ -1,8 +1,6 @@
 use crate::config::{CockpitConfig, CockpitPaths};
 use crate::git::resolve_git_workspace;
 use crate::herdr::{HcRunError, HerdrClient, DEFAULT_HC_SEND_TIMEOUT};
-use crate::runtime::guarded::{classify_pane_for_send_with_caps, send_guarded};
-use crate::runtime::{GuardedSendOutcome, Multiplexer, Pane, SpawnRequest};
 use crate::orch::preamble::{build_dispatch_preamble, orchestration_skill_markdown};
 use crate::orch::store::OrchStore;
 use crate::orch::{
@@ -10,6 +8,8 @@ use crate::orch::{
     OrchRun, OrchTask, PointerState, QuestionThread, RunStatus, TaskStatus, MAX_DISPATCH_FAILURES,
     MAX_ORCH_DEPTH,
 };
+use crate::runtime::guarded::{classify_pane_for_send_with_caps, send_guarded};
+use crate::runtime::{GuardedSendOutcome, Multiplexer, Pane, SpawnRequest};
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
@@ -1187,8 +1187,8 @@ pub async fn execute_orch_command(
             force,
             json,
         } => {
-            let out =
-                execute_release(&store, mux.as_ref(), OrchReleaseArgs { dispatch_id, force }).await?;
+            let out = execute_release(&store, mux.as_ref(), OrchReleaseArgs { dispatch_id, force })
+                .await?;
             notify_daemon_orch_wake(paths).await;
 
             if json {
@@ -2270,9 +2270,15 @@ pub async fn execute_send_to(
             mux.capabilities().native_status,
         );
         match mode_res {
-            Ok(mode) => send_guarded(mux, &worker_term.id, &args.body, mode, DEFAULT_HC_SEND_TIMEOUT)
-                .await
-                .is_sent(),
+            Ok(mode) => send_guarded(
+                mux,
+                &worker_term.id,
+                &args.body,
+                mode,
+                DEFAULT_HC_SEND_TIMEOUT,
+            )
+            .await
+            .is_sent(),
             Err(_) => false,
         }
     } else {

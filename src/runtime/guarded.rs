@@ -164,7 +164,10 @@ mod tests {
         );
         assert_eq!(
             classify_pane_for_send_with_caps(Some(&live_unknown), None, false),
-            ("idle".to_string(), Ok(GuardedSendMode::DoneRecheckThenPlain))
+            (
+                "idle".to_string(),
+                Ok(GuardedSendMode::DoneRecheckThenPlain)
+            )
         );
 
         live_unknown.status = Some(ProgramStatus {

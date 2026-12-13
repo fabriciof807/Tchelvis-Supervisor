@@ -1,5 +1,7 @@
-use crate::loops::report::sanitize_line;
-use crate::loops::state::{RunState, RunStatus, StopDiagnostic, StopProcess, ToolSignal};
+use crate::loops::report::{format_duration_ms, sanitize_line, timeline_entries, TimelineEntry};
+use crate::loops::state::{
+    FailureKind, ReworkMetrics, RunState, RunStatus, StopDiagnostic, StopProcess, ToolSignal,
+};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::fs;
@@ -30,6 +32,8 @@ pub struct RunInspect {
     pub run_id: String,
     pub workflow: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<FailureKind>,
     pub current_cycle: u32,
     pub max_cycles: u32,
     pub sandbox: String,
@@ -62,6 +66,15 @@ pub struct RunInspect {
     pub report_path: Option<String>,
     pub executions_count: usize,
     pub resumable: bool,
+    /// Whether the run paused on infra/disk trouble instead of failing an assertion.
+    #[serde(default)]
+    pub paused: bool,
+    /// Chronological view of every stage/cycle, including timeout extensions and model changes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timeline: Vec<TimelineEntry>,
+    /// Build-system agnostic work-redone counters persisted in `state.json`.
+    #[serde(default)]
+    pub rework: ReworkMetrics,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +284,7 @@ pub fn build_run_inspect(
         run_id: sanitize_line(&state.run_id, None, extra_secrets),
         workflow: sanitize_line(&state.workflow, None, extra_secrets),
         status: state.status.as_str().to_string(),
+        failure_kind: state.failure_kind,
         current_cycle: state.current_cycle,
         max_cycles: state.max_cycles,
         sandbox: sanitize_line(&state.sandbox, None, extra_secrets),
@@ -314,6 +328,9 @@ pub fn build_run_inspect(
         report_path,
         executions_count: state.executions.len(),
         resumable: !is_running && state.status != RunStatus::Pass,
+        paused: state.status == RunStatus::Paused,
+        timeline: timeline_entries(state, extra_secrets),
+        rework: state.rework,
     }
 }
 
@@ -389,6 +406,9 @@ pub fn render_run_inspect_human(inspect: &RunInspect) -> String {
     if let Some(reason) = &inspect.reason {
         let _ = writeln!(out, "Reason: {reason}");
     }
+    if let Some(failure_kind) = &inspect.failure_kind {
+        let _ = writeln!(out, "Failure kind: {}", failure_kind.as_str());
+    }
     if let Some(stop_hint) = &inspect.stop_hint {
         let _ = writeln!(out, "Stop hint: {stop_hint}");
     }
@@ -411,6 +431,58 @@ pub fn render_run_inspect_human(inspect: &RunInspect) -> String {
         inspect.logs.len(),
         inspect.executions_count
     );
+    if inspect.paused {
+        match &inspect.reason {
+            Some(reason) => {
+                let _ = writeln!(out, "Paused: yes — {reason}");
+            }
+            None => {
+                let _ = writeln!(out, "Paused: yes");
+            }
+        }
+    }
+    if !inspect.timeline.is_empty() {
+        let _ = writeln!(out, "Timeline:");
+        for entry in &inspect.timeline {
+            let mut details = Vec::new();
+            if entry.tool_extensions > 0 {
+                details.push(format!("extensões +{}", entry.tool_extensions));
+            }
+            if let Some(from) = &entry.fallback_from {
+                details.push(format!("fallback de {from}"));
+            }
+            if let Some(from_cycle) = entry.escalated_from_cycle {
+                details.push(format!("escalate desde ciclo {from_cycle}"));
+            }
+            let suffix = if details.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", details.join("; "))
+            };
+            let _ = writeln!(
+                out,
+                "- ciclo {} · `{}` · {}:{} · {} · {}{}",
+                entry.cycle_label(),
+                entry.stage_id,
+                entry.role,
+                entry.provider_model,
+                format_duration_ms(entry.duration_ms),
+                entry.outcome,
+                suffix
+            );
+        }
+    }
+    let rework = &inspect.rework;
+    let _ = writeln!(
+        out,
+        "Rework: command_stage_reruns={} cache_hits={} cache_misses={} cold_builds={} cycle_retries={} resume_chain_depth={}",
+        rework.command_stage_reruns,
+        rework.cache_hits,
+        rework.cache_misses,
+        rework.cold_builds,
+        rework.cycle_retries,
+        rework.resume_chain_depth,
+    );
     out
 }
 
@@ -418,8 +490,8 @@ pub fn render_run_inspect_human(inspect: &RunInspect) -> String {
 mod tests {
     use super::*;
     use crate::loops::state::{
-        Execution, RunState, RunStatus, StopDiagnostic, StopLimit, StopProcess, ToolSignal,
-        ToolSource, Usage, LOOP_STATE_SCHEMA_VERSION,
+        Execution, ReworkMetrics, RunState, RunStatus, StopDiagnostic, StopLimit, StopProcess,
+        ToolSignal, ToolSource, Usage, LOOP_STATE_SCHEMA_VERSION,
     };
     use std::os::unix::fs::symlink;
     use tempfile::TempDir;
@@ -446,6 +518,7 @@ mod tests {
             stop: None,
             tool_silence: None,
             gate_retry: None,
+            tool_extensions: None,
         }
     }
 
@@ -455,6 +528,7 @@ mod tests {
             run_id: "run-123".to_string(),
             workflow: "default".to_string(),
             status,
+            failure_kind: None,
             reason: None,
             sandbox: "workspace".to_string(),
             sandbox_exposures: Vec::new(),
@@ -475,6 +549,9 @@ mod tests {
             summary: "summary".to_string(),
             active_stage: None,
             resumed_from: None,
+            routing_notices: Vec::new(),
+            rework: Default::default(),
+            scope_violation: None,
         }
     }
 
@@ -548,6 +625,7 @@ mod tests {
         fs::write(run_dir.join("review.md"), "ok").unwrap();
 
         let mut state = sample_state(RunStatus::Escalate);
+        state.failure_kind = Some(FailureKind::Stalled);
         state.reason = Some("falhou com TOKEN_SECRETO_123\nlinha2".to_string());
         state.summary = "resumo com TOKEN_SECRETO_123".to_string();
         state.files = vec!["src/TOKEN_SECRETO_123.rs".to_string()];
@@ -573,8 +651,17 @@ mod tests {
                 names: vec!["cargo TOKEN_SECRETO_123".to_string()],
             }),
         });
-        let exec2 = sample_execution(2, "implement", "STALLED");
-        state.executions = vec![exec1, exec2];
+        exec1.tool_extensions = Some(1);
+        exec1.fallback_from = Some("claude:haiku".to_string());
+        state.executions = vec![exec1, sample_execution(2, "implement", "STALLED")];
+        state.rework = ReworkMetrics {
+            command_stage_reruns: 3,
+            cache_hits: 4,
+            cache_misses: 1,
+            cold_builds: 0,
+            cycle_retries: 1,
+            resume_chain_depth: 2,
+        };
 
         let inspect = build_run_inspect(
             &state,
@@ -587,6 +674,7 @@ mod tests {
         );
 
         assert_eq!(inspect.status, "ESCALATE");
+        assert_eq!(inspect.failure_kind, Some(FailureKind::Stalled));
         assert_eq!(inspect.resumed_from.as_deref(), Some("parent-001"));
         assert_eq!(inspect.caller.as_deref(), Some("25769803802"));
         assert_eq!(inspect.notify_state.as_deref(), Some("pending"));
@@ -613,11 +701,19 @@ mod tests {
         assert!(!hint.contains("TOKEN_SECRETO_123"));
 
         let human = render_run_inspect_human(&inspect);
+        assert!(human.contains("Failure kind: stalled"));
         assert!(human.contains("Caller: 25769803802"));
         assert!(human.contains("Notify: pending"));
         assert!(human.contains("Reason: falhou com [REDACTED] linha2"));
         assert!(human.contains("Stop hint:"));
         assert!(human.contains("Artifacts: 1 | Logs: 0 | Executions: 2"));
+        assert!(human.contains("Timeline:"), "{human}");
+        assert!(human.contains("extensões +1"), "{human}");
+        assert!(human.contains("fallback de claude:haiku"), "{human}");
+        assert!(human.contains("Rework: command_stage_reruns=3"), "{human}");
+        assert_eq!(inspect.timeline.len(), 2);
+        assert_eq!(inspect.timeline[0].stage_id, "plan");
+        assert_eq!(inspect.rework.cache_hits, 4);
 
         let no_caller = build_run_inspect(&state, None, run_dir, false, None, Some("none"), &[]);
         assert_eq!(no_caller.caller, None);
@@ -625,6 +721,25 @@ mod tests {
         let human_no_caller = render_run_inspect_human(&no_caller);
         assert!(human_no_caller.contains("Caller: none"));
         assert!(human_no_caller.contains("Notify: none"));
+    }
+
+    #[test]
+    fn inspect_marks_paused_runs_and_keeps_the_timeline() {
+        let dir = TempDir::new().unwrap();
+        let mut state = sample_state(RunStatus::Paused);
+        state.failure_kind = Some(FailureKind::Infra);
+        state.reason = Some("disco cheio".to_string());
+        state.executions.push(sample_execution(1, "gate", "FAIL"));
+        state.executions[0].tool_extensions = Some(2);
+
+        let inspect = build_run_inspect(&state, None, dir.path(), false, None, None, &[]);
+        assert!(inspect.paused);
+        assert_eq!(inspect.timeline.len(), 1);
+        assert_eq!(inspect.timeline[0].tool_extensions, 2);
+        let human = render_run_inspect_human(&inspect);
+        assert!(human.contains("Paused: yes — disco cheio"), "{human}");
+        assert!(human.contains("Timeline:"), "{human}");
+        assert!(human.contains("extensões +2"), "{human}");
     }
 
     #[test]

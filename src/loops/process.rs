@@ -226,10 +226,134 @@ impl Clock for SystemClock {
     }
 }
 
+/// How much CPU a child tree must burn between samples to count as progress.
+pub const DEFAULT_CPU_DELTA_THRESHOLD_MS: u64 = 10;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub timeout: Duration,
     pub stall: Duration,
+}
+
+/// Time budget for one stage execution: a base `model_timeout` (carried by [`Limits::timeout`]),
+/// an absolute `cap` reachable through extensions, and the extension slice size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolTimeoutBudget {
+    pub cap: Duration,
+    pub extension_slice: Duration,
+    pub cpu_delta_threshold_ms: u64,
+    pub extensions_granted: u32,
+    pub tool_active_at_timeout: bool,
+}
+
+impl ToolTimeoutBudget {
+    pub fn new(cap: Duration, extension_slice: Duration) -> Self {
+        Self {
+            cap,
+            extension_slice,
+            cpu_delta_threshold_ms: DEFAULT_CPU_DELTA_THRESHOLD_MS,
+            extensions_granted: 0,
+            tool_active_at_timeout: false,
+        }
+    }
+
+    pub fn with_cpu_delta_threshold_ms(mut self, threshold_ms: u64) -> Self {
+        self.cpu_delta_threshold_ms = threshold_ms;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeadlineAction {
+    Continue,
+    Extend,
+    Expire { tool_active: bool },
+}
+
+/// Deterministic policy deciding whether the deadline may slide forward because the current step
+/// is still doing work. It never inspects the clock by itself, so tests can drive it directly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolExtensionTracker {
+    cap_ms: u64,
+    slice_ms: u64,
+    current_deadline_ms: u64,
+    window_start_ms: u64,
+    last_progress_ms: Option<u64>,
+    extensions_granted: u32,
+}
+
+impl ToolExtensionTracker {
+    pub fn new(model_timeout: Duration, cap: Duration, extension_slice: Duration) -> Self {
+        let model_ms = model_timeout.as_millis() as u64;
+        let cap_ms = (cap.as_millis() as u64).max(model_ms);
+        Self {
+            cap_ms,
+            slice_ms: extension_slice.as_millis() as u64,
+            current_deadline_ms: model_ms,
+            window_start_ms: 0,
+            last_progress_ms: None,
+            extensions_granted: 0,
+        }
+    }
+
+    pub fn current_deadline_ms(&self) -> u64 {
+        self.current_deadline_ms
+    }
+
+    pub fn cap_ms(&self) -> u64 {
+        self.cap_ms
+    }
+
+    pub fn extensions_granted(&self) -> u32 {
+        self.extensions_granted
+    }
+
+    pub fn record_progress(&mut self, elapsed_ms: u64) {
+        self.last_progress_ms = Some(
+            self.last_progress_ms
+                .map_or(elapsed_ms, |prev| prev.max(elapsed_ms)),
+        );
+    }
+
+    fn has_recent_progress(&self) -> bool {
+        self.last_progress_ms
+            .is_some_and(|progress| progress >= self.window_start_ms)
+    }
+
+    pub fn on_deadline_check(&mut self, elapsed_ms: u64, tool_open_now: bool) -> DeadlineAction {
+        if elapsed_ms < self.current_deadline_ms {
+            return DeadlineAction::Continue;
+        }
+        let recent = self.has_recent_progress();
+        if elapsed_ms >= self.cap_ms
+            || self.current_deadline_ms >= self.cap_ms
+            || self.slice_ms == 0
+        {
+            return DeadlineAction::Expire {
+                tool_active: self.extensions_granted > 0 || tool_open_now || recent,
+            };
+        }
+        if recent {
+            let previous = self.current_deadline_ms;
+            let next = previous
+                .saturating_add(self.slice_ms)
+                .max(elapsed_ms.saturating_add(1))
+                .min(self.cap_ms);
+            if next <= previous {
+                return DeadlineAction::Expire {
+                    tool_active: self.extensions_granted > 0 || tool_open_now || recent,
+                };
+            }
+            self.window_start_ms = previous;
+            self.current_deadline_ms = next;
+            self.extensions_granted += 1;
+            DeadlineAction::Extend
+        } else {
+            DeadlineAction::Expire {
+                tool_active: tool_open_now,
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -377,6 +501,14 @@ fn parse_proc_stat(pid: i32, raw: &str) -> Option<ProcStat> {
 fn read_proc_stat(pid: i32) -> Option<ProcStat> {
     let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     parse_proc_stat(pid, &raw)
+}
+
+/// Whether `pid` is still the same live (non-zombie) process that was recorded. When the caller
+/// knows the start ticks, they are compared too so a reused PID is never taken for the original.
+pub fn process_matches_start_ticks(pid: i32, expected_start_ticks: Option<u64>) -> bool {
+    read_proc_stat(pid).is_some_and(|stat| {
+        stat.state != 'Z' && expected_start_ticks.is_none_or(|ticks| stat.start_ticks == ticks)
+    })
 }
 
 fn clock_ticks_per_second() -> u64 {
@@ -568,6 +700,49 @@ fn collect_tree_pids_marked(
     live
 }
 
+fn ticks_to_ms(ticks: u64) -> u64 {
+    ticks.saturating_mul(1000) / clock_ticks_per_second().max(1)
+}
+
+/// Samples the CPU time of every live process in the stage tree, keyed by `(pid, start_ticks)` so
+/// a reused PID is never mistaken for the process it replaced.
+fn collect_tree_cpu_sample(
+    ctx: &mut TreeContext<'_>,
+    marker: Option<&StageMarker>,
+    guard: Option<&ActiveStageGuard>,
+) -> HashMap<(i32, u64), u64> {
+    let live: HashSet<i32> = collect_tree_pids_marked(ctx, marker, guard)
+        .into_iter()
+        .collect();
+    let mut sample = HashMap::new();
+    for st in scan_proc_stats() {
+        if live.contains(&st.pid) {
+            sample.insert(
+                (st.pid, st.start_ticks),
+                ticks_to_ms(st.utime.saturating_add(st.stime)),
+            );
+        }
+    }
+    sample
+}
+
+fn cpu_delta_ms(
+    previous: &HashMap<(i32, u64), u64>,
+    current: &HashMap<(i32, u64), u64>,
+    include_root: bool,
+    root_pid: i32,
+) -> u64 {
+    let mut total = 0u64;
+    for (&(pid, start_ticks), &cpu_ms) in current {
+        if !include_root && pid == root_pid {
+            continue;
+        }
+        let before = previous.get(&(pid, start_ticks)).copied().unwrap_or(0);
+        total = total.saturating_add(cpu_ms.saturating_sub(before));
+    }
+    total
+}
+
 /// What the watch loop knows about the last `stdout` byte; empty when nothing came.
 struct StopWatch {
     start_mono_ms: u64,
@@ -636,6 +811,50 @@ fn stop_snapshot(
         limit: None,
         tool_signal: None,
     }
+}
+
+/// Samples the live process tree rooted at `root_pid` for a stop diagnostic.
+///
+/// Used by the interactive driver: it keeps the same `/proc` view of child tools
+/// that the one-shot monitor records, without owning the child's stdout.
+pub fn snapshot_process_tree(root_pid: i32, cwd: &Path) -> Vec<StopProcess> {
+    let stats = scan_proc_stats();
+    let root_start_ticks = stats
+        .iter()
+        .find(|st| st.pid == root_pid)
+        .map(|st| st.start_ticks);
+    let mut observed = HashMap::new();
+    let mut ctx = TreeContext {
+        root_pid,
+        root_start_ticks,
+        our_pid: std::process::id() as i32,
+        our_sid: unsafe { libc::getsid(0) },
+        cwd,
+        observed: &mut observed,
+    };
+    let live: HashSet<i32> = collect_tree_pids(&mut ctx).into_iter().collect();
+    let ticks_per_second = clock_ticks_per_second().max(1);
+    let now_ticks = boot_time_ticks();
+    let ticks_to_ms = |ticks: u64| ticks.saturating_mul(1000) / ticks_per_second;
+    let mut processes: Vec<(StopProcess, i32)> = live
+        .iter()
+        .filter_map(|pid| {
+            let st = stats.iter().find(|st| st.pid == *pid)?;
+            Some((
+                StopProcess {
+                    name: st.comm.clone(),
+                    age_ms: now_ticks
+                        .map_or(0, |now| ticks_to_ms(now.saturating_sub(st.start_ticks))),
+                    cpu_ms: ticks_to_ms(st.utime.saturating_add(st.stime)),
+                    after_last_output: false,
+                },
+                *pid,
+            ))
+        })
+        .collect();
+    processes.sort_by_key(|(process, pid)| (std::cmp::Reverse(process.cpu_ms), *pid));
+    processes.truncate(MAX_STOP_PROCESSES);
+    processes.into_iter().map(|(process, _)| process).collect()
 }
 
 fn reap_reparented(observed: &HashMap<i32, u64>, root_pid: i32) {
@@ -888,7 +1107,38 @@ pub fn run_process_diagnosed(
     cancel: &AtomicBool,
     on_line: &mut dyn FnMut(&str),
     probe_activity: &mut dyn FnMut() -> bool,
+    tool: Option<&mut ToolWatch<'_>>,
+    stop: &mut Option<StopSnapshot>,
+) -> Result<Outcome> {
+    run_process_with_budget(
+        cmd,
+        stdin_data,
+        log,
+        limits,
+        clock,
+        cancel,
+        on_line,
+        probe_activity,
+        tool,
+        None,
+        stop,
+    )
+}
+
+/// Same as [`run_process_diagnosed`], and additionally extends `limits.timeout` in slices while a
+/// child process or an open tool keeps making progress, up to `budget.cap`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_process_with_budget(
+    cmd: SandboxedCommand,
+    stdin_data: &[u8],
+    log: &Path,
+    limits: Limits,
+    clock: &dyn Clock,
+    cancel: &AtomicBool,
+    on_line: &mut dyn FnMut(&str),
+    probe_activity: &mut dyn FnMut() -> bool,
     mut tool: Option<&mut ToolWatch<'_>>,
+    budget: Option<&mut ToolTimeoutBudget>,
     stop: &mut Option<StopSnapshot>,
 ) -> Result<Outcome> {
     let Some((prog, args)) = cmd.argv.split_first() else {
@@ -1010,10 +1260,25 @@ pub fn run_process_diagnosed(
     let tool_limit = tool.as_ref().map_or(limits.stall, |t| t.limit);
     let mut tracker = StallTracker::new(limits.stall, tool_limit, start_ms);
 
+    let budget_enabled = budget.is_some();
+    let include_root_cpu = tool.is_none();
+    let cpu_delta_threshold_ms = budget
+        .as_ref()
+        .map_or(DEFAULT_CPU_DELTA_THRESHOLD_MS, |b| b.cpu_delta_threshold_ms);
+    let mut ext_tracker = budget
+        .as_ref()
+        .map(|b| ToolExtensionTracker::new(limits.timeout, b.cap, b.extension_slice));
+    let mut ext_tool_active_at_timeout = false;
+
     // Whatever goes wrong while watching (a full disk, for example), the stage must not survive.
     let mut watch = || -> Result<Option<Outcome>> {
         let mut next_scan = Instant::now();
         let mut drain_deadline: Option<Instant> = None;
+        let mut cpu_previous: HashMap<(i32, u64), u64> = HashMap::new();
+        if budget_enabled {
+            cpu_previous =
+                collect_tree_cpu_sample(&mut tree_ctx, Some(&marker), Some(&_active_guard));
+        }
         let mut watch = StopWatch {
             start_mono_ms: start_ms,
             last_output_mono_ms: None,
@@ -1074,6 +1339,7 @@ pub fn run_process_diagnosed(
             }
 
             let mut saw_io_bytes = false;
+            let mut cpu_progress = false;
 
             if let Some(idx) = idx_stdin {
                 let revents = poll_fds[idx].revents;
@@ -1183,8 +1449,21 @@ pub fn run_process_diagnosed(
 
             // Sample descendants while their parents are alive.
             if Instant::now() >= next_scan {
-                let _ =
-                    collect_tree_pids_marked(&mut tree_ctx, Some(&marker), Some(&_active_guard));
+                if budget_enabled {
+                    let current =
+                        collect_tree_cpu_sample(&mut tree_ctx, Some(&marker), Some(&_active_guard));
+                    let delta = cpu_delta_ms(&cpu_previous, &current, include_root_cpu, root_pid);
+                    cpu_previous = current;
+                    if delta >= cpu_delta_threshold_ms {
+                        cpu_progress = true;
+                    }
+                } else {
+                    let _ = collect_tree_pids_marked(
+                        &mut tree_ctx,
+                        Some(&marker),
+                        Some(&_active_guard),
+                    );
+                }
                 next_scan = Instant::now() + TREE_SCAN_INTERVAL;
             }
 
@@ -1215,6 +1494,23 @@ pub fn run_process_diagnosed(
 
             let probed_activity = probe_activity();
             let now = clock.monotonic_ms();
+            let elapsed_ms = now.saturating_sub(start_ms);
+            if budget_enabled {
+                // A test clock may reach the deadline between wall-clock tree scans: sample right
+                // before deciding, so a CPU-busy child is never denied an extension.
+                let at_deadline = ext_tracker
+                    .as_ref()
+                    .is_some_and(|t| elapsed_ms >= t.current_deadline_ms());
+                if at_deadline {
+                    let current =
+                        collect_tree_cpu_sample(&mut tree_ctx, Some(&marker), Some(&_active_guard));
+                    let delta = cpu_delta_ms(&cpu_previous, &current, include_root_cpu, root_pid);
+                    cpu_previous = current;
+                    if delta >= cpu_delta_threshold_ms {
+                        cpu_progress = true;
+                    }
+                }
+            }
             if saw_io_bytes || probed_activity {
                 tracker.activity(now);
             }
@@ -1229,6 +1525,18 @@ pub fn run_process_diagnosed(
             if open_tools.is_some() {
                 tracker.tool_seen(now);
             }
+            if budget_enabled {
+                let tool_io_or_fs_progress =
+                    (tool.is_none() || open_tools.is_some()) && (saw_io_bytes || probed_activity);
+                if cpu_progress || tool_io_or_fs_progress {
+                    if let Some(t) = ext_tracker.as_mut() {
+                        t.record_progress(elapsed_ms);
+                    }
+                }
+                if cpu_progress {
+                    tracker.activity(now);
+                }
+            }
             // Asked before the checks below, so a silence ended by a timeout or a cancel is recorded too.
             let verdict = tracker.verdict(now);
             let tool_signal = open_tools.map(|names| ToolSignal {
@@ -1240,7 +1548,25 @@ pub fn run_process_diagnosed(
                 return Ok(Some(Outcome::Cancelled));
             }
 
-            if now.saturating_sub(start_ms) >= timeout_ms {
+            if budget_enabled {
+                let action = ext_tracker
+                    .as_mut()
+                    .map(|t| t.on_deadline_check(elapsed_ms, tool_signal.is_some()))
+                    .unwrap_or(DeadlineAction::Continue);
+                if let DeadlineAction::Expire { tool_active } = action {
+                    ext_tool_active_at_timeout = tool_active;
+                    let mut snapshot = stop_snapshot(
+                        &mut tree_ctx,
+                        Some(&marker),
+                        Some(&_active_guard),
+                        clock,
+                        &watch,
+                    );
+                    snapshot.tool_signal = tool_signal;
+                    *stop = Some(snapshot);
+                    return Ok(Some(Outcome::TimedOut));
+                }
+            } else if elapsed_ms >= timeout_ms {
                 let mut snapshot = stop_snapshot(
                     &mut tree_ctx,
                     Some(&marker),
@@ -1269,6 +1595,12 @@ pub fn run_process_diagnosed(
         }
     };
     let watched = watch();
+    if let Some(budget) = budget {
+        budget.extensions_granted = ext_tracker
+            .as_ref()
+            .map_or(0, ToolExtensionTracker::extensions_granted);
+        budget.tool_active_at_timeout = ext_tool_active_at_timeout;
+    }
     if let Some(tool) = tool {
         tool.silence = tracker
             .longest_tolerated_ms()
@@ -2032,6 +2364,16 @@ mod tests {
     }
 
     #[test]
+    fn process_start_ticks_reject_pid_reuse_and_missing_processes() {
+        let pid = std::process::id() as i32;
+        let ticks = read_proc_stat(pid).unwrap().start_ticks;
+        assert!(process_matches_start_ticks(pid, None));
+        assert!(process_matches_start_ticks(pid, Some(ticks)));
+        assert!(!process_matches_start_ticks(pid, Some(ticks + 1)));
+        assert!(!process_matches_start_ticks(-1, None));
+    }
+
+    #[test]
     fn a_reused_pid_is_never_part_of_the_tree() {
         let mut other = Command::new("sleep").arg("30").spawn().unwrap();
         let pid = other.id() as i32;
@@ -2488,5 +2830,233 @@ mod tests {
         assert_eq!(stat.utime, 3);
         assert_eq!(stat.stime, 4);
         assert_eq!(stat.start_ticks, 12345);
+    }
+
+    #[test]
+    fn extension_tracker_extends_only_on_progress_inside_the_slice_window() {
+        let mut tracker = ToolExtensionTracker::new(
+            Duration::from_secs(60),
+            Duration::from_secs(180),
+            Duration::from_secs(30),
+        );
+        assert_eq!(
+            tracker.on_deadline_check(30_000, false),
+            DeadlineAction::Continue
+        );
+        assert_eq!(
+            tracker.on_deadline_check(60_000, false),
+            DeadlineAction::Expire { tool_active: false }
+        );
+        assert_eq!(tracker.extensions_granted(), 0);
+
+        let mut tracker = ToolExtensionTracker::new(
+            Duration::from_secs(60),
+            Duration::from_secs(180),
+            Duration::from_secs(30),
+        );
+        tracker.record_progress(59_000);
+        assert_eq!(
+            tracker.on_deadline_check(60_000, false),
+            DeadlineAction::Extend
+        );
+        assert_eq!(tracker.current_deadline_ms(), 90_000);
+        assert_eq!(tracker.extensions_granted(), 1);
+        // The progress belongs to the previous window: at 90s it no longer extends.
+        assert_eq!(
+            tracker.on_deadline_check(90_000, false),
+            DeadlineAction::Expire { tool_active: false }
+        );
+    }
+
+    #[test]
+    fn extension_tracker_stops_at_the_cap() {
+        let mut tracker = ToolExtensionTracker::new(
+            Duration::from_secs(60),
+            Duration::from_secs(180),
+            Duration::from_secs(30),
+        );
+        let mut deadline = 60_000u64;
+        for expected in 1..=4u32 {
+            tracker.record_progress(deadline);
+            assert_eq!(
+                tracker.on_deadline_check(deadline, false),
+                DeadlineAction::Extend
+            );
+            assert_eq!(tracker.extensions_granted(), expected);
+            deadline = tracker.current_deadline_ms();
+        }
+        assert_eq!(deadline, 180_000);
+        tracker.record_progress(deadline);
+        assert_eq!(
+            tracker.on_deadline_check(deadline, false),
+            DeadlineAction::Expire { tool_active: true }
+        );
+    }
+
+    fn run_with_budget(
+        script: &Path,
+        tmp: &TempDir,
+        clock: &StepClock,
+        limits: Limits,
+        tool: Option<&mut ToolWatch<'_>>,
+        budget: &mut ToolTimeoutBudget,
+    ) -> Outcome {
+        let cancel = AtomicBool::new(false);
+        let mut stop = None;
+        run_process_with_budget(
+            script_cmd(script, &[], tmp.path()),
+            b"",
+            &tmp.path().join("budget.log"),
+            limits,
+            clock,
+            &cancel,
+            &mut |_| {},
+            &mut || false,
+            tool,
+            Some(budget),
+            &mut stop,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn cpu_busy_child_finishes_after_model_timeout_with_extensions() {
+        let tmp = TempDir::new().unwrap();
+        let script = tmp.path().join("busy_then_exit.sh");
+        crate::test_support::write_executable(
+            &script,
+            "#!/usr/bin/env sh\nsh -c 'while :; do :; done' &\npid=$!\nsleep 0.4\nkill $pid 2>/dev/null\nwait $pid 2>/dev/null\nexit 0\n",
+        );
+        let clock = StepClock::new(100);
+        let mut budget =
+            ToolTimeoutBudget::new(Duration::from_secs(10), Duration::from_millis(500));
+        let outcome = run_with_budget(
+            &script,
+            &tmp,
+            &clock,
+            Limits {
+                timeout: Duration::from_millis(200),
+                stall: Duration::from_secs(10),
+            },
+            None,
+            &mut budget,
+        );
+        assert_eq!(outcome, Outcome::Exited(0));
+        assert!(budget.extensions_granted >= 1, "{budget:?}");
+    }
+
+    #[test]
+    fn cpu_busy_child_times_out_at_the_tool_cap() {
+        let tmp = TempDir::new().unwrap();
+        let script = tmp.path().join("busy_forever.sh");
+        crate::test_support::write_executable(
+            &script,
+            "#!/usr/bin/env sh\nsh -c 'while :; do :; done' &\nwait $!\n",
+        );
+        let clock = StepClock::new(50);
+        let mut budget =
+            ToolTimeoutBudget::new(Duration::from_millis(1500), Duration::from_millis(300));
+        let outcome = run_with_budget(
+            &script,
+            &tmp,
+            &clock,
+            Limits {
+                timeout: Duration::from_millis(300),
+                stall: Duration::from_secs(10),
+            },
+            None,
+            &mut budget,
+        );
+        assert_eq!(outcome, Outcome::TimedOut);
+        assert!(budget.extensions_granted >= 1, "{budget:?}");
+        assert!(budget.tool_active_at_timeout, "{budget:?}");
+    }
+
+    #[test]
+    fn sleeping_process_never_gets_an_extension() {
+        let tmp = TempDir::new().unwrap();
+        let script = tmp.path().join("sleep_stage.sh");
+        crate::test_support::write_executable(&script, "#!/usr/bin/env sh\nsleep 30\n");
+        let clock = StepClock::new(50);
+        let mut budget = ToolTimeoutBudget::new(Duration::from_secs(60), Duration::from_secs(5));
+        let outcome = run_with_budget(
+            &script,
+            &tmp,
+            &clock,
+            Limits {
+                timeout: Duration::from_secs(60),
+                stall: Duration::from_millis(150),
+            },
+            None,
+            &mut budget,
+        );
+        assert_eq!(outcome, Outcome::Stalled);
+        assert_eq!(budget.extensions_granted, 0);
+    }
+
+    #[test]
+    fn output_without_an_open_tool_does_not_extend_the_model_timeout() {
+        let tmp = TempDir::new().unwrap();
+        let script = tmp.path().join("chatty_stage.sh");
+        crate::test_support::write_executable(
+            &script,
+            "#!/usr/bin/env sh\nwhile :; do echo tick; sleep 0.02; done\n",
+        );
+        let clock = StepClock::new(100);
+        let mut budget =
+            ToolTimeoutBudget::new(Duration::from_secs(10), Duration::from_millis(500));
+        let mut view = || ToolView::NoneOpen;
+        let mut watch = ToolWatch {
+            limit: Duration::from_secs(10),
+            view: &mut view,
+            silence: None,
+        };
+        let outcome = run_with_budget(
+            &script,
+            &tmp,
+            &clock,
+            Limits {
+                timeout: Duration::from_millis(300),
+                stall: Duration::from_secs(10),
+            },
+            Some(&mut watch),
+            &mut budget,
+        );
+        assert_eq!(outcome, Outcome::TimedOut);
+        assert_eq!(budget.extensions_granted, 0);
+        assert!(!budget.tool_active_at_timeout, "{budget:?}");
+    }
+
+    #[test]
+    fn open_tool_output_extends_the_model_timeout() {
+        let tmp = TempDir::new().unwrap();
+        let script = tmp.path().join("tool_output_stage.sh");
+        crate::test_support::write_executable(
+            &script,
+            "#!/usr/bin/env sh\nwhile :; do echo tick; sleep 0.02; done\n",
+        );
+        let clock = StepClock::new(50);
+        let mut budget =
+            ToolTimeoutBudget::new(Duration::from_millis(1500), Duration::from_millis(300));
+        let mut view = || ToolView::Open(vec!["bash".to_string()]);
+        let mut watch = ToolWatch {
+            limit: Duration::from_secs(20),
+            view: &mut view,
+            silence: None,
+        };
+        let outcome = run_with_budget(
+            &script,
+            &tmp,
+            &clock,
+            Limits {
+                timeout: Duration::from_millis(300),
+                stall: Duration::from_secs(10),
+            },
+            Some(&mut watch),
+            &mut budget,
+        );
+        assert_eq!(outcome, Outcome::TimedOut);
+        assert!(budget.extensions_granted >= 1, "{budget:?}");
+        assert!(budget.tool_active_at_timeout, "{budget:?}");
     }
 }

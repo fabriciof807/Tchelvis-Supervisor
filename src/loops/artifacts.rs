@@ -10,6 +10,10 @@ pub const IN_DIR: &str = "in";
 pub const OUT_DIR: &str = "out";
 pub const MAX_ARTIFACT_BYTES: usize = 1024 * 1024;
 
+/// Shared feature/campaign context injected into every stage input of a ticket run.
+pub const CAMPAIGN_CONTEXT_ARTIFACT: &str = "campaign-context.md";
+pub const MAX_CAMPAIGN_CONTEXT_BYTES: usize = 256 * 1024;
+
 fn validate_artifact_filename(name: &str) -> Result<()> {
     if name.is_empty()
         || name == "."

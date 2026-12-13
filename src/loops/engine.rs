@@ -2,27 +2,39 @@ use crate::loops::adapters::{
     build_prompt, command as adapter_command, summarize_gate_output, AdapterResult, EventParser,
     PassedGate,
 };
-use crate::loops::artifacts::{collect_output, prepare_exchange};
+use crate::loops::artifacts::{
+    collect_output, prepare_exchange, CAMPAIGN_CONTEXT_ARTIFACT, EXCHANGE_DIR, OUT_DIR,
+};
 use crate::loops::disk::{check_min_free_disk, DiskSpaceProbe};
 use crate::loops::heavy_queue::{AcquireOutcome, HeavyQueue};
+use crate::loops::infra::{self, InfraPauseSink};
+use crate::loops::interactive::{
+    InteractiveEvent, InteractiveIo, InteractivePoll, InteractiveSession,
+};
 use crate::loops::models::ModelSource;
 use crate::loops::preflight::ProbeRecord;
 use crate::loops::process::{
-    run_process_diagnosed, Clock, Limits, Outcome, StopSnapshot, ToolWatch,
+    run_process_with_budget, Clock, DeadlineAction, Limits, Outcome, StopSnapshot,
+    ToolExtensionTracker, ToolTimeoutBudget, ToolWatch, DEFAULT_CPU_DELTA_THRESHOLD_MS,
 };
 use crate::loops::report::{render_report_with_secrets, sanitize_multiline};
-use crate::loops::sandbox::{wrap_for_command, wrap_for_provider, Sandbox};
+use crate::loops::routing::RoutingNotice;
+use crate::loops::sandbox::{wrap_for_command, wrap_for_provider, Sandbox, SandboxedCommand};
+use crate::loops::smoke::{self, SmokeRequest, SmokeResult};
 use crate::loops::state::{
     redact_loop_text, sanitize_single_line, save_state, ActiveStage, CallerInfo, Execution,
-    RunState, RunStatus, StopDiagnostic, StopLimit, StopProcess, ToolSignal, ToolSilence, Usage,
-    LOOP_STATE_SCHEMA_VERSION,
+    FailureKind, ReworkMetrics, RunState, RunStatus, ScopeViolationDetail, StopDiagnostic,
+    StopLimit, StopProcess, ToolSignal, ToolSilence, ToolSource, Usage, LOOP_STATE_SCHEMA_VERSION,
 };
 use crate::loops::usage_report::write_usage_report;
 use crate::loops::verdict::{parse_verdict, summary_line, MAX_SUMMARY_CHARS};
 use crate::loops::workflow::{
-    GateMode, ModelChoice, Provider, Stage, Workflow, DEFAULT_COMMAND_ARTIFACT_BYTES,
+    format_duration_secs, EffectiveStageTimeouts, GateMode, ModelChoice, Provider, Stage, Workflow,
+    DEFAULT_COMMAND_ARTIFACT_BYTES,
 };
 use crate::loops::workspace::Workspace;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -30,16 +42,41 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 pub const HEARTBEAT_INTERVAL_MS: u64 = 10_000;
 pub const PROBE_SAMPLE_INTERVAL_MS: u64 = 10_000;
+/// How often the interactive driver samples the stage tree CPU from `/proc`.
+const INTERACTIVE_CPU_SAMPLE: Duration = Duration::from_millis(500);
 const MAX_PROBE_ENTRIES: usize = 100_000;
 const MAX_REASON_CHARS: usize = 500;
 /// Upper bounds on what a single stop diagnostic keeps, so a wedged stage cannot bloat the state.
 const MAX_STOP_TOOLS: usize = 10;
 const MAX_STOP_PROCESSES: usize = 20;
 const MAX_STOP_NAME_CHARS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    /// One-shot CLI invocation with the whole prompt on `stdin` (historical behavior).
+    #[default]
+    Headless,
+    /// Long-lived structured session with mid-turn messages (e.g. time warnings).
+    Interactive,
+}
+
+impl ExecutionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Headless => "headless",
+            Self::Interactive => "interactive",
+        }
+    }
+
+    pub fn is_interactive(self) -> bool {
+        matches!(self, Self::Interactive)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StageOutcome {
@@ -75,6 +112,19 @@ impl Default for StageResult {
     }
 }
 
+/// Run-level input artifacts injected into every stage regardless of its declared `reads`.
+/// Resume notes and the feature's shared context always travel with the run.
+pub(crate) fn run_level_reads(run_dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut reads = Vec::new();
+    for name in ["resume.md", CAMPAIGN_CONTEXT_ARTIFACT] {
+        let path = run_dir.join(name);
+        if path.is_file() {
+            reads.push((name.to_string(), path));
+        }
+    }
+    reads
+}
+
 pub struct StageRequest<'a> {
     pub run_id: &'a str,
     pub cycle: u32,
@@ -95,6 +145,21 @@ pub struct StageRequest<'a> {
 
 pub trait StageRunner {
     fn run(&mut self, req: StageRequest<'_>) -> StageResult;
+
+    /// Same as [`StageRunner::run`], with a tool-timeout budget the runner may extend.
+    fn run_with_budget(
+        &mut self,
+        req: StageRequest<'_>,
+        _budget: Option<&mut ToolTimeoutBudget>,
+    ) -> StageResult {
+        self.run(req)
+    }
+
+    /// Runs one `[[gate.smoke]]` entry. The default implementation has no sandbox; the production
+    /// runner overrides it to reuse the run's `bwrap` sandbox.
+    fn run_smoke_gate(&mut self, req: SmokeRequest<'_>) -> SmokeResult {
+        smoke::run_request(&req)
+    }
 }
 
 pub trait EvidenceRecorder {
@@ -107,6 +172,39 @@ pub struct ProcessStageRunner<'a> {
     pub clock: &'a dyn Clock,
     pub opencode_api_key: Option<String>,
     pub extra_secrets: Vec<String>,
+    pub execution_mode: ExecutionMode,
+    pub warn_before_timeout: Duration,
+    pub interactive_launcher: Box<dyn InteractiveLauncher + 'a>,
+}
+
+/// Creates the structured session used by [`ExecutionMode::Interactive`].
+pub trait InteractiveLauncher {
+    fn launch(
+        &mut self,
+        provider: Provider,
+        model: Option<&str>,
+        sandboxed: &SandboxedCommand,
+    ) -> anyhow::Result<Box<dyn InteractiveIo>>;
+}
+
+/// Production launcher: spawns the provider CLI inside the already-wrapped sandbox.
+pub struct SpawnInteractiveLauncher;
+
+impl InteractiveLauncher for SpawnInteractiveLauncher {
+    fn launch(
+        &mut self,
+        provider: Provider,
+        model: Option<&str>,
+        sandboxed: &SandboxedCommand,
+    ) -> anyhow::Result<Box<dyn InteractiveIo>> {
+        Ok(Box::new(InteractiveSession::spawn(
+            &sandboxed.argv,
+            &sandboxed.env,
+            &sandboxed.cwd,
+            provider,
+            model,
+        )?))
+    }
 }
 
 impl<'a> ProcessStageRunner<'a> {
@@ -116,7 +214,30 @@ impl<'a> ProcessStageRunner<'a> {
             clock,
             opencode_api_key: None,
             extra_secrets: Vec::new(),
+            execution_mode: ExecutionMode::Headless,
+            warn_before_timeout: Duration::from_secs(
+                crate::loops::config::DEFAULT_WARN_BEFORE_TIMEOUT_SECS,
+            ),
+            interactive_launcher: Box::new(SpawnInteractiveLauncher),
         }
+    }
+
+    pub fn with_execution_mode(mut self, mode: ExecutionMode) -> Self {
+        self.execution_mode = mode;
+        self
+    }
+
+    pub fn with_warn_before_timeout(mut self, warn: Duration) -> Self {
+        self.warn_before_timeout = warn;
+        self
+    }
+
+    pub fn with_interactive_launcher(
+        mut self,
+        launcher: Box<dyn InteractiveLauncher + 'a>,
+    ) -> Self {
+        self.interactive_launcher = launcher;
+        self
     }
 
     pub fn with_opencode_api_key(mut self, key: Option<String>) -> Self {
@@ -134,6 +255,7 @@ impl<'a> ProcessStageRunner<'a> {
         req: &StageRequest<'_>,
         command: &str,
         extra_refs: &[&str],
+        budget: Option<&mut ToolTimeoutBudget>,
     ) -> StageResult {
         let sandboxed = match wrap_for_command(self.sandbox, command, req.workspace) {
             Ok(s) => s,
@@ -156,7 +278,7 @@ impl<'a> ProcessStageRunner<'a> {
             stall: req.limits.timeout,
         };
         let mut stop_snapshot: Option<StopSnapshot> = None;
-        let proc_res = run_process_diagnosed(
+        let proc_res = run_process_with_budget(
             sandboxed,
             b"",
             req.log_path,
@@ -176,6 +298,7 @@ impl<'a> ProcessStageRunner<'a> {
                 }
             },
             None,
+            budget,
             &mut stop_snapshot,
         );
 
@@ -215,20 +338,30 @@ impl<'a> ProcessStageRunner<'a> {
                 stop: None,
                 tool_silence: None,
             },
-            Ok(Outcome::Exited(code)) => StageResult {
-                outcome: StageOutcome::NonZeroExit(code),
-                usage: Usage::default(),
-                error: Some(format!("comando retornou código {code}")),
-                stop: None,
-                tool_silence: None,
-            },
-            Ok(Outcome::Signaled(sig)) => StageResult {
-                outcome: StageOutcome::Signaled(sig),
-                usage: Usage::default(),
-                error: Some(format!("processo encerrado pelo sinal {sig}")),
-                stop: None,
-                tool_silence: None,
-            },
+            Ok(Outcome::Exited(code)) => {
+                let log_error = infra_error_from_log(req.log_path, extra_refs);
+                StageResult {
+                    outcome: StageOutcome::NonZeroExit(code),
+                    usage: Usage::default(),
+                    error: prefer_infra_log_error(None, log_error, || {
+                        format!("comando retornou código {code}")
+                    }),
+                    stop: None,
+                    tool_silence: None,
+                }
+            }
+            Ok(Outcome::Signaled(sig)) => {
+                let log_error = infra_error_from_log(req.log_path, extra_refs);
+                StageResult {
+                    outcome: StageOutcome::Signaled(sig),
+                    usage: Usage::default(),
+                    error: prefer_infra_log_error(None, log_error, || {
+                        format!("processo encerrado pelo sinal {sig}")
+                    }),
+                    stop: None,
+                    tool_silence: None,
+                }
+            }
             Ok(Outcome::TimedOut) => StageResult {
                 outcome: StageOutcome::TimedOut,
                 usage: Usage::default(),
@@ -254,15 +387,360 @@ impl<'a> ProcessStageRunner<'a> {
     }
 }
 
-impl<'a> StageRunner for ProcessStageRunner<'a> {
-    fn run(&mut self, req: StageRequest<'_>) -> StageResult {
-        let extra_refs: Vec<&str> = self.extra_secrets.iter().map(|s| s.as_str()).collect();
+impl<'a> ProcessStageRunner<'a> {
+    fn run_interactive_stage(
+        &mut self,
+        req: &StageRequest<'_>,
+        provider: Provider,
+        model: Option<&str>,
+        extra_refs: &[&str],
+        budget: Option<&mut ToolTimeoutBudget>,
+    ) -> StageResult {
+        let argv = match InteractiveSession::command(provider, model) {
+            Ok(argv) => argv,
+            Err(e) => {
+                return StageResult {
+                    outcome: StageOutcome::Error,
+                    usage: Usage::default(),
+                    error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                    stop: None,
+                    tool_silence: None,
+                };
+            }
+        };
+
+        let sandboxed = match wrap_for_provider(
+            self.sandbox,
+            provider,
+            &argv,
+            req.workspace,
+            &req.log_path.with_extension("scratch"),
+            self.opencode_api_key.as_deref(),
+        ) {
+            Ok(sandboxed) => sandboxed,
+            Err(e) => {
+                return StageResult {
+                    outcome: StageOutcome::Error,
+                    usage: Usage::default(),
+                    error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                    stop: None,
+                    tool_silence: None,
+                };
+            }
+        };
+
+        let mut session = match self
+            .interactive_launcher
+            .launch(provider, model, &sandboxed)
+        {
+            Ok(session) => session,
+            Err(e) => {
+                return StageResult {
+                    outcome: StageOutcome::Error,
+                    usage: Usage::default(),
+                    error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                    stop: None,
+                    tool_silence: None,
+                };
+            }
+        };
+
+        if let Some(parent) = req.log_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(req.log_path)
+            .ok();
+
+        if let Err(e) = session.send_message(req.prompt) {
+            let _ = session.cancel();
+            return StageResult {
+                outcome: StageOutcome::Error,
+                usage: session.usage(),
+                error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                stop: None,
+                tool_silence: None,
+            };
+        }
+        write_interactive_log(&mut log, "[interactive] prompt enviado");
+
+        let limit_ms = duration_ms(req.limits.timeout);
+        let warn_ms = duration_ms(self.warn_before_timeout);
+        let budget_params = budget
+            .as_ref()
+            .map(|b| (b.cap, b.extension_slice, b.cpu_delta_threshold_ms));
+        let mut ext_tracker = budget_params
+            .map(|(cap, slice, _)| ToolExtensionTracker::new(req.limits.timeout, cap, slice));
+        let cpu_delta_threshold_ms = budget_params
+            .map_or(DEFAULT_CPU_DELTA_THRESHOLD_MS, |(_, _, threshold)| {
+                threshold
+            });
+        let mut ext_tool_active_at_timeout = false;
+        let mut cpu_previous = if budget_params.is_some() {
+            interactive_tree_cpu_ms(&*session, req.workspace)
+        } else {
+            0
+        };
+        let mut last_cpu_sample = Instant::now();
+        let mut sampler = WorkspaceSampler::new(req.workspace, self.clock)
+            .with_extra_dirs(self.sandbox.extra_activity_dirs());
+        let pulse = req.pulse;
+        let started = self.clock.monotonic_ms();
+        let mut last_activity = started;
+        let mut last_output_at_ms: Option<i64> = None;
+        let mut silent_ms = 0u64;
+        let mut warned = false;
+        let mut timed_out = false;
+        let mut stalled = false;
+        let mut cancelled = false;
+        let mut processes: Vec<StopProcess> = Vec::new();
+        let mut processes_total = 0usize;
+
+        loop {
+            if req.cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                if let Some(pid) = session.child_pid() {
+                    processes = crate::loops::process::snapshot_process_tree(pid, req.workspace);
+                    processes_total = processes.len();
+                }
+                let _ = session.cancel();
+                break;
+            }
+
+            // Workspace writes and child CPU keep a silent but busy tool alive, exactly like
+            // the one-shot monitor: silence alone must not fake a stall.
+            pulse(false);
+            let mut progress = sampler.sample_throttled();
+            if budget_params.is_some() && last_cpu_sample.elapsed() >= INTERACTIVE_CPU_SAMPLE {
+                let current = interactive_tree_cpu_ms(&*session, req.workspace);
+                if current.saturating_sub(cpu_previous) >= cpu_delta_threshold_ms {
+                    progress = true;
+                }
+                cpu_previous = current;
+                last_cpu_sample = Instant::now();
+            }
+            if progress {
+                pulse(true);
+                last_activity = self.clock.monotonic_ms();
+            }
+
+            let now = self.clock.monotonic_ms();
+            let elapsed = now.saturating_sub(started);
+            silent_ms = now.saturating_sub(last_activity);
+            let open_tool = matches!(
+                session.tool_view(),
+                crate::loops::adapters::ToolView::Open(_)
+            );
+
+            // The deadline slides via `ToolExtensionTracker` up to the effective cap, so the
+            // warning is always measured against the deadline that will actually expire.
+            if let Some(tracker) = ext_tracker.as_mut() {
+                if progress {
+                    tracker.record_progress(elapsed);
+                }
+                match tracker.on_deadline_check(elapsed, open_tool) {
+                    DeadlineAction::Continue => {}
+                    DeadlineAction::Extend => {
+                        write_interactive_log(
+                            &mut log,
+                            &format!(
+                                "[interactive] prazo estendido para {}s",
+                                tracker.current_deadline_ms() / 1000
+                            ),
+                        );
+                    }
+                    DeadlineAction::Expire { tool_active } => {
+                        timed_out = true;
+                        ext_tool_active_at_timeout = tool_active;
+                        if let Some(pid) = session.child_pid() {
+                            processes =
+                                crate::loops::process::snapshot_process_tree(pid, req.workspace);
+                            processes_total = processes.len();
+                        }
+                        let _ = session.cancel();
+                        break;
+                    }
+                }
+            } else if elapsed >= limit_ms {
+                timed_out = true;
+                if let Some(pid) = session.child_pid() {
+                    processes = crate::loops::process::snapshot_process_tree(pid, req.workspace);
+                    processes_total = processes.len();
+                }
+                let _ = session.cancel();
+                break;
+            }
+
+            let stall_limit = if open_tool {
+                req.tool_stall
+            } else {
+                req.limits.stall
+            };
+            if silent_ms >= duration_ms(stall_limit) {
+                stalled = true;
+                if let Some(pid) = session.child_pid() {
+                    processes = crate::loops::process::snapshot_process_tree(pid, req.workspace);
+                    processes_total = processes.len();
+                }
+                let _ = session.cancel();
+                break;
+            }
+
+            let effective_limit_ms = ext_tracker
+                .as_ref()
+                .map_or(limit_ms, |tracker| tracker.current_deadline_ms());
+            let remaining_ms = effective_limit_ms.saturating_sub(elapsed);
+            if !warned && warn_ms > 0 && remaining_ms <= warn_ms {
+                let minutes = remaining_ms.div_ceil(60_000).max(1);
+                let warning = format!(
+                    "Faltam {minutes} min para o limite da etapa: salve o progresso, evite novos rebuilds completos e rode apenas os testes direcionados"
+                );
+                if let Err(e) = session.send_message(&warning) {
+                    let _ = session.cancel();
+                    return StageResult {
+                        outcome: StageOutcome::Error,
+                        usage: session.usage(),
+                        error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                        stop: None,
+                        tool_silence: None,
+                    };
+                }
+                warned = true;
+                write_interactive_log(
+                    &mut log,
+                    &format!("[interactive] aviso de tempo enviado ({minutes} min)"),
+                );
+            }
+
+            match session.poll_event(Duration::from_millis(100)) {
+                Ok(InteractivePoll::Event(event)) => {
+                    let event_now = self.clock.monotonic_ms();
+                    last_activity = event_now;
+                    last_output_at_ms = Some(self.clock.now_ms());
+                    pulse(true);
+                    if let Some(tracker) = ext_tracker.as_mut() {
+                        // A streamed event is the interactive analog of a stdout byte: it
+                        // proves the CLI is still doing work and may extend the deadline.
+                        tracker.record_progress(event_now.saturating_sub(started));
+                    }
+                    log_interactive_event(&mut log, &event);
+                    if matches!(event, InteractiveEvent::TurnComplete { .. })
+                        && !session.has_active_turn()
+                    {
+                        break;
+                    }
+                }
+                Ok(InteractivePoll::Timeout) => {}
+                Ok(InteractivePoll::Eof) => break,
+                Err(e) => {
+                    let _ = session.cancel();
+                    return StageResult {
+                        outcome: StageOutcome::Error,
+                        usage: session.usage(),
+                        error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                        stop: None,
+                        tool_silence: None,
+                    };
+                }
+            }
+        }
+
+        if let Some(budget) = budget {
+            budget.extensions_granted = ext_tracker
+                .as_ref()
+                .map_or(0, ToolExtensionTracker::extensions_granted);
+            budget.tool_active_at_timeout = ext_tool_active_at_timeout;
+        }
+
+        if timed_out || stalled || cancelled {
+            let stream = session.finish_interrupted();
+            let has_open_tool = stream
+                .running_tools
+                .as_ref()
+                .is_some_and(|tools| tools.iter().any(|t| !t.trim().is_empty()));
+            let stop = StopDiagnostic {
+                last_event: stream.last_event.clone(),
+                last_output_at_ms,
+                silent_ms,
+                cli_alive: true,
+                running_tools: stream.running_tools.clone(),
+                processes,
+                processes_total,
+                limit: stalled.then_some(if has_open_tool {
+                    StopLimit::ToolStall
+                } else {
+                    StopLimit::Stall
+                }),
+                limit_secs: stalled.then_some(
+                    duration_ms(if has_open_tool {
+                        req.tool_stall
+                    } else {
+                        req.limits.stall
+                    }) / 1000,
+                ),
+                tool_signal: None,
+            };
+            let outcome = if cancelled {
+                StageOutcome::Cancelled
+            } else if timed_out {
+                StageOutcome::TimedOut
+            } else {
+                StageOutcome::Stalled
+            };
+            let tool_silence = (stalled && has_open_tool).then_some(ToolSilence {
+                longest_ms: silent_ms,
+                source: ToolSource::Events,
+            });
+            return StageResult {
+                outcome,
+                usage: stream.usage,
+                error: stream.error.map(|e| sanitize_reason(&e, extra_refs)),
+                stop: (!cancelled).then_some(stop),
+                tool_silence,
+            };
+        }
+
+        // A `TurnComplete` (or an early EOF) leaves the long-lived CLI waiting on stdin.
+        // Close it, drain the rest of the stream and reap the child so its exit status can
+        // be validated by `finish`.
+        if let Err(e) = session.shutdown() {
+            return StageResult {
+                outcome: StageOutcome::Error,
+                usage: session.usage(),
+                error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                stop: None,
+                tool_silence: None,
+            };
+        }
+        let parsed = session.finish();
+        let outcome = if parsed.error.is_some() {
+            StageOutcome::Error
+        } else {
+            StageOutcome::Ok
+        };
+        StageResult {
+            outcome,
+            usage: parsed.usage,
+            error: parsed.error.map(|e| sanitize_reason(&e, extra_refs)),
+            stop: None,
+            tool_silence: None,
+        }
+    }
+
+    fn run_inner(
+        &mut self,
+        req: StageRequest<'_>,
+        budget: Option<&mut ToolTimeoutBudget>,
+    ) -> StageResult {
         if let Some(cmd_str) = req
             .command_override
             .or(req.stage.command.as_deref())
             .or_else(|| req.stage.checks.first().map(String::as_str))
         {
-            return self.run_command_stage(&req, cmd_str, &extra_refs);
+            let extra_refs: Vec<&str> = self.extra_secrets.iter().map(|s| s.as_str()).collect();
+            return self.run_command_stage(&req, cmd_str, &extra_refs, budget);
         }
 
         let choice = req.choice.clone().unwrap_or_else(|| ModelChoice {
@@ -270,6 +748,20 @@ impl<'a> StageRunner for ProcessStageRunner<'a> {
             model: req.stage.model.clone(),
         });
         let provider = choice.provider;
+
+        if self.execution_mode.is_interactive() {
+            let secrets = self.extra_secrets.clone();
+            let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+            return self.run_interactive_stage(
+                &req,
+                provider,
+                choice.model.as_deref(),
+                &refs,
+                budget,
+            );
+        }
+        let extra_refs: Vec<&str> = self.extra_secrets.iter().map(|s| s.as_str()).collect();
+
         let cmd = match adapter_command(provider, choice.model.as_deref(), req.prompt) {
             Ok(c) => c,
             Err(e) => {
@@ -317,7 +809,7 @@ impl<'a> StageRunner for ProcessStageRunner<'a> {
         };
 
         let mut stop_snapshot: Option<StopSnapshot> = None;
-        let proc_res = run_process_diagnosed(
+        let proc_res = run_process_with_budget(
             sandboxed,
             &cmd.stdin,
             req.log_path,
@@ -338,6 +830,7 @@ impl<'a> StageRunner for ProcessStageRunner<'a> {
                 }
             },
             Some(&mut tool_watch),
+            budget,
             &mut stop_snapshot,
         );
         let tool_silence = tool_watch.silence;
@@ -376,6 +869,7 @@ impl<'a> StageRunner for ProcessStageRunner<'a> {
         };
 
         let parsed_error = parsed.error.map(|e| sanitize_reason(&e, &extra_refs));
+        let log_error = infra_error_from_log(req.log_path, &extra_refs);
         match proc_res {
             Err(e) => StageResult {
                 outcome: StageOutcome::Error,
@@ -406,16 +900,18 @@ impl<'a> StageRunner for ProcessStageRunner<'a> {
             Ok(Outcome::Exited(code)) => StageResult {
                 outcome: StageOutcome::NonZeroExit(code),
                 usage: parsed.usage,
-                error: parsed_error
-                    .or_else(|| Some(format!("processo retornou código de saída {code}"))),
+                error: prefer_infra_log_error(parsed_error, log_error, || {
+                    format!("processo retornou código de saída {code}")
+                }),
                 stop: None,
                 tool_silence,
             },
             Ok(Outcome::Signaled(sig)) => StageResult {
                 outcome: StageOutcome::Signaled(sig),
                 usage: parsed.usage,
-                error: parsed_error
-                    .or_else(|| Some(format!("processo encerrado pelo sinal {sig}"))),
+                error: prefer_infra_log_error(parsed_error, log_error, || {
+                    format!("processo encerrado pelo sinal {sig}")
+                }),
                 stop: None,
                 tool_silence,
             },
@@ -441,6 +937,20 @@ impl<'a> StageRunner for ProcessStageRunner<'a> {
                 tool_silence,
             },
         }
+    }
+}
+
+impl<'a> StageRunner for ProcessStageRunner<'a> {
+    fn run(&mut self, req: StageRequest<'_>) -> StageResult {
+        self.run_inner(req, None)
+    }
+
+    fn run_with_budget(
+        &mut self,
+        req: StageRequest<'_>,
+        budget: Option<&mut ToolTimeoutBudget>,
+    ) -> StageResult {
+        self.run_inner(req, budget)
     }
 }
 
@@ -610,6 +1120,8 @@ pub struct EngineConfig {
     pub cancel: Arc<AtomicBool>,
     pub allowed_files: Vec<String>,
     pub domain_skills: BTreeMap<String, String>,
+    #[doc(hidden)]
+    pub routing_notices: Vec<RoutingNotice>,
 }
 
 fn normalize_rel_path(raw: &str) -> &str {
@@ -620,7 +1132,155 @@ fn normalize_rel_path(raw: &str) -> &str {
     s
 }
 
-fn pattern_matches_path(path: &str, raw_pattern: &str) -> bool {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClassItem {
+    Char(char),
+    Range(char, char),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GlobToken {
+    Lit(char),
+    Any,
+    Star,
+    Class {
+        negated: bool,
+        items: Vec<ClassItem>,
+    },
+}
+
+/// Parses a glob class (`[abc]`, `[a-z]`, `[!abc]`) starting at `start` (the `[`).
+/// Returns the negation flag, its items and the index just past the closing `]`.
+fn parse_glob_class(chars: &[char], start: usize) -> Option<(bool, Vec<ClassItem>, usize)> {
+    if chars.get(start) != Some(&'[') {
+        return None;
+    }
+    let mut idx = start + 1;
+    let mut negated = false;
+    if matches!(chars.get(idx), Some('!') | Some('^')) {
+        negated = true;
+        idx += 1;
+    }
+    let content_start = idx;
+    while idx < chars.len() && chars[idx] != ']' {
+        idx += 1;
+    }
+    if idx == content_start || idx >= chars.len() {
+        return None;
+    }
+    let content = &chars[content_start..idx];
+    let mut items = Vec::with_capacity(content.len());
+    let mut c = 0;
+    while c < content.len() {
+        if c + 2 < content.len() && content[c + 1] == '-' {
+            items.push(ClassItem::Range(content[c], content[c + 2]));
+            c += 3;
+        } else {
+            items.push(ClassItem::Char(content[c]));
+            c += 1;
+        }
+    }
+    Some((negated, items, idx + 1))
+}
+
+fn class_accepts(negated: bool, items: &[ClassItem], ch: char) -> bool {
+    if ch == '/' {
+        return false;
+    }
+    let listed = items.iter().any(|item| match item {
+        ClassItem::Char(c) => *c == ch,
+        ClassItem::Range(start, end) => *start <= ch && ch <= *end,
+    });
+    listed != negated
+}
+
+fn class_has_any(negated: bool, items: &[ClassItem]) -> bool {
+    if negated {
+        return true;
+    }
+    !items.is_empty()
+}
+
+fn push_class_char(out: &mut String, ch: char) {
+    match ch {
+        '\\' | ']' | '[' | '^' => {
+            out.push('\\');
+            out.push(ch);
+        }
+        '-' => out.push_str("\\-"),
+        _ => out.push(ch),
+    }
+}
+
+fn class_to_regex(negated: bool, items: &[ClassItem]) -> String {
+    let mut out = String::from("[");
+    if negated {
+        // Never let a negated class cross a path separator.
+        out.push('^');
+        out.push('/');
+    }
+    for item in items {
+        match item {
+            ClassItem::Char(ch) => push_class_char(&mut out, *ch),
+            ClassItem::Range(start, end) => {
+                push_class_char(&mut out, *start);
+                out.push('-');
+                push_class_char(&mut out, *end);
+            }
+        }
+    }
+    out.push(']');
+    out
+}
+
+fn glob_to_regex(pattern: &str) -> String {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::from("^");
+    let mut idx = 0;
+    while idx < chars.len() {
+        match chars[idx] {
+            '*' => {
+                let start = idx;
+                while idx < chars.len() && chars[idx] == '*' {
+                    idx += 1;
+                }
+                if idx - start >= 2 {
+                    if chars.get(idx) == Some(&'/') {
+                        // `**/` may span zero or more directories.
+                        out.push_str("(?:.*/)?");
+                        idx += 1;
+                    } else {
+                        out.push_str(".*");
+                    }
+                } else {
+                    out.push_str("[^/]*");
+                }
+            }
+            '?' => {
+                out.push_str("[^/]");
+                idx += 1;
+            }
+            '[' => match parse_glob_class(&chars, idx) {
+                Some((negated, items, next)) => {
+                    out.push_str(&class_to_regex(negated, &items));
+                    idx = next;
+                }
+                None => {
+                    out.push_str("\\[");
+                    idx += 1;
+                }
+            },
+            ch => {
+                out.push_str(&regex::escape(&ch.to_string()));
+                idx += 1;
+            }
+        }
+    }
+    out.push('$');
+    out
+}
+
+pub(crate) fn pattern_matches_path(path: &str, raw_pattern: &str) -> bool {
     let pat = normalize_rel_path(raw_pattern);
     if pat.is_empty() {
         return false;
@@ -628,18 +1288,256 @@ fn pattern_matches_path(path: &str, raw_pattern: &str) -> bool {
     if path == pat {
         return true;
     }
-    if let Some(prefix) = pat.strip_suffix("/**") {
-        let dir = prefix.trim_end_matches('/');
-        return !dir.is_empty() && path.starts_with(&format!("{dir}/"));
+    // A trailing slash means "the whole directory", preserving the historical `dir/` syntax.
+    let effective = if pat.ends_with('/') {
+        format!("{pat}**")
+    } else {
+        pat.to_string()
+    };
+    let regex = glob_to_regex(&effective);
+    Regex::new(&regex).is_ok_and(|re| re.is_match(path))
+}
+
+fn glob_segments(raw: &str) -> Vec<String> {
+    let pat = normalize_rel_path(raw);
+    if pat.is_empty() {
+        return Vec::new();
     }
-    if let Some(prefix) = pat.strip_suffix("/*") {
-        let dir = prefix.trim_end_matches('/');
-        return !dir.is_empty() && path.starts_with(&format!("{dir}/"));
+    let trailing_slash = pat.ends_with('/');
+    let trimmed = pat.trim_end_matches('/');
+    let mut segments: Vec<String> = trimmed
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_string)
+        .collect();
+    if trailing_slash {
+        segments.push("**".to_string());
     }
-    if pat.ends_with('/') {
-        return path.starts_with(pat);
+    segments
+}
+
+fn parse_segment_tokens(segment: &str) -> Vec<GlobToken> {
+    let chars: Vec<char> = segment.chars().collect();
+    let mut tokens = Vec::with_capacity(chars.len());
+    let mut idx = 0;
+    while idx < chars.len() {
+        match chars[idx] {
+            '*' => {
+                while idx < chars.len() && chars[idx] == '*' {
+                    idx += 1;
+                }
+                tokens.push(GlobToken::Star);
+            }
+            '?' => {
+                tokens.push(GlobToken::Any);
+                idx += 1;
+            }
+            '[' => match parse_glob_class(&chars, idx) {
+                Some((negated, items, next)) => {
+                    tokens.push(GlobToken::Class { negated, items });
+                    idx = next;
+                }
+                None => {
+                    tokens.push(GlobToken::Lit('['));
+                    idx += 1;
+                }
+            },
+            ch => {
+                tokens.push(GlobToken::Lit(ch));
+                idx += 1;
+            }
+        }
     }
-    false
+    tokens
+}
+
+fn token_can_consume_some(token: &GlobToken) -> bool {
+    match token {
+        GlobToken::Lit(ch) => *ch != '/',
+        GlobToken::Any | GlobToken::Star => true,
+        GlobToken::Class { negated, items } => class_has_any(*negated, items),
+    }
+}
+
+fn tokens_can_share_char(a: &GlobToken, b: &GlobToken) -> bool {
+    match (a, b) {
+        (GlobToken::Lit(ca), GlobToken::Lit(cb)) => ca == cb && *ca != '/',
+        (GlobToken::Lit(c), GlobToken::Any)
+        | (GlobToken::Any, GlobToken::Lit(c))
+        | (GlobToken::Lit(c), GlobToken::Star)
+        | (GlobToken::Star, GlobToken::Lit(c)) => *c != '/',
+        (GlobToken::Any, GlobToken::Any)
+        | (GlobToken::Any, GlobToken::Star)
+        | (GlobToken::Star, GlobToken::Any)
+        | (GlobToken::Star, GlobToken::Star) => true,
+        (GlobToken::Lit(c), GlobToken::Class { negated, items })
+        | (GlobToken::Class { negated, items }, GlobToken::Lit(c)) => {
+            class_accepts(*negated, items, *c)
+        }
+        (GlobToken::Any, GlobToken::Class { negated, items })
+        | (GlobToken::Class { negated, items }, GlobToken::Any)
+        | (GlobToken::Star, GlobToken::Class { negated, items })
+        | (GlobToken::Class { negated, items }, GlobToken::Star) => class_has_any(*negated, items),
+        (
+            GlobToken::Class {
+                negated: na,
+                items: ia,
+            },
+            GlobToken::Class {
+                negated: nb,
+                items: ib,
+            },
+        ) => {
+            let mut candidates =
+                String::from("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-");
+            for items in [ia, ib] {
+                for item in items {
+                    match item {
+                        ClassItem::Char(ch) => candidates.push(*ch),
+                        ClassItem::Range(start, end) => {
+                            let mut ch = *start;
+                            let mut seen = 0;
+                            while ch <= *end && seen < 256 {
+                                candidates.push(ch);
+                                let Some(next) = char::from_u32(ch as u32 + 1) else {
+                                    break;
+                                };
+                                ch = next;
+                                seen += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            candidates
+                .chars()
+                .any(|ch| class_accepts(*na, ia, ch) && class_accepts(*nb, ib, ch))
+        }
+    }
+}
+
+fn rest_matches_empty(tokens: &[GlobToken], from: usize) -> bool {
+    tokens[from..]
+        .iter()
+        .all(|token| matches!(token, GlobToken::Star))
+}
+
+fn segment_patterns_may_overlap(a: &str, b: &str) -> bool {
+    let a = parse_segment_tokens(a);
+    let b = parse_segment_tokens(b);
+    fn go(
+        a: &[GlobToken],
+        b: &[GlobToken],
+        i: usize,
+        j: usize,
+        failed: &mut BTreeSet<(usize, usize)>,
+    ) -> bool {
+        if failed.contains(&(i, j)) {
+            return false;
+        }
+        if i < a.len() && matches!(a[i], GlobToken::Star) && go(a, b, i + 1, j, failed) {
+            return true;
+        }
+        if j < b.len() && matches!(b[j], GlobToken::Star) && go(a, b, i, j + 1, failed) {
+            return true;
+        }
+        if i == a.len() && j == b.len() {
+            return true;
+        }
+        if i == a.len() {
+            return rest_matches_empty(b, j);
+        }
+        if j == b.len() {
+            return rest_matches_empty(a, i);
+        }
+
+        let a_star = matches!(a[i], GlobToken::Star);
+        let b_star = matches!(b[j], GlobToken::Star);
+        let next = if a_star && !b_star {
+            token_can_consume_some(&b[j]).then(|| (i, j + 1))
+        } else if b_star && !a_star {
+            token_can_consume_some(&a[i]).then(|| (i + 1, j))
+        } else if !a_star && !b_star {
+            tokens_can_share_char(&a[i], &b[j]).then(|| (i + 1, j + 1))
+        } else {
+            None
+        };
+        if next.is_some_and(|(ni, nj)| go(a, b, ni, nj, failed)) {
+            return true;
+        }
+        failed.insert((i, j));
+        false
+    }
+    go(&a, &b, 0, 0, &mut BTreeSet::new())
+}
+
+fn segments_may_overlap(a: &[String], b: &[String]) -> bool {
+    fn go(
+        a: &[String],
+        b: &[String],
+        i: usize,
+        j: usize,
+        failed: &mut BTreeSet<(usize, usize)>,
+    ) -> bool {
+        if i == a.len() && j == b.len() {
+            return true;
+        }
+        if failed.contains(&(i, j)) {
+            return false;
+        }
+        if i == a.len() {
+            let rest = &b[j..];
+            if rest.iter().all(|segment| segment == "**") {
+                return true;
+            }
+            failed.insert((i, j));
+            return false;
+        }
+        if j == b.len() {
+            let rest = &a[i..];
+            if rest.iter().all(|segment| segment == "**") {
+                return true;
+            }
+            failed.insert((i, j));
+            return false;
+        }
+
+        let a_globstar = a[i] == "**";
+        let b_globstar = b[j] == "**";
+        let candidates: Vec<(usize, usize)> = if a_globstar {
+            vec![(i + 1, j), (i, j + 1)]
+        } else if b_globstar {
+            vec![(i, j + 1), (i + 1, j)]
+        } else if segment_patterns_may_overlap(&a[i], &b[j]) {
+            vec![(i + 1, j + 1)]
+        } else {
+            Vec::new()
+        };
+        if candidates
+            .into_iter()
+            .any(|(ni, nj)| go(a, b, ni, nj, failed))
+        {
+            return true;
+        }
+        failed.insert((i, j));
+        false
+    }
+    go(a, b, 0, 0, &mut BTreeSet::new())
+}
+
+/// Whether two `files:` patterns can match at least one common path.
+pub(crate) fn patterns_may_overlap(a: &str, b: &str) -> bool {
+    let pa = normalize_rel_path(a);
+    let pb = normalize_rel_path(b);
+    if pa.is_empty() || pb.is_empty() {
+        return false;
+    }
+    if pa == pb {
+        return true;
+    }
+    let sa = glob_segments(pa);
+    let sb = glob_segments(pb);
+    segments_may_overlap(&sa, &sb)
 }
 
 pub(crate) fn find_scope_violations(changed: &[String], allowed: &[String]) -> Vec<String> {
@@ -664,6 +1562,73 @@ pub(crate) fn find_scope_violations(changed: &[String], allowed: &[String]) -> V
     violations
 }
 
+const MAX_SCOPE_STAT_CHARS: usize = 4_000;
+const MAX_SCOPE_DIFF_CHARS: usize = 2_000;
+
+fn truncate_chars(text: &str, max_chars: usize, marker: &str) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push_str(marker);
+    out
+}
+
+fn yaml_scalar(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-' | '+' | '@'))
+    {
+        value.to_string()
+    } else {
+        serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""))
+    }
+}
+
+fn scope_files_suggestion(allowed: &[String], violations: &[String]) -> String {
+    let mut files: Vec<&str> = Vec::new();
+    for file in allowed.iter().chain(violations.iter()) {
+        let file = file.trim();
+        if !file.is_empty() && !files.contains(&file) {
+            files.push(file);
+        }
+    }
+    let mut out = String::from("files:\n");
+    for file in files {
+        out.push_str("  - ");
+        out.push_str(&yaml_scalar(file));
+        out.push('\n');
+    }
+    out
+}
+
+fn scope_diff_excerpt(diff: &str, violations: &[String], max_chars: usize) -> String {
+    let mut selected = String::new();
+    let mut include = false;
+    for line in diff.lines() {
+        if let Some(header) = line.strip_prefix("diff --git ") {
+            include = violations.iter().any(|path| {
+                header.contains(&format!("a/{path}")) || header.contains(&format!("b/{path}"))
+            });
+        }
+        if include {
+            selected.push_str(line);
+            selected.push('\n');
+        }
+    }
+    let excerpt = if selected.trim().is_empty() {
+        diff
+    } else {
+        selected.as_str()
+    };
+    truncate_chars(
+        excerpt.trim_end(),
+        max_chars,
+        "\n[tchelvis: diff truncado]\n",
+    )
+}
+
 pub type FinalHook = Box<dyn FnOnce(&RunState) + Send>;
 
 pub struct Engine<W: Workspace, R: StageRunner, C: Clock> {
@@ -683,6 +1648,112 @@ pub struct Engine<W: Workspace, R: StageRunner, C: Clock> {
     disk_guard: Option<(u64, PathBuf, Arc<dyn DiskSpaceProbe>)>,
     heavy_queue: Option<Arc<dyn HeavyQueue>>,
     cold_cache: bool,
+    rework: ReworkMetrics,
+    expected_build_secs: Option<u64>,
+    infra_pause_sink: Option<Box<dyn InfraPauseSink>>,
+}
+
+fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Provider behind the last failing stage attempt, used to scope an auth/quota pause latch.
+fn infra_failure_provider(state: &RunState) -> Option<Provider> {
+    state
+        .executions
+        .iter()
+        .rev()
+        .find(|exec| {
+            exec.provider.is_some() && !matches!(exec.outcome.as_str(), "OK" | "PASS" | "RUNNING")
+        })
+        .and_then(|exec| exec.provider)
+}
+
+/// Total CPU time (ms) currently accounted to the interactive stage's process tree.
+fn interactive_tree_cpu_ms(session: &dyn InteractiveIo, workspace: &Path) -> u64 {
+    session.child_pid().map_or(0, |pid| {
+        crate::loops::process::snapshot_process_tree(pid, workspace)
+            .iter()
+            .map(|process| process.cpu_ms)
+            .sum()
+    })
+}
+
+fn write_interactive_log(log: &mut Option<std::fs::File>, line: &str) {
+    if let Some(file) = log.as_mut() {
+        let _ = writeln!(file, "{line}");
+        let _ = file.flush();
+    }
+}
+
+fn log_interactive_event(log: &mut Option<std::fs::File>, event: &InteractiveEvent) {
+    match event {
+        InteractiveEvent::SessionReady { session_id } => {
+            let suffix = session_id
+                .as_deref()
+                .map(|id| format!(" ({id})"))
+                .unwrap_or_default();
+            write_interactive_log(log, &format!("[interactive] sessão pronta{suffix}"));
+        }
+        InteractiveEvent::ToolStarted { name, .. } => {
+            write_interactive_log(log, &format!("[tool] início: {name}"));
+        }
+        InteractiveEvent::ToolFinished { name, .. } => {
+            write_interactive_log(log, &format!("[tool] fim: {name}"));
+        }
+        InteractiveEvent::Activity { event } => {
+            write_interactive_log(log, &format!("[event] {event}"));
+        }
+        InteractiveEvent::UsageUpdated(usage) => {
+            write_interactive_log(
+                log,
+                &format!(
+                    "[usage] turnos: {:?}, entrada: {:?}, saída: {:?}",
+                    usage.turns, usage.input_tokens, usage.output_tokens
+                ),
+            );
+        }
+        InteractiveEvent::TurnComplete { usage, error } => {
+            write_interactive_log(
+                log,
+                &format!("[turn] concluído (turnos: {:?})", usage.turns),
+            );
+            if let Some(error) = error {
+                write_interactive_log(log, &format!("[turn] erro: {error}"));
+            }
+        }
+    }
+}
+
+fn append_stage_budget_prompt(
+    prompt: &mut String,
+    budget: &EffectiveStageTimeouts,
+    expected_build_secs: Option<u64>,
+) {
+    use std::fmt::Write as _;
+    let _ = writeln!(prompt, "\n## Orçamento da etapa");
+    let _ = writeln!(
+        prompt,
+        "- `model_timeout`: {} ({}s)",
+        format_duration_secs(budget.model_timeout_secs),
+        budget.model_timeout_secs
+    );
+    let _ = writeln!(
+        prompt,
+        "- `tool_timeout_cap`: {} ({}s) (extensões em fatias de {} / {}s enquanto ferramentas/processos filhos progredirem)",
+        format_duration_secs(budget.tool_timeout_cap_secs),
+        budget.tool_timeout_cap_secs,
+        format_duration_secs(budget.tool_extension_slice_secs),
+        budget.tool_extension_slice_secs
+    );
+    if let Some(expected) = expected_build_secs {
+        let _ = writeln!(
+            prompt,
+            "- `expected_build`: {} ({}s)",
+            format_duration_secs(expected),
+            expected
+        );
+    }
 }
 
 fn sanitize_text(raw: &str, max_chars: Option<usize>, extra_secrets: &[&str]) -> String {
@@ -853,6 +1924,76 @@ fn last_non_empty_log_line(log_path: &Path, extra_secrets: &[&str]) -> Option<St
     (!clean.is_empty()).then_some(clean)
 }
 
+/// Scans the tail of a stage log for an infrastructure signal.
+///
+/// `stderr` is written to the same log as `stdout`, but structured parsers drop non-JSON lines. A
+/// `bwrap` mount failure or `ENOSPC` would then vanish behind a generic "process exited" error and
+/// bypass both fallback suppression and the `PAUSED` transition.
+///
+/// Structured JSONL events carry tool output and message payloads, not the CLI's own
+/// diagnostics; a test or tool that prints an infra-looking word there must not pause the run.
+fn infra_error_from_log(log_path: &Path, extra_secrets: &[&str]) -> Option<String> {
+    let bytes = fs::read(log_path).ok()?;
+    let raw = String::from_utf8_lossy(&bytes);
+    for line in raw.lines().rev().take(100) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_structured_log_line(trimmed) {
+            continue;
+        }
+        if infra::classify_error(trimmed, None).is_none() {
+            continue;
+        }
+        let redacted = redact_loop_text(trimmed, extra_secrets);
+        let clean = sanitize_single_line(&redacted, Some(140));
+        if !clean.is_empty() {
+            return Some(clean);
+        }
+    }
+    None
+}
+
+/// A JSON object line in a stage log is an adapter event or a tool payload, never human stderr.
+fn is_structured_log_line(line: &str) -> bool {
+    line.starts_with('{')
+        && line.ends_with('}')
+        && serde_json::from_str::<serde_json::Value>(line).is_ok()
+}
+
+/// A placeholder the runner itself produces when the process gave no better reason.
+fn is_generic_stage_error(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower.starts_with("processo retornou código")
+        || lower.starts_with("comando retornou código")
+        || lower.starts_with("processo encerrado pelo sinal")
+}
+
+/// Keeps a structured provider error unless it is generic and the log tail carries an
+/// infrastructure signal that must drive fallback suppression and the pause. A specific provider
+/// error stays authoritative even when the log tail mentions infrastructure.
+fn prefer_infra_log_error(
+    parsed: Option<String>,
+    log_error: Option<String>,
+    fallback: impl FnOnce() -> String,
+) -> Option<String> {
+    match (parsed, log_error) {
+        (Some(parsed), Some(log_error)) => {
+            if infra::classify_error(&parsed, None).is_some() {
+                Some(parsed)
+            } else if is_generic_stage_error(&parsed) {
+                Some(log_error)
+            } else {
+                // Keep the specific provider error, but do not lose a genuine infrastructure
+                // signal found on stderr: the run still has to pause and open the latch.
+                Some(format!("{parsed} (sinal de infraestrutura: {log_error})"))
+            }
+        }
+        (Some(parsed), None) => Some(parsed),
+        (None, Some(log_error)) => Some(log_error),
+        (None, None) => Some(fallback()),
+    }
+}
+
 fn select_stage_candidates(
     stage: &Stage,
     current_cycle: u32,
@@ -893,6 +2034,15 @@ fn select_stage_candidates(
 }
 
 fn should_trigger_fallback(result: &StageResult) -> bool {
+    // A full disk or a broken sandbox would fail the fallback the same way; the run must pause and
+    // let an operator fix the environment instead of burning a second model attempt.
+    if let Some(err) = result.error.as_deref() {
+        if infra::classify_error(err, None)
+            .is_some_and(|pause| pause.signal.pauses_before_fallback())
+        {
+            return false;
+        }
+    }
     matches!(
         result.outcome,
         StageOutcome::NonZeroExit(_) | StageOutcome::Error | StageOutcome::Signaled(_)
@@ -945,7 +2095,17 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             disk_guard: None,
             heavy_queue: None,
             cold_cache: false,
+            rework: ReworkMetrics::default(),
+            expected_build_secs: None,
+            infra_pause_sink: None,
         }
+    }
+
+    /// Widens the stage tool ceiling when the ticket declares how long its build is expected to
+    /// take (`expected_build` in the frontmatter).
+    pub fn with_expected_build_secs(mut self, secs: Option<u64>) -> Self {
+        self.expected_build_secs = secs;
+        self
     }
 
     pub fn with_disk_guard(
@@ -961,6 +2121,13 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
     pub fn with_heavy_queue(mut self, queue: Arc<dyn HeavyQueue>, cold_cache: bool) -> Self {
         self.heavy_queue = Some(queue);
         self.cold_cache = cold_cache;
+        self
+    }
+
+    /// Seeds the work-redone counters measured by the caller (cache reuse, resume depth).
+    /// The engine adds the counters it can derive from the execution list.
+    pub fn with_rework_metrics(mut self, metrics: ReworkMetrics) -> Self {
+        self.rework = metrics;
         self
     }
 
@@ -995,6 +2162,12 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
         self
     }
 
+    /// Persists the `infra_pauses` latch when this run ends as `PAUSED`.
+    pub fn with_infra_pause_sink(mut self, sink: impl InfraPauseSink + 'static) -> Self {
+        self.infra_pause_sink = Some(Box::new(sink));
+        self
+    }
+
     pub fn with_resume(
         mut self,
         start_cycle: u32,
@@ -1006,6 +2179,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
         self.start_stage = start_stage;
         self.resumed_from = Some(resumed_from);
         self.parent_branch = parent_branch;
+        self.rework.resume_chain_depth = self.rework.resume_chain_depth.max(1);
         self
     }
 
@@ -1021,6 +2195,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             run_id: self.config.run_id.clone(),
             workflow: self.config.workflow.name.clone(),
             status: RunStatus::Running,
+            failure_kind: None,
             reason: None,
             sandbox: self.config.sandbox_kind.clone(),
             sandbox_exposures: self.config.sandbox_exposures.clone(),
@@ -1041,6 +2216,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             summary: String::new(),
             active_stage: None,
             resumed_from: self.resumed_from.clone(),
+            routing_notices: self.config.routing_notices.clone(),
+            rework: self.rework,
+            scope_violation: None,
         };
 
         let shared = Mutex::new(SharedState {
@@ -1118,9 +2296,17 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             });
             let _hb_guard = HeartbeatGuard(&hb_signal);
 
-            let end_run = |status: RunStatus, reason: Option<String>, summary: Option<String>| {
+            let end_run_with_kind = |status: RunStatus,
+                                     failure_kind: FailureKind,
+                                     reason: Option<String>,
+                                     summary: Option<String>| {
                 let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                 guard.state.status = status;
+                guard.state.failure_kind = if status == RunStatus::Pass {
+                    None
+                } else {
+                    Some(failure_kind)
+                };
                 guard.state.active_stage = None;
                 if let Some(r) = reason {
                     guard.state.reason = Some(sanitize_reason(&r, extra_secrets));
@@ -1128,6 +2314,13 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                 if let Some(s) = summary {
                     guard.state.summary = sanitize_text(&s, Some(MAX_SUMMARY_CHARS), extra_secrets);
                 }
+            };
+
+            // The status alone decides the kind for generic failures; paths that know the
+            // cause (gate, reviewer, timeout, scope) call `end_run_with_kind` instead.
+            let end_run = |status: RunStatus, reason: Option<String>, summary: Option<String>| {
+                let kind = FailureKind::for_status(status).unwrap_or(FailureKind::Infra);
+                end_run_with_kind(status, kind, reason, summary);
             };
 
             if let Err(e) = fs::create_dir_all(&logs_dir) {
@@ -1207,7 +2400,20 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             let mut passed_gates: Vec<PassedGate> = Vec::new();
             let mut gate_retries_used: BTreeMap<String, u32> = BTreeMap::new();
             let mut last_gate_failure: BTreeMap<String, String> = BTreeMap::new();
-            let max_dur_ms = self.config.workflow.max_duration_secs.saturating_mul(1000);
+            let max_dur_ms = self
+                .config
+                .workflow
+                .stages
+                .iter()
+                .map(|s| {
+                    self.config
+                        .workflow
+                        .effective_stage_timeouts(&s.id, self.expected_build_secs)
+                        .max_duration_secs
+                })
+                .max()
+                .unwrap_or(self.config.workflow.max_duration_secs)
+                .saturating_mul(1000);
             let stall_ms = self.config.workflow.stall_secs.saturating_mul(1000);
             let mut total_queued_ms: u64 = 0;
 
@@ -1251,7 +2457,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
 
                 if let Some((min_bytes, ref check_path, ref probe)) = self.disk_guard {
                     if let Err(err) = check_min_free_disk(probe.as_ref(), check_path, min_bytes) {
-                        end_run(RunStatus::DiskLow, Some(err.to_string()), None);
+                        end_run(RunStatus::Paused, Some(err.to_string()), None);
                         break;
                     }
                 }
@@ -1293,10 +2499,11 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     None
                 };
 
-                let stage_timeout_ms = stage
-                    .timeout_secs
-                    .unwrap_or(self.config.workflow.stage_timeout_secs)
-                    .saturating_mul(1000);
+                let effective_timeouts = self
+                    .config
+                    .workflow
+                    .effective_stage_timeouts(&stage.id, self.expected_build_secs);
+                let stage_timeout_ms = effective_timeouts.model_timeout_secs.saturating_mul(1000);
 
                 if stage.is_command() {
                     let checks_to_run: Vec<String> = stage
@@ -1350,8 +2557,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                     None,
                                 );
                             } else {
-                                end_run(
+                                end_run_with_kind(
                                     RunStatus::Escalate,
+                                    FailureKind::ToolTimeout,
                                     Some(
                                         "tempo limite da etapa atingido (STAGE_TIMEOUT)"
                                             .to_string(),
@@ -1393,24 +2601,43 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
 
                         let stage_started_now = self.clock.now_ms();
                         let chk_started_mono = self.clock.monotonic_ms();
-                        let result = self.runner.run(StageRequest {
-                            run_id: &self.config.run_id,
-                            cycle: current_cycle,
-                            exec_seq,
-                            stage,
-                            command_override: Some(cmd_str.as_str()),
-                            choice: None,
-                            workspace: self.workspace.path(),
-                            prompt: "",
-                            log_path: &log_path,
-                            limits: Limits {
-                                timeout: Duration::from_millis(chk_timeout_ms),
-                                stall: Duration::from_millis(chk_timeout_ms),
+                        let chk_cap_ms = effective_timeouts
+                            .tool_timeout_cap_secs
+                            .saturating_mul(1000)
+                            .saturating_sub(stage_elapsed)
+                            .min(loop_remaining)
+                            .max(chk_timeout_ms);
+                        let mut budget = ToolTimeoutBudget::new(
+                            Duration::from_millis(chk_cap_ms),
+                            Duration::from_millis(
+                                effective_timeouts
+                                    .tool_extension_slice_secs
+                                    .saturating_mul(1000),
+                            ),
+                        );
+                        let result = self.runner.run_with_budget(
+                            StageRequest {
+                                run_id: &self.config.run_id,
+                                cycle: current_cycle,
+                                exec_seq,
+                                stage,
+                                command_override: Some(cmd_str.as_str()),
+                                choice: None,
+                                workspace: self.workspace.path(),
+                                prompt: "",
+                                log_path: &log_path,
+                                limits: Limits {
+                                    timeout: Duration::from_millis(chk_timeout_ms),
+                                    stall: Duration::from_millis(chk_timeout_ms),
+                                },
+                                tool_stall: Duration::from_millis(chk_timeout_ms),
+                                cancel: &self.config.cancel,
+                                pulse: &pulse,
                             },
-                            tool_stall: Duration::from_millis(chk_timeout_ms),
-                            cancel: &self.config.cancel,
-                            pulse: &pulse,
-                        });
+                            Some(&mut budget),
+                        );
+                        let tool_extensions =
+                            (budget.extensions_granted > 0).then_some(budget.extensions_granted);
                         let stage_finished_now = self.clock.now_ms();
                         let stage_duration_ms =
                             self.clock.monotonic_ms().saturating_sub(chk_started_mono);
@@ -1444,6 +2671,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                         .map(|stop| sanitize_stop(stop, extra_secrets)),
                                     tool_silence: None,
                                     gate_retry,
+                                    tool_extensions,
                                 });
                             };
 
@@ -1452,6 +2680,29 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             end_run(RunStatus::Error, Some(err), None);
                             aborted_gate = true;
                             break;
+                        }
+
+                        // A command stage can fail because of the environment (mount, ENOSPC)
+                        // rather than the code under test. Those errors must pause the run instead
+                        // of burning gate retries or escalating.
+                        if matches!(
+                            result.outcome,
+                            StageOutcome::NonZeroExit(_)
+                                | StageOutcome::Error
+                                | StageOutcome::Signaled(_)
+                        ) {
+                            if let Some(pause) = result
+                                .error
+                                .as_deref()
+                                .and_then(|err| infra::classify_error(err, None))
+                                .filter(|pause| pause.signal.pauses_before_fallback())
+                            {
+                                let msg = pause.reason;
+                                push_cmd_exec("ERROR", Some(msg.clone()), None);
+                                end_run(RunStatus::Paused, Some(msg), None);
+                                aborted_gate = true;
+                                break;
+                            }
                         }
 
                         // Best-effort cleanup if an interrupted command touched a read-only workspace.
@@ -1496,8 +2747,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                     );
                                 } else {
                                     push_cmd_exec("TIMEOUT", result.error, None);
-                                    end_run(
+                                    end_run_with_kind(
                                         RunStatus::Escalate,
+                                        FailureKind::ToolTimeout,
                                         Some(
                                             "tempo limite da etapa atingido (STAGE_TIMEOUT)"
                                                 .to_string(),
@@ -1510,8 +2762,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             }
                             StageOutcome::Stalled => {
                                 push_cmd_exec("STALLED", result.error, None);
-                                end_run(
+                                end_run_with_kind(
                                     RunStatus::Escalate,
+                                    FailureKind::Stalled,
                                     Some("etapa travada sem atividade (STALLED)".to_string()),
                                     None,
                                 );
@@ -1588,6 +2841,170 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         }
                     }
 
+                    if !aborted_gate && !self.config.workflow.smoke_gates.is_empty() {
+                        let gates = self.config.workflow.smoke_gates.clone();
+                        let run_integration = self.config.workflow.run_smoke;
+                        for gate in &gates {
+                            let loop_elapsed = self
+                                .clock
+                                .monotonic_ms()
+                                .saturating_sub(start_mono_ms)
+                                .saturating_sub(total_queued_ms);
+                            if loop_elapsed >= max_dur_ms {
+                                end_run(
+                                    RunStatus::Escalate,
+                                    Some(
+                                        "tempo máximo do loop atingido (MAX_DURATION)".to_string(),
+                                    ),
+                                    None,
+                                );
+                                aborted_gate = true;
+                                break;
+                            }
+
+                            exec_seq += 1;
+                            let log_rel = format!(
+                                "logs/c{current_cycle}-{exec_seq:02}-smoke-{}.log",
+                                gate.name
+                            );
+                            let log_path = self.config.run_dir.join(&log_rel);
+                            let artifact_name = gate.artifact_name();
+                            let exec_started = self.clock.now_ms();
+                            let smoke_started_mono = self.clock.monotonic_ms();
+
+                            let (outcome, reason, exit_code, raw_log) =
+                                if gate.is_integration_only() && !run_integration {
+                                    let skipped = format!(
+                                        "=== smoke {} ===\nSKIPPED (integration_only)\n",
+                                        gate.name
+                                    );
+                                    (
+                                        "SKIPPED",
+                                        Some("SKIPPED (integration_only)".to_string()),
+                                        0,
+                                        skipped,
+                                    )
+                                } else {
+                                    let result = self.runner.run_smoke_gate(SmokeRequest {
+                                        gate,
+                                        workspace: self.workspace.path(),
+                                        extra_secrets,
+                                        cancel: &self.config.cancel,
+                                    });
+                                    let outcome = match result.status {
+                                        smoke::SmokeStatus::Passed => "PASS",
+                                        smoke::SmokeStatus::NotRun => "NOT_RUN",
+                                        smoke::SmokeStatus::Failed => "FAIL",
+                                    };
+                                    (
+                                        outcome,
+                                        result.reason.clone(),
+                                        result.exit_code.unwrap_or(-1),
+                                        result.log,
+                                    )
+                                };
+
+                            if let Err(err) = write_text_file(&log_path, &raw_log) {
+                                end_run(
+                                    RunStatus::Error,
+                                    Some(format!(
+                                        "falha ao salvar log do smoke '{}': {err:#}",
+                                        gate.name
+                                    )),
+                                    None,
+                                );
+                                aborted_gate = true;
+                                break;
+                            }
+                            if let Err(err) =
+                                write_text_file(&self.config.run_dir.join(&artifact_name), &raw_log)
+                            {
+                                end_run(
+                                    RunStatus::Error,
+                                    Some(format!(
+                                        "falha ao salvar artefato '{}': {err:#}",
+                                        artifact_name
+                                    )),
+                                    None,
+                                );
+                                aborted_gate = true;
+                                break;
+                            }
+                            let exchange_out =
+                                self.workspace.path().join(EXCHANGE_DIR).join(OUT_DIR);
+                            if fs::create_dir_all(&exchange_out).is_ok() {
+                                let _ =
+                                    write_text_file(&exchange_out.join(&artifact_name), &raw_log);
+                            }
+
+                            let passed = outcome != "FAIL" && outcome != "NOT_RUN";
+                            let exec_finished = self.clock.now_ms();
+                            let smoke_duration_ms =
+                                self.clock.monotonic_ms().saturating_sub(smoke_started_mono);
+                            {
+                                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.state.executions.push(Execution {
+                                    cycle: current_cycle,
+                                    stage_id: stage.id.clone(),
+                                    role: "smoke".to_string(),
+                                    provider: None,
+                                    model: None,
+                                    model_source: None,
+                                    command: Some(format!("smoke:{}", gate.name)),
+                                    fallback_from: None,
+                                    escalated_from_cycle: None,
+                                    started_at_ms: exec_started,
+                                    finished_at_ms: Some(exec_finished),
+                                    duration_ms: smoke_duration_ms,
+                                    usage: Usage::default(),
+                                    verdict: None,
+                                    outcome: outcome.to_string(),
+                                    error: reason
+                                        .as_ref()
+                                        .map(|r| sanitize_reason(r, extra_secrets)),
+                                    log_file: Some(log_rel.clone()),
+                                    stop: None,
+                                    tool_silence: None,
+                                    gate_retry: None,
+                                    tool_extensions: None,
+                                });
+                            }
+
+                            check_records.push(CheckOutcomeRecord {
+                                command: if outcome == "SKIPPED" {
+                                    format!("smoke:{} (SKIPPED (integration_only))", gate.name)
+                                } else {
+                                    format!("smoke:{}", gate.name)
+                                },
+                                exit_code,
+                                passed,
+                                log_rel,
+                                log_path,
+                                raw_log: raw_log.clone(),
+                                output_summary: reason
+                                    .as_deref()
+                                    .map(|r| sanitize_reason(r, extra_secrets))
+                                    .unwrap_or_else(|| {
+                                        if passed {
+                                            "PASS".to_string()
+                                        } else {
+                                            "FAIL".to_string()
+                                        }
+                                    }),
+                            });
+
+                            if stage.gate_mode == GateMode::FailFast && !passed {
+                                aborted_gate = false;
+                                break;
+                            }
+                        }
+
+                        if let Err(err) = persist_now() {
+                            end_run(RunStatus::Error, Some(err), None);
+                            aborted_gate = true;
+                        }
+                    }
+
                     if aborted_gate {
                         break;
                     }
@@ -1636,52 +3053,52 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         let max_bytes = stage
                             .max_output_bytes
                             .unwrap_or(DEFAULT_COMMAND_ARTIFACT_BYTES);
-                        let content_res: anyhow::Result<String> = if is_legacy_single
-                            && !stage.expect_fail
-                        {
-                            let rec = &check_records[0];
-                            capture_command_artifact(
-                                &rec.log_path,
-                                &rec.log_rel,
-                                max_bytes,
-                                extra_secrets,
-                            )
-                        } else {
-                            let mut parts = Vec::with_capacity(check_records.len());
-                            for rec in &check_records {
-                                let header = match (rec.passed, stage.expect_fail) {
-                                    (true, false) => format!("=== [PASS] {} ===", rec.command),
-                                    (true, true) => format!(
-                                        "=== [PASS expect_fail exit {}] {} ===",
-                                        rec.exit_code, rec.command
-                                    ),
-                                    (false, false) => format!(
-                                        "=== [FAIL exit {}] {} ===",
-                                        rec.exit_code, rec.command
-                                    ),
-                                    (false, true) => format!(
-                                        "=== [FAIL expect_fail got exit 0] {} ===",
-                                        rec.command
-                                    ),
-                                };
-                                let clean_body = sanitize_multiline(&rec.raw_log, extra_secrets);
-                                if clean_body.is_empty() {
-                                    parts.push(header);
-                                } else {
-                                    parts.push(format!("{header}\n{clean_body}"));
+                        let content_res: anyhow::Result<String> =
+                            if is_legacy_single && check_records.len() == 1 && !stage.expect_fail {
+                                let rec = &check_records[0];
+                                capture_command_artifact(
+                                    &rec.log_path,
+                                    &rec.log_rel,
+                                    max_bytes,
+                                    extra_secrets,
+                                )
+                            } else {
+                                let mut parts = Vec::with_capacity(check_records.len());
+                                for rec in &check_records {
+                                    let header = match (rec.passed, stage.expect_fail) {
+                                        (true, false) => format!("=== [PASS] {} ===", rec.command),
+                                        (true, true) => format!(
+                                            "=== [PASS expect_fail exit {}] {} ===",
+                                            rec.exit_code, rec.command
+                                        ),
+                                        (false, false) => format!(
+                                            "=== [FAIL exit {}] {} ===",
+                                            rec.exit_code, rec.command
+                                        ),
+                                        (false, true) => format!(
+                                            "=== [FAIL expect_fail got exit 0] {} ===",
+                                            rec.command
+                                        ),
+                                    };
+                                    let clean_body =
+                                        sanitize_multiline(&rec.raw_log, extra_secrets);
+                                    if clean_body.is_empty() {
+                                        parts.push(header);
+                                    } else {
+                                        parts.push(format!("{header}\n{clean_body}"));
+                                    }
                                 }
-                            }
-                            let consolidated = parts.join("\n\n");
-                            let last_rel = check_records
-                                .last()
-                                .map(|r| r.log_rel.as_str())
-                                .unwrap_or("logs/");
-                            Ok(truncate_sanitized_artifact(
-                                &consolidated,
-                                last_rel,
-                                max_bytes,
-                            ))
-                        };
+                                let consolidated = parts.join("\n\n");
+                                let last_rel = check_records
+                                    .last()
+                                    .map(|r| r.log_rel.as_str())
+                                    .unwrap_or("logs/");
+                                Ok(truncate_sanitized_artifact(
+                                    &consolidated,
+                                    last_rel,
+                                    max_bytes,
+                                ))
+                            };
 
                         match content_res {
                             Ok(content) => {
@@ -1770,8 +3187,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                     let code = failed_rec.map(|r| r.exit_code).unwrap_or(1);
                                     format!("comando retornou código {code}")
                                 });
-                            end_run(
+                            end_run_with_kind(
                                 RunStatus::Escalate,
+                                FailureKind::GateFailed,
                                 Some(format!(
                                     "etapa '{}' falhou 2 vezes consecutivas pela mesma causa raiz",
                                     stage.id
@@ -1792,7 +3210,10 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                 _ => {
                                     end_run(
                                         RunStatus::Error,
-                                        Some(format!("etapa '{}' com 'on_fail' inválido", stage.id)),
+                                        Some(format!(
+                                            "etapa '{}' com 'on_fail' inválido",
+                                            stage.id
+                                        )),
                                         None,
                                     );
                                     break;
@@ -1814,8 +3235,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                             format!("comando retornou código {code}")
                                         }
                                     });
-                                end_run(
+                                end_run_with_kind(
                                     RunStatus::Escalate,
+                                    FailureKind::GateFailed,
                                     Some(format!(
                                         "máximo de ciclos atingido ({}/{})",
                                         current_cycle, self.config.workflow.max_cycles
@@ -1834,7 +3256,10 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                 _ => {
                                     end_run(
                                         RunStatus::Error,
-                                        Some(format!("etapa '{}' com 'on_fail' inválido", stage.id)),
+                                        Some(format!(
+                                            "etapa '{}' com 'on_fail' inválido",
+                                            stage.id
+                                        )),
                                         None,
                                     );
                                     break;
@@ -1902,10 +3327,13 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         reads_to_copy.push((name.clone(), path));
                     }
                 }
-                let resume_path = self.config.run_dir.join("resume.md");
-                if resume_path.is_file() && !available_reads.iter().any(|n| n == "resume.md") {
-                    available_reads.push("resume.md".to_string());
-                    reads_to_copy.push(("resume.md".to_string(), resume_path));
+                // Shared feature context (and resume notes) is injected into every stage,
+                // even when the stage does not declare it in its reads.
+                for (name, path) in run_level_reads(&self.config.run_dir) {
+                    if !available_reads.iter().any(|n| n == &name) {
+                        available_reads.push(name.clone());
+                        reads_to_copy.push((name, path));
+                    }
                 }
                 if stage.edits || stage.reads.iter().any(|r| r == "domain") {
                     for name in self.config.domain_skills.keys() {
@@ -1929,14 +3357,13 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     break;
                 }
 
-                let is_retry =
-                    current_cycle > 1 || gate_retries_used.values().any(|&v| v > 0);
-                let prompt = build_prompt(
-                    role_text,
-                    stage,
-                    &available_reads,
-                    &passed_gates,
-                    is_retry,
+                let is_retry = current_cycle > 1 || gate_retries_used.values().any(|&v| v > 0);
+                let mut prompt =
+                    build_prompt(role_text, stage, &available_reads, &passed_gates, is_retry);
+                append_stage_budget_prompt(
+                    &mut prompt,
+                    &effective_timeouts,
+                    self.expected_build_secs,
                 );
                 let (candidates, escalated_from_cycle) =
                     select_stage_candidates(stage, current_cycle, &failed_models_in_run);
@@ -1952,6 +3379,8 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     started_now: i64,
                     finished_now: i64,
                     duration_ms: u64,
+                    tool_extensions: Option<u32>,
+                    tool_active_at_timeout: bool,
                 }
 
                 let mut prev_failed_display: Option<String> = None;
@@ -1995,29 +3424,48 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         .saturating_sub(total_queued_ms);
                     let attempt_remaining = max_dur_ms.saturating_sub(attempt_elapsed);
                     let attempt_timeout_ms = stage_timeout_ms.min(attempt_remaining);
+                    let attempt_cap_ms = effective_timeouts
+                        .tool_timeout_cap_secs
+                        .saturating_mul(1000)
+                        .min(attempt_remaining)
+                        .max(attempt_timeout_ms);
+                    let mut budget = ToolTimeoutBudget::new(
+                        Duration::from_millis(attempt_cap_ms),
+                        Duration::from_millis(
+                            effective_timeouts
+                                .tool_extension_slice_secs
+                                .saturating_mul(1000),
+                        ),
+                    );
                     let stage_started_now = self.clock.now_ms();
                     let stage_started_mono = self.clock.monotonic_ms();
 
-                    let result = self.runner.run(StageRequest {
-                        run_id: &self.config.run_id,
-                        cycle: current_cycle,
-                        exec_seq,
-                        stage,
-                        command_override: None,
-                        choice: Some(choice.clone()),
-                        workspace: self.workspace.path(),
-                        prompt: &prompt,
-                        log_path: &log_path,
-                        limits: Limits {
-                            timeout: Duration::from_millis(attempt_timeout_ms),
-                            stall: Duration::from_millis(stall_ms),
+                    let result = self.runner.run_with_budget(
+                        StageRequest {
+                            run_id: &self.config.run_id,
+                            cycle: current_cycle,
+                            exec_seq,
+                            stage,
+                            command_override: None,
+                            choice: Some(choice.clone()),
+                            workspace: self.workspace.path(),
+                            prompt: &prompt,
+                            log_path: &log_path,
+                            limits: Limits {
+                                timeout: Duration::from_millis(attempt_timeout_ms),
+                                stall: Duration::from_millis(stall_ms),
+                            },
+                            tool_stall: Duration::from_millis(
+                                self.config.workflow.tool_stall_secs.saturating_mul(1000),
+                            ),
+                            cancel: &self.config.cancel,
+                            pulse: &pulse,
                         },
-                        tool_stall: Duration::from_millis(
-                            self.config.workflow.tool_stall_secs.saturating_mul(1000),
-                        ),
-                        cancel: &self.config.cancel,
-                        pulse: &pulse,
-                    });
+                        Some(&mut budget),
+                    );
+                    let tool_extensions =
+                        (budget.extensions_granted > 0).then_some(budget.extensions_granted);
+                    let tool_active_at_timeout = budget.tool_active_at_timeout;
 
                     let stage_finished_now = self.clock.now_ms();
                     let stage_duration_ms =
@@ -2066,6 +3514,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                 .map(|stop| sanitize_stop(stop, extra_secrets)),
                             tool_silence: result.tool_silence,
                             gate_retry: None,
+                            tool_extensions,
                         });
                         drop(guard);
                         end_run(RunStatus::Error, Some(err), None);
@@ -2108,6 +3557,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                 stop: result.stop.map(|stop| sanitize_stop(stop, extra_secrets)),
                                 tool_silence: result.tool_silence,
                                 gate_retry: None,
+                                tool_extensions,
                             });
                         }
 
@@ -2155,6 +3605,8 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         started_now: stage_started_now,
                         finished_now: stage_finished_now,
                         duration_ms: stage_duration_ms,
+                        tool_extensions,
+                        tool_active_at_timeout,
                     });
                     break;
                 }
@@ -2172,6 +3624,8 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     started_now: stage_started_now,
                     finished_now: stage_finished_now,
                     duration_ms: stage_duration_ms,
+                    tool_extensions,
+                    tool_active_at_timeout,
                 }) = settled_attempt
                 else {
                     break;
@@ -2220,6 +3674,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         log_file: Some(log_rel.clone()),
                         tool_silence: result.tool_silence,
                         gate_retry: None,
+                        tool_extensions,
                     });
                 };
 
@@ -2249,11 +3704,27 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         } else {
                             "etapa travada sem atividade (STALLED)"
                         };
-                        end_run(RunStatus::Escalate, Some(with_hint(base)), None);
+                        end_run_with_kind(
+                            RunStatus::Escalate,
+                            FailureKind::Stalled,
+                            Some(with_hint(base)),
+                            None,
+                        );
                         break;
                     }
                     StageOutcome::TimedOut => {
                         let total_elapsed = self.clock.monotonic_ms().saturating_sub(start_mono_ms);
+                        let timeout_kind = if tool_active_at_timeout
+                            || tool_extensions.is_some()
+                            || result
+                                .stop
+                                .as_ref()
+                                .is_some_and(StopDiagnostic::has_open_tool)
+                        {
+                            FailureKind::ToolTimeout
+                        } else {
+                            FailureKind::ModelTimeout
+                        };
                         if total_elapsed >= max_dur_ms {
                             push_exec("MAX_DURATION", None, result.error);
                             end_run(
@@ -2263,8 +3734,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             );
                         } else {
                             push_exec("TIMEOUT", None, result.error);
-                            end_run(
+                            end_run_with_kind(
                                 RunStatus::Escalate,
+                                timeout_kind,
                                 Some(with_hint("tempo limite da etapa atingido (STAGE_TIMEOUT)")),
                                 None,
                             );
@@ -2376,19 +3848,55 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         if stage.edits && !self.config.allowed_files.is_empty() {
                             match self.workspace.changed_files(&new_tree) {
                                 Ok(changed) => {
-                                    let violations = find_scope_violations(
-                                        &changed,
-                                        &self.config.allowed_files,
-                                    );
+                                    let violations =
+                                        find_scope_violations(&changed, &self.config.allowed_files);
                                     if !violations.is_empty() {
-                                        current_tree = Some(new_tree);
+                                        current_tree = Some(new_tree.clone());
+                                        let stat = truncate_chars(
+                                            self.workspace
+                                                .diff_stat(&new_tree, &violations)
+                                                .unwrap_or_default()
+                                                .trim(),
+                                            MAX_SCOPE_STAT_CHARS,
+                                            "\n[tchelvis: stat truncado]\n",
+                                        );
+                                        let diff_excerpt = scope_diff_excerpt(
+                                            &self.workspace.diff(&new_tree).unwrap_or_default(),
+                                            &violations,
+                                            MAX_SCOPE_DIFF_CHARS,
+                                        );
+                                        let suggestion = scope_files_suggestion(
+                                            &self.config.allowed_files,
+                                            &violations,
+                                        );
+                                        {
+                                            let mut guard =
+                                                shared.lock().unwrap_or_else(|e| e.into_inner());
+                                            guard.state.scope_violation =
+                                                Some(ScopeViolationDetail {
+                                                    stage_id: stage.id.clone(),
+                                                    allowed: self.config.allowed_files.clone(),
+                                                    violations: violations.clone(),
+                                                    stat: stat.clone(),
+                                                    diff_excerpt: diff_excerpt.clone(),
+                                                    suggestion: suggestion.clone(),
+                                                });
+                                        }
                                         let msg = format!(
-                                            "etapa '{}' alterou arquivos fora do escopo permitido (owns/files): {}",
+                                            "etapa '{}' alterou arquivos fora do escopo permitido (owns/files): {}. --stat: {}. Sugestão para `files:` no frontmatter: {}. Resumo do diff: {}",
                                             stage.id,
-                                            violations.join(", ")
+                                            violations.join(", "),
+                                            stat.replace('\n', " | "),
+                                            suggestion.replace('\n', " | "),
+                                            diff_excerpt.replace('\n', " | "),
                                         );
                                         push_exec("SCOPE_VIOLATION", None, Some(msg.clone()));
-                                        end_run(RunStatus::Escalate, Some(msg), None);
+                                        end_run_with_kind(
+                                            RunStatus::Escalate,
+                                            FailureKind::ScopeViolation,
+                                            Some(msg),
+                                            None,
+                                        );
                                         break;
                                     }
                                 }
@@ -2442,8 +3950,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             push_exec("RETRY", Some(crate::loops::verdict::Verdict::Retry), None);
                             let sum = summary_line(output_text);
                             if current_cycle >= self.config.workflow.max_cycles {
-                                end_run(
+                                end_run_with_kind(
                                     RunStatus::Escalate,
+                                    FailureKind::ReviewRejected,
                                     Some(format!(
                                         "máximo de ciclos atingido ({}/{})",
                                         current_cycle, self.config.workflow.max_cycles
@@ -2483,8 +3992,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             } else {
                                 format!("etapa '{}' solicitou ESCALATE: {sum}", stage.id)
                             };
-                            end_run(
+                            end_run_with_kind(
                                 RunStatus::Escalate,
+                                FailureKind::ReviewRejected,
                                 Some(reason),
                                 (!sum.is_empty()).then_some(sum),
                             );
@@ -2536,6 +4046,22 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
         // Background heartbeat thread has stopped and joined; finalize safely.
         let mut final_state = shared.into_inner().unwrap_or_else(|e| e.into_inner()).state;
 
+        // A stage error classified as infrastructure is not a ticket failure: pause the run so it
+        // can be resumed after the operator fixes credentials, disk, or the sandbox.
+        if final_state.status == RunStatus::Error
+            && final_state.failure_kind == Some(FailureKind::Infra)
+        {
+            let provider = infra_failure_provider(&final_state);
+            if infra::classify_error(final_state.reason.as_deref().unwrap_or_default(), provider)
+                .is_some()
+            {
+                final_state.status = RunStatus::Paused;
+            }
+        }
+        if final_state.status == RunStatus::Paused {
+            final_state.failure_kind = Some(FailureKind::Infra);
+        }
+
         if let (Some(base), Some(cur)) = (base_tree.as_deref(), current_tree.as_deref()) {
             match self.workspace.changed_files(cur) {
                 Ok(files) => {
@@ -2566,6 +4092,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                 );
                                 if final_state.status == RunStatus::Pass {
                                     final_state.status = RunStatus::Error;
+                                    final_state.failure_kind = Some(FailureKind::Infra);
                                     final_state.reason = Some(pub_err);
                                 } else if final_state.reason.is_none() {
                                     final_state.reason = Some(pub_err);
@@ -2581,6 +4108,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     );
                     if final_state.status == RunStatus::Pass {
                         final_state.status = RunStatus::Error;
+                        final_state.failure_kind = Some(FailureKind::Infra);
                         final_state.reason = Some(diff_err);
                     }
                 }
@@ -2589,6 +4117,23 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             if let Ok(diff_text) = self.workspace.diff(cur) {
                 let _ = write_text_file(&self.config.run_dir.join("current.diff"), &diff_text);
             }
+        }
+
+        // Publishing the branch or listing changed files can fail for the same environmental
+        // reasons as a stage (e.g. ENOSPC). Re-apply the conversion so those failures also pause
+        // the run and open the latch instead of ending as `ERROR`.
+        if final_state.status == RunStatus::Error
+            && final_state.failure_kind == Some(FailureKind::Infra)
+        {
+            let provider = infra_failure_provider(&final_state);
+            if infra::classify_error(final_state.reason.as_deref().unwrap_or_default(), provider)
+                .is_some()
+            {
+                final_state.status = RunStatus::Paused;
+            }
+        }
+        if final_state.status == RunStatus::Paused {
+            final_state.failure_kind = Some(FailureKind::Infra);
         }
 
         if final_state.branch.is_none() {
@@ -2600,6 +4145,11 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
         let finished_now = self.clock.now_ms();
         final_state.finished_at_ms = Some(finished_now);
         final_state.heartbeat_at_ms = finished_now;
+        final_state.rework.refresh_derived(
+            &final_state.executions,
+            self.start_cycle,
+            final_state.current_cycle,
+        );
 
         let report_md =
             render_report_with_secrets(&final_state, &self.config.run_dir, extra_secrets);
@@ -2611,6 +4161,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
 
         if let Err(e) = save_state(&self.config.run_dir, &final_state) {
             final_state.status = RunStatus::Error;
+            final_state.failure_kind = Some(FailureKind::Infra);
             if final_state.reason.is_none() {
                 final_state.reason = Some(sanitize_reason(
                     &format!("falha ao gravar state.json final: {e:#}"),
@@ -2620,6 +4171,13 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
         }
 
         // Only now: whoever is told must find the result on disk.
+        if final_state.status == RunStatus::Paused {
+            if let Some(sink) = self.infra_pause_sink.take() {
+                let provider = infra_failure_provider(&final_state);
+                let pause = infra::pause_from_failure(final_state.reason.as_deref(), provider);
+                sink.record(&pause, &final_state, self.clock.now_ms());
+            }
+        }
         if let Some(hook) = self.on_final.take() {
             hook(&final_state);
         }
@@ -2773,6 +4331,10 @@ mod tests {
             Ok(self.current_files.keys().cloned().collect())
         }
 
+        fn diff_stat(&self, _tree: &str, paths: &[String]) -> Result<String> {
+            Ok(paths.iter().map(|path| format!("{path} | 1 +\n")).collect())
+        }
+
         fn publish(&mut self, tree: &str, message: &str) -> Result<()> {
             self.published.push((tree.to_string(), message.to_string()));
             Ok(())
@@ -2829,6 +4391,37 @@ mod tests {
         }
     }
 
+    struct BudgetProbeRunner {
+        seen: Arc<Mutex<Vec<(u64, u64, String)>>>,
+        extensions: u32,
+        tool_active: bool,
+    }
+
+    impl StageRunner for BudgetProbeRunner {
+        fn run(&mut self, _req: StageRequest<'_>) -> StageResult {
+            StageResult::default()
+        }
+
+        fn run_with_budget(
+            &mut self,
+            req: StageRequest<'_>,
+            budget: Option<&mut ToolTimeoutBudget>,
+        ) -> StageResult {
+            let budget = budget.expect("engine passes a tool budget to the runner");
+            self.seen.lock().unwrap().push((
+                req.limits.timeout.as_millis() as u64,
+                budget.cap.as_millis() as u64,
+                req.prompt.to_string(),
+            ));
+            budget.extensions_granted = self.extensions;
+            budget.tool_active_at_timeout = self.tool_active;
+            StageResult {
+                outcome: StageOutcome::TimedOut,
+                ..StageResult::default()
+            }
+        }
+    }
+
     fn default_roles() -> BTreeMap<String, String> {
         let mut roles = BTreeMap::new();
         roles.insert("worker".to_string(), "Voce e o worker.".to_string());
@@ -2847,6 +4440,7 @@ mod tests {
                     model: None,
                     fallback: Vec::new(),
                     escalate: Vec::new(),
+                    ladder: Vec::new(),
                 },
             );
         }
@@ -2902,6 +4496,7 @@ on_retry = "implement"
             cancel: Arc::new(AtomicBool::new(false)),
             allowed_files: Vec::new(),
             domain_skills: BTreeMap::new(),
+            routing_notices: Vec::new(),
         }
     }
 
@@ -2973,6 +4568,7 @@ on_retry = "implement"
         let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
 
         assert_eq!(state.status, RunStatus::Pass);
+        assert_eq!(state.failure_kind, None);
         assert_eq!(state.current_cycle, 1);
         assert_eq!(
             state.branch.as_deref(),
@@ -3175,6 +4771,7 @@ on_retry = "implement"
         )
         .run();
         assert_eq!(state.status, RunStatus::Escalate);
+        assert_eq!(state.failure_kind, Some(FailureKind::ReviewRejected));
         assert_eq!(state.current_cycle, 3);
         let gates = state
             .executions
@@ -3339,6 +4936,7 @@ on_retry = "implement"
             )
             .run();
             assert_eq!(state.status, RunStatus::Escalate);
+            assert_eq!(state.failure_kind, Some(FailureKind::Stalled));
             assert!(state.reason.as_deref().unwrap_or("").contains("STALLED"));
         }
 
@@ -3359,6 +4957,7 @@ on_retry = "implement"
             )
             .run();
             assert_eq!(state.status, RunStatus::Escalate);
+            assert_eq!(state.failure_kind, Some(FailureKind::ModelTimeout));
             assert!(state
                 .reason
                 .as_deref()
@@ -3379,11 +4978,54 @@ on_retry = "implement"
             });
             let state = Engine::new(make_config(&tmp, wrc_workflow(3)), ws, runner, clock).run();
             assert_eq!(state.status, RunStatus::Escalate);
+            assert_eq!(state.failure_kind, Some(FailureKind::Infra));
             assert!(state
                 .reason
                 .as_deref()
                 .unwrap_or("")
                 .contains("MAX_DURATION"));
+        }
+    }
+
+    #[test]
+    fn stage_timeout_is_tool_timeout_with_an_open_tool_and_model_timeout_without_one() {
+        for (open_tool, expected) in [
+            (true, FailureKind::ToolTimeout),
+            (false, FailureKind::ModelTimeout),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let ws = FakeWorkspace::new(tmp.path().join("ws"));
+            let mut runner = ScriptedRunner::new();
+            runner.push(move |_| StageResult {
+                outcome: StageOutcome::TimedOut,
+                stop: Some(StopDiagnostic {
+                    last_event: None,
+                    last_output_at_ms: None,
+                    silent_ms: 60_000,
+                    cli_alive: true,
+                    running_tools: open_tool.then(|| vec!["bash".to_string()]),
+                    processes: Vec::new(),
+                    processes_total: 0,
+                    limit: None,
+                    limit_secs: None,
+                    tool_signal: None,
+                }),
+                ..StageResult::default()
+            });
+            let state = Engine::new(
+                make_config(&tmp, wrc_workflow(3)),
+                ws,
+                runner,
+                FakeClock::new(),
+            )
+            .run();
+            assert_eq!(state.status, RunStatus::Escalate);
+            assert_eq!(state.failure_kind, Some(expected));
+            assert!(state
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("STAGE_TIMEOUT"));
         }
     }
 
@@ -3406,7 +5048,13 @@ on_retry = "implement"
 
         let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
         assert_eq!(state.status, RunStatus::Cancelled);
+        assert_eq!(state.failure_kind, Some(FailureKind::Cancelled));
         assert!(state.branch.is_some());
+
+        let persisted = load_state(&tmp.path().join("run")).unwrap();
+        assert_eq!(persisted.failure_kind, Some(FailureKind::Cancelled));
+        let report = fs::read_to_string(tmp.path().join("run/report.md")).unwrap();
+        assert!(report.contains("cancelled"), "{report}");
     }
 
     #[test]
@@ -3889,6 +5537,125 @@ on_retry = "implement"
     }
 
     #[test]
+    fn llm_stage_stderr_infra_signal_pauses_the_run() {
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        crate::test_support::write_executable(
+            bin_dir.join("claude"),
+            "#!/usr/bin/env sh\n\
+             echo 'ENOSPC: no space left on device' >&2\n\
+             exit 1\n",
+        );
+
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let sb = PassthroughSandbox { bin_dir };
+        let clock = SystemClock::new();
+        let runner = ProcessStageRunner::new(&sb, &clock);
+        let cfg = make_config(&tmp, wrc_workflow(1));
+        let state = Engine::new(cfg, ws, runner, SystemClock::new()).run();
+
+        assert_eq!(state.status, RunStatus::Paused);
+        assert_eq!(state.failure_kind, Some(FailureKind::Infra));
+        assert!(
+            state.reason.as_deref().unwrap_or("").contains("ENOSPC"),
+            "stderr must survive into the reason: {:?}",
+            state.reason
+        );
+    }
+
+    #[test]
+    fn command_stage_stderr_sandbox_failure_pauses_without_gate_retries() {
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let wf = parse_workflow(
+            r#"
+name = "cmd-infra"
+max_cycles = 3
+stage_timeout_secs = 60
+stall_secs = 15
+max_duration_secs = 300
+
+[[stages]]
+id = "gate"
+command = "echo 'bwrap: setting up uid map failed' >&2; exit 1"
+on_pass = "done"
+on_fail = "gate"
+"#,
+            &base_defaults(),
+        )
+        .unwrap();
+        let sb = PassthroughSandbox { bin_dir };
+        let clock = SystemClock::new();
+        let runner = ProcessStageRunner::new(&sb, &clock);
+        let cfg = make_config(&tmp, wf);
+        let state = Engine::new(cfg, ws, runner, SystemClock::new()).run();
+
+        assert_eq!(state.status, RunStatus::Paused);
+        assert_eq!(state.failure_kind, Some(FailureKind::Infra));
+        assert_eq!(
+            state.executions.len(),
+            1,
+            "infra must not burn gate retries"
+        );
+        assert!(
+            state.reason.as_deref().unwrap_or("").contains("bwrap"),
+            "stderr must survive into the reason: {:?}",
+            state.reason
+        );
+    }
+
+    #[test]
+    fn infra_log_scan_ignores_structured_payloads_but_keeps_stderr() {
+        let tmp = TempDir::new().unwrap();
+        let log = tmp.path().join("stage.log");
+        let payload = serde_json::json!({
+            "type": "tool_execution_update",
+            "output": "store projeto em src/sandbox.rs; ENOSPC aparece num teste"
+        });
+        fs::write(
+            &log,
+            format!(
+                "{payload}\n{{\"type\":\"agent_message\",\"message\":\"namespace inválido\"}}\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(infra_error_from_log(&log, &[]), None);
+
+        let mut handle = fs::OpenOptions::new().append(true).open(&log).unwrap();
+        writeln!(handle, "bwrap: creating new namespace failed").unwrap();
+        drop(handle);
+        assert_eq!(
+            infra_error_from_log(&log, &[]).as_deref(),
+            Some("bwrap: creating new namespace failed")
+        );
+    }
+
+    #[test]
+    fn prefer_infra_log_error_keeps_a_specific_provider_error() {
+        let kept = prefer_infra_log_error(
+            Some("modelo invalido".to_string()),
+            Some("ENOSPC: no space left on device".to_string()),
+            || "fallback".to_string(),
+        )
+        .unwrap();
+        assert!(kept.starts_with("modelo invalido"), "got: {kept}");
+        assert!(kept.contains("ENOSPC"), "got: {kept}");
+        assert_eq!(
+            prefer_infra_log_error(
+                Some("processo retornou código 1".to_string()),
+                Some("ENOSPC: no space left on device".to_string()),
+                || "fallback".to_string(),
+            )
+            .as_deref(),
+            Some("ENOSPC: no space left on device")
+        );
+    }
+
+    #[test]
     fn engine_persists_model_sources_and_preflight_in_state_and_report() {
         let tmp = TempDir::new().unwrap();
         let ws = FakeWorkspace::new(tmp.path().join("ws"));
@@ -4096,7 +5863,9 @@ on_retry = "implement"
         let state = Engine::new(make_config(&tmp, wf.clone()), ws, runner, FakeClock::new())
             .with_evidence_recorder(events.clone())
             .run();
-        assert_eq!(state.status, RunStatus::Error);
+        // A quota error with no fallback candidate is infrastructure, not a ticket failure.
+        assert_eq!(state.status, RunStatus::Paused);
+        assert_eq!(state.failure_kind, Some(FailureKind::Infra));
         assert_eq!(
             *events.0.lock().unwrap(),
             vec![
@@ -4215,7 +5984,7 @@ on_retry = "implement"
         };
         let cancel = AtomicBool::new(false);
         let log_path = tmp.path().join("stage.log");
-        ProcessStageRunner::new(&sb, &clock).run(StageRequest {
+        let result = ProcessStageRunner::new(&sb, &clock).run(StageRequest {
             run_id: "20261125-000000-tst0",
             cycle: 1,
             exec_seq: 1,
@@ -4232,7 +6001,8 @@ on_retry = "implement"
             tool_stall: Duration::from_secs(1200),
             cancel: &cancel,
             pulse: &pulse,
-        })
+        });
+        result
     }
 
     const PI_START: &str = r#"{"type":"tool_execution_start","toolCallId":"c1","toolName":"bash"}"#;
@@ -4647,6 +6417,477 @@ on_retry = "implement"
         assert_eq!(stop.hint(), "ferramenta em execução: bash");
     }
 
+    struct FakeInteractiveSession {
+        events: VecDeque<InteractiveEvent>,
+        sent: Arc<Mutex<Vec<String>>>,
+        usage: Usage,
+        open_tools: Vec<String>,
+        clock: Arc<FakeClock>,
+        advance_ms: u64,
+        /// When the scripted events end, keep answering `Timeout` (instead of EOF)
+        /// so the engine's stall/timeout monitors get a chance to fire.
+        stall_when_empty: bool,
+        cancelled: bool,
+        shutdowns: Arc<Mutex<u32>>,
+    }
+
+    impl InteractiveIo for FakeInteractiveSession {
+        fn send_message(&mut self, message: &str) -> Result<()> {
+            self.sent.lock().unwrap().push(message.to_string());
+            Ok(())
+        }
+
+        fn poll_event(&mut self, _timeout: Duration) -> Result<InteractivePoll> {
+            self.clock.advance(self.advance_ms);
+            if self.cancelled {
+                return Ok(InteractivePoll::Eof);
+            }
+            match self.events.pop_front() {
+                Some(event) => {
+                    if let InteractiveEvent::ToolStarted { name, .. } = &event {
+                        self.open_tools.push(name.clone());
+                    }
+                    if let InteractiveEvent::ToolFinished { name, .. } = &event {
+                        self.open_tools.retain(|tool| tool != name);
+                    }
+                    Ok(InteractivePoll::Event(event))
+                }
+                None if self.stall_when_empty => Ok(InteractivePoll::Timeout),
+                None => Ok(InteractivePoll::Eof),
+            }
+        }
+
+        fn usage(&self) -> Usage {
+            self.usage.clone()
+        }
+
+        fn tool_view(&self) -> crate::loops::adapters::ToolView {
+            if self.open_tools.is_empty() {
+                crate::loops::adapters::ToolView::NoneOpen
+            } else {
+                crate::loops::adapters::ToolView::Open(self.open_tools.clone())
+            }
+        }
+
+        fn stream_state(&self) -> crate::loops::adapters::StreamState {
+            crate::loops::adapters::StreamState {
+                last_event: Some("tool_execution_start (bash)".to_string()),
+                running_tools: Some(self.open_tools.clone()),
+                usage: self.usage(),
+                error: None,
+            }
+        }
+
+        fn finish(&self) -> AdapterResult {
+            AdapterResult {
+                usage: self.usage(),
+                error: None,
+            }
+        }
+
+        fn finish_interrupted(&self) -> crate::loops::adapters::StreamState {
+            self.stream_state()
+        }
+
+        fn cancel(&mut self) -> Result<()> {
+            self.cancelled = true;
+            Ok(())
+        }
+
+        fn has_active_turn(&self) -> bool {
+            false
+        }
+
+        fn shutdown(&mut self) -> Result<()> {
+            *self.shutdowns.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    type LaunchedSessions = Arc<Mutex<Vec<(Provider, Option<String>)>>>;
+
+    struct FakeInteractiveLauncher {
+        session: Option<Box<dyn InteractiveIo>>,
+        launched: LaunchedSessions,
+    }
+
+    impl InteractiveLauncher for FakeInteractiveLauncher {
+        fn launch(
+            &mut self,
+            provider: Provider,
+            model: Option<&str>,
+            _sandboxed: &SandboxedCommand,
+        ) -> Result<Box<dyn InteractiveIo>> {
+            self.launched
+                .lock()
+                .unwrap()
+                .push((provider, model.map(str::to_string)));
+            Ok(self
+                .session
+                .take()
+                .expect("FakeInteractiveLauncher used more than once"))
+        }
+    }
+
+    #[test]
+    fn interactive_mode_warns_once_and_collects_usage() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let sb = PassthroughSandbox {
+            bin_dir: tmp.path().join("bin"),
+        };
+        let clock = Arc::new(FakeClock::new());
+        let usage = Usage {
+            turns: Some(3),
+            input_tokens: Some(1_200),
+            output_tokens: Some(240),
+            cache_read_tokens: Some(300),
+            cost_usd: Some(0.02),
+        };
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let launched = Arc::new(Mutex::new(Vec::new()));
+        let shutdowns = Arc::new(Mutex::new(0u32));
+        let events = VecDeque::from([
+            InteractiveEvent::ToolStarted {
+                id: "t1".to_string(),
+                name: "bash".to_string(),
+            },
+            InteractiveEvent::Activity {
+                event: "step 1".to_string(),
+            },
+            InteractiveEvent::Activity {
+                event: "step 2".to_string(),
+            },
+            InteractiveEvent::Activity {
+                event: "step 3".to_string(),
+            },
+            InteractiveEvent::Activity {
+                event: "step 4".to_string(),
+            },
+            InteractiveEvent::Activity {
+                event: "step 5".to_string(),
+            },
+            InteractiveEvent::ToolFinished {
+                id: "t1".to_string(),
+                name: "bash".to_string(),
+            },
+            InteractiveEvent::UsageUpdated(usage.clone()),
+            InteractiveEvent::TurnComplete {
+                usage: usage.clone(),
+                error: None,
+            },
+        ]);
+        let session = FakeInteractiveSession {
+            events,
+            sent: sent.clone(),
+            usage: usage.clone(),
+            open_tools: Vec::new(),
+            clock: clock.clone(),
+            advance_ms: 45_000,
+            stall_when_empty: false,
+            cancelled: false,
+            shutdowns: shutdowns.clone(),
+        };
+        let launcher = FakeInteractiveLauncher {
+            session: Some(Box::new(session)),
+            launched: launched.clone(),
+        };
+
+        let mut stage = wrc_workflow(1).stages[0].clone();
+        stage.provider = Some(Provider::Claude);
+        let cancel = AtomicBool::new(false);
+        let pulse = |_active: bool| {};
+        let log_path = tmp.path().join("interactive.log");
+        let result = ProcessStageRunner::new(&sb, &clock)
+            .with_execution_mode(ExecutionMode::Interactive)
+            .with_warn_before_timeout(Duration::from_secs(300))
+            .with_interactive_launcher(Box::new(launcher))
+            .run(StageRequest {
+                run_id: "20261125-000000-tst0",
+                cycle: 1,
+                exec_seq: 1,
+                stage: &stage,
+                command_override: None,
+                choice: Some(ModelChoice {
+                    provider: Provider::Claude,
+                    model: None,
+                }),
+                workspace: ws.path(),
+                prompt: "faça algo",
+                log_path: &log_path,
+                limits: Limits {
+                    timeout: Duration::from_secs(600),
+                    stall: Duration::from_secs(3_600),
+                },
+                tool_stall: Duration::from_secs(3_600),
+                cancel: &cancel,
+                pulse: &pulse,
+            });
+
+        assert_eq!(result.outcome, StageOutcome::Ok);
+        assert_eq!(result.usage, usage);
+        assert_eq!(result.error, None);
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.first().map(String::as_str), Some("faça algo"));
+        let warnings: Vec<&String> = sent
+            .iter()
+            .filter(|message| message.contains("limite da etapa"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "sent: {sent:?}");
+        assert!(
+            warnings[0].contains("Faltam")
+                && warnings[0].contains("salve o progresso")
+                && warnings[0].contains("rode apenas os testes direcionados"),
+            "{}",
+            warnings[0]
+        );
+        assert_eq!(
+            launched.lock().unwrap().as_slice(),
+            &[(Provider::Claude, None)]
+        );
+        assert_eq!(
+            *shutdowns.lock().unwrap(),
+            1,
+            "a completed turn must close stdin and reap the child exactly once"
+        );
+    }
+
+    #[test]
+    fn interactive_mode_records_open_tools_when_it_stalls() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let sb = PassthroughSandbox {
+            bin_dir: tmp.path().join("bin"),
+        };
+        let clock = Arc::new(FakeClock::new());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let session = FakeInteractiveSession {
+            events: VecDeque::from([InteractiveEvent::ToolStarted {
+                id: "t1".to_string(),
+                name: "bash".to_string(),
+            }]),
+            sent,
+            usage: Usage::default(),
+            open_tools: Vec::new(),
+            clock: clock.clone(),
+            advance_ms: 60_000,
+            stall_when_empty: true,
+            cancelled: false,
+            shutdowns: Arc::new(Mutex::new(0u32)),
+        };
+        let launcher = FakeInteractiveLauncher {
+            session: Some(Box::new(session)),
+            launched: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        let mut stage = wrc_workflow(1).stages[0].clone();
+        stage.provider = Some(Provider::Claude);
+        let cancel = AtomicBool::new(false);
+        let pulse = |_active: bool| {};
+        let log_path = tmp.path().join("interactive-stall.log");
+        let result = ProcessStageRunner::new(&sb, &clock)
+            .with_execution_mode(ExecutionMode::Interactive)
+            .with_interactive_launcher(Box::new(launcher))
+            .run(StageRequest {
+                run_id: "20261125-000000-tst0",
+                cycle: 1,
+                exec_seq: 1,
+                stage: &stage,
+                command_override: None,
+                choice: Some(ModelChoice {
+                    provider: Provider::Claude,
+                    model: None,
+                }),
+                workspace: ws.path(),
+                prompt: "faça algo",
+                log_path: &log_path,
+                limits: Limits {
+                    timeout: Duration::from_secs(3_600),
+                    stall: Duration::from_secs(60),
+                },
+                tool_stall: Duration::from_secs(200),
+                cancel: &cancel,
+                pulse: &pulse,
+            });
+
+        assert_eq!(result.outcome, StageOutcome::Stalled);
+        let stop = result
+            .stop
+            .expect("a stalled interactive stage records a stop");
+        assert_eq!(stop.running_tools, Some(vec!["bash".to_string()]));
+        assert_eq!(stop.limit, Some(StopLimit::ToolStall));
+        assert!(stop.silent_ms >= 200_000, "silent_ms {}", stop.silent_ms);
+        assert!(
+            stop.last_output_at_ms.is_some(),
+            "an event was streamed before the stall"
+        );
+    }
+
+    #[test]
+    fn interactive_mode_stall_without_events_keeps_output_unset_for_fallback() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let sb = PassthroughSandbox {
+            bin_dir: tmp.path().join("bin"),
+        };
+        let clock = Arc::new(FakeClock::new());
+        let session = FakeInteractiveSession {
+            events: VecDeque::new(),
+            sent: Arc::new(Mutex::new(Vec::new())),
+            usage: Usage::default(),
+            open_tools: Vec::new(),
+            clock: clock.clone(),
+            advance_ms: 60_000,
+            stall_when_empty: true,
+            cancelled: false,
+            shutdowns: Arc::new(Mutex::new(0u32)),
+        };
+        let launcher = FakeInteractiveLauncher {
+            session: Some(Box::new(session)),
+            launched: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        let mut stage = wrc_workflow(1).stages[0].clone();
+        stage.provider = Some(Provider::Claude);
+        let cancel = AtomicBool::new(false);
+        let pulse = |_active: bool| {};
+        let log_path = tmp.path().join("interactive-silent-stall.log");
+        let result = ProcessStageRunner::new(&sb, &clock)
+            .with_execution_mode(ExecutionMode::Interactive)
+            .with_interactive_launcher(Box::new(launcher))
+            .run(StageRequest {
+                run_id: "20261125-000000-tst0",
+                cycle: 1,
+                exec_seq: 1,
+                stage: &stage,
+                command_override: None,
+                choice: Some(ModelChoice {
+                    provider: Provider::Claude,
+                    model: None,
+                }),
+                workspace: ws.path(),
+                prompt: "faça algo",
+                log_path: &log_path,
+                limits: Limits {
+                    timeout: Duration::from_secs(3_600),
+                    stall: Duration::from_secs(60),
+                },
+                tool_stall: Duration::from_secs(200),
+                cancel: &cancel,
+                pulse: &pulse,
+            });
+
+        assert_eq!(result.outcome, StageOutcome::Stalled);
+        let stop = result
+            .stop
+            .as_ref()
+            .expect("a stalled interactive stage records a stop");
+        assert_eq!(
+            stop.last_output_at_ms, None,
+            "a CLI that never streamed an event has no output timestamp"
+        );
+        assert!(stop.silent_ms >= 60_000, "silent_ms {}", stop.silent_ms);
+        assert!(
+            should_trigger_fallback(&result),
+            "a silent interactive stall must allow fallback"
+        );
+    }
+
+    #[test]
+    fn interactive_mode_extends_the_deadline_with_streamed_progress() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let sb = PassthroughSandbox {
+            bin_dir: tmp.path().join("bin"),
+        };
+        let clock = Arc::new(FakeClock::new());
+        let usage = Usage {
+            turns: Some(1),
+            input_tokens: Some(10),
+            output_tokens: Some(2),
+            cache_read_tokens: None,
+            cost_usd: None,
+        };
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let shutdowns = Arc::new(Mutex::new(0u32));
+        let mut events: VecDeque<InteractiveEvent> = (1..=12)
+            .map(|i| InteractiveEvent::Activity {
+                event: format!("step {i}"),
+            })
+            .collect();
+        events.push_back(InteractiveEvent::UsageUpdated(usage.clone()));
+        events.push_back(InteractiveEvent::TurnComplete {
+            usage: usage.clone(),
+            error: None,
+        });
+        let session = FakeInteractiveSession {
+            events,
+            sent: sent.clone(),
+            usage: usage.clone(),
+            open_tools: Vec::new(),
+            clock: clock.clone(),
+            advance_ms: 60_000,
+            stall_when_empty: false,
+            cancelled: false,
+            shutdowns: shutdowns.clone(),
+        };
+        let launcher = FakeInteractiveLauncher {
+            session: Some(Box::new(session)),
+            launched: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        let mut stage = wrc_workflow(1).stages[0].clone();
+        stage.provider = Some(Provider::Claude);
+        let cancel = AtomicBool::new(false);
+        let pulse = |_active: bool| {};
+        let log_path = tmp.path().join("interactive-budget.log");
+        let mut budget = ToolTimeoutBudget::new(Duration::from_secs(900), Duration::from_secs(300));
+        let result = ProcessStageRunner::new(&sb, &clock)
+            .with_execution_mode(ExecutionMode::Interactive)
+            .with_warn_before_timeout(Duration::from_secs(60))
+            .with_interactive_launcher(Box::new(launcher))
+            .run_with_budget(
+                StageRequest {
+                    run_id: "20261125-000000-tst0",
+                    cycle: 1,
+                    exec_seq: 1,
+                    stage: &stage,
+                    command_override: None,
+                    choice: Some(ModelChoice {
+                        provider: Provider::Claude,
+                        model: None,
+                    }),
+                    workspace: ws.path(),
+                    prompt: "faça algo",
+                    log_path: &log_path,
+                    limits: Limits {
+                        timeout: Duration::from_secs(300),
+                        stall: Duration::from_secs(3_600),
+                    },
+                    tool_stall: Duration::from_secs(3_600),
+                    cancel: &cancel,
+                    pulse: &pulse,
+                },
+                Some(&mut budget),
+            );
+
+        assert_eq!(result.outcome, StageOutcome::Ok, "{:?}", result.error);
+        assert_eq!(result.usage, usage);
+        assert_eq!(
+            budget.extensions_granted, 2,
+            "streamed progress must slide the deadline up to the cap"
+        );
+        assert!(!budget.tool_active_at_timeout);
+        let warnings = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|message| message.contains("limite da etapa"))
+            .count();
+        assert_eq!(warnings, 1, "the warning is sent exactly once");
+        assert_eq!(*shutdowns.lock().unwrap(), 1);
+    }
+
     fn base_defaults() -> RoleDefaults {
         let mut defaults: RoleDefaults = BTreeMap::new();
         for role in ["worker", "reviewer", "critic"] {
@@ -4657,6 +6898,7 @@ on_retry = "implement"
                     model: Some("haiku".to_string()),
                     fallback: Vec::new(),
                     escalate: Vec::new(),
+                    ladder: Vec::new(),
                 },
             );
         }
@@ -4713,6 +6955,74 @@ on_fail = "gate"
             Some("cargo test --locked")
         );
         assert_eq!(state.executions[0].outcome, "PASS");
+    }
+
+    #[test]
+    fn smoke_integration_only_is_skipped_normally_and_runs_with_smoke() {
+        let tmp = TempDir::new().unwrap();
+        let raw = r#"
+name = "smoke-scope"
+description = "test"
+max_cycles = 1
+stage_timeout_secs = 60
+stall_secs = 15
+max_duration_secs = 300
+
+[[gate.smoke]]
+name = "probe"
+cmd = "exit 0"
+scope = "integration_only"
+
+[[stages]]
+id = "gate"
+command = "true"
+on_pass = "done"
+on_fail = "gate"
+"#;
+        let wf = parse_workflow(raw, &base_defaults()).unwrap();
+        let run_dir = tmp.path().join("run");
+
+        // A normal ticket skips integration-only smoke but records the reason.
+        let ws = FakeWorkspace::new(tmp.path().join("ws-skip"));
+        let mut runner = ScriptedRunner::new();
+        runner.push(|_| ok_result());
+        let cfg = make_config(&tmp, wf.clone());
+        let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
+        assert_eq!(state.status, RunStatus::Pass);
+        let skipped = state
+            .executions
+            .iter()
+            .find(|e| e.command.as_deref() == Some("smoke:probe"))
+            .expect("smoke execution recorded");
+        assert_eq!(skipped.outcome, "SKIPPED");
+        assert!(skipped
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("integration_only"));
+        assert!(run_dir.join("smoke-probe.log").is_file());
+
+        // `--smoke` (integration ticket) executes it and writes the sanitized artifact.
+        let ws = FakeWorkspace::new(tmp.path().join("ws-run"));
+        let mut runner = ScriptedRunner::new();
+        runner.push(|_| ok_result());
+        let mut wf = wf;
+        wf.run_smoke = true;
+        let cfg = make_config(&tmp, wf);
+        let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
+        assert_eq!(state.status, RunStatus::Pass);
+        let passed = state
+            .executions
+            .iter()
+            .find(|e| e.command.as_deref() == Some("smoke:probe"))
+            .expect("smoke execution recorded");
+        assert_eq!(passed.outcome, "PASS");
+        let artifact = fs::read_to_string(run_dir.join("smoke-probe.log")).unwrap();
+        assert!(artifact.contains("status: PASS"), "{artifact}");
+        assert!(tmp
+            .path()
+            .join("ws-run/.tchelvis-loop/out/smoke-probe.log")
+            .is_file());
     }
 
     #[test]
@@ -4851,6 +7161,7 @@ on_fail = "implement"
         let cfg = make_config(&tmp, wf);
         let state = Engine::new(cfg, ws, runner, clock).run();
         assert_eq!(state.status, RunStatus::Escalate);
+        assert_eq!(state.failure_kind, Some(FailureKind::GateFailed));
         assert_eq!(state.summary, "fatal: assertion failed at line 42");
     }
 
@@ -5061,6 +7372,116 @@ on_retry = "review"
                 "{label}"
             );
         }
+    }
+
+    #[derive(Clone)]
+    struct StorePauseSink(Arc<Mutex<crate::orch::store::OrchStore>>);
+
+    impl crate::loops::infra::InfraPauseSink for StorePauseSink {
+        fn record(&self, pause: &crate::loops::infra::InfraPause, state: &RunState, now_ms: i64) {
+            let latch = crate::loops::infra::PauseLatch::from_pause(
+                pause,
+                now_ms,
+                Some(state.run_id.clone()),
+            );
+            let store = self.0.lock().unwrap();
+            let inserted = store.record_infra_pause(&latch).unwrap();
+            if inserted {
+                let caller = state.caller.as_ref();
+                store
+                    .notify_infra_pause(
+                        &latch,
+                        caller.map(|c| c.terminal.as_str()),
+                        caller.map(|c| c.created_ms),
+                        now_ms,
+                    )
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn auth_failure_without_fallback_pauses_and_opens_a_provider_latch() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let ws_path = ws.path().to_path_buf();
+        let mut wf = wrc_workflow(1);
+        wf.stages.truncate(1);
+
+        let mut runner = ScriptedRunner::new();
+        runner.push(|req| {
+            fs::write(req.workspace.join("partial.txt"), "preservar").unwrap();
+            StageResult {
+                outcome: StageOutcome::NonZeroExit(1),
+                error: Some("OAuth token revoked".to_string()),
+                ..StageResult::default()
+            }
+        });
+        let store = Arc::new(Mutex::new(
+            crate::orch::store::OrchStore::open_in_memory().unwrap(),
+        ));
+        let state = Engine::new(make_config(&tmp, wf), ws, runner, FakeClock::new())
+            .with_infra_pause_sink(StorePauseSink(Arc::clone(&store)))
+            .run();
+
+        assert_eq!(state.status, RunStatus::Paused);
+        assert_eq!(state.failure_kind, Some(FailureKind::Infra));
+        assert_eq!(
+            state.executions.last().and_then(|e| e.provider),
+            Some(Provider::Claude)
+        );
+        assert!(
+            ws_path.join("partial.txt").is_file(),
+            "workspace must be preserved"
+        );
+
+        let store = store.lock().unwrap();
+        let latch = store
+            .get_infra_pause("provider:claude")
+            .unwrap()
+            .expect("provider latch");
+        assert_eq!(latch.provider.as_deref(), Some("claude"));
+        assert_eq!(latch.sample_run_id.as_deref(), Some(state.run_id.as_str()));
+        assert!(latch.reason.contains("OAuth token revoked"));
+    }
+
+    struct FixedDiskProbe(u64);
+
+    impl DiskSpaceProbe for FixedDiskProbe {
+        fn free_bytes(&self, _path: &Path) -> Result<u64> {
+            Ok(self.0)
+        }
+    }
+
+    #[test]
+    fn local_disk_low_pauses_before_a_fallback_and_opens_the_global_latch() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let store = Arc::new(Mutex::new(
+            crate::orch::store::OrchStore::open_in_memory().unwrap(),
+        ));
+        let state = Engine::new(
+            make_config(&tmp, wrc_workflow(1)),
+            ws,
+            ScriptedRunner::new(),
+            FakeClock::new(),
+        )
+        .with_disk_guard(
+            1_000,
+            tmp.path().to_path_buf(),
+            Arc::new(FixedDiskProbe(10)),
+        )
+        .with_infra_pause_sink(StorePauseSink(Arc::clone(&store)))
+        .run();
+
+        assert_eq!(state.status, RunStatus::Paused);
+        assert_eq!(state.failure_kind, Some(FailureKind::Infra));
+        let store = store.lock().unwrap();
+        let latch = store
+            .get_infra_pause("global")
+            .unwrap()
+            .expect("global latch");
+        assert!(latch.reason.contains("DISK_LOW"));
     }
 
     #[test]
@@ -5442,6 +7863,95 @@ on_retry = "implement"
     }
 
     #[test]
+    fn ladder_switches_model_on_cycles_two_and_three() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let wf = parse_workflow(
+            r#"
+name = "ladder"
+description = "test"
+max_cycles = 3
+stage_timeout_secs = 60
+stall_secs = 15
+max_duration_secs = 300
+
+[[stages]]
+id = "implement"
+role = "worker"
+ladder = ["claude:haiku", "agy:gemini-4-hydrogen-medium", "claude:claude-sonnet-5-5"]
+edits = true
+next = "review"
+
+[[stages]]
+id = "review"
+role = "reviewer"
+writes = "review.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
+"#,
+            &base_defaults(),
+        )
+        .unwrap();
+
+        let mut runner = ScriptedRunner::new();
+        for (expected, verdict) in [
+            ("claude:haiku", "RETRY"),
+            ("agy:gemini-4-hydrogen-medium", "RETRY"),
+            ("claude:claude-sonnet-5-5", "PASS"),
+        ] {
+            runner.push(move |req| {
+                assert_eq!(req.choice.as_ref().unwrap().display(), expected);
+                ok_result()
+            });
+            runner.push(move |req| {
+                write_out(
+                    req.workspace,
+                    "review.md",
+                    &format!("{verdict}\nVERDICT: {verdict}\n"),
+                );
+                ok_result()
+            });
+        }
+
+        let state = Engine::new(make_config(&tmp, wf), ws, runner, FakeClock::new()).run();
+        assert_eq!(state.status, RunStatus::Pass);
+        assert_eq!(state.executions[0].escalated_from_cycle, None);
+        assert_eq!(state.executions[2].escalated_from_cycle, Some(2));
+        assert_eq!(state.executions[4].escalated_from_cycle, Some(3));
+    }
+
+    #[test]
+    fn routing_notice_is_visible_in_state_and_report() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let mut cfg = make_config(&tmp, wrc_workflow(2));
+        cfg.routing_notices = vec![RoutingNotice {
+            stage_id: "implement".to_string(),
+            from: "claude:haiku".to_string(),
+            to: "agy:gemini".to_string(),
+            consecutive_failures: 3,
+            window_hours: 24,
+        }];
+        let mut runner = ScriptedRunner::new();
+        runner.push(|_| ok_result());
+        runner.push(|req| {
+            write_out(req.workspace, "review.md", "PASS\n");
+            ok_result()
+        });
+        runner.push(|req| {
+            write_out(req.workspace, "critic.md", "PASS\nVERDICT: PASS\n");
+            ok_result()
+        });
+        let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
+        assert_eq!(state.routing_notices.len(), 1);
+        assert_eq!(state.routing_notices[0].stage_id, "implement");
+        let report = render_report_with_secrets(&state, tmp.path(), &[]);
+        assert!(report.contains("Roteamento automático"), "{report}");
+        assert!(report.contains("agy:gemini"), "{report}");
+    }
+
+    #[test]
     fn passed_gates_injected_into_readonly_prompt_and_invalidated_on_edits() {
         let tmp = TempDir::new().unwrap();
         let ws = FakeWorkspace::new(tmp.path().join("ws"));
@@ -5690,9 +8200,23 @@ on_fail = "implement"
 
         let cfg = make_config(&tmp, wf);
         let run_dir = cfg.run_dir.clone();
-        let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
+        let state = Engine::new(cfg, ws, runner, FakeClock::new())
+            .with_rework_metrics(ReworkMetrics {
+                cache_hits: 4,
+                cache_misses: 1,
+                cold_builds: 1,
+                resume_chain_depth: 2,
+                ..ReworkMetrics::default()
+            })
+            .run();
         assert_eq!(state.status, RunStatus::Pass);
         assert_eq!(state.current_cycle, 2);
+        assert_eq!(state.rework.command_stage_reruns, 3);
+        assert_eq!(state.rework.cycle_retries, 1);
+        assert_eq!(state.rework.cache_hits, 4);
+        assert_eq!(state.rework.cache_misses, 1);
+        assert_eq!(state.rework.cold_builds, 1);
+        assert_eq!(state.rework.resume_chain_depth, 2);
         assert!(run_dir.join("c1-g1-gate.log").is_file());
         assert!(run_dir.join("c1-g2-gate.log").is_file());
         assert!(run_dir.join("c1-gate.log").is_file());
@@ -5741,7 +8265,7 @@ on_fail = "gate"
                 RunStatus::Escalate => StageOutcome::NonZeroExit(1),
                 RunStatus::Error => StageOutcome::Error,
                 RunStatus::Cancelled => StageOutcome::Cancelled,
-                RunStatus::Running | RunStatus::DiskLow => unreachable!(),
+                RunStatus::Running | RunStatus::Paused => unreachable!(),
             };
             runner.push(move |_| StageResult {
                 outcome,
@@ -6200,17 +8724,23 @@ on_fail = "implement"
             StageResult::default()
         });
 
-        let state = Engine::new(make_config(&tmp, wrc_workflow(3)), ws, runner, FakeClock::new()).run();
+        let state = Engine::new(
+            make_config(&tmp, wrc_workflow(3)),
+            ws,
+            runner,
+            FakeClock::new(),
+        )
+        .run();
         assert_eq!(state.status, RunStatus::Escalate);
+        assert_eq!(state.failure_kind, Some(FailureKind::ReviewRejected));
         assert_eq!(state.current_cycle, 1);
         assert_eq!(state.summary, "Spec contradiz contrato em disk.");
-        assert!(state
-            .reason
-            .as_deref()
-            .unwrap_or("")
-            .contains("ESCALATE"));
+        assert!(state.reason.as_deref().unwrap_or("").contains("ESCALATE"));
         assert_eq!(state.executions.len(), 3);
-        assert_eq!(state.executions[2].verdict, Some(crate::loops::verdict::Verdict::Escalate));
+        assert_eq!(
+            state.executions[2].verdict,
+            Some(crate::loops::verdict::Verdict::Escalate)
+        );
     }
 
     #[test]
@@ -6229,13 +8759,27 @@ on_fail = "implement"
         cfg.allowed_files = vec!["allowed.rs".to_string()];
         let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
         assert_eq!(state.status, RunStatus::Escalate);
+        assert_eq!(state.failure_kind, Some(FailureKind::ScopeViolation));
         assert_eq!(state.executions.len(), 1);
         assert_eq!(state.executions[0].outcome, "SCOPE_VIOLATION");
-        assert!(state
-            .reason
-            .as_deref()
-            .unwrap_or("")
-            .contains("outside.rs"));
+        assert!(state.reason.as_deref().unwrap_or("").contains("outside.rs"));
+        let detail = state.scope_violation.as_ref().expect("scope detail");
+        assert_eq!(detail.violations, vec!["outside.rs".to_string()]);
+        assert!(detail.stat.contains("outside.rs"), "{}", detail.stat);
+        assert!(
+            detail.diff_excerpt.contains("tree-"),
+            "{}",
+            detail.diff_excerpt
+        );
+        assert!(
+            detail.suggestion.contains("files:"),
+            "{}",
+            detail.suggestion
+        );
+        assert!(detail.suggestion.contains("outside.rs"));
+        let reason = state.reason.as_deref().unwrap_or("");
+        assert!(reason.contains("--stat"), "{reason}");
+        assert!(reason.contains("files:"), "{reason}");
 
         assert_eq!(
             find_scope_violations(
@@ -6244,6 +8788,74 @@ on_fail = "implement"
             ),
             vec![".gitattributes".to_string()]
         );
+    }
+
+    #[test]
+    fn scope_globs_match_nested_paths_and_keep_git_metadata_blocked() {
+        let allowed = vec![
+            "src/**/mod_*.rs".to_string(),
+            "assets/**".to_string(),
+            "docs/*.md".to_string(),
+        ];
+        assert!(find_scope_violations(
+            &[
+                "src/ui/mod_hud.rs".to_string(),
+                "src/mod_root.rs".to_string(),
+                "assets/sprites/hero.png".to_string(),
+                "docs/readme.md".to_string(),
+            ],
+            &allowed,
+        )
+        .is_empty());
+        assert_eq!(
+            find_scope_violations(
+                &[
+                    "Cargo.toml".to_string(),
+                    "docs/nested/readme.md".to_string(),
+                ],
+                &allowed,
+            ),
+            vec![
+                "Cargo.toml".to_string(),
+                "docs/nested/readme.md".to_string()
+            ]
+        );
+        assert_eq!(
+            find_scope_violations(
+                &[
+                    ".gitattributes".to_string(),
+                    "crates/ui/.gitmodules".to_string(),
+                    "src/ui/mod_ok.rs".to_string(),
+                ],
+                &["**".to_string()],
+            ),
+            vec![
+                ".gitattributes".to_string(),
+                "crates/ui/.gitmodules".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn scope_globs_support_question_marks_and_classes() {
+        assert!(find_scope_violations(
+            &["src/a1.rs".to_string(), "src/b2.rs".to_string()],
+            &["src/[ab]?.rs".to_string()],
+        )
+        .is_empty());
+        assert_eq!(
+            find_scope_violations(&["src/c3.rs".to_string()], &["src/[ab]?.rs".to_string()]),
+            vec!["src/c3.rs".to_string()]
+        );
+    }
+
+    #[test]
+    fn file_pattern_overlap_detects_parallel_scope_conflicts() {
+        assert!(patterns_may_overlap("src/**", "src/ui/mod_hud.rs"));
+        assert!(patterns_may_overlap("src/**/mod_*.rs", "src/mod_hud.rs"));
+        assert!(patterns_may_overlap("src/a*", "src/*b"));
+        assert!(!patterns_may_overlap("src/**", "assets/**"));
+        assert!(!patterns_may_overlap("src/*.rs", "src/ui/*.rs"));
     }
 
     #[test]
@@ -6260,6 +8872,7 @@ on_fail = "implement"
                 model: None,
                 fallback: Vec::new(),
                 escalate: Vec::new(),
+                ladder: Vec::new(),
             },
         );
         let raw = r#"
@@ -6310,6 +8923,7 @@ on_fail = "implement"
 
         let state = Engine::new(make_config(&tmp, wf), ws, runner, FakeClock::new()).run();
         assert_eq!(state.status, RunStatus::Escalate);
+        assert_eq!(state.failure_kind, Some(FailureKind::GateFailed));
         assert_eq!(state.current_cycle, 2);
         assert!(state
             .reason
@@ -6343,7 +8957,11 @@ on_fail = "implement"
             StageResult::default()
         });
         runner.push(|req| {
-            write_out(req.workspace, "critic.md", "Falta edge case.\nVERDICT: RETRY\n");
+            write_out(
+                req.workspace,
+                "critic.md",
+                "Falta edge case.\nVERDICT: RETRY\n",
+            );
             StageResult::default()
         });
         // Cycle 2: worker gets retry micro-block + domain skill
@@ -6370,5 +8988,41 @@ on_fail = "implement"
         let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
         assert_eq!(state.status, RunStatus::Pass);
         assert_eq!(state.current_cycle, 2);
+    }
+
+    #[test]
+    fn expected_build_widens_the_tool_budget_and_the_prompt() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let runner = BudgetProbeRunner {
+            seen: Arc::clone(&seen),
+            extensions: 2,
+            tool_active: true,
+        };
+        let state = Engine::new(
+            make_config(&tmp, wrc_workflow(1)),
+            ws,
+            runner,
+            FakeClock::new(),
+        )
+        .with_expected_build_secs(Some(900))
+        .run();
+
+        assert_eq!(state.status, RunStatus::Escalate);
+        assert_eq!(state.failure_kind, Some(FailureKind::ToolTimeout));
+        assert_eq!(state.executions[0].tool_extensions, Some(2));
+
+        let seen = seen.lock().unwrap();
+        let (model_timeout_ms, cap_ms, prompt) = &seen[0];
+        assert_eq!(*model_timeout_ms, 60_000);
+        assert_eq!(*cap_ms, 900_000);
+        assert!(prompt.contains("## Orçamento da etapa"), "{prompt}");
+        assert!(prompt.contains("`model_timeout`: 1m (60s)"), "{prompt}");
+        assert!(
+            prompt.contains("`tool_timeout_cap`: 15m (900s)"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("`expected_build`: 15m (900s)"), "{prompt}");
     }
 }

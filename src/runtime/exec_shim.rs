@@ -306,7 +306,8 @@ where
         if stdin_open {
             let stdin_revents = fds[1].revents;
             if stdin_revents & libc::POLLIN != 0 {
-                let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
+                let n =
+                    unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
                 if n > 0 {
                     if write_all_nonblocking(master_raw, &buf[..n as usize]).is_err() {
                         stdin_open = false;

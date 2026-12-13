@@ -1,5 +1,5 @@
-use crate::runtime::Pane;
 use crate::model::AgentKind;
+use crate::runtime::Pane;
 
 /// Canonical known coding agent executable/identifier tokens (all lowercase).
 pub const KNOWN_AGENTS: &[&str] = &[

@@ -1,5 +1,6 @@
 use crate::loops::models::ModelSource;
 use crate::loops::preflight::ProbeRecord;
+use crate::loops::routing::RoutingNotice;
 use crate::loops::verdict::{Verdict, MAX_SUMMARY_CHARS};
 use crate::loops::workflow::Provider;
 use crate::model::{sanitize_terminal_text, LoopProgress};
@@ -21,7 +22,10 @@ pub enum RunStatus {
     Error,
     Escalate,
     Cancelled,
-    DiskLow,
+    /// The run stopped without failing an assertion: disk/infra trouble, or a global pause.
+    /// Legacy `state.json` files wrote `DISK_LOW` here and still deserialize into this variant.
+    #[serde(alias = "DISK_LOW")]
+    Paused,
 }
 
 impl RunStatus {
@@ -32,7 +36,7 @@ impl RunStatus {
             Self::Error => "ERROR",
             Self::Escalate => "ESCALATE",
             Self::Cancelled => "CANCELLED",
-            Self::DiskLow => "DISK_LOW",
+            Self::Paused => "PAUSED",
         }
     }
 
@@ -42,7 +46,8 @@ impl RunStatus {
             Self::Error | Self::Running => 1,
             Self::Escalate => 3,
             Self::Cancelled => 4,
-            Self::DiskLow => 5,
+            // Preserves the historical `DISK_LOW` exit code used by scripts.
+            Self::Paused => 5,
         }
     }
 
@@ -52,6 +57,51 @@ impl RunStatus {
 }
 
 impl fmt::Display for RunStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Why a run ended outside `PASS`. Closed on purpose: dashboards and scripts can rely on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    ToolTimeout,
+    ModelTimeout,
+    Stalled,
+    ScopeViolation,
+    GateFailed,
+    ReviewRejected,
+    Infra,
+    Cancelled,
+}
+
+impl FailureKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ToolTimeout => "tool_timeout",
+            Self::ModelTimeout => "model_timeout",
+            Self::Stalled => "stalled",
+            Self::ScopeViolation => "scope_violation",
+            Self::GateFailed => "gate_failed",
+            Self::ReviewRejected => "review_rejected",
+            Self::Infra => "infra",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Best classification when only the final status is known. Callers that know the
+    /// terminal path (gate, reviewer, timeout, ...) should pass the precise kind instead.
+    pub fn for_status(status: RunStatus) -> Option<Self> {
+        match status {
+            RunStatus::Running | RunStatus::Pass => None,
+            RunStatus::Cancelled => Some(Self::Cancelled),
+            RunStatus::Paused | RunStatus::Error | RunStatus::Escalate => Some(Self::Infra),
+        }
+    }
+}
+
+impl fmt::Display for FailureKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -207,6 +257,26 @@ pub struct StopDiagnostic {
 const MAX_HINT_NAMES: usize = 3;
 
 impl StopDiagnostic {
+    /// Whether the diagnostic points at an open tool, used to split timeouts into
+    /// `tool_timeout` (tool wedged) and `model_timeout` (model never answered).
+    pub fn has_open_tool(&self) -> bool {
+        if self
+            .running_tools
+            .as_ref()
+            .is_some_and(|tools| tools.iter().any(|t| !t.trim().is_empty()))
+        {
+            return true;
+        }
+        if let Some(signal) = &self.tool_signal {
+            if signal.source == ToolSource::Processes
+                && signal.names.iter().any(|n| !n.trim().is_empty())
+            {
+                return true;
+            }
+        }
+        self.processes.iter().any(|p| p.after_last_output)
+    }
+
     /// One line explaining what most likely kept the stage from finishing.
     pub fn hint(&self) -> String {
         let tools = unique_names(self.running_tools.iter().flatten().map(|s| s.as_str()));
@@ -288,6 +358,9 @@ pub struct Execution {
     pub stop: Option<StopDiagnostic>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_silence: Option<ToolSilence>,
+    /// Tool-timeout extensions granted while a child process kept making progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_extensions: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_retry: Option<u32>,
 }
@@ -301,12 +374,99 @@ pub struct ActiveStage {
     pub started_at_ms: i64,
 }
 
+/// Files edited outside the ticket's `files:` scope, with the evidence the report
+/// needs to make the fix obvious: diffstat, a bounded diff excerpt and a ready-to-paste
+/// `files:` frontmatter block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeViolationDetail {
+    pub stage_id: String,
+    #[serde(default)]
+    pub allowed: Vec<String>,
+    pub violations: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stat: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub diff_excerpt: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub suggestion: String,
+}
+
+/// Build-system agnostic "work redone" counters. They make the real gain of the caches
+/// and of resume observable without parsing any compiler-specific log.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReworkMetrics {
+    /// How many `command`/gate stage executions were reruns of a stage already run.
+    pub command_stage_reruns: u64,
+    /// Cache components reused by the run (`build_cache`, `[caches]`, resume inheritance).
+    pub cache_hits: u64,
+    /// Cache components configured but not reusable by the run.
+    pub cache_misses: u64,
+    /// Runs that had to build without any warm cache.
+    pub cold_builds: u64,
+    /// Times the engine had to advance to a new cycle to retry the same work.
+    pub cycle_retries: u64,
+    /// How many resumed runs precede this one in its resume chain (0 for a fresh run).
+    pub resume_chain_depth: u64,
+}
+
+impl ReworkMetrics {
+    pub fn is_zero(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Marks one execution of a `command`/gate stage that had already run in this run.
+    pub fn record_command_stage_rerun(&mut self) {
+        self.command_stage_reruns = self.command_stage_reruns.saturating_add(1);
+    }
+
+    /// Recomputes the counters that can be derived from the execution list, preserving
+    /// the cache/resume values seeded by the caller.
+    pub fn refresh_derived(
+        &mut self,
+        executions: &[Execution],
+        start_cycle: u32,
+        current_cycle: u32,
+    ) {
+        let mut seen_command_stages: Vec<(&str, &str)> = Vec::new();
+        self.command_stage_reruns = 0;
+        for exec in executions.iter().filter(|exec| exec.provider.is_none()) {
+            let key = (
+                exec.stage_id.as_str(),
+                exec.command.as_deref().unwrap_or_default(),
+            );
+            if seen_command_stages.contains(&key) {
+                self.record_command_stage_rerun();
+            } else {
+                seen_command_stages.push(key);
+            }
+        }
+        self.cycle_retries = current_cycle.saturating_sub(start_cycle) as u64;
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.command_stage_reruns = self
+            .command_stage_reruns
+            .saturating_add(other.command_stage_reruns);
+        self.cache_hits = self.cache_hits.saturating_add(other.cache_hits);
+        self.cache_misses = self.cache_misses.saturating_add(other.cache_misses);
+        self.cold_builds = self.cold_builds.saturating_add(other.cold_builds);
+        self.cycle_retries = self.cycle_retries.saturating_add(other.cycle_retries);
+        self.resume_chain_depth = self
+            .resume_chain_depth
+            .saturating_add(other.resume_chain_depth);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "RunStateRaw")]
 pub struct RunState {
     pub schema_version: u32,
     pub run_id: String,
     pub workflow: String,
     pub status: RunStatus,
+    /// Why the run left `PASS`. `None` while `RUNNING` and on a successful run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<FailureKind>,
     #[serde(default)]
     pub reason: Option<String>,
     pub sandbox: String,
@@ -342,6 +502,106 @@ pub struct RunState {
     pub active_stage: Option<ActiveStage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed_from: Option<String>,
+    /// Evidence-based model demotions applied before this run started.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routing_notices: Vec<RoutingNotice>,
+    /// Build-system agnostic work-redone counters for this run.
+    #[serde(default)]
+    pub rework: ReworkMetrics,
+    /// Actionable detail for a `scope_violation`; absent for every other failure kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_violation: Option<ScopeViolationDetail>,
+}
+
+/// Deserialization mirror of [`RunState`], so a legacy `DISK_LOW` status can normalize
+/// `failure_kind` to `infra` without a second parse pass by every caller.
+#[derive(Deserialize)]
+struct RunStateRaw {
+    schema_version: u32,
+    run_id: String,
+    workflow: String,
+    status: RunStatus,
+    #[serde(default)]
+    failure_kind: Option<FailureKind>,
+    #[serde(default)]
+    reason: Option<String>,
+    sandbox: String,
+    #[serde(default)]
+    sandbox_exposures: Vec<String>,
+    #[serde(default)]
+    preflight: Vec<ProbeRecord>,
+    current_cycle: u32,
+    max_cycles: u32,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    base_commit: Option<String>,
+    #[serde(default)]
+    engine_pid: Option<u32>,
+    #[serde(default)]
+    engine_start_ticks: Option<u64>,
+    #[serde(default)]
+    caller: Option<CallerInfo>,
+    heartbeat_at_ms: i64,
+    last_activity_at_ms: i64,
+    started_at_ms: i64,
+    #[serde(default)]
+    finished_at_ms: Option<i64>,
+    #[serde(default)]
+    executions: Vec<Execution>,
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    active_stage: Option<ActiveStage>,
+    #[serde(default)]
+    resumed_from: Option<String>,
+    #[serde(default)]
+    routing_notices: Vec<RoutingNotice>,
+    #[serde(default)]
+    rework: ReworkMetrics,
+    #[serde(default)]
+    scope_violation: Option<ScopeViolationDetail>,
+}
+
+impl From<RunStateRaw> for RunState {
+    fn from(raw: RunStateRaw) -> Self {
+        let mut state = RunState {
+            schema_version: raw.schema_version,
+            run_id: raw.run_id,
+            workflow: raw.workflow,
+            status: raw.status,
+            failure_kind: raw.failure_kind,
+            reason: raw.reason,
+            sandbox: raw.sandbox,
+            sandbox_exposures: raw.sandbox_exposures,
+            preflight: raw.preflight,
+            current_cycle: raw.current_cycle,
+            max_cycles: raw.max_cycles,
+            branch: raw.branch,
+            base_commit: raw.base_commit,
+            engine_pid: raw.engine_pid,
+            engine_start_ticks: raw.engine_start_ticks,
+            caller: raw.caller,
+            heartbeat_at_ms: raw.heartbeat_at_ms,
+            last_activity_at_ms: raw.last_activity_at_ms,
+            started_at_ms: raw.started_at_ms,
+            finished_at_ms: raw.finished_at_ms,
+            executions: raw.executions,
+            files: raw.files,
+            summary: raw.summary,
+            active_stage: raw.active_stage,
+            resumed_from: raw.resumed_from,
+            routing_notices: raw.routing_notices,
+            rework: raw.rework,
+            scope_violation: raw.scope_violation,
+        };
+        if state.status == RunStatus::Paused && state.failure_kind.is_none() {
+            state.failure_kind = Some(FailureKind::Infra);
+        }
+        state
+    }
 }
 
 pub fn loop_progress_from_state(s: &RunState) -> LoopProgress {
@@ -572,6 +832,8 @@ pub struct ResultGateReceipt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultReceipt {
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<FailureKind>,
     pub workflow: String,
     pub run_id: String,
     pub current_cycle: u32,
@@ -645,6 +907,7 @@ pub fn build_result_receipt(s: &RunState, report_path: Option<&Path>) -> ResultR
 
     ResultReceipt {
         status: sanitize_single_line(s.status.as_str(), None),
+        failure_kind: s.failure_kind,
         workflow,
         run_id,
         current_cycle: s.current_cycle,
@@ -723,6 +986,13 @@ pub fn format_result_yaml(receipt: &ResultReceipt) -> String {
 
     let mut out = String::new();
     let _ = writeln!(out, "status: {}", format_yaml_scalar(&receipt.status));
+    if let Some(failure_kind) = &receipt.failure_kind {
+        let _ = writeln!(
+            out,
+            "failure_kind: {}",
+            format_yaml_scalar(failure_kind.as_str())
+        );
+    }
     let _ = writeln!(out, "workflow: {}", format_yaml_scalar(&receipt.workflow));
     let _ = writeln!(out, "run_id: {}", format_yaml_scalar(&receipt.run_id));
     let _ = writeln!(out, "current_cycle: {}", receipt.current_cycle);
@@ -773,6 +1043,7 @@ mod tests {
             run_id: "20261123-182500-a1b2".to_string(),
             workflow: "worker-reviewer-critic".to_string(),
             status,
+            failure_kind: None,
             reason: Some("motivo de teste".to_string()),
             sandbox: "bwrap".to_string(),
             sandbox_exposures: vec![],
@@ -796,6 +1067,9 @@ mod tests {
             summary: "Tudo implementado e verificado.".to_string(),
             active_stage: None,
             resumed_from: None,
+            routing_notices: Vec::new(),
+            rework: ReworkMetrics::default(),
+            scope_violation: None,
         }
     }
 
@@ -807,7 +1081,7 @@ mod tests {
             (RunStatus::Error, 1, true),
             (RunStatus::Escalate, 3, true),
             (RunStatus::Cancelled, 4, true),
-            (RunStatus::DiskLow, 5, true),
+            (RunStatus::Paused, 5, true),
         ];
 
         for (status, code, is_final) in expected_codes {
@@ -878,6 +1152,7 @@ mod tests {
                 stop: None,
                 tool_silence: None,
                 gate_retry: None,
+                tool_extensions: None,
             },
             Execution {
                 cycle: 1,
@@ -906,6 +1181,7 @@ mod tests {
                 stop: None,
                 tool_silence: None,
                 gate_retry: None,
+                tool_extensions: None,
             },
         ];
 
@@ -940,12 +1216,74 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("state.json.tmp"), "corrupt leftover").unwrap();
 
-        let state = sample_state(RunStatus::Pass);
+        let mut state = sample_state(RunStatus::Pass);
+        state.rework = ReworkMetrics {
+            command_stage_reruns: 3,
+            cache_hits: 2,
+            cache_misses: 1,
+            cold_builds: 1,
+            cycle_retries: 2,
+            resume_chain_depth: 4,
+        };
         save_state(dir.path(), &state).unwrap();
         assert!(!dir.path().join("state.json.tmp").exists());
 
         let loaded = load_state(dir.path()).unwrap();
         assert_eq!(loaded, state);
+        assert_eq!(loaded.rework.command_stage_reruns, 3);
+        assert_eq!(loaded.rework.resume_chain_depth, 4);
+    }
+
+    #[test]
+    fn rework_metrics_derive_command_reruns_and_cycle_retries_without_losing_seeded_cache() {
+        let command_exec = |cycle: u32, stage: &str, command: &str| Execution {
+            cycle,
+            stage_id: stage.to_string(),
+            role: "command".to_string(),
+            provider: None,
+            model: None,
+            model_source: None,
+            command: Some(command.to_string()),
+            fallback_from: None,
+            escalated_from_cycle: None,
+            started_at_ms: 1,
+            finished_at_ms: Some(2),
+            duration_ms: 1,
+            usage: Usage::default(),
+            verdict: None,
+            outcome: "PASS".to_string(),
+            error: None,
+            log_file: None,
+            stop: None,
+            tool_silence: None,
+            gate_retry: None,
+            tool_extensions: None,
+        };
+        let mut rework = ReworkMetrics {
+            cache_hits: 5,
+            cache_misses: 2,
+            cold_builds: 1,
+            resume_chain_depth: 3,
+            ..ReworkMetrics::default()
+        };
+        rework.refresh_derived(
+            &[
+                command_exec(1, "gate", "cargo test"),
+                command_exec(1, "gate", "cargo test"),
+                command_exec(2, "gate", "cargo test"),
+                // Another check of the same gate invocation is not a rerun.
+                command_exec(1, "gate", "cargo clippy"),
+                command_exec(1, "smoke", "smoke.sh"),
+            ],
+            1,
+            2,
+        );
+        assert_eq!(rework.command_stage_reruns, 2);
+        assert_eq!(rework.cycle_retries, 1);
+        assert_eq!(rework.cache_hits, 5);
+        assert_eq!(rework.cache_misses, 2);
+        assert_eq!(rework.cold_builds, 1);
+        assert_eq!(rework.resume_chain_depth, 3);
     }
 
     #[test]
@@ -1037,6 +1375,7 @@ mod tests {
             stop: None,
             tool_silence: None,
             gate_retry: None,
+            tool_extensions: None,
         });
         let dir = tempfile::tempdir().unwrap();
         save_state(dir.path(), &modern).unwrap();
@@ -1052,7 +1391,7 @@ mod tests {
             RunStatus::Error,
             RunStatus::Escalate,
             RunStatus::Cancelled,
-            RunStatus::DiskLow,
+            RunStatus::Paused,
         ] {
             let mut s = sample_state(status);
             s.sandbox = "none".to_string();
@@ -1164,6 +1503,7 @@ mod tests {
             stop: Some(wedged_stop()),
             tool_silence: None,
             gate_retry: None,
+            tool_extensions: None,
         });
 
         let json = serde_json::to_string(&state).unwrap();
@@ -1238,6 +1578,7 @@ mod tests {
                 source: ToolSource::Events,
             }),
             gate_retry: None,
+            tool_extensions: None,
         });
 
         let json = serde_json::to_string(&state).unwrap();
@@ -1427,6 +1768,7 @@ mod tests {
             stop: None,
             tool_silence: None,
             gate_retry: Some(2),
+            tool_extensions: None,
         });
         let json = serde_json::to_string(&state).unwrap();
         assert!(json.contains("\"gate_retry\":2"), "{json}");
@@ -1473,6 +1815,7 @@ mod tests {
             stop: None,
             tool_silence: None,
             gate_retry: None,
+            tool_extensions: None,
         }
     }
 
@@ -1608,5 +1951,91 @@ mod tests {
             yaml.contains("resumed_from: \"20261201-120000-prev\"\n"),
             "{yaml}"
         );
+    }
+
+    #[test]
+    fn legacy_disk_low_status_loads_as_paused_with_infra_failure_kind() {
+        assert_eq!(RunStatus::Paused.exit_code(), 5);
+        assert_eq!(RunStatus::Paused.as_str(), "PAUSED");
+
+        let mut legacy = serde_json::to_value(sample_state(RunStatus::Error)).unwrap();
+        legacy["status"] = serde_json::json!("DISK_LOW");
+        legacy.as_object_mut().unwrap().remove("failure_kind");
+        let raw = serde_json::to_string(&legacy).unwrap();
+
+        let parsed = parse_state(&raw).expect("legacy DISK_LOW state must load");
+        assert_eq!(parsed.status, RunStatus::Paused);
+        assert_eq!(parsed.failure_kind, Some(FailureKind::Infra));
+
+        let direct: RunState = serde_json::from_str(&raw).expect("direct serde must normalize too");
+        assert_eq!(direct.status, RunStatus::Paused);
+        assert_eq!(direct.failure_kind, Some(FailureKind::Infra));
+
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        assert!(serialized.contains("\"status\":\"PAUSED\""), "{serialized}");
+        assert!(
+            serialized.contains("\"failure_kind\":\"infra\""),
+            "{serialized}"
+        );
+    }
+
+    #[test]
+    fn failure_kind_round_trips_in_state_and_result_receipts() {
+        assert_eq!(FailureKind::ToolTimeout.as_str(), "tool_timeout");
+        assert_eq!(FailureKind::ModelTimeout.as_str(), "model_timeout");
+        assert_eq!(FailureKind::Stalled.as_str(), "stalled");
+        assert_eq!(FailureKind::ScopeViolation.as_str(), "scope_violation");
+        assert_eq!(FailureKind::GateFailed.as_str(), "gate_failed");
+        assert_eq!(FailureKind::ReviewRejected.as_str(), "review_rejected");
+        assert_eq!(FailureKind::Infra.as_str(), "infra");
+        assert_eq!(FailureKind::Cancelled.as_str(), "cancelled");
+
+        let mut s = sample_state(RunStatus::Escalate);
+        s.failure_kind = Some(FailureKind::ScopeViolation);
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(
+            json.contains("\"failure_kind\":\"scope_violation\""),
+            "{json}"
+        );
+        assert_eq!(parse_state(&json).unwrap().failure_kind, s.failure_kind);
+
+        let receipt = build_result_receipt(&s, None);
+        assert_eq!(receipt.failure_kind, Some(FailureKind::ScopeViolation));
+        let receipt_json = format_result_json(&receipt);
+        assert!(
+            receipt_json.contains("\"failure_kind\": \"scope_violation\""),
+            "{receipt_json}"
+        );
+        let yaml = format_result_yaml(&receipt);
+        assert!(yaml.contains("failure_kind: scope_violation\n"), "{yaml}");
+
+        let pass = build_result_receipt(&sample_state(RunStatus::Pass), None);
+        assert_eq!(pass.failure_kind, None);
+        assert!(
+            !format_result_yaml(&pass).contains("failure_kind"),
+            "a PASS receipt must not expose a failure kind"
+        );
+        assert!(
+            !format_result_json(&pass).contains("failure_kind"),
+            "a PASS receipt must not expose a failure kind"
+        );
+    }
+
+    #[test]
+    fn stop_diagnostic_splits_open_tools_from_model_silence() {
+        let mut stop = wedged_stop();
+        assert!(stop.has_open_tool(), "running_tools names a tool");
+
+        stop.running_tools = Some(Vec::new());
+        stop.processes.clear();
+        assert!(!stop.has_open_tool(), "no tool and no late process");
+
+        stop.processes.push(StopProcess {
+            name: "late_tool.sh".into(),
+            age_ms: 100,
+            cpu_ms: 5,
+            after_last_output: true,
+        });
+        assert!(stop.has_open_tool(), "a late process hints at a tool");
     }
 }

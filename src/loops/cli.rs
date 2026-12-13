@@ -1,9 +1,10 @@
-use crate::config::CockpitPaths;
 use crate::config::CockpitConfig;
+use crate::config::CockpitPaths;
 use crate::herdr::HerdrClient;
-use crate::runtime::{Multiplexer, SpawnRequest};
 use crate::loops::agy_notice::{agy_gate, is_yes, workflow_uses_agy, AgyGate, AGY_NOTICE};
-use crate::loops::artifacts::MAX_ARTIFACT_BYTES;
+use crate::loops::artifacts::{
+    CAMPAIGN_CONTEXT_ARTIFACT, MAX_ARTIFACT_BYTES, MAX_CAMPAIGN_CONTEXT_BYTES,
+};
 use crate::loops::build_cache::{
     acquire_cache_lease, cargo_registry_src_dirs, clean_all_caches, clean_project_cache,
     detect_rustc_version, inspect_cache_status, project_id_for_git_dir, promote_from_overlay,
@@ -17,18 +18,19 @@ use crate::loops::caches::{
 };
 use crate::loops::config::{
     allow_unsandboxed_warning, build_cache_warning, check_home_ro_does_not_reach,
-    load_project_loops_config, parse_loops_config, BuildCacheConfig, BuildCachePromote,
-    DirtyTreeCheck, LoopsConfig, PreflightConfig, PreflightMode, ProjectCachesConfig,
-    RetentionConfig, SandboxConfig, DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_HEAVY,
+    effective_max_project_size_bytes, load_project_loops_config, parse_loops_config,
+    BuildCacheConfig, BuildCachePromote, DirtyTreeCheck, LoopsConfig, PreflightConfig,
+    PreflightMode, ProjectCachesConfig, RetentionConfig, RoutingConfig, SandboxConfig,
+    DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_HEAVY, DEFAULT_WARN_BEFORE_TIMEOUT_SECS,
 };
 use crate::loops::disk::{
     apply_on_finish_retention, check_min_free_disk, format_bytes_human, free_disk_bytes,
     measure_path_disk_usage, render_du_table, run_gc, GcActionKind, GcRunCandidate, LoopDuReport,
     RunDuEntry, SystemDiskSpaceProbe,
 };
-use crate::loops::heavy_queue::FlockHeavyQueue;
-use crate::loops::home_promote::{promote_home_downloads, prune_regenerable_home_overlay_dirs};
-use crate::loops::engine::{Engine, EngineConfig, EvidenceRecorder, ProcessStageRunner};
+use crate::loops::engine::{
+    Engine, EngineConfig, EvidenceRecorder, ExecutionMode, ProcessStageRunner,
+};
 use crate::loops::evidence::{
     compute_account_identity, compute_executable_identity, hex_decode_32, hex_encode,
     AccountIdentityInput, CliIdentity, EvidenceStore,
@@ -38,7 +40,13 @@ use crate::loops::free_check::{
     PiAccount, PlanAction, PlannedCheck, ProviderFreeOutcome, AGY_ABSENT_REASON,
     AGY_ABSENT_REASON_UNSANDBOXED,
 };
+use crate::loops::heavy_queue::FlockHeavyQueue;
+use crate::loops::home_promote::{promote_home_downloads, prune_regenerable_home_overlay_dirs};
+use crate::loops::infra::{self, InfraPause, InfraPauseSink, PauseLatch};
 use crate::loops::inspect::{build_logs_json, build_run_inspect, render_run_inspect_human};
+use crate::loops::live_watch::{
+    detect_running_tools, load_watch_config, read_log_tail, watch_loop, WatchOptions,
+};
 use crate::loops::models::{
     check_project_models_references, is_confirmed, load_project_models_from_repo, parse_use_flag,
     record_confirmation, resolve_workflow, write_default_in_toml_file, ModelChoice, ModelSource,
@@ -50,6 +58,7 @@ use crate::loops::preflight::{
 };
 use crate::loops::process::SystemClock;
 use crate::loops::report::render_report_with_secrets;
+use crate::loops::routing::{apply_auto_demote, RoutingNotice};
 use crate::loops::sandbox::{
     pi_managed_install, resolve_agy_credential, unsandboxed_agy_env, wrap_for_command,
     AgyCredentialSource, BuildCacheMount, BwrapSandbox, InheritedSandbox, NoSandbox, PiInstall,
@@ -57,11 +66,13 @@ use crate::loops::sandbox::{
 };
 use crate::loops::state::{
     build_result_receipt, format_result, format_result_json, format_result_yaml, load_state,
-    redact_loop_text, result_line_one, sanitize_single_line, CallerInfo, ResultReceipt, RunState,
-    RunStatus, Usage,
+    redact_loop_text, result_line_one, sanitize_single_line, CallerInfo, FailureKind,
+    ResultReceipt, ReworkMetrics, RunState, RunStatus, Usage,
 };
 use crate::loops::usage_report::{
-    compute_loop_stats, load_usage_reports, parse_since_ms, render_loop_stats_table, StatsGroupBy,
+    compute_cost_benefit, compute_loop_stats_with_filter, load_stats_runs, parse_since_ms,
+    parse_until_ms, render_cost_benefit_csv, render_cost_benefit_table, render_loop_stats_csv,
+    render_loop_stats_table, stop_kind_for_execution, StatsFilter, StatsGroupBy,
 };
 use crate::loops::watch::{
     current_process_identity, reconcile_run_state, LinuxProcTable, ProcTable, ENGINE_START_GRACE_MS,
@@ -74,7 +85,10 @@ use crate::loops::workflow::{
 };
 use crate::loops::workspace::{FrozenWorkspaceMeta, GitWorkspace, Workspace};
 use crate::model::{IpcOp, IpcRequest};
-use crate::orch::store::{LoopRunRecord, OrchStore};
+use crate::orch::store::{
+    LoopRunHistoryRecord, LoopRunRecord, LoopStageExecutionRecord, OrchStore,
+};
+use crate::runtime::{Multiplexer, SpawnRequest};
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
@@ -111,8 +125,15 @@ const OPENCODE_SHELL_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Subcommand)]
 pub enum LoopCommands {
-    /// Initialize .loops/ and ~/.config/tchelvis/loops.toml (preserves existing files)
-    Init,
+    /// Initialize <repo>/.loops/ (or ~/.config/tchelvis/loops.toml with --global)
+    Init {
+        /// Initialize only <repo>/.loops/ (default)
+        #[arg(long, conflicts_with = "global")]
+        local: bool,
+        /// Initialize ~/.config/tchelvis/loops.toml (and <repo>/.loops/ when inside a git repo)
+        #[arg(long, conflicts_with = "local")]
+        global: bool,
+    },
     /// Create a new loop in .loops/loops/<name>.toml
     New {
         /// Loop name ([a-z0-9-]+)
@@ -129,6 +150,9 @@ pub enum LoopCommands {
         /// List only currently active runs
         #[arg(long)]
         active: bool,
+        /// Include runs from every project (and orphan runs whose origin worktree is gone)
+        #[arg(long)]
+        all: bool,
     },
     /// Validate loop, config, models, and sandbox (no tokens spent unless --live)
     Check {
@@ -140,6 +164,9 @@ pub enum LoopCommands {
         /// Override CLI/model for a stage (stage=cli[:model])
         #[arg(long = "use")]
         use_overrides: Vec<String>,
+        /// Validate that the workflow providers expose the structured interactive protocol
+        #[arg(long)]
+        interactive: bool,
     },
     /// Inspect or configure models per loop and role
     #[command(args_conflicts_with_subcommands = true)]
@@ -179,6 +206,9 @@ pub enum LoopCommands {
         /// Override CLI/model for a stage (stage=cli[:model])
         #[arg(long = "use")]
         use_overrides: Vec<String>,
+        /// Run LLM stages as long-lived structured sessions (no PTY)
+        #[arg(long)]
+        interactive: bool,
         /// Start the engine in a Herdr terminal and return only the RUN_ID
         #[arg(long)]
         detach: bool,
@@ -194,6 +224,9 @@ pub enum LoopCommands {
         /// Extra commands to inject into the loop gate stage (repeatable)
         #[arg(long = "gate-cmd")]
         gate_cmds: Vec<String>,
+        /// Also run `[[gate.smoke]]` gates with scope = "integration_only"
+        #[arg(long)]
+        smoke: bool,
         /// Publica/commita a branch do loop apenas se o loop terminar em PASS
         #[arg(long)]
         commit_on_pass: bool,
@@ -201,10 +234,14 @@ pub enum LoopCommands {
         #[arg(long, hide = true)]
         run_id: Option<String>,
     },
-    /// Resume an unfinished run (ESCALATE, ERROR, STALLED, or CANCELLED) from its saved branch/state
+    /// Resume an unfinished run (ESCALATE, ERROR, STALLED, PAUSED, or CANCELLED) from its saved branch/state
     Resume {
-        /// Previous run ID
-        run_id: String,
+        /// Previous run ID (omit with --all-paused)
+        #[arg(required_unless_present = "all_paused", conflicts_with = "all_paused")]
+        run_id: Option<String>,
+        /// Clear resolved infrastructure pauses and resume every PAUSED run
+        #[arg(long)]
+        all_paused: bool,
         /// Number of extra cycles beyond the previous limit (conflicts with --max-cycles)
         #[arg(long, conflicts_with = "max_cycles")]
         extra_cycles: Option<u32>,
@@ -223,6 +260,9 @@ pub enum LoopCommands {
         /// Explicitly resume starting from this loop stage
         #[arg(long)]
         from_stage: Option<String>,
+        /// Run LLM stages as long-lived structured sessions (no PTY)
+        #[arg(long)]
+        interactive: bool,
         /// Start the engine in a Herdr terminal and return only the new RUN_ID
         #[arg(long)]
         detach: bool,
@@ -265,12 +305,39 @@ pub enum LoopCommands {
         /// Filter runs starting from this date (YYYY-MM-DD or RFC3339)
         #[arg(long)]
         since: Option<String>,
+        /// Filter runs starting up to this date (YYYY-MM-DD or RFC3339)
+        #[arg(long)]
+        until: Option<String>,
+        /// Filter by project root or project directory name
+        #[arg(long)]
+        project: Option<String>,
+        /// Filter by campaign ID
+        #[arg(long)]
+        campaign: Option<String>,
+        /// Filter by workflow name
+        #[arg(long)]
+        workflow: Option<String>,
+        /// Filter by model used in at least one stage
+        #[arg(long)]
+        model: Option<String>,
+        /// Filter by final status (PASS, ERROR, ESCALATE, CANCELLED, ...)
+        #[arg(long)]
+        status: Option<String>,
+        /// Filter by failure kind (tool_timeout, gate_failed, ...)
+        #[arg(long = "failure-kind")]
+        failure_kind: Option<String>,
         /// Grouping dimension
         #[arg(long, value_enum, default_value_t = StatsGroupByArg::Workflow)]
         by: StatsGroupByArg,
+        /// Show PASS rate, median duration, average cycles and average cost per PASS
+        #[arg(long = "cost-benefit")]
+        cost_benefit: bool,
         /// Output as JSON
-        #[arg(long)]
+        #[arg(long, conflicts_with = "csv")]
         json: bool,
+        /// Output as CSV
+        #[arg(long, conflicts_with = "json")]
+        csv: bool,
     },
     /// Show the logs of a run
     Logs {
@@ -288,6 +355,11 @@ pub enum LoopCommands {
         /// Run ID (optional; uses the most recent run if omitted)
         run_id: Option<String>,
     },
+    /// Follow a running loop live: active stage, tool, time budget and last log lines
+    Watch {
+        /// Run ID (optional; uses the most recent run if omitted)
+        run_id: Option<String>,
+    },
     /// Request cancellation of an in-progress run (SIGINT to the engine)
     Stop {
         /// Run ID (optional; if omitted, uses the single active run in the current repository)
@@ -300,6 +372,9 @@ pub enum LoopCommands {
         /// Confirm without interactive prompt
         #[arg(long)]
         yes: bool,
+        /// Also remove the run's structured records from orch.db
+        #[arg(long)]
+        purge: bool,
     },
     /// Warm the build cache for the current project by running configured warm_cmds
     Warm {
@@ -357,6 +432,10 @@ pub enum StatsGroupByArg {
     Workflow,
     Provider,
     Model,
+    #[value(name = "failure_kind", alias = "failure-kind")]
+    FailureKind,
+    Project,
+    Campaign,
 }
 
 impl From<StatsGroupByArg> for StatsGroupBy {
@@ -365,6 +444,9 @@ impl From<StatsGroupByArg> for StatsGroupBy {
             StatsGroupByArg::Workflow => Self::Workflow,
             StatsGroupByArg::Provider => Self::Provider,
             StatsGroupByArg::Model => Self::Model,
+            StatsGroupByArg::FailureKind => Self::FailureKind,
+            StatsGroupByArg::Project => Self::Project,
+            StatsGroupByArg::Campaign => Self::Campaign,
         }
     }
 }
@@ -405,6 +487,10 @@ fn default_frozen_max_heavy() -> u32 {
     DEFAULT_MAX_HEAVY
 }
 
+fn default_warn_before_timeout_secs() -> u64 {
+    DEFAULT_WARN_BEFORE_TIMEOUT_SECS
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct FrozenRunConfig {
     run_id: String,
@@ -427,6 +513,12 @@ struct FrozenRunConfig {
     workspace: FrozenWorkspaceMeta,
     /// `PATH` the CLIs were verified with: a Herdr terminal has its own.
     path: Option<String>,
+    #[serde(default)]
+    execution_mode: ExecutionMode,
+    #[serde(default = "default_warn_before_timeout_secs")]
+    warn_before_timeout_secs: u64,
+    #[serde(default)]
+    expected_build_secs: Option<u64>,
     #[serde(default)]
     start_cycle: Option<u32>,
     #[serde(default)]
@@ -453,6 +545,8 @@ struct FrozenRunConfig {
     max_heavy: u32,
     #[serde(default)]
     inherited_caches: bool,
+    #[serde(default)]
+    routing_notices: Vec<RoutingNotice>,
 }
 
 struct TempDirGuard(PathBuf);
@@ -783,6 +877,94 @@ fn read_regular_bytes_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>>
     Ok(buf)
 }
 
+/// Directory holding a ticket's feature files, taken from its source markdown path.
+fn feature_context_dir(ticket: &crate::tickets::TicketRecord) -> Option<PathBuf> {
+    ticket
+        .source_path
+        .as_deref()
+        .and_then(|src| Path::new(src).parent())
+        .filter(|dir| dir.is_dir())
+        .map(Path::to_path_buf)
+}
+
+/// Renders the shared context of a feature: `_common.md` plus sibling files whose
+/// frontmatter declares `kind: context`. Underscore-prefixed files are never tickets.
+fn collect_campaign_context(feature_dir: &Path) -> Result<Option<String>> {
+    if !feature_dir.is_dir() {
+        return Ok(None);
+    }
+    let mut parts: Vec<(String, String)> = Vec::new();
+    let common = feature_dir.join("_common.md");
+    if common.symlink_metadata().is_ok() {
+        let content = read_regular_file_nofollow(&common, MAX_CAMPAIGN_CONTEXT_BYTES)
+            .with_context(|| format!("falha ao ler contexto compartilhado {}", common.display()))?;
+        parts.push(("_common.md".to_string(), content));
+    }
+
+    let mut candidates: Vec<PathBuf> = fs::read_dir(feature_dir)
+        .with_context(|| {
+            format!(
+                "falha ao listar diretório da feature {}",
+                feature_dir.display()
+            )
+        })?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().and_then(|e| e.to_str()) == Some("md")
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !n.starts_with('_'))
+        })
+        .collect();
+    candidates.sort();
+
+    for path in candidates {
+        // A regular ticket that cannot be read is not context: leave it to `ticket sync`.
+        let Ok(raw) = read_regular_file_nofollow(&path, MAX_CAMPAIGN_CONTEXT_BYTES) else {
+            continue;
+        };
+        if !crate::tickets::markdown::declares_shared_context(&raw) {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("context.md")
+            .to_string();
+        parts.push((name, raw));
+    }
+
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let mut rendered = String::from("# Contexto compartilhado da feature\n\n");
+    for (name, content) in parts {
+        let _ = writeln!(rendered, "## {name}\n\n{}\n", content.trim_end());
+    }
+    if rendered.len() > MAX_CAMPAIGN_CONTEXT_BYTES {
+        bail!(
+            "contexto compartilhado da feature excede o limite de {MAX_CAMPAIGN_CONTEXT_BYTES} bytes"
+        );
+    }
+    Ok(Some(rendered))
+}
+
+/// Writes the feature's shared context into the run directory so every stage receives it.
+/// Returns `true` when a `campaign-context.md` artifact was created.
+fn write_campaign_context(run_dir: &Path, ticket: &crate::tickets::TicketRecord) -> Result<bool> {
+    let Some(feature_dir) = feature_context_dir(ticket) else {
+        return Ok(false);
+    };
+    let Some(context) = collect_campaign_context(&feature_dir)? else {
+        return Ok(false);
+    };
+    write_private_atomic(&run_dir.join(CAMPAIGN_CONTEXT_ARTIFACT), context.as_bytes())
+        .with_context(|| "falha ao gravar campaign-context.md")?;
+    Ok(true)
+}
+
 fn ensure_dir_no_symlink(root: &Path, segments: &[&str]) -> Result<PathBuf> {
     let mut cur = root.to_path_buf();
     for seg in segments {
@@ -998,13 +1180,14 @@ fn load_roles_for_workflow(
 }
 
 fn build_sandbox(cfg: &LoopsConfig, paths: &CockpitPaths) -> Box<dyn Sandbox + Sync> {
-    let build_cache = (cfg.build_cache.enabled && matches!(cfg.sandbox, SandboxConfig::Bwrap { .. }))
-        .then(|| BuildCacheMount {
-            env_var: cfg.build_cache.env.clone(),
-            mount_point: PathBuf::from(BUILD_CACHE_MOUNT_POINT),
-            lower_dir: None,
-            overlay_root: None,
-        });
+    let build_cache = (cfg.build_cache.enabled
+        && matches!(cfg.sandbox, SandboxConfig::Bwrap { .. }))
+    .then(|| BuildCacheMount {
+        env_var: cfg.build_cache.env.clone(),
+        mount_point: PathBuf::from(BUILD_CACHE_MOUNT_POINT),
+        lower_dir: None,
+        overlay_root: None,
+    });
     sandbox_from_config_with_build_cache(&cfg.sandbox, &cfg.env_pass, paths, None, build_cache)
 }
 
@@ -1024,7 +1207,14 @@ fn sandbox_from_config_with_build_cache(
     overlay_root: Option<PathBuf>,
     build_cache: Option<BuildCacheMount>,
 ) -> Box<dyn Sandbox + Sync> {
-    sandbox_from_config_full(sandbox, env_pass, paths, overlay_root, build_cache, Vec::new())
+    sandbox_from_config_full(
+        sandbox,
+        env_pass,
+        paths,
+        overlay_root,
+        build_cache,
+        Vec::new(),
+    )
 }
 
 fn sandbox_from_config_full(
@@ -1785,6 +1975,30 @@ impl EvidenceRecorder for StoreEvidenceRecorder {
     }
 }
 
+struct StoreInfraPauseSink {
+    db_path: PathBuf,
+}
+
+impl InfraPauseSink for StoreInfraPauseSink {
+    fn record(&self, pause: &InfraPause, state: &RunState, now_ms: i64) {
+        let Ok(store) = OrchStore::open(&self.db_path) else {
+            return;
+        };
+        let latch = PauseLatch::from_pause(pause, now_ms, Some(state.run_id.clone()));
+        let _ = store.record_infra_pause(&latch);
+        let Ok(Some(stored)) = store.get_infra_pause(&latch.scope) else {
+            return;
+        };
+        let caller = state.caller.as_ref();
+        let _ = store.notify_infra_pause(
+            &stored,
+            caller.map(|c| c.terminal.as_str()),
+            caller.map(|c| c.created_ms),
+            now_ms,
+        );
+    }
+}
+
 fn collect_extra_secrets(opencode_api_key: Option<&str>) -> Vec<String> {
     let mut secrets = Vec::new();
     if let Some(k) = opencode_api_key {
@@ -2082,7 +2296,41 @@ fn init_loops_config_with_confirm(
     }
 }
 
-fn cmd_init(paths: &CockpitPaths) -> Result<(), LoopError> {
+fn init_repo_loops(repo: &Path) -> Result<(), LoopError> {
+    let _ =
+        ensure_dir_no_symlink(repo, &[".loops"]).map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let wf_dir = ensure_dir_no_symlink(repo, &[".loops", "loops"])
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let roles_dir = ensure_dir_no_symlink(repo, &[".loops", "roles"])
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let runs_dir = ensure_dir_no_symlink(repo, &[".loops", "runs"])
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    for seg in ["workflows", "tickets"] {
+        let _ = ensure_dir_no_symlink(repo, &[".loops", seg])
+            .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    }
+
+    let _ = write_if_absent_nofollow(&runs_dir.join(".gitignore"), "*\n", 0o644)
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let _ = init_usage_dir(repo)?;
+
+    for (name, content) in PRESET_WORKFLOWS {
+        let p = wf_dir.join(format!("{name}.toml"));
+        let _ = write_if_absent_nofollow(&p, content, 0o644)
+            .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    }
+    for (name, content) in DEFAULT_ROLES {
+        let p = roles_dir.join(format!("{name}.md"));
+        let _ = write_if_absent_nofollow(&p, content, 0o644)
+            .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    }
+    Ok(())
+}
+
+fn init_global_config(
+    paths: &CockpitPaths,
+    confirm: impl FnOnce(&Path) -> bool,
+) -> Result<LoopsConfigInitOutcome, LoopError> {
     fs::create_dir_all(&paths.config_dir).map_err(|e| {
         LoopError::err(format!(
             "falha ao criar {}: {e:#}",
@@ -2090,7 +2338,7 @@ fn cmd_init(paths: &CockpitPaths) -> Result<(), LoopError> {
         ))
     })?;
     let global_cfg = paths.config_dir.join("loops.toml");
-    let outcome = init_loops_config_with_confirm(&global_cfg, prompt_overwrite_loops_config)
+    let outcome = init_loops_config_with_confirm(&global_cfg, confirm)
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
 
     match outcome {
@@ -2110,42 +2358,62 @@ fn cmd_init(paths: &CockpitPaths) -> Result<(), LoopError> {
             println!("Kept: {}", global_cfg.display());
         }
     }
+    Ok(outcome)
+}
 
-    if let Some(repo) = try_find_git_repo_root() {
-        let _ = ensure_dir_no_symlink(&repo, &[".loops"])
-            .map_err(|e| LoopError::err(format!("{e:#}")))?;
-        let wf_dir = ensure_dir_no_symlink(&repo, &[".loops", "loops"])
-            .map_err(|e| LoopError::err(format!("{e:#}")))?;
-        let roles_dir = ensure_dir_no_symlink(&repo, &[".loops", "roles"])
-            .map_err(|e| LoopError::err(format!("{e:#}")))?;
-        let runs_dir = ensure_dir_no_symlink(&repo, &[".loops", "runs"])
-            .map_err(|e| LoopError::err(format!("{e:#}")))?;
-
-        let gitignore = runs_dir.join(".gitignore");
-        let _ = write_if_absent_nofollow(&gitignore, "*\n", 0o644)
-            .map_err(|e| LoopError::err(format!("{e:#}")))?;
-
-        let _ = init_usage_dir(&repo)?;
-
-        for (name, content) in PRESET_WORKFLOWS {
-            let p = wf_dir.join(format!("{name}.toml"));
-            let _ = write_if_absent_nofollow(&p, content, 0o644)
-                .map_err(|e| LoopError::err(format!("{e:#}")))?;
+fn cmd_init_with(
+    paths: &CockpitPaths,
+    global: bool,
+    repo: Option<PathBuf>,
+    confirm: impl FnOnce(&Path) -> bool,
+) -> Result<(), LoopError> {
+    if global {
+        init_global_config(paths, confirm)?;
+        match repo {
+            Some(repo) => {
+                init_repo_loops(&repo)?;
+                println!(
+                    "Inicializado repositório: {}",
+                    repo.join(".loops").display()
+                );
+            }
+            None => {
+                println!(
+                    "Fora de um repositório git: apenas a configuração global foi verificada."
+                );
+            }
         }
-        for (name, content) in DEFAULT_ROLES {
-            let p = roles_dir.join(format!("{name}.md"));
-            let _ = write_if_absent_nofollow(&p, content, 0o644)
-                .map_err(|e| LoopError::err(format!("{e:#}")))?;
-        }
-        println!(
-            "Inicializado repositório: {}",
-            repo.join(".loops").display()
-        );
-    } else {
-        println!("Fora de um repositório git: apenas a configuração global foi verificada.");
+        return Ok(());
     }
 
+    let repo = repo.ok_or_else(|| {
+        LoopError::usage(
+            "diretório atual não está dentro de um repositório git (use --global para configurar apenas ~/.config/tchelvis/loops.toml)",
+        )
+    })?;
+    init_repo_loops(&repo)?;
+    println!(
+        "Inicializado repositório: {}",
+        repo.join(".loops").display()
+    );
+
+    let global_cfg = paths.config_dir.join("loops.toml");
+    if fs::symlink_metadata(&global_cfg).is_err() {
+        println!(
+            "Aviso: {} não existe; rode 'tchelvis loop init --global' para criá-lo.",
+            global_cfg.display()
+        );
+    }
     Ok(())
+}
+
+fn cmd_init(paths: &CockpitPaths, global: bool) -> Result<(), LoopError> {
+    cmd_init_with(
+        paths,
+        global,
+        try_find_git_repo_root(),
+        prompt_overwrite_loops_config,
+    )
 }
 
 fn cmd_new(paths: &CockpitPaths, name: &str, stages: &[String]) -> Result<(), LoopError> {
@@ -2276,7 +2544,7 @@ fn collect_workflow_catalog(
     Ok(catalog)
 }
 
-fn cmd_list(paths: &CockpitPaths, runs: bool, active: bool) -> Result<(), LoopError> {
+fn cmd_list(paths: &CockpitPaths, runs: bool, active: bool, all: bool) -> Result<(), LoopError> {
     if runs || active {
         let empty_msg = if active {
             "Nenhum loop em execução."
@@ -2294,23 +2562,19 @@ fn cmd_list(paths: &CockpitPaths, runs: bool, active: bool) -> Result<(), LoopEr
             .map_err(|e| LoopError::err(format!("{e:#}")))?;
         if active {
             items.retain(is_active);
+        } else if !all {
+            // Without `--all`, scope the list to the current project when inside a git repo.
+            if let Some(repo) = try_find_git_repo_root() {
+                items.retain(|rec| run_belongs_to_repo(rec, &repo));
+            }
         }
+        items.sort_by_key(|rec| std::cmp::Reverse(rec.created_at_ms));
         if items.is_empty() {
             println!("{empty_msg}");
             return Ok(());
         }
         for rec in items {
-            let notify_note = if rec.notify_state == "undelivered" {
-                " [aviso não entregue]"
-            } else if rec.notify_state == "pending" {
-                " [aviso pendente]"
-            } else {
-                ""
-            };
-            println!(
-                "{}\t{}\t{}{}",
-                rec.run_id, rec.workflow, rec.status, notify_note
-            );
+            println!("{}", format_run_list_line(&rec));
         }
         return Ok(());
     }
@@ -2336,6 +2600,44 @@ fn cmd_list(paths: &CockpitPaths, runs: bool, active: bool) -> Result<(), LoopEr
         println!("{name}\t[{origin_label}]{desc}");
     }
     Ok(())
+}
+
+fn format_run_list_line(rec: &LoopRunRecord) -> String {
+    let notify_note = if rec.notify_state == "undelivered" {
+        " [aviso não entregue]"
+    } else if rec.notify_state == "pending" {
+        " [aviso pendente]"
+    } else {
+        ""
+    };
+    let orphan_note = if run_dir_missing(Path::new(&rec.dir)) {
+        " [órfã: worktree ausente]"
+    } else {
+        ""
+    };
+    format!(
+        "{}\t{}\t{}{}{}",
+        rec.run_id, rec.workflow, rec.status, notify_note, orphan_note
+    )
+}
+
+/// Project root that owns a run, derived from `<repo>/.loops/runs/<run_id>`.
+fn project_root_from_run_dir(dir: &str) -> Option<PathBuf> {
+    let dir = Path::new(dir);
+    let runs = dir.parent()?;
+    if runs.file_name()? != "runs" {
+        return None;
+    }
+    let loops = runs.parent()?;
+    if loops.file_name()? != ".loops" {
+        return None;
+    }
+    let root = loops.parent()?;
+    Some(fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()))
+}
+
+fn run_belongs_to_repo(rec: &LoopRunRecord, repo: &Path) -> bool {
+    project_root_from_run_dir(&rec.dir).is_some_and(|root| root == repo)
 }
 
 fn parse_use_overrides(raw_flags: &[String]) -> Result<Vec<(String, ModelChoice)>, LoopError> {
@@ -2601,11 +2903,14 @@ fn auth_loops_config(paths: &CockpitPaths) -> Result<LoopsConfig, LoopError> {
             defaults: RoleDefaults::default(),
             preflight: PreflightConfig::default(),
             agy_warning: true,
+            warn_before_timeout_secs: DEFAULT_WARN_BEFORE_TIMEOUT_SECS,
             dirty_tree_policy: crate::loops::config::DirtyTreePolicy::default(),
             dirty_tree_ignore: crate::loops::config::DEFAULT_DIRTY_TREE_IGNORE
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
+            routing: crate::loops::config::RoutingConfig::default(),
+            gate: crate::loops::smoke::GateConfig::default(),
         }),
         Err(e) => Err(LoopError::usage(format!("{e:#}"))),
     }
@@ -2803,9 +3108,7 @@ async fn cmd_auth(paths: &CockpitPaths, action: Option<AuthSubcommand>) -> Resul
                     first_message: String::new(),
                 })
                 .await
-                .map_err(|e| {
-                    LoopError::err(format!("falha ao abrir terminal de login: {e:#}"))
-                })?;
+                .map_err(|e| LoopError::err(format!("falha ao abrir terminal de login: {e:#}")))?;
             println!("Terminal de login aberto para '{cli}': {}", term.id);
             if agy_loop_login {
                 println!(
@@ -2986,11 +3289,110 @@ fn check_header(workflow: &str, kind: &str) -> String {
     format!("Workflow '{workflow}' válido (sandbox: {kind}).")
 }
 
+fn interactive_providers(wf: &Workflow) -> Vec<Provider> {
+    let mut providers = BTreeSet::new();
+    for stage in &wf.stages {
+        if stage.is_command() {
+            continue;
+        }
+        if let Some(provider) = stage.provider {
+            providers.insert(provider);
+        }
+        // A fallback or a later escalation can switch the stage to another provider
+        // mid-run, so the preflight must validate those CLIs before spending tokens.
+        for choice in &stage.fallback {
+            providers.insert(choice.provider);
+        }
+        for escalation in &stage.escalate {
+            providers.insert(escalation.choice.provider);
+        }
+    }
+    providers.into_iter().collect()
+}
+
+fn ensure_interactive_support_with<F>(wf: &Workflow, mut probe: F) -> Result<()>
+where
+    F: FnMut(Provider) -> Result<()>,
+{
+    for provider in interactive_providers(wf) {
+        probe(provider).with_context(|| {
+            format!(
+                "provider '{}' não expõe o protocolo estruturado necessário ao modo interativo",
+                provider.as_str()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn ensure_interactive_support(wf: &Workflow) -> Result<()> {
+    ensure_interactive_support_with(wf, crate::loops::interactive::check_interactive_support)
+}
+
+/// Merges `[[gate.smoke]]` from `.loops/config.toml` into the loop's own gates. A loop entry with
+/// the same name wins so a repository can override a project default.
+fn merge_smoke_gates(
+    workflow: &mut crate::loops::workflow::Workflow,
+    gate: &crate::loops::smoke::GateConfig,
+) {
+    for candidate in &gate.smoke {
+        if !workflow
+            .smoke_gates
+            .iter()
+            .any(|existing| existing.name == candidate.name)
+        {
+            workflow.smoke_gates.push(candidate.clone());
+        }
+    }
+}
+
+/// Human-readable diagnostics for `tchelvis loop check`.
+fn smoke_check_lines(workflow: &crate::loops::workflow::Workflow) -> Vec<String> {
+    if workflow.smoke_gates.is_empty() {
+        return Vec::new();
+    }
+    let caps = crate::loops::smoke::DisplayCapabilities::detect();
+    let mut lines = Vec::new();
+    for gate in &workflow.smoke_gates {
+        let mode = match &gate.mode {
+            crate::loops::smoke::SmokeMode::Cmd { .. } => "cmd".to_string(),
+            crate::loops::smoke::SmokeMode::Service { .. } => "start_cmd+health_cmd".to_string(),
+        };
+        if gate.display == crate::loops::smoke::SmokeDisplay::Virtual {
+            let (ok, detail) = caps.diagnose();
+            if ok {
+                lines.push(format!(
+                    "  {} ({}): {} — display virtual ok ({detail})",
+                    gate.name,
+                    mode,
+                    gate.scope.as_str()
+                ));
+            } else {
+                lines.push(format!(
+                    "  {} ({}): {} — FALHA: {detail}",
+                    gate.name,
+                    mode,
+                    gate.scope.as_str()
+                ));
+            }
+        } else {
+            lines.push(format!(
+                "  {} ({}): {}",
+                gate.name,
+                mode,
+                gate.scope.as_str()
+            ));
+        }
+    }
+    lines
+}
+
 fn cmd_check(
     paths: &CockpitPaths,
     workflow_name: &str,
     live: bool,
     use_overrides_raw: &[String],
+    interactive: bool,
 ) -> Result<(), LoopError> {
     let repo = try_find_git_repo_root();
 
@@ -3013,7 +3415,7 @@ fn cmd_check(
         }
         None => None,
     };
-    let resolution = resolve_workflow(
+    let mut resolution = resolve_workflow(
         unresolved,
         origin,
         &use_overrides,
@@ -3021,6 +3423,12 @@ fn cmd_check(
         &cfg.defaults,
     )
     .map_err(|errs| LoopError::usage(errs.join("\n")))?;
+    if interactive {
+        ensure_interactive_support(&resolution.workflow)
+            .map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    }
+    merge_smoke_gates(&mut resolution.workflow, &cfg.gate);
+    let smoke_diagnostics = smoke_check_lines(&resolution.workflow);
     let opencode_key = opencode_key_for(&resolution.workflow);
     let extra = collect_extra_secrets(opencode_key.as_deref());
     let pi_install = pi_managed_install(&paths.home_dir, std::env::var_os("PATH").as_deref());
@@ -3186,6 +3594,12 @@ fn cmd_check(
         println!("Exposições do sandbox:");
         for exp in &exposures {
             println!("  - {exp}");
+        }
+    }
+    if !smoke_diagnostics.is_empty() {
+        println!("Gate smoke:");
+        for line in &smoke_diagnostics {
+            println!("{line}");
         }
     }
     println!("Modelos resolvidos:");
@@ -3768,11 +4182,13 @@ async fn cmd_run(
     strict: bool,
     max_cycles: Option<u32>,
     use_overrides_raw: Vec<String>,
+    interactive: bool,
     detach: bool,
     caller_flag: Option<String>,
     verbose: bool,
     ticket_id: Option<String>,
     cli_gate_cmds: Vec<String>,
+    smoke: bool,
     commit_on_pass: bool,
     forced_run_id: Option<String>,
 ) -> Result<i32, LoopError> {
@@ -3783,6 +4199,14 @@ async fn cmd_run(
         if !(1..=20).contains(&mc) {
             return Err(LoopError::usage("--max-cycles deve ficar entre 1 e 20"));
         }
+    }
+
+    // A global latch (disk/sandbox/network) refuses the dispatch before any lookup, workspace, or
+    // token spend. Provider latches are checked once the workflow tells us which providers it uses.
+    {
+        let store =
+            OrchStore::open(&paths.orch_db_file()).map_err(|e| LoopError::err(format!("{e:#}")))?;
+        ensure_no_infra_pause(&store, &[])?;
     }
 
     let bound_ticket = if let Some(ref tid) = ticket_id {
@@ -3840,12 +4264,25 @@ async fn cmd_run(
         return Err(LoopError::usage("a tarefa (prompt) não pode estar vazia"));
     }
 
-    let parsed_input_fm = if input_file.is_some() {
+    let parsed_input_fm = if input_file.is_some() || bound_ticket.is_some() {
         crate::tickets::markdown::parse_ticket_markdown(&input_prompt)
             .ok()
             .map(|p| p.frontmatter)
     } else {
         None
+    };
+    let is_integration_ticket = parsed_input_fm
+        .as_ref()
+        .and_then(|fm| fm.kind.as_deref())
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("integration"));
+    let run_smoke = smoke || is_integration_ticket;
+    let expected_build_secs = parsed_input_fm
+        .as_ref()
+        .and_then(|fm| fm.expected_build_secs);
+    let execution_mode = if interactive {
+        ExecutionMode::Interactive
+    } else {
+        ExecutionMode::Headless
     };
 
     let workflow_name = workflow_arg
@@ -3863,9 +4300,7 @@ async fn cmd_run(
                 .filter(|w| !w.trim().is_empty())
         })
         .ok_or_else(|| {
-            LoopError::usage(
-                "informe <workflow> ou defina 'workflow:' / 'loop_profile:' no ticket",
-            )
+            LoopError::usage("informe <workflow> ou defina 'workflow:' / 'loop_profile:' no ticket")
         })?;
 
     let mut effective_gate_cmds: Vec<String> = Vec::new();
@@ -3955,8 +4390,14 @@ async fn cmd_run(
             resolution.workflow.name
         );
     }
+    merge_smoke_gates(&mut resolution.workflow, &cfg.gate);
+    resolution.workflow.run_smoke = run_smoke;
     if commit_on_pass {
         resolution.workflow.commit_on_pass = true;
+    }
+    if execution_mode.is_interactive() {
+        ensure_interactive_support(&resolution.workflow)
+            .map_err(|e| LoopError::usage(format!("{e:#}")))?;
     }
     // What is confirmed is the repository's choices, the same ones `models confirm` records,
     // whatever `--use` replaces in this run.
@@ -3964,6 +4405,12 @@ async fn cmd_run(
 
     let roles = load_roles_for_workflow(&resolution.workflow, Some(&repo), paths)
         .map_err(|e| LoopError::usage(format!("{e:#}")))?;
+
+    {
+        let store =
+            OrchStore::open(&paths.orch_db_file()).map_err(|e| LoopError::err(format!("{e:#}")))?;
+        ensure_no_infra_pause(&store, &infra::providers_in_workflow(&resolution.workflow))?;
+    }
 
     let mut run_id = forced_run_id.clone().unwrap_or_else(generate_run_id);
     while repo.join(".loops/runs").join(&run_id).exists()
@@ -4005,16 +4452,8 @@ async fn cmd_run(
     // A foreground run without --caller / TCHELVIS_CALLER prints its result: there is nobody to wake.
     let caller = resolve_caller_info(paths, caller_flag.as_deref(), detach).await?;
 
-    if let Some(min_free) = cfg.retention.min_free_disk_bytes {
-        check_min_free_disk(&SystemDiskSpaceProbe, &paths.state_dir, min_free)
-            .map_err(|e| LoopError::disk_low(e.to_string()))?;
-    }
-
     // Check max_concurrent in orch.db
-    if let Some(min_free) = cfg.retention.min_free_disk_bytes {
-        check_min_free_disk(&SystemDiskSpaceProbe, &paths.state_dir, min_free)
-            .map_err(|e| LoopError::disk_low(e.to_string()))?;
-    }
+    check_dispatch_disk_gate(paths, &cfg, 1)?;
 
     let store =
         OrchStore::open(&paths.orch_db_file()).map_err(|e| LoopError::err(format!("{e:#}")))?;
@@ -4120,6 +4559,32 @@ async fn cmd_run(
     // 4. Read-only git check BEFORE preflight so dirty repo runs zero CLIs
     let project_cfg = crate::loops::config::load_project_loops_config(&repo)
         .map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    check_project_size_quota(paths, &cfg.retention, &repo, project_cfg.as_ref())?;
+    let routing_cfg: RoutingConfig = project_cfg
+        .as_ref()
+        .and_then(|p| p.routing.clone())
+        .unwrap_or_else(|| cfg.routing.clone());
+    routing_cfg
+        .validate()
+        .map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    let routing_notices = if routing_cfg.auto_demote {
+        let store =
+            OrchStore::open(&paths.orch_db_file()).map_err(|e| LoopError::err(format!("{e:#}")))?;
+        let notices = apply_auto_demote(
+            &mut resolution.workflow,
+            &routing_cfg,
+            &store,
+            &repo.to_string_lossy(),
+            unix_now_ms(),
+        )
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+        for notice in &notices {
+            eprintln!("aviso de roteamento: {}", notice.message());
+        }
+        notices
+    } else {
+        Vec::new()
+    };
     let dirty_check = if from_ref.is_some() && !strict {
         DirtyTreeCheck::FromHead
     } else {
@@ -4193,6 +4658,9 @@ async fn cmd_run(
         .with_cache_paths(cache_paths);
     let ws_meta = ws.to_frozen();
     let base_commit = ws.base_commit().to_string();
+    if let Some(ref ticket) = bound_ticket {
+        write_campaign_context(&run_dir, ticket).map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    }
     let project_id = project_id_for_git_dir(&ws_meta.main_git_dir).ok();
     let (frozen_build_cache, frozen_build_cache_project_id) =
         if cfg.build_cache.enabled && matches!(cfg.sandbox, SandboxConfig::Bwrap { .. }) {
@@ -4222,6 +4690,9 @@ async fn cmd_run(
         evidence_salt: Some(hex_encode(&frozen_salt)),
         workspace: ws_meta,
         path: std::env::var("PATH").ok(),
+        execution_mode,
+        warn_before_timeout_secs: cfg.warn_before_timeout_secs,
+        expected_build_secs,
         start_cycle: None,
         start_stage: None,
         resumed_from: None,
@@ -4235,6 +4706,7 @@ async fn cmd_run(
         retention: cfg.retention.clone(),
         max_heavy: cfg.max_heavy,
         inherited_caches: false,
+        routing_notices: routing_notices.clone(),
     };
     let frozen_bytes = serde_json::to_vec_pretty(&frozen)
         .map_err(|e| LoopError::err(format!("falha ao serializar frozen.json: {e:#}")))?;
@@ -4490,8 +4962,359 @@ fn render_resume_md(
     out
 }
 
+/// Moves the ticket link from a resumed parent run to its child, so the child's final result is
+/// recorded against the ticket instead of leaving it stuck in `running`.
+fn relink_resumed_ticket(
+    store: &OrchStore,
+    parent_run_id: &str,
+    new_run_id: &str,
+    ws_path: &str,
+    now_ms: i64,
+) {
+    if let Ok(Some(ticket_id)) = store.ticket_id_for_loop_run(parent_run_id) {
+        let _ = store.link_ticket_loop(&ticket_id, new_run_id, Some(ws_path), now_ms);
+    }
+}
+
+fn paused_resume_candidates(store: &OrchStore) -> Result<Vec<LoopRunRecord>, LoopError> {
+    let mut candidates = Vec::new();
+    for rec in store
+        .list_loops()
+        .map_err(|e| LoopError::err(format!("{e:#}")))?
+    {
+        if rec.status != "PAUSED" || is_active(&rec) {
+            continue;
+        }
+        if store
+            .is_loop_resumed(&rec.run_id)
+            .map_err(|e| LoopError::err(format!("{e:#}")))?
+        {
+            continue;
+        }
+        candidates.push(rec);
+    }
+    Ok(candidates)
+}
+
+/// Refuses a new dispatch as soon as an applicable latch exists, before any workspace, sandbox, or
+/// model call is created. `providers` may be empty for the early global-only check.
+fn ensure_no_infra_pause(store: &OrchStore, providers: &[Provider]) -> Result<(), LoopError> {
+    let pauses = store
+        .list_infra_pauses()
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    if let Some(pause) = infra::blocking_pause(&pauses, providers) {
+        return Err(LoopError::err(infra::refusal_message(pause)));
+    }
+    Ok(())
+}
+
+/// Disk preflight for a dispatch wave. Without history it uses the conservative per-run estimate.
+fn check_dispatch_disk_gate(
+    paths: &CockpitPaths,
+    cfg: &LoopsConfig,
+    parallelism: u32,
+) -> Result<(), LoopError> {
+    let min_free = cfg.retention.min_free_disk_bytes.unwrap_or(0);
+    infra::check_disk_preflight(
+        &SystemDiskSpaceProbe,
+        &paths.state_dir,
+        min_free,
+        None,
+        parallelism,
+    )
+    .map_err(|e| LoopError::disk_low(e.to_string()))?;
+    Ok(())
+}
+
+/// Clears the latches that the preflight actually covered, then returns the runs that were paused
+/// at that moment. Re-listing keeps a concurrent pause from being silently resumed, and clearing
+/// by scope leaves any latch opened after the preflight in place until it is checked too.
+fn prepare_all_paused_resume(
+    store: &OrchStore,
+    latches: &[PauseLatch],
+) -> Result<(usize, Vec<LoopRunRecord>), LoopError> {
+    let candidates = paused_resume_candidates(store)?;
+    let mut cleared = 0;
+    for latch in latches {
+        if store
+            .clear_infra_pause(&latch.scope)
+            .map_err(|e| LoopError::err(format!("{e:#}")))?
+        {
+            cleared += 1;
+        }
+    }
+    Ok((cleared, candidates))
+}
+
+fn paused_workflows(candidates: &[LoopRunRecord]) -> Vec<crate::loops::workflow::Workflow> {
+    candidates
+        .iter()
+        .filter_map(|rec| {
+            let raw = fs::read_to_string(Path::new(&rec.dir).join("frozen.json")).ok()?;
+            serde_json::from_str::<FrozenRunConfig>(&raw)
+                .ok()
+                .map(|frozen| frozen.workflow)
+        })
+        .collect()
+}
+
+/// Probe targets for provider-scoped latches, so a resume validates the credentials that caused the
+/// pause even when no paused run still carries that workflow. Global latches are already covered by
+/// the disk and sandbox checks.
+fn latch_probe_targets(latches: &[PauseLatch]) -> Vec<ProbeTarget> {
+    let mut targets: Vec<ProbeTarget> = Vec::new();
+    for latch in latches {
+        let Some(raw) = latch
+            .provider
+            .as_deref()
+            .or_else(|| latch.scope.strip_prefix("provider:"))
+        else {
+            continue;
+        };
+        let Ok(provider) = raw.parse::<Provider>() else {
+            continue;
+        };
+        if targets.iter().any(|t| t.choice.provider == provider) {
+            continue;
+        }
+        targets.push(ProbeTarget {
+            choice: ModelChoice {
+                provider,
+                model: None,
+            },
+            stage_ids: Vec::new(),
+        });
+    }
+    targets
+}
+
+fn preflight_all_paused(
+    paths: &CockpitPaths,
+    cfg: &LoopsConfig,
+    candidates: &[LoopRunRecord],
+    latches: &[PauseLatch],
+) -> Result<(), LoopError> {
+    let parallelism = u32::try_from(candidates.len()).unwrap_or(u32::MAX).max(1);
+    let samples = candidates.iter().filter_map(|rec| {
+        let run_state_dir = paths.state_dir.join("loops").join(&rec.run_id);
+        let stats = measure_path_disk_usage(&run_state_dir);
+        (stats.disk_bytes > 0).then_some(stats.disk_bytes)
+    });
+    let average_disk = infra::average_disk_per_run_bytes(samples);
+    let min_free = cfg.retention.min_free_disk_bytes.unwrap_or(0);
+    infra::check_disk_preflight(
+        &SystemDiskSpaceProbe,
+        &paths.state_dir,
+        min_free,
+        average_disk,
+        parallelism,
+    )
+    .map_err(|e| LoopError::disk_low(e.to_string()))?;
+
+    ensure_sandbox_prereqs(cfg)?;
+    let sandbox = build_sandbox(cfg, paths);
+    let sandbox_probe_dir = TempDirGuard::create(
+        paths
+            .state_dir
+            .join("loops")
+            .join(format!(".sandbox-check-all-paused-{}", std::process::id())),
+    )
+    .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    sandbox.check(sandbox_probe_dir.path()).map_err(|e| {
+        LoopError::err(format!(
+            "verificação do sandbox '{}' falhou: {e:#}",
+            sandbox.kind()
+        ))
+    })?;
+    drop(sandbox_probe_dir);
+
+    let workflows = paused_workflows(candidates);
+    let mut targets: Vec<ProbeTarget> = Vec::new();
+    for workflow in &workflows {
+        let split = probe_targets_split(workflow);
+        // Only required targets block the resume; fallback-only targets are advisory, matching
+        // `run_three_level_preflight`.
+        targets.extend(split.required);
+    }
+    // Active provider latches must be checked even when no paused run still uses that provider;
+    // otherwise `resume --all-paused` would clear them without validating the credentials.
+    for target in latch_probe_targets(latches) {
+        if !targets
+            .iter()
+            .any(|t| t.choice.provider == target.choice.provider)
+        {
+            targets.push(target);
+        }
+    }
+    if targets.is_empty() {
+        return Ok(());
+    }
+
+    let providers = distinct_providers(&targets);
+    let pi_providers = pi_providers_of(&targets);
+    let opencode_key = workflows.iter().find_map(opencode_key_for);
+    let preflight_dir = TempDirGuard::create(
+        paths
+            .state_dir
+            .join("loops")
+            .join(format!(".preflight-all-paused-{}", std::process::id())),
+    )
+    .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let cancel = install_cancel_signal_flag();
+    let clock = SystemClock::new();
+    let outcomes = run_free_checks_with_options(
+        &providers,
+        sandbox.as_ref(),
+        preflight_dir.path(),
+        &paths.home_dir,
+        &cancel,
+        &clock,
+        opencode_key.as_deref(),
+        &pi_providers,
+    )
+    .map_err(LoopError::cancelled)?;
+    let checks = build_free_checks_for_targets(
+        &targets,
+        &outcomes,
+        &paths.home_dir,
+        sandbox.agy_state_dir(),
+        opencode_key.as_deref(),
+        sandbox.kind(),
+    );
+    let mut account_errs = Vec::new();
+    for check in &checks {
+        if let Err(reason) = &check.account_ok {
+            if !account_errs.contains(reason) {
+                account_errs.push(reason.clone());
+            }
+        }
+    }
+    if !account_errs.is_empty() {
+        return Err(LoopError::err(account_errs.join("\n")));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_resume_all_paused(
+    paths: &CockpitPaths,
+    use_overrides_raw: Vec<String>,
+    interactive: bool,
+    detach: bool,
+    caller_flag: Option<String>,
+    verbose: bool,
+) -> Result<i32, LoopError> {
+    let cfg = load_loops_config_required(paths).map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    let store =
+        OrchStore::open(&paths.orch_db_file()).map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let candidates = paused_resume_candidates(&store)?;
+    let latches = store
+        .list_infra_pauses()
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    if candidates.is_empty() && latches.is_empty() {
+        println!("Nenhuma execução PAUSED para retomar.");
+        return Ok(EXIT_PASS);
+    }
+
+    // Active latches still block new dispatches, so the preflight must run and clear them even
+    // when there is no paused run waiting to be retaken.
+    preflight_all_paused(paths, &cfg, &candidates, &latches)?;
+    let (cleared, candidates) = prepare_all_paused_resume(&store, &latches)?;
+    if candidates.is_empty() {
+        println!(
+            "Pré-checagem verde; {cleared} pausa(s) de infraestrutura limpa(s); nenhuma execução PAUSED para retomar."
+        );
+        return Ok(EXIT_PASS);
+    }
+    println!(
+        "Pré-checagem verde; {cleared} pausa(s) de infraestrutura limpa(s) e {} execução(ões) PAUSED para retomar.",
+        candidates.len()
+    );
+
+    let mut exit = EXIT_PASS;
+    let mut first_error: Option<LoopError> = None;
+    for rec in candidates {
+        let run_id = rec.run_id;
+        match cmd_resume_one(
+            paths,
+            run_id.clone(),
+            None,
+            None,
+            use_overrides_raw.clone(),
+            None,
+            None,
+            None,
+            interactive,
+            detach,
+            caller_flag.clone(),
+            verbose,
+        )
+        .await
+        {
+            Ok(code) => exit = exit.max(code),
+            Err(err) => {
+                eprintln!("aviso: falha ao retomar '{run_id}': {}", err.message);
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+    }
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+    Ok(exit)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_resume(
+    paths: &CockpitPaths,
+    parent_run_id: Option<String>,
+    all_paused: bool,
+    extra_cycles: Option<u32>,
+    max_cycles: Option<u32>,
+    use_overrides_raw: Vec<String>,
+    note: Option<String>,
+    note_file: Option<PathBuf>,
+    from_stage: Option<String>,
+    interactive: bool,
+    detach: bool,
+    caller_flag: Option<String>,
+    verbose: bool,
+) -> Result<i32, LoopError> {
+    if all_paused {
+        return cmd_resume_all_paused(
+            paths,
+            use_overrides_raw,
+            interactive,
+            detach,
+            caller_flag,
+            verbose,
+        )
+        .await;
+    }
+    let parent_run_id = parent_run_id.ok_or_else(|| {
+        LoopError::usage("informe o RUN_ID ou use 'tchelvis loop resume --all-paused'")
+    })?;
+    cmd_resume_one(
+        paths,
+        parent_run_id,
+        extra_cycles,
+        max_cycles,
+        use_overrides_raw,
+        note,
+        note_file,
+        from_stage,
+        interactive,
+        detach,
+        caller_flag,
+        verbose,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_resume_one(
     paths: &CockpitPaths,
     parent_run_id: String,
     extra_cycles: Option<u32>,
@@ -4500,6 +5323,7 @@ async fn cmd_resume(
     note: Option<String>,
     note_file: Option<PathBuf>,
     from_stage: Option<String>,
+    interactive: bool,
     detach: bool,
     caller_flag: Option<String>,
     verbose: bool,
@@ -4536,6 +5360,11 @@ async fn cmd_resume(
             "frozen.json inválido na execução '{parent_run_id}': {e:#}"
         ))
     })?;
+    let execution_mode = if interactive {
+        ExecutionMode::Interactive
+    } else {
+        parent_frozen.execution_mode
+    };
 
     if parent_state.status == RunStatus::Pass {
         return Err(LoopError::usage(format!(
@@ -4574,6 +5403,9 @@ async fn cmd_resume(
         model_sources.insert(stage_id.clone(), ModelSource::RunFlag);
     }
 
+    if execution_mode.is_interactive() {
+        ensure_interactive_support(&workflow).map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    }
     let resume_pt = compute_resume_point(
         &workflow,
         &parent_state,
@@ -4648,10 +5480,7 @@ async fn cmd_resume(
 
     let caller = resolve_caller_info(paths, caller_flag.as_deref(), detach).await?;
 
-    if let Some(min_free) = cfg.retention.min_free_disk_bytes {
-        check_min_free_disk(&SystemDiskSpaceProbe, &paths.state_dir, min_free)
-            .map_err(|e| LoopError::disk_low(e.to_string()))?;
-    }
+    check_dispatch_disk_gate(paths, &cfg, 1)?;
 
     let store =
         OrchStore::open(&paths.orch_db_file()).map_err(|e| LoopError::err(format!("{e:#}")))?;
@@ -4714,6 +5543,12 @@ async fn cmd_resume(
     let extra_secrets = collect_extra_secrets(opencode_key.as_deref());
     let pi_install = pi_managed_install(&paths.home_dir, std::env::var_os("PATH").as_deref());
     pi_run_gate(&workflow, &pi_install, sandbox.kind()).map_err(LoopError::err)?;
+
+    // Refuse an over-quota resume before any preflight probe, directory creation or daemon
+    // spawn, mirroring `cmd_run`'s pre-dispatch quota check.
+    let project_cfg =
+        load_project_loops_config(&repo).map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    check_project_size_quota(paths, &cfg.retention, &repo, project_cfg.as_ref())?;
 
     let (base_ref, parent_branch) = if let Some(ref b) = parent_state.branch {
         let ref_name = format!("refs/heads/{b}");
@@ -4788,8 +5623,6 @@ async fn cmd_resume(
         ],
         keep: false,
     };
-    let project_cfg = load_project_loops_config(&repo)
-        .map_err(|e| LoopError::usage(format!("{e:#}")))?;
     let project_caches = project_cfg
         .as_ref()
         .and_then(|p| p.caches.clone())
@@ -4867,6 +5700,19 @@ async fn cmd_resume(
     write_private_atomic(&new_run_dir.join("resume.md"), resume_md.as_bytes())
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
 
+    // A resumed run keeps the shared context of its parent: stages receive it automatically.
+    let parent_context = parent_run_dir.join(CAMPAIGN_CONTEXT_ARTIFACT);
+    if parent_context.symlink_metadata().is_ok() {
+        let bytes = read_regular_bytes_nofollow(&parent_context, MAX_CAMPAIGN_CONTEXT_BYTES)
+            .map_err(|e| {
+                LoopError::err(format!(
+                    "falha ao copiar {CAMPAIGN_CONTEXT_ARTIFACT} de {parent_run_id}: {e:#}"
+                ))
+            })?;
+        write_private_atomic(&new_run_dir.join(CAMPAIGN_CONTEXT_ARTIFACT), &bytes)
+            .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    }
+
     let project_id = project_id_for_git_dir(&ws_meta.main_git_dir).ok();
     let (frozen_build_cache, frozen_build_cache_project_id) =
         if cfg.build_cache.enabled && matches!(cfg.sandbox, SandboxConfig::Bwrap { .. }) {
@@ -4896,9 +5742,12 @@ async fn cmd_resume(
         evidence_salt: Some(hex_encode(&frozen_salt)),
         workspace: ws_meta,
         path: std::env::var("PATH").ok(),
+        execution_mode,
+        warn_before_timeout_secs: cfg.warn_before_timeout_secs,
+        expected_build_secs: parent_frozen.expected_build_secs,
         start_cycle: Some(resume_pt.start_cycle),
         start_stage: Some(resume_pt.start_stage),
-        resumed_from: Some(parent_run_id),
+        resumed_from: Some(parent_run_id.clone()),
         parent_branch,
         allowed_files: parent_frozen.allowed_files.clone(),
         domain_skills: parent_frozen.domain_skills.clone(),
@@ -4909,6 +5758,7 @@ async fn cmd_resume(
         retention: cfg.retention.clone(),
         max_heavy: cfg.max_heavy,
         inherited_caches: inherited_report.any_inherited(),
+        routing_notices: parent_frozen.routing_notices.clone(),
     };
     let frozen_bytes = serde_json::to_vec_pretty(&frozen)
         .map_err(|e| LoopError::err(format!("falha ao serializar frozen.json: {e:#}")))?;
@@ -4944,6 +5794,18 @@ async fn cmd_resume(
         )));
     }
     created.keep = true;
+    store
+        .set_loop_resumed_from(&new_run_id, &parent_run_id, now_ms)
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+
+    // A resumed run replaces the parent for the linked ticket; otherwise the child finishes and
+    // `record_ticket_final` can no longer find the ticket, leaving it stuck in `running`.
+    let ws_path_str = frozen
+        .workspace
+        .workspace_path
+        .to_string_lossy()
+        .into_owned();
+    relink_resumed_ticket(&store, &parent_run_id, &new_run_id, &ws_path_str, now_ms);
 
     if detach {
         launch_detached_engine(caller.as_ref(), &repo, &new_run_id, &store, &extra_secrets).await?;
@@ -5057,6 +5919,127 @@ impl Drop for CreatedRun {
     }
 }
 
+fn campaign_id_from_env() -> Option<String> {
+    ["TCHELVIS_CAMPAIGN_ID", "TCHELVIS_CAMPAIGN"]
+        .iter()
+        .find_map(|key| std::env::var(key).ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn project_root_for_frozen(frozen: &FrozenRunConfig) -> Option<String> {
+    frozen
+        .workspace
+        .main_git_dir
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|p| !p.is_empty())
+}
+
+/// How many resumed runs precede `parent_run_id`. New runs start at 0; a child of a
+/// fresh parent is depth 1. Best effort: missing history still counts the direct parent.
+fn resume_chain_depth_for(paths: &CockpitPaths, parent_run_id: Option<&str>) -> u64 {
+    let Some(parent) = parent_run_id else {
+        return 0;
+    };
+    let Ok(store) = OrchStore::open(&paths.orch_db_file()) else {
+        return 1;
+    };
+    let Ok(Some(rec)) = store.get_loop_run_history(parent) else {
+        return 1;
+    };
+    if let Some(raw) = rec.rework_json.as_deref() {
+        if let Ok(metrics) = serde_json::from_str::<ReworkMetrics>(raw) {
+            return metrics.resume_chain_depth.saturating_add(1);
+        }
+    }
+    store
+        .get_loop(parent)
+        .ok()
+        .flatten()
+        .and_then(|rec| load_state(Path::new(&rec.dir)).ok())
+        .map(|state| state.rework.resume_chain_depth.saturating_add(1))
+        .unwrap_or(1)
+}
+
+/// Persists the structured, secret-redacted summary of a finished run and all of its
+/// stage executions in `orch.db`, so `loop result`/`loop stats` survive `loop clean`.
+fn record_loop_durable_history(
+    store: &OrchStore,
+    st: &RunState,
+    project_root: Option<&str>,
+    execution_mode: Option<&str>,
+    resumed_from: Option<&str>,
+    extra_secrets: &[String],
+) {
+    let refs: Vec<&str> = extra_secrets.iter().map(String::as_str).collect();
+    let clean_text = |raw: &str| sanitize_single_line(&redact_loop_text(raw, &refs), None);
+
+    let ticket_id = store.ticket_id_for_loop_run(&st.run_id).ok().flatten();
+    let duration_ms = st
+        .finished_at_ms
+        .map(|fin| fin.saturating_sub(st.started_at_ms).max(0) as u64)
+        .unwrap_or_else(|| st.executions.iter().map(|e| e.duration_ms).sum());
+    let history = LoopRunHistoryRecord {
+        run_id: st.run_id.clone(),
+        project_root: project_root.map(str::to_string),
+        campaign_id: campaign_id_from_env(),
+        ticket_id,
+        workflow: clean_text(&st.workflow),
+        status: st.status.as_str().to_string(),
+        failure_kind: st.failure_kind.map(|k| k.as_str().to_string()),
+        reason: st.reason.as_deref().map(clean_text),
+        summary: Some(clean_text(&st.summary)).filter(|s| !s.is_empty()),
+        branch: st.branch.as_deref().map(clean_text),
+        commit_sha: st.base_commit.clone(),
+        current_cycle: st.current_cycle,
+        max_cycles: st.max_cycles,
+        files: st.files.iter().map(|f| clean_text(f)).collect(),
+        resumed_from: resumed_from
+            .map(str::to_string)
+            .or_else(|| st.resumed_from.clone()),
+        execution_mode: execution_mode.map(str::to_string),
+        started_at_ms: Some(st.started_at_ms),
+        finished_at_ms: st.finished_at_ms,
+        duration_ms,
+        rework_json: serde_json::to_string(&st.rework).ok(),
+        cleaned_at_ms: None,
+    };
+    let _ = store.record_loop_run_history(&history);
+
+    let executions: Vec<LoopStageExecutionRecord> = st
+        .executions
+        .iter()
+        .enumerate()
+        .map(|(seq, exec)| LoopStageExecutionRecord {
+            run_id: st.run_id.clone(),
+            seq: seq as i64,
+            cycle: exec.cycle,
+            gate_retry: exec.gate_retry,
+            stage_id: clean_text(&exec.stage_id),
+            role: clean_text(&exec.role),
+            provider: exec.provider.map(|p| p.as_str().to_string()),
+            model: exec.model.as_deref().map(clean_text),
+            outcome: clean_text(&exec.outcome),
+            verdict: exec.verdict.map(|v| v.as_str().to_string()),
+            stop_kind: stop_kind_for_execution(exec),
+            failure_kind: crate::loops::routing::failure_kind_for_execution(exec, st.failure_kind)
+                .map(|k| k.as_str().to_string()),
+            fallback_from: exec.fallback_from.as_deref().map(clean_text),
+            escalated_from_cycle: exec.escalated_from_cycle,
+            turns: exec.usage.turns,
+            input_tokens: exec.usage.input_tokens,
+            output_tokens: exec.usage.output_tokens,
+            cache_read_tokens: exec.usage.cache_read_tokens,
+            cost_usd: exec.usage.cost_usd,
+            duration_ms: exec.duration_ms,
+            started_at_ms: exec.started_at_ms,
+            finished_at_ms: exec.finished_at_ms,
+        })
+        .collect();
+    let _ = store.replace_loop_stage_executions(&st.run_id, &executions);
+}
+
 async fn ensure_daemon(paths: &CockpitPaths) -> Result<(), LoopError> {
     #[cfg(debug_assertions)]
     if std::env::var_os("TCHELVIS_TEST_NO_DAEMON").is_some() {
@@ -5095,6 +6078,8 @@ fn record_ticket_final(store: &OrchStore, st: &RunState) {
     let mapped_status = match st.status {
         RunStatus::Pass => crate::tickets::TicketStatus::NeedsDecision,
         RunStatus::Cancelled => crate::tickets::TicketStatus::Ready,
+        // A paused run is infrastructure trouble, not a ticket failure: keep it retomável.
+        RunStatus::Paused => crate::tickets::TicketStatus::Running,
         _ => crate::tickets::TicketStatus::Failed,
     };
     let last_stage = st.executions.last().map(|e| e.stage_id.as_str());
@@ -5106,7 +6091,9 @@ fn record_ticket_final(store: &OrchStore, st: &RunState) {
         mapped_status,
         unix_now_ms(),
     ) {
-        if mapped_status.is_macro_transition() {
+        // Only mirror the status the database actually kept: a terminal ticket is never
+        // regressed on disk even if the loop finished with a non-terminal verdict.
+        if mapped_status.is_macro_transition() && updated.status == mapped_status {
             if let Some(ref src) = updated.source_path {
                 let src_path = Path::new(src);
                 if src_path.is_file() {
@@ -5119,6 +6106,13 @@ fn record_ticket_final(store: &OrchStore, st: &RunState) {
             }
         }
     }
+}
+
+/// The outcome of a configured project cache for the rework counters: `Some(true)` for a hit,
+/// `Some(false)` for a miss and `None` when nothing is counted. An inherited cache was already
+/// seeded by the parent, so this run skips `seed_workspace_caches` and must not count it again.
+fn project_cache_outcome(configured: bool, inherited: bool, warm: bool) -> Option<bool> {
+    (configured && !inherited).then_some(warm)
 }
 
 async fn run_frozen_engine_with_cancel(
@@ -5162,6 +6156,10 @@ async fn run_frozen_engine_with_cancel(
         .map(|loops_dir| loops_dir.join("loop-usage"));
     let cancel_for_thread = cancel.clone();
     let secrets_for_thread = extra_secrets.clone();
+    let secrets_for_history = extra_secrets.clone();
+    let history_project_root = project_root_for_frozen(&frozen);
+    let history_execution_mode = frozen.execution_mode.as_str().to_string();
+    let history_resumed_from = frozen.resumed_from.clone();
     let orch_db_path = paths.orch_db_file();
     let ev_path = evidence_store_path(paths);
     let sandbox_paths = paths.clone();
@@ -5294,6 +6292,43 @@ async fn run_frozen_engine_with_cancel(
                 .is_some_and(|l| l.is_warm());
         let cold_cache = caches_configured && !has_warm_cache;
 
+        let mut rework = ReworkMetrics {
+            cold_builds: u64::from(cold_cache),
+            resume_chain_depth: resume_chain_depth_for(
+                &sandbox_paths,
+                frozen.resumed_from.as_deref(),
+            ),
+            ..ReworkMetrics::default()
+        };
+        if active_build_cache_cfg.is_some() {
+            if active_cache_lease
+                .as_ref()
+                .is_some_and(|lease| lease.lower_target.is_some())
+            {
+                rework.cache_hits = rework.cache_hits.saturating_add(1);
+            } else {
+                rework.cache_misses = rework.cache_misses.saturating_add(1);
+            }
+        }
+        // Inherited caches are not cloned again, so `project_cache_lease` stays empty. Counting that
+        // as a miss would penalize resume; the inheritance itself is counted as a hit below.
+        if let Some(warm) = project_cache_outcome(
+            project_caches_cfg.is_some(),
+            frozen.inherited_caches,
+            project_cache_lease
+                .as_ref()
+                .is_some_and(|lease| lease.is_warm()),
+        ) {
+            if warm {
+                rework.cache_hits = rework.cache_hits.saturating_add(1);
+            } else {
+                rework.cache_misses = rework.cache_misses.saturating_add(1);
+            }
+        }
+        if frozen.inherited_caches {
+            rework.cache_hits = rework.cache_hits.saturating_add(1);
+        }
+
         let sandbox: Box<dyn Sandbox + Sync> = sandbox_from_config_full(
             &frozen.sandbox,
             &frozen.env_pass,
@@ -5309,7 +6344,9 @@ async fn run_frozen_engine_with_cancel(
         let clock = SystemClock::new();
         let runner = ProcessStageRunner::new(sandbox.as_ref(), &clock)
             .with_opencode_api_key(opencode_key)
-            .with_extra_secrets(secrets_for_thread.clone());
+            .with_extra_secrets(secrets_for_thread.clone())
+            .with_execution_mode(frozen.execution_mode)
+            .with_warn_before_timeout(Duration::from_secs(frozen.warn_before_timeout_secs));
         let ws = GitWorkspace::from_frozen(frozen.workspace);
         let resume_cfg = (
             frozen.resumed_from,
@@ -5332,6 +6369,7 @@ async fn run_frozen_engine_with_cancel(
             cancel: cancel_for_thread,
             allowed_files: frozen.allowed_files,
             domain_skills: frozen.domain_skills,
+            routing_notices: frozen.routing_notices,
         };
         let recorder = StoreEvidenceRecorder {
             path: ev_path,
@@ -5339,19 +6377,34 @@ async fn run_frozen_engine_with_cancel(
             identities: frozen.evidence_identities,
         };
         let orch_db_for_gc = orch_db_path.clone();
+        let orch_db_for_pause = orch_db_path.clone();
+        let history_project_root_for_gc = history_project_root.clone();
         let mut engine = Engine::new(cfg, ws, runner, SystemClock::new())
             .with_model_sources(frozen.model_sources)
             .with_preflight(frozen.preflight)
+            .with_expected_build_secs(frozen.expected_build_secs)
             .with_evidence_recorder(recorder)
             .with_extra_secrets(secrets_for_thread)
             .with_heavy_queue(
                 Arc::new(FlockHeavyQueue::new(&sandbox_paths.state_dir, max_heavy)),
                 cold_cache,
             )
+            .with_rework_metrics(rework)
+            .with_infra_pause_sink(StoreInfraPauseSink {
+                db_path: orch_db_for_pause,
+            })
             .with_on_final(move |st| {
                 if let Ok(store) = OrchStore::open(&orch_db_path) {
                     let _ = store.record_loop_final(&st.run_id, st.status.as_str(), unix_now_ms());
                     record_ticket_final(&store, st);
+                    record_loop_durable_history(
+                        &store,
+                        st,
+                        history_project_root.as_deref(),
+                        Some(&history_execution_mode),
+                        history_resumed_from.as_deref(),
+                        &secrets_for_history,
+                    );
                 }
             });
         if let Some(min_free) = retention_cfg.min_free_disk_bytes {
@@ -5497,10 +6550,19 @@ async fn run_frozen_engine_with_cancel(
         ) {
             eprintln!("aviso: falha na retenção pós-execução: {err:#}");
         }
-        if retention_cfg.max_total_size_bytes.is_some() {
+        // The effective project quota may come from the project's `.loops/config.toml`, so
+        // consult it before deciding whether the post-run GC has anything to enforce.
+        let project_cfg_for_gc = history_project_root_for_gc
+            .as_deref()
+            .map(Path::new)
+            .and_then(|root| load_project_loops_config(root).ok().flatten());
+        let has_effective_project_quota =
+            effective_max_project_size_bytes(&retention_cfg, project_cfg_for_gc.as_ref()).is_some();
+        if retention_cfg.max_total_size_bytes.is_some() || has_effective_project_quota {
             if let Ok(store) = OrchStore::open(&orch_db_for_gc) {
                 if let Ok(records) = store.list_loops() {
-                    let cands = build_gc_candidates(&records, &sandbox_paths.state_dir);
+                    let cands =
+                        build_gc_candidates(&records, &sandbox_paths.state_dir, &retention_cfg);
                     let _ = run_gc(&cands, &retention_cfg, unix_now_ms(), false);
                 }
             }
@@ -5700,6 +6762,96 @@ fn cmd_status(paths: &CockpitPaths, run_id: Option<&str>, json: bool) -> Result<
     }
 }
 
+fn failure_kind_from_db(raw: Option<&str>) -> Option<FailureKind> {
+    match raw? {
+        "tool_timeout" => Some(FailureKind::ToolTimeout),
+        "model_timeout" => Some(FailureKind::ModelTimeout),
+        "stalled" => Some(FailureKind::Stalled),
+        "scope_violation" => Some(FailureKind::ScopeViolation),
+        "gate_failed" => Some(FailureKind::GateFailed),
+        "review_rejected" => Some(FailureKind::ReviewRejected),
+        "infra" => Some(FailureKind::Infra),
+        "cancelled" => Some(FailureKind::Cancelled),
+        _ => None,
+    }
+}
+
+fn result_from_history(history: &LoopRunHistoryRecord, missing_dir: bool) -> ResultReceipt {
+    let fallback_summary = if missing_dir {
+        "histórico preservado em orch.db; os artefatos em disco foram removidos".to_string()
+    } else {
+        "sem estado gravado; o motor não chegou a iniciar".to_string()
+    };
+    let summary = history
+        .summary
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| history.reason.clone().filter(|s| !s.trim().is_empty()))
+        .unwrap_or(fallback_summary);
+    ResultReceipt {
+        status: sanitize_single_line(&history.status, None),
+        failure_kind: failure_kind_from_db(history.failure_kind.as_deref()),
+        workflow: sanitize_single_line(&history.workflow, None),
+        run_id: sanitize_single_line(&history.run_id, None),
+        current_cycle: history.current_cycle,
+        max_cycles: history.max_cycles,
+        sandbox: "bwrap".to_string(),
+        branch: history
+            .branch
+            .as_deref()
+            .map(|b| sanitize_single_line(b, None))
+            .filter(|b| !b.is_empty()),
+        report_path: None,
+        resumed_from: history
+            .resumed_from
+            .as_deref()
+            .map(|r| sanitize_single_line(r, None))
+            .filter(|r| !r.is_empty()),
+        gates: Vec::new(),
+        files: history
+            .files
+            .iter()
+            .map(|f| sanitize_single_line(f, None))
+            .collect(),
+        summary: sanitize_single_line(&summary, Some(crate::loops::verdict::MAX_SUMMARY_CHARS)),
+    }
+}
+
+fn print_result_from_history(
+    history: &LoopRunHistoryRecord,
+    missing_dir: bool,
+    json: bool,
+    yaml: bool,
+) {
+    let receipt = result_from_history(history, missing_dir);
+    if json || yaml {
+        if json {
+            println!("{}", format_result_json(&receipt));
+        } else {
+            println!("{}", format_result_yaml(&receipt));
+        }
+    } else {
+        let branch = receipt.branch.as_deref().unwrap_or("(nenhuma)");
+        let files = if receipt.files.is_empty() {
+            "(nenhum)".to_string()
+        } else {
+            receipt.files.join(", ")
+        };
+        println!(
+            "STATUS: {} | LOOP: {} | CICLOS: {}/{}\nRUN_ID: {}\nBRANCH: {}\nARQUIVOS: {}\nRESUMO: {}",
+            receipt.status,
+            receipt.workflow,
+            receipt.current_cycle,
+            receipt.max_cycles,
+            receipt.run_id,
+            branch,
+            files,
+            receipt.summary,
+        );
+    }
+}
+
 fn cmd_result(
     paths: &CockpitPaths,
     run_id: Option<&str>,
@@ -5725,8 +6877,16 @@ fn cmd_result(
             }
             ack_notice_on_read(paths, &state);
         }
-        // The engine ended before writing anything (or disk files were cleaned): the record still says how.
+        // The engine ended before writing anything, or disk files were cleaned:
+        // the structured history in orch.db still tells the whole story.
         Err(_) => {
+            let history = OrchStore::open(&paths.orch_db_file())
+                .and_then(|store| store.get_loop_run_history(&id))
+                .map_err(|e| LoopError::err(format!("{e:#}")))?;
+            if let Some(history) = history {
+                print_result_from_history(&history, run_dir_missing(&run_dir), json, yaml);
+                return Ok(());
+            }
             let rec = registered_run(&id, paths)?;
             let summary = if run_dir_missing(&run_dir) {
                 removed_records_message(&rec.run_id, &rec.status)
@@ -5736,6 +6896,7 @@ fn cmd_result(
             if json || yaml {
                 let receipt = ResultReceipt {
                     status: sanitize_single_line(&rec.status, None),
+                    failure_kind: None,
                     workflow: sanitize_single_line(&rec.workflow, None),
                     run_id: sanitize_single_line(&rec.run_id, None),
                     resumed_from: None,
@@ -5764,21 +6925,78 @@ fn cmd_result(
     Ok(())
 }
 
-fn cmd_stats(since: Option<&str>, by: StatsGroupByArg, json: bool) -> Result<(), LoopError> {
-    let repo = find_git_repo_root().map_err(|e| LoopError::usage(format!("{e:#}")))?;
-    let since_ms = match since {
+struct StatsArgs {
+    since: Option<String>,
+    until: Option<String>,
+    project: Option<String>,
+    campaign: Option<String>,
+    workflow: Option<String>,
+    model: Option<String>,
+    status: Option<String>,
+    failure_kind: Option<String>,
+    by: StatsGroupByArg,
+    cost_benefit: bool,
+    json: bool,
+    csv: bool,
+}
+
+fn cmd_stats(paths: &CockpitPaths, args: StatsArgs) -> Result<(), LoopError> {
+    // Stats read durable history from `orch.db`; a git repo is only needed to
+    // best-effort import legacy `.loops/loop-usage/*.json` reports.
+    cmd_stats_with_repo(paths, args, try_find_git_repo_root())
+}
+
+fn cmd_stats_with_repo(
+    paths: &CockpitPaths,
+    args: StatsArgs,
+    repo: Option<PathBuf>,
+) -> Result<(), LoopError> {
+    let since_ms = match args.since.as_deref() {
         Some(raw) => Some(parse_since_ms(raw).map_err(|e| LoopError::usage(format!("{e:#}")))?),
         None => None,
     };
-    let usage_dir = repo.join(".loops").join("loop-usage");
-    let (reports, skipped) =
-        load_usage_reports(&usage_dir).map_err(|e| LoopError::err(format!("{e:#}")))?;
-    let mut stats = compute_loop_stats(&reports, since_ms, since, by.into());
+    let until_ms = match args.until.as_deref() {
+        Some(raw) => Some(parse_until_ms(raw).map_err(|e| LoopError::usage(format!("{e:#}")))?),
+        None => None,
+    };
+    let store =
+        OrchStore::open(&paths.orch_db_file()).map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let usage_dir = repo.map(|root| root.join(".loops").join("loop-usage"));
+    let (runs, skipped) = load_stats_runs(&store, usage_dir.as_deref())
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let filter = StatsFilter {
+        since_ms,
+        until_ms,
+        project: args.project.clone(),
+        campaign: args.campaign.clone(),
+        workflow: args.workflow.clone(),
+        model: args.model.clone(),
+        status: args.status.clone(),
+        failure_kind: args.failure_kind.clone(),
+    };
+    if args.cost_benefit {
+        let report = compute_cost_benefit(&runs, &filter, args.since.as_deref(), args.by.into());
+        if args.json {
+            let rendered = serde_json::to_string_pretty(&report).map_err(|e| {
+                LoopError::err(format!("falha ao serializar custo-benefício em JSON: {e}"))
+            })?;
+            println!("{rendered}");
+        } else if args.csv {
+            print!("{}", render_cost_benefit_csv(&report));
+        } else {
+            print!("{}", render_cost_benefit_table(&report));
+        }
+        return Ok(());
+    }
+    let mut stats =
+        compute_loop_stats_with_filter(&runs, &filter, args.since.as_deref(), args.by.into());
     stats.skipped_files = skipped;
-    if json {
+    if args.json {
         let rendered = serde_json::to_string_pretty(&stats)
             .map_err(|e| LoopError::err(format!("falha ao serializar stats em JSON: {e}")))?;
         println!("{rendered}");
+    } else if args.csv {
+        print!("{}", render_loop_stats_csv(&stats));
     } else {
         print!("{}", render_loop_stats_table(&stats));
     }
@@ -5903,6 +7121,42 @@ fn cmd_logs(
         println!("{}", for_terminal(&String::from_utf8_lossy(&raw), &extra));
     }
     Ok(())
+}
+
+fn cmd_watch(paths: &CockpitPaths, run_id: Option<&str>) -> Result<(), LoopError> {
+    let (id, run_dir) = find_run_dir(run_id, paths)?;
+    if run_dir_missing(&run_dir) {
+        let rec = registered_run(&id, paths)?;
+        return Err(LoopError::err(removed_records_message(
+            &rec.run_id,
+            &rec.status,
+        )));
+    }
+    let extra = secrets_of_run(&run_dir);
+    let extra_refs: Vec<&str> = extra.iter().map(String::as_str).collect();
+    let run_dir_for_state = run_dir.clone();
+    let run_dir_for_tools = run_dir.clone();
+    let options = WatchOptions::default();
+
+    watch_loop(
+        &run_dir,
+        &options,
+        &extra_refs,
+        move || {
+            load_reconciled_state(paths, &run_dir_for_state).map_err(|e| anyhow::anyhow!("{e:#}"))
+        },
+        read_log_tail,
+        move |state| {
+            let config = load_watch_config(&run_dir_for_tools).ok().flatten();
+            detect_running_tools(state, config.as_ref())
+        },
+        |rendered| {
+            print!("{rendered}");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        },
+    )
+    .map(|_| ())
+    .map_err(|e| LoopError::err(format!("{e:#}")))
 }
 
 fn cmd_report(paths: &CockpitPaths, run_id: Option<&str>) -> Result<(), LoopError> {
@@ -6034,7 +7288,32 @@ fn is_stuck_without_state(rec: &LoopRunRecord) -> bool {
         && !dir.join("state.json").is_file()
 }
 
-fn cmd_clean(paths: &CockpitPaths, run_id: Option<&str>, yes: bool) -> Result<(), LoopError> {
+/// Removes the run's legacy usage exports on `--purge`. Otherwise `loop stats`
+/// would re-import them as a "legacy report absent from the DB" and the purged
+/// run would reappear.
+fn purge_usage_exports(rec: &LoopRunRecord) {
+    let Some(repo) = Path::new(&rec.dir)
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+    else {
+        return;
+    };
+    let usage_dir = repo.join(".loops/loop-usage");
+    for ext in ["json", "md"] {
+        let path = usage_dir.join(format!("{}.{ext}", rec.run_id));
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn cmd_clean(
+    paths: &CockpitPaths,
+    run_id: Option<&str>,
+    yes: bool,
+    purge: bool,
+) -> Result<(), LoopError> {
     let records = match run_id {
         Some(id) => {
             let rec = registered_run(id, paths)?;
@@ -6057,6 +7336,10 @@ fn cmd_clean(paths: &CockpitPaths, run_id: Option<&str>, yes: bool) -> Result<()
                 .collect()
         }
     };
+    if records.is_empty() {
+        println!("Nenhuma execução finalizada para limpar.");
+        return Ok(());
+    }
     let targets: Vec<(String, bool, Option<PathBuf>, Option<PathBuf>)> = records
         .iter()
         .map(|rec| {
@@ -6070,16 +7353,24 @@ fn cmd_clean(paths: &CockpitPaths, run_id: Option<&str>, yes: bool) -> Result<()
         .filter(|(_, _, run, ws)| run.is_some() || ws.is_some())
         .collect();
 
-    if targets.is_empty() {
+    if targets.is_empty() && !purge {
         println!("Nenhuma execução finalizada para limpar.");
         return Ok(());
     }
 
-    println!("Diretórios que serão removidos (branches git serão mantidas):");
-    for (id, _, run_dir, ws_parent) in &targets {
-        println!("  [{id}]");
-        for dir in [run_dir, ws_parent].into_iter().flatten() {
-            println!("    - {}", dir.display());
+    if !targets.is_empty() {
+        println!("Diretórios que serão removidos (branches git serão mantidas):");
+        for (id, _, run_dir, ws_parent) in &targets {
+            println!("  [{id}]");
+            for dir in [run_dir, ws_parent].into_iter().flatten() {
+                println!("    - {}", dir.display());
+            }
+        }
+    }
+    if purge {
+        println!("Registros que serão removidos de orch.db:");
+        for rec in &records {
+            println!("  - {}", rec.run_id);
         }
     }
 
@@ -6123,11 +7414,23 @@ fn cmd_clean(paths: &CockpitPaths, run_id: Option<&str>, yes: bool) -> Result<()
         fs::remove_dir_all(&dir)
             .map_err(|e| LoopError::err(format!("falha ao remover {}: {e:#}", dir.display())))?;
     }
-    if !cleaned_running_ids.is_empty() {
-        if let Ok(store) = OrchStore::open(&paths.orch_db_file()) {
-            let now_ms = unix_now_ms();
-            for id in cleaned_running_ids {
-                let _ = store.mark_loop_launch_failed(&id, now_ms);
+
+    if let Ok(store) = OrchStore::open(&paths.orch_db_file()) {
+        let now_ms = unix_now_ms();
+        for id in cleaned_running_ids {
+            let _ = store.mark_loop_launch_failed(&id, now_ms);
+        }
+        for rec in &records {
+            if purge {
+                purge_usage_exports(rec);
+                if let Err(err) = store.purge_loop_run(&rec.run_id) {
+                    eprintln!(
+                        "aviso: falha ao remover registros da execução '{}': {err:#}",
+                        rec.run_id
+                    );
+                }
+            } else {
+                let _ = store.mark_loop_cleaned(&rec.run_id, now_ms);
             }
         }
     }
@@ -6144,7 +7447,11 @@ fn resolve_cargo_home_override(env_pass: &[String]) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn build_gc_candidates(records: &[LoopRunRecord], state_dir: &Path) -> Vec<GcRunCandidate> {
+fn build_gc_candidates(
+    records: &[LoopRunRecord],
+    state_dir: &Path,
+    retention: &RetentionConfig,
+) -> Vec<GcRunCandidate> {
     records
         .iter()
         .map(|rec| {
@@ -6161,6 +7468,12 @@ fn build_gc_candidates(records: &[LoopRunRecord], state_dir: &Path) -> Vec<GcRun
                 })
                 .flatten()
                 .unwrap_or_default();
+            let project_root = project_root_from_run_dir(&rec.dir);
+            let project_cfg = project_root
+                .as_deref()
+                .and_then(|root| load_project_loops_config(root).ok().flatten());
+            let max_project_size_bytes =
+                effective_max_project_size_bytes(retention, project_cfg.as_ref());
             GcRunCandidate {
                 run_id: rec.run_id.clone(),
                 status: rec.status.clone(),
@@ -6168,9 +7481,58 @@ fn build_gc_candidates(records: &[LoopRunRecord], state_dir: &Path) -> Vec<GcRun
                 created_at_ms: rec.created_at_ms,
                 run_state_dir,
                 cache_paths,
+                project_root: project_root.map(|p| p.to_string_lossy().into_owned()),
+                max_project_size_bytes,
             }
         })
         .collect()
+}
+
+fn project_usage_bytes(candidates: &[GcRunCandidate], project_root: &str) -> u64 {
+    candidates
+        .iter()
+        .filter(|c| c.project_root.as_deref() == Some(project_root))
+        .map(|c| measure_path_disk_usage(&c.run_state_dir).disk_bytes)
+        .fold(0u64, u64::saturating_add)
+}
+
+/// Refuses a dispatch before any workspace exists when this project is already over its quota.
+fn check_project_size_quota(
+    paths: &CockpitPaths,
+    retention: &RetentionConfig,
+    repo: &Path,
+    project_cfg: Option<&crate::loops::config::ProjectLoopsConfig>,
+) -> Result<(), LoopError> {
+    let Some(limit) = effective_max_project_size_bytes(retention, project_cfg) else {
+        return Ok(());
+    };
+    let store =
+        OrchStore::open(&paths.orch_db_file()).map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let records = store
+        .list_loops()
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let candidates = build_gc_candidates(&records, &paths.state_dir, retention);
+    let project_root = repo.to_string_lossy();
+    let used = project_usage_bytes(&candidates, &project_root);
+    if used > limit {
+        return Err(LoopError::err(format!(
+            "cota de disco do projeto excedida (max_project_size): {} usados de {} em {}; \
+             rode 'tchelvis loop gc' para liberar espaço antes de despachar outra execução",
+            format_bytes_human(used),
+            format_bytes_human(limit),
+            repo.display()
+        )));
+    }
+    if used.saturating_mul(10) >= limit.saturating_mul(9) {
+        let percent = format!("{:.0}%", (used as f64 / limit as f64) * 100.0);
+        eprintln!(
+            "aviso: projeto em {} da cota de disco ({} de {}); considere rodar 'tchelvis loop gc'",
+            percent,
+            format_bytes_human(used),
+            format_bytes_human(limit)
+        );
+    }
+    Ok(())
 }
 
 fn cmd_warm(paths: &CockpitPaths, git_ref: Option<&str>) -> Result<(), LoopError> {
@@ -6290,13 +7652,10 @@ fn cmd_warm(paths: &CockpitPaths, git_ref: Option<&str>) -> Result<(), LoopError
         if cancel.load(Ordering::SeqCst) {
             return Err(LoopError::cancelled("aquecimento cancelado"));
         }
-        eprintln!(
-            "Aquecendo cache [{}/{}]: {cmd_str}",
-            idx + 1,
-            total_cmds
-        );
-        let sandboxed = wrap_for_command(sandbox.as_ref(), cmd_str, ws.path())
-            .map_err(|e| LoopError::err(format!("falha ao preparar comando de aquecimento: {e:#}")))?;
+        eprintln!("Aquecendo cache [{}/{}]: {cmd_str}", idx + 1, total_cmds);
+        let sandboxed = wrap_for_command(sandbox.as_ref(), cmd_str, ws.path()).map_err(|e| {
+            LoopError::err(format!("falha ao preparar comando de aquecimento: {e:#}"))
+        })?;
         let log_path = warm_root.path().join(format!("warm-{idx:02}.log"));
         let outcome = crate::loops::process::run_process(
             sandboxed,
@@ -6463,8 +7822,9 @@ fn cmd_warm_project_caches(
             return Err(LoopError::cancelled("aquecimento cancelado"));
         }
         eprintln!("Aquecendo caches [{}/{}]: {cmd_str}", idx + 1, total_cmds);
-        let sandboxed = wrap_for_command(sandbox.as_ref(), cmd_str, ws.path())
-            .map_err(|e| LoopError::err(format!("falha ao preparar comando de aquecimento: {e:#}")))?;
+        let sandboxed = wrap_for_command(sandbox.as_ref(), cmd_str, ws.path()).map_err(|e| {
+            LoopError::err(format!("falha ao preparar comando de aquecimento: {e:#}"))
+        })?;
         let log_path = warm_root.path().join(format!("warm-{idx:02}.log"));
         let outcome = crate::loops::process::run_process(
             sandboxed,
@@ -6536,7 +7896,9 @@ fn cmd_warm_project_caches(
             println!("  chave: {k}");
         }
     } else {
-        println!("Nenhum diretório de cache declarado foi produzido pelos comandos de aquecimento.");
+        println!(
+            "Nenhum diretório de cache declarado foi produzido pelos comandos de aquecimento."
+        );
     }
     Ok(())
 }
@@ -6551,7 +7913,9 @@ fn cmd_cache_status(paths: &CockpitPaths) -> Result<(), LoopError> {
             .output()
             .map_err(|e| LoopError::err(format!("falha ao localizar .git: {e:#}")))?;
         if !out.status.success() {
-            return Err(LoopError::usage("diretório atual não é um repositório git válido"));
+            return Err(LoopError::usage(
+                "diretório atual não é um repositório git válido",
+            ));
         }
         PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
     };
@@ -6704,7 +8068,7 @@ fn cmd_gc(paths: &CockpitPaths, dry_run: bool) -> Result<(), LoopError> {
     let records = store
         .list_loops()
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
-    let cands = build_gc_candidates(&records, &paths.state_dir);
+    let cands = build_gc_candidates(&records, &paths.state_dir, &cfg.retention);
     let report = run_gc(&cands, &cfg.retention, unix_now_ms(), dry_run)
         .map_err(|e| LoopError::err(format!("falha ao executar gc: {e:#}")))?;
 
@@ -6869,7 +8233,9 @@ fn cmd_cache_clean(paths: &CockpitPaths, all: bool, yes: bool) -> Result<(), Loo
             .output()
             .map_err(|e| LoopError::err(format!("falha ao localizar .git: {e:#}")))?;
         if !out.status.success() {
-            return Err(LoopError::usage("diretório atual não é um repositório git válido"));
+            return Err(LoopError::usage(
+                "diretório atual não é um repositório git válido",
+            ));
         }
         PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
     };
@@ -6922,14 +8288,20 @@ fn cmd_cache_clean(paths: &CockpitPaths, all: bool, yes: bool) -> Result<(), Loo
 pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i32 {
     let extra = collect_extra_secrets(None);
     let result: Result<i32, LoopError> = match cmd {
-        LoopCommands::Init => cmd_init(paths).map(|()| EXIT_PASS),
+        LoopCommands::Init { local, global } => {
+            debug_assert!(!(local && global));
+            cmd_init(paths, global).map(|()| EXIT_PASS)
+        }
         LoopCommands::New { name, stages } => cmd_new(paths, &name, &stages).map(|()| EXIT_PASS),
-        LoopCommands::List { runs, active } => cmd_list(paths, runs, active).map(|()| EXIT_PASS),
+        LoopCommands::List { runs, active, all } => {
+            cmd_list(paths, runs, active, all).map(|()| EXIT_PASS)
+        }
         LoopCommands::Check {
             workflow,
             live,
             use_overrides,
-        } => cmd_check(paths, &workflow, live, &use_overrides).map(|()| EXIT_PASS),
+            interactive,
+        } => cmd_check(paths, &workflow, live, &use_overrides, interactive).map(|()| EXIT_PASS),
         LoopCommands::Models { action, workflow } => {
             cmd_models(paths, action, workflow).map(|()| EXIT_PASS)
         }
@@ -6943,11 +8315,13 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
             strict,
             max_cycles,
             use_overrides,
+            interactive,
             detach,
             caller,
             verbose,
             ticket,
             gate_cmds,
+            smoke,
             commit_on_pass,
             run_id,
         } => {
@@ -6961,11 +8335,13 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
                 strict,
                 max_cycles,
                 use_overrides,
+                interactive,
                 detach,
                 caller,
                 verbose,
                 ticket,
                 gate_cmds,
+                smoke,
                 commit_on_pass,
                 run_id,
             )
@@ -6973,12 +8349,14 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
         }
         LoopCommands::Resume {
             run_id,
+            all_paused,
             extra_cycles,
             max_cycles,
             use_overrides,
             note,
             note_file,
             from_stage,
+            interactive,
             detach,
             caller,
             verbose,
@@ -6986,12 +8364,14 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
             cmd_resume(
                 paths,
                 run_id,
+                all_paused,
                 extra_cycles,
                 max_cycles,
                 use_overrides,
                 note,
                 note_file,
                 from_stage,
+                interactive,
                 detach,
                 caller,
                 verbose,
@@ -7007,18 +8387,47 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
         LoopCommands::Result { run_id, json, yaml } => {
             cmd_result(paths, run_id.as_deref(), json, yaml).map(|()| EXIT_PASS)
         }
-        LoopCommands::Stats { since, by, json } => {
-            cmd_stats(since.as_deref(), by, json).map(|()| EXIT_PASS)
-        }
+        LoopCommands::Stats {
+            since,
+            until,
+            project,
+            campaign,
+            workflow,
+            model,
+            status,
+            failure_kind,
+            by,
+            cost_benefit,
+            json,
+            csv,
+        } => cmd_stats(
+            paths,
+            StatsArgs {
+                since,
+                until,
+                project,
+                campaign,
+                workflow,
+                model,
+                status,
+                failure_kind,
+                by,
+                cost_benefit,
+                json,
+                csv,
+            },
+        )
+        .map(|()| EXIT_PASS),
         LoopCommands::Logs {
             run_id,
             stage,
             json,
         } => cmd_logs(paths, run_id.as_deref(), stage.as_deref(), json).map(|()| EXIT_PASS),
         LoopCommands::Report { run_id } => cmd_report(paths, run_id.as_deref()).map(|()| EXIT_PASS),
+        LoopCommands::Watch { run_id } => cmd_watch(paths, run_id.as_deref()).map(|()| EXIT_PASS),
         LoopCommands::Stop { run_id } => cmd_stop(paths, run_id.as_deref()).map(|()| EXIT_PASS),
-        LoopCommands::Clean { run_id, yes } => {
-            cmd_clean(paths, run_id.as_deref(), yes).map(|()| EXIT_PASS)
+        LoopCommands::Clean { run_id, yes, purge } => {
+            cmd_clean(paths, run_id.as_deref(), yes, purge).map(|()| EXIT_PASS)
         }
         LoopCommands::Warm { git_ref } => cmd_warm(paths, git_ref.as_deref()).map(|()| EXIT_PASS),
         LoopCommands::Cache { action } => match action {
@@ -7062,6 +8471,7 @@ mod tests {
                     model: Some("sonnet".to_string()),
                     fallback: Vec::new(),
                     escalate: Vec::new(),
+                    ladder: Vec::new(),
                 },
             );
         }
@@ -7596,6 +9006,11 @@ mod tests {
             tool_stall_secs: 1200,
             max_duration_secs: 600,
             commit_on_pass: false,
+            smoke_gates: Vec::new(),
+            run_smoke: false,
+            tool_timeout_cap_secs: None,
+            tool_extension_slice_secs: None,
+            stage_timeouts: BTreeMap::new(),
             stages: vec![stage(provider)],
         };
         let install = Ok(PiInstall {
@@ -7724,6 +9139,11 @@ mod tests {
             tool_stall_secs: 1200,
             max_duration_secs: 600,
             commit_on_pass: false,
+            smoke_gates: Vec::new(),
+            run_smoke: false,
+            tool_timeout_cap_secs: None,
+            tool_extension_slice_secs: None,
+            stage_timeouts: BTreeMap::new(),
             stages: vec![stage],
         };
         let install = Ok(PiInstall {
@@ -7786,6 +9206,11 @@ mod tests {
             tool_stall_secs: 1200,
             max_duration_secs: 600,
             commit_on_pass: false,
+            smoke_gates: Vec::new(),
+            run_smoke: false,
+            tool_timeout_cap_secs: None,
+            tool_extension_slice_secs: None,
+            stage_timeouts: BTreeMap::new(),
             stages: vec![stage],
         };
         let install = Ok(PiInstall {
@@ -7931,6 +9356,39 @@ mod tests {
         }
     }
 
+    fn sample_run_state(status: RunStatus) -> RunState {
+        RunState {
+            schema_version: crate::loops::state::LOOP_STATE_SCHEMA_VERSION,
+            run_id: "20261201-150000-abcd".to_string(),
+            workflow: "worker-reviewer".to_string(),
+            status,
+            failure_kind: (status == RunStatus::Paused).then_some(FailureKind::Infra),
+            reason: None,
+            sandbox: "bwrap".to_string(),
+            sandbox_exposures: Vec::new(),
+            preflight: Vec::new(),
+            current_cycle: 1,
+            max_cycles: 2,
+            branch: Some("loop/wf-run".to_string()),
+            base_commit: None,
+            engine_pid: None,
+            engine_start_ticks: None,
+            caller: None,
+            heartbeat_at_ms: 1,
+            last_activity_at_ms: 1,
+            started_at_ms: 1,
+            finished_at_ms: Some(2),
+            executions: Vec::new(),
+            files: Vec::new(),
+            summary: String::new(),
+            active_stage: None,
+            resumed_from: None,
+            routing_notices: Vec::new(),
+            rework: Default::default(),
+            scope_violation: None,
+        }
+    }
+
     fn sample_registered_loop(run_id: &str) -> LoopRunRecord {
         LoopRunRecord {
             run_id: run_id.to_string(),
@@ -7946,6 +9404,386 @@ mod tests {
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
         }
+    }
+
+    #[test]
+    fn loop_run_refusal_honors_global_and_provider_infra_latches() {
+        let tmp = TempDir::new().unwrap();
+        let store = OrchStore::open(&tmp.path().join("orch.db")).unwrap();
+        let global = PauseLatch {
+            scope: "global".to_string(),
+            reason: "ENOSPC: no space left on device".to_string(),
+            provider: None,
+            paused_at_ms: 1_000,
+            sample_run_id: Some("r1".to_string()),
+        };
+        assert!(store.record_infra_pause(&global).unwrap());
+        let err = ensure_no_infra_pause(&store, &[]).unwrap_err();
+        assert!(err.message.contains("ENOSPC"), "{}", err.message);
+        assert!(
+            err.message.contains("resume --all-paused"),
+            "{}",
+            err.message
+        );
+        store.clear_infra_pauses().unwrap();
+
+        let provider = PauseLatch {
+            scope: "provider:claude".to_string(),
+            reason: "OAuth token revoked".to_string(),
+            provider: Some("claude".to_string()),
+            paused_at_ms: 2_000,
+            sample_run_id: Some("r2".to_string()),
+        };
+        store.record_infra_pause(&provider).unwrap();
+        // The early global-only check lets a provider latch through...
+        ensure_no_infra_pause(&store, &[]).unwrap();
+        // ...the workflow-aware check refuses only the matching provider.
+        assert!(ensure_no_infra_pause(&store, &[Provider::Claude]).is_err());
+        ensure_no_infra_pause(&store, &[Provider::Pi]).unwrap();
+    }
+
+    #[test]
+    fn resume_all_paused_clears_latches_and_selects_only_paused_runs() {
+        let tmp = TempDir::new().unwrap();
+        let store = OrchStore::open(&tmp.path().join("orch.db")).unwrap();
+        store
+            .register_loop(&sample_registered_loop("paused-1"))
+            .unwrap();
+        store
+            .register_loop(&sample_registered_loop("done-1"))
+            .unwrap();
+        store
+            .register_loop(&sample_registered_loop("paused-2"))
+            .unwrap();
+        store
+            .register_loop(&sample_registered_loop("child-1"))
+            .unwrap();
+        store
+            .record_loop_final("paused-1", "PAUSED", 2_000)
+            .unwrap();
+        store
+            .record_loop_final("paused-2", "PAUSED", 2_000)
+            .unwrap();
+        store.record_loop_final("done-1", "PASS", 2_000).unwrap();
+        store
+            .set_loop_resumed_from("child-1", "paused-2", 2_100)
+            .unwrap();
+        store
+            .record_infra_pause(&PauseLatch {
+                scope: "global".to_string(),
+                reason: "bwrap: namespace failed".to_string(),
+                provider: None,
+                paused_at_ms: 1_000,
+                sample_run_id: Some("paused-1".to_string()),
+            })
+            .unwrap();
+
+        let latches = store.list_infra_pauses().unwrap();
+        let (cleared, candidates) = prepare_all_paused_resume(&store, &latches).unwrap();
+        assert_eq!(cleared, 1);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|rec| rec.run_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["paused-1"]
+        );
+        assert!(store.list_infra_pauses().unwrap().is_empty());
+    }
+
+    #[test]
+    fn paused_ticket_final_stays_running_instead_of_failed() {
+        use crate::tickets::{TicketRecord, TicketStatus};
+
+        let tmp = TempDir::new().unwrap();
+        let store = OrchStore::open(&tmp.path().join("orch.db")).unwrap();
+        let ticket = TicketRecord {
+            id: "infra/01".to_string(),
+            repo_root: "/repo".to_string(),
+            feature: "infra".to_string(),
+            title: "Infra pause".to_string(),
+            status: TicketStatus::Ready,
+            blocked_by: vec![],
+            files: vec![],
+            workflow: Some("worker-reviewer".to_string()),
+            gate_cmds: vec![],
+            domain: vec![],
+            priority: "normal".to_string(),
+            source_path: None,
+            content_hash: None,
+            briefing_md: String::new(),
+            active_loop_run_id: None,
+            last_cycle: None,
+            last_stage: None,
+            last_verdict: None,
+            summary_md: None,
+            worktree_path: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        store.create_ticket(&ticket).unwrap();
+        store
+            .link_ticket_loop("infra/01", "run-paused", None, 2)
+            .unwrap();
+        let mut state = sample_run_state(RunStatus::Paused);
+        state.run_id = "run-paused".to_string();
+
+        record_ticket_final(&store, &state);
+
+        let updated = store.get_ticket("infra/01").unwrap().unwrap();
+        assert_eq!(updated.status, TicketStatus::Running);
+        assert_eq!(updated.last_verdict.as_deref(), Some("PAUSED"));
+    }
+
+    #[test]
+    fn terminal_ticket_status_survives_loop_finalization() {
+        use crate::tickets::{TicketPatch, TicketRecord, TicketStatus};
+
+        let tmp = TempDir::new().unwrap();
+        let feature_dir = tmp.path().join(".loops/tickets/infra");
+        std::fs::create_dir_all(&feature_dir).unwrap();
+        let source = feature_dir.join("03-merged.md");
+        std::fs::write(
+            &source,
+            "---\nid: \"03\"\ntitle: Merged\nstatus: merged\n---\nDone already.\n",
+        )
+        .unwrap();
+
+        let store = OrchStore::open(&tmp.path().join("orch.db")).unwrap();
+        let ticket = TicketRecord {
+            id: "infra/03".to_string(),
+            repo_root: tmp.path().to_string_lossy().to_string(),
+            feature: "infra".to_string(),
+            title: "Merged".to_string(),
+            status: TicketStatus::Ready,
+            blocked_by: vec![],
+            files: vec![],
+            workflow: Some("worker-reviewer".to_string()),
+            gate_cmds: vec![],
+            domain: vec![],
+            priority: "normal".to_string(),
+            source_path: Some(source.to_string_lossy().to_string()),
+            content_hash: None,
+            briefing_md: String::new(),
+            active_loop_run_id: None,
+            last_cycle: None,
+            last_stage: None,
+            last_verdict: None,
+            summary_md: None,
+            worktree_path: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        store.create_ticket(&ticket).unwrap();
+        store
+            .link_ticket_loop("infra/03", "run-terminal", None, 2)
+            .unwrap();
+        // The campaign merges the ticket while the loop run is still linked.
+        store
+            .update_ticket(
+                "infra/03",
+                &TicketPatch {
+                    status: Some(TicketStatus::Merged),
+                    ..Default::default()
+                },
+                3,
+            )
+            .unwrap();
+
+        for status in [RunStatus::Pass, RunStatus::Error, RunStatus::Cancelled] {
+            let mut state = sample_run_state(status);
+            state.run_id = "run-terminal".to_string();
+            record_ticket_final(&store, &state);
+
+            let db = store.get_ticket("infra/03").unwrap().unwrap();
+            assert_eq!(db.status, TicketStatus::Merged);
+            let frontmatter = std::fs::read_to_string(&source).unwrap();
+            assert!(frontmatter.contains("status: merged"), "{frontmatter}");
+            assert!(!frontmatter.contains("status: failed"), "{frontmatter}");
+            assert!(
+                !frontmatter.contains("status: needs_decision"),
+                "{frontmatter}"
+            );
+        }
+    }
+
+    #[test]
+    fn ticket_run_injects_feature_shared_context_into_every_stage() {
+        use crate::loops::artifacts::{CAMPAIGN_CONTEXT_ARTIFACT, MAX_CAMPAIGN_CONTEXT_BYTES};
+        use crate::tickets::{TicketRecord, TicketStatus};
+
+        let tmp = TempDir::new().unwrap();
+        let feature_dir = tmp.path().join(".loops/tickets/infra");
+        std::fs::create_dir_all(&feature_dir).unwrap();
+        std::fs::write(
+            feature_dir.join("_common.md"),
+            "# Regras da feature\nSempre rode `cargo fmt`.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            feature_dir.join("notes.md"),
+            "---\nkind: context\nstatus: not-a-status\n---\nNotas compartilhadas.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            feature_dir.join("01-task.md"),
+            "---\nid: \"01\"\ntitle: Task\nstatus: ready\n---\nDo the task.\n",
+        )
+        .unwrap();
+
+        let ticket = TicketRecord {
+            id: "infra/01".to_string(),
+            repo_root: tmp.path().to_string_lossy().to_string(),
+            feature: "infra".to_string(),
+            title: "Task".to_string(),
+            status: TicketStatus::Ready,
+            blocked_by: vec![],
+            files: vec![],
+            workflow: Some("worker-reviewer".to_string()),
+            gate_cmds: vec![],
+            domain: vec![],
+            priority: "normal".to_string(),
+            source_path: Some(feature_dir.join("01-task.md").to_string_lossy().to_string()),
+            content_hash: None,
+            briefing_md: String::new(),
+            active_loop_run_id: None,
+            last_cycle: None,
+            last_stage: None,
+            last_verdict: None,
+            summary_md: None,
+            worktree_path: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+
+        let run_dir = tmp.path().join("runs/r-context");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        assert!(write_campaign_context(&run_dir, &ticket).unwrap());
+
+        let rendered = std::fs::read_to_string(run_dir.join(CAMPAIGN_CONTEXT_ARTIFACT)).unwrap();
+        assert!(rendered.contains("Sempre rode `cargo fmt`"), "{rendered}");
+        assert!(rendered.contains("Notas compartilhadas"), "{rendered}");
+        assert!(!rendered.contains("Do the task"), "{rendered}");
+        assert!(rendered.len() <= MAX_CAMPAIGN_CONTEXT_BYTES);
+
+        // The engine treats it as a run-level read injected into every stage.
+        let reads = crate::loops::engine::run_level_reads(&run_dir);
+        assert!(reads
+            .iter()
+            .any(|(name, path)| name == CAMPAIGN_CONTEXT_ARTIFACT && path.is_file()));
+    }
+
+    #[test]
+    fn resume_relinks_the_ticket_from_the_paused_parent_to_the_child() {
+        use crate::tickets::{TicketRecord, TicketStatus};
+
+        let tmp = TempDir::new().unwrap();
+        let store = OrchStore::open(&tmp.path().join("orch.db")).unwrap();
+        let ticket = TicketRecord {
+            id: "infra/02".to_string(),
+            repo_root: "/repo".to_string(),
+            feature: "infra".to_string(),
+            title: "Relink".to_string(),
+            status: TicketStatus::Ready,
+            blocked_by: vec![],
+            files: vec![],
+            workflow: Some("worker-reviewer".to_string()),
+            gate_cmds: vec![],
+            domain: vec![],
+            priority: "normal".to_string(),
+            source_path: None,
+            content_hash: None,
+            briefing_md: String::new(),
+            active_loop_run_id: None,
+            last_cycle: None,
+            last_stage: None,
+            last_verdict: None,
+            summary_md: None,
+            worktree_path: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        store.create_ticket(&ticket).unwrap();
+        store
+            .link_ticket_loop("infra/02", "paused-parent", None, 2)
+            .unwrap();
+
+        relink_resumed_ticket(&store, "paused-parent", "child-run", "/ws/child", 3);
+
+        assert!(store
+            .ticket_id_for_loop_run("paused-parent")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store
+                .ticket_id_for_loop_run("child-run")
+                .unwrap()
+                .as_deref(),
+            Some("infra/02")
+        );
+        let updated = store.get_ticket("infra/02").unwrap().unwrap();
+        assert_eq!(updated.status, TicketStatus::Running);
+        assert_eq!(updated.active_loop_run_id.as_deref(), Some("child-run"));
+        assert_eq!(updated.worktree_path.as_deref(), Some("/ws/child"));
+    }
+
+    #[test]
+    fn prepare_all_paused_resume_clears_latches_even_without_paused_runs() {
+        let tmp = TempDir::new().unwrap();
+        let store = OrchStore::open(&tmp.path().join("orch.db")).unwrap();
+        store
+            .record_infra_pause(&PauseLatch {
+                scope: "global".to_string(),
+                reason: "ENOSPC".to_string(),
+                provider: None,
+                paused_at_ms: 1_000,
+                sample_run_id: Some("gone".to_string()),
+            })
+            .unwrap();
+
+        let latches = store.list_infra_pauses().unwrap();
+        let (cleared, candidates) = prepare_all_paused_resume(&store, &latches).unwrap();
+        assert_eq!(cleared, 1);
+        assert!(candidates.is_empty());
+        assert!(store.list_infra_pauses().unwrap().is_empty());
+    }
+
+    #[test]
+    fn all_paused_preflight_covers_provider_latches_without_paused_runs() {
+        let provider = PauseLatch {
+            scope: "provider:claude".to_string(),
+            reason: "OAuth token revoked".to_string(),
+            provider: Some("claude".to_string()),
+            paused_at_ms: 1_000,
+            sample_run_id: Some("gone".to_string()),
+        };
+        let global = PauseLatch {
+            scope: "global".to_string(),
+            reason: "ENOSPC".to_string(),
+            provider: None,
+            paused_at_ms: 1_000,
+            sample_run_id: Some("gone".to_string()),
+        };
+        let targets = latch_probe_targets(&[provider, global]);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].choice.provider, Provider::Claude);
+        assert_eq!(targets[0].choice.model, None);
+
+        // A latch that was not part of the preflight stays active instead of being cleared blind.
+        let tmp = TempDir::new().unwrap();
+        let store = OrchStore::open(&tmp.path().join("orch.db")).unwrap();
+        store
+            .record_infra_pause(&PauseLatch {
+                scope: "provider:agy".to_string(),
+                reason: "nova pausa".to_string(),
+                provider: Some("agy".to_string()),
+                paused_at_ms: 2_000,
+                sample_run_id: Some("run-late".to_string()),
+            })
+            .unwrap();
+        let (cleared, _) = prepare_all_paused_resume(&store, &[]).unwrap();
+        assert_eq!(cleared, 0);
+        assert_eq!(store.list_infra_pauses().unwrap().len(), 1);
     }
 
     #[test]
@@ -8043,6 +9881,11 @@ mod tests {
             tool_stall_secs: 1200,
             max_duration_secs: 300,
             commit_on_pass: false,
+            smoke_gates: Vec::new(),
+            run_smoke: false,
+            tool_timeout_cap_secs: None,
+            tool_extension_slice_secs: None,
+            stage_timeouts: BTreeMap::new(),
             stages: vec![
                 Stage {
                     id: "implement".to_string(),
@@ -8113,6 +9956,11 @@ mod tests {
             tool_stall_secs: 1200,
             max_duration_secs: 300,
             commit_on_pass: false,
+            smoke_gates: Vec::new(),
+            run_smoke: false,
+            tool_timeout_cap_secs: None,
+            tool_extension_slice_secs: None,
+            stage_timeouts: BTreeMap::new(),
             stages: vec![
                 Stage {
                     id: "implement".to_string(),
@@ -8183,6 +10031,128 @@ mod tests {
         assert_eq!(err, "pi ausente");
     }
 
+    fn frozen_for_test(wf: Workflow, expected_build_secs: Option<u64>) -> FrozenRunConfig {
+        FrozenRunConfig {
+            run_id: "r-test".to_string(),
+            workflow: wf,
+            roles: BTreeMap::from([("worker".to_string(), "work".to_string())]),
+            input_prompt: "fix".to_string(),
+            sandbox_kind: "inherited".to_string(),
+            sandbox: SandboxConfig::Inherited,
+            env_pass: Vec::new(),
+            sandbox_exposures: Vec::new(),
+            branch: "loop/full-wf-r-test".to_string(),
+            base_commit: Some("abc".to_string()),
+            caller: None,
+            model_sources: BTreeMap::new(),
+            preflight: Vec::new(),
+            evidence_identities: BTreeMap::new(),
+            evidence_salt: None,
+            workspace: FrozenWorkspaceMeta {
+                main_git_dir: PathBuf::from("/tmp/repo/.git"),
+                workspace_path: PathBuf::from("/tmp/ws"),
+                index_file: PathBuf::from("/tmp/idx"),
+                branch: "loop/full-wf-r-test".to_string(),
+                base_commit: "abc".to_string(),
+                base_tree: "def".to_string(),
+                base_gitlinks: BTreeMap::new(),
+                disabled_filters: Vec::new(),
+                lfs_enabled: false,
+                cache_paths: Vec::new(),
+            },
+            path: None,
+            execution_mode: ExecutionMode::Interactive,
+            warn_before_timeout_secs: 120,
+            expected_build_secs,
+            start_cycle: None,
+            start_stage: None,
+            resumed_from: None,
+            parent_branch: None,
+            allowed_files: Vec::new(),
+            domain_skills: BTreeMap::new(),
+            build_cache: None,
+            build_cache_project_id: None,
+            project_caches: None,
+            project_id: None,
+            retention: RetentionConfig::default(),
+            max_heavy: DEFAULT_MAX_HEAVY,
+            inherited_caches: false,
+            routing_notices: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn ticket_expected_build_widens_the_frozen_effective_cap() {
+        let md = "---\nid: \"05\"\ntitle: t\nstatus: ready\nexpected_build: \"1h\"\n---\nbody\n";
+        let expected = crate::tickets::markdown::parse_ticket_markdown(md)
+            .expect("valid ticket frontmatter")
+            .frontmatter
+            .expected_build_secs;
+        assert_eq!(expected, Some(3600));
+
+        let frozen = frozen_for_test(test_workflow_for_resume(), expected);
+        assert_eq!(frozen.expected_build_secs, Some(3600));
+        let effective = frozen
+            .workflow
+            .effective_stage_timeouts("implement", frozen.expected_build_secs);
+        assert_eq!(effective.tool_timeout_cap_secs, 3600);
+        assert!(effective.max_duration_secs >= 3600);
+    }
+
+    #[test]
+    fn interactive_support_is_validated_before_any_run() {
+        let mut wf = test_workflow_for_resume();
+        wf.stages[1].provider = Some(Provider::Pi);
+        wf.stages[1].model = Some("opencode-go/glm-5.3".to_string());
+
+        let mut probed = Vec::new();
+        let err = ensure_interactive_support_with(&wf, |provider| {
+            probed.push(provider);
+            if provider == Provider::Pi {
+                bail!("'pi' não expõe '--mode rpc'");
+            }
+            Ok(())
+        })
+        .expect_err("unsupported provider must fail before spending tokens");
+
+        assert_eq!(probed.len(), 2, "{probed:?}");
+        assert!(probed.contains(&Provider::Claude));
+        assert!(probed.contains(&Provider::Pi));
+        let text = format!("{err:#}");
+        assert!(text.contains("pi"), "{text}");
+        assert!(text.contains("modo interativo"), "{text}");
+    }
+
+    #[test]
+    fn interactive_support_covers_fallback_and_escalate_providers() {
+        let mut wf = test_workflow_for_resume();
+        wf.stages[0].provider = Some(Provider::Claude);
+        wf.stages[0].fallback = vec![ModelChoice {
+            provider: Provider::Agy,
+            model: None,
+        }];
+        wf.stages[0].escalate = vec![crate::loops::models::CycleEscalation {
+            from_cycle: 2,
+            choice: ModelChoice {
+                provider: Provider::Pi,
+                model: Some("opencode-go/glm-5.3".to_string()),
+            },
+        }];
+
+        let mut probed = Vec::new();
+        ensure_interactive_support_with(&wf, |provider| {
+            probed.push(provider);
+            Ok(())
+        })
+        .expect("all providers are supported");
+
+        assert_eq!(
+            probed,
+            vec![Provider::Claude, Provider::Agy, Provider::Pi],
+            "fallback and escalate providers must be validated too"
+        );
+    }
+
     #[test]
     fn frozen_run_config_roundtrips_command_fallback_escalate_and_timeout() {
         use crate::loops::models::CycleEscalation;
@@ -8197,6 +10167,11 @@ mod tests {
             tool_stall_secs: 1200,
             max_duration_secs: 300,
             commit_on_pass: false,
+            smoke_gates: Vec::new(),
+            run_smoke: false,
+            tool_timeout_cap_secs: None,
+            tool_extension_slice_secs: None,
+            stage_timeouts: BTreeMap::new(),
             stages: vec![
                 Stage {
                     id: "implement".to_string(),
@@ -8258,53 +10233,14 @@ mod tests {
             ],
         };
 
-        let frozen = FrozenRunConfig {
-            run_id: "r-test".to_string(),
-            workflow: wf.clone(),
-            roles: BTreeMap::from([("worker".to_string(), "work".to_string())]),
-            input_prompt: "fix".to_string(),
-            sandbox_kind: "inherited".to_string(),
-            sandbox: SandboxConfig::Inherited,
-            env_pass: Vec::new(),
-            sandbox_exposures: Vec::new(),
-            branch: "loop/full-wf-r-test".to_string(),
-            base_commit: Some("abc".to_string()),
-            caller: None,
-            model_sources: BTreeMap::new(),
-            preflight: Vec::new(),
-            evidence_identities: BTreeMap::new(),
-            evidence_salt: None,
-            workspace: FrozenWorkspaceMeta {
-                main_git_dir: PathBuf::from("/tmp/repo/.git"),
-                workspace_path: PathBuf::from("/tmp/ws"),
-                index_file: PathBuf::from("/tmp/idx"),
-                branch: "loop/full-wf-r-test".to_string(),
-                base_commit: "abc".to_string(),
-                base_tree: "def".to_string(),
-                base_gitlinks: BTreeMap::new(),
-                disabled_filters: Vec::new(),
-                lfs_enabled: false,
-                cache_paths: Vec::new(),
-            },
-            path: None,
-            start_cycle: None,
-            start_stage: None,
-            resumed_from: None,
-            parent_branch: None,
-            allowed_files: Vec::new(),
-            domain_skills: BTreeMap::new(),
-            build_cache: None,
-            build_cache_project_id: None,
-            project_caches: None,
-            project_id: None,
-            retention: RetentionConfig::default(),
-            max_heavy: DEFAULT_MAX_HEAVY,
-            inherited_caches: false,
-        };
+        let frozen = frozen_for_test(wf.clone(), Some(2400));
 
         let json = serde_json::to_string(&frozen).unwrap();
         let decoded: FrozenRunConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.workflow, wf);
+        assert_eq!(decoded.execution_mode, ExecutionMode::Interactive);
+        assert_eq!(decoded.warn_before_timeout_secs, 120);
+        assert_eq!(decoded.expected_build_secs, Some(2400));
     }
 
     #[test]
@@ -8363,7 +10299,7 @@ mod tests {
         store.register_loop(&reg).unwrap();
         store.record_loop_final(run_id, "PASS", 2_000).unwrap();
 
-        cmd_clean(&paths, Some(run_id), true)
+        cmd_clean(&paths, Some(run_id), true, false)
             .map_err(|e| e.message)
             .expect("cmd_clean");
         assert!(!run_dir.exists(), "run_dir should be removed by clean");
@@ -8371,12 +10307,199 @@ mod tests {
         assert!(json_path.is_file(), "loop-usage .json must be preserved");
     }
 
+    fn cli_temp_paths(tmp: &TempDir) -> CockpitPaths {
+        let paths = CockpitPaths {
+            home_dir: tmp.path().to_path_buf(),
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            state_dir: tmp.path().join("state"),
+            runtime_dir: tmp.path().join("runtime"),
+        };
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        paths
+    }
+
+    #[test]
+    fn orphan_run_is_listed_measured_and_cleanable_without_its_worktree() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let run_id = "20261211-210000-orph";
+        let run_dir = repo.join(".loops/runs").join(run_id);
+        // The origin worktree (and its run directory) is already gone.
+        let paths = cli_temp_paths(&tmp);
+        let store = OrchStore::open(&paths.orch_db_file()).unwrap();
+        let mut reg = sample_registered_loop(run_id);
+        reg.dir = run_dir.display().to_string();
+        reg.status = "PASS".to_string();
+        reg.engine_pid = None;
+        store.register_loop(&reg).unwrap();
+        store.record_loop_final(run_id, "PASS", 2_000).unwrap();
+
+        let workspace = paths.state_dir.join("loops").join(run_id);
+        fs::create_dir_all(workspace.join("workspace/src")).unwrap();
+        fs::write(workspace.join("workspace/src/main.rs"), "fn main() {}").unwrap();
+
+        let rec = store.get_loop(run_id).unwrap().unwrap();
+        let line = format_run_list_line(&rec);
+        assert!(line.contains("órfã"), "{line}");
+        assert_eq!(project_root_from_run_dir(&reg.dir), Some(repo.clone()));
+
+        // Both work by run_id through orch.db, with no dependency on a git worktree.
+        cmd_du(&paths, true).map_err(|e| e.message).expect("du");
+        cmd_clean(&paths, Some(run_id), true, false)
+            .map_err(|e| e.message)
+            .expect("clean");
+        assert!(!workspace.exists(), "orphan workspace should be removed");
+        assert!(
+            store.get_loop(run_id).unwrap().is_some(),
+            "history must remain in orch.db"
+        );
+    }
+
+    #[test]
+    fn merging_a_ticket_with_clean_on_merge_reclaims_the_linked_run_workspace() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let paths = cli_temp_paths(&tmp);
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(
+            paths.config_dir.join("loops.toml"),
+            "[retention]\nclean_on_merge = true\n",
+        )
+        .unwrap();
+        let store = OrchStore::open(&paths.orch_db_file()).unwrap();
+        let run_id = "20261211-210000-merg";
+        let mut reg = sample_registered_loop(run_id);
+        reg.dir = repo.join(".loops/runs").join(run_id).display().to_string();
+        reg.status = "PASS".to_string();
+        reg.engine_pid = None;
+        store.register_loop(&reg).unwrap();
+        store.record_loop_final(run_id, "PASS", 2_000).unwrap();
+        let workspace = paths.state_dir.join("loops").join(run_id);
+        fs::create_dir_all(workspace.join("workspace/src")).unwrap();
+
+        let ticket = crate::tickets::TicketRecord {
+            id: "feature/14".to_string(),
+            repo_root: repo.display().to_string(),
+            feature: "feature".to_string(),
+            title: "Ticket".to_string(),
+            status: crate::tickets::TicketStatus::NeedsDecision,
+            blocked_by: Vec::new(),
+            files: Vec::new(),
+            workflow: None,
+            gate_cmds: Vec::new(),
+            domain: Vec::new(),
+            priority: "normal".to_string(),
+            source_path: None,
+            content_hash: None,
+            briefing_md: String::new(),
+            active_loop_run_id: Some(run_id.to_string()),
+            last_cycle: None,
+            last_stage: None,
+            last_verdict: None,
+            summary_md: None,
+            worktree_path: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        store.create_ticket(&ticket).unwrap();
+
+        crate::tickets::cli::execute_ticket_command(
+            crate::tickets::cli::TicketCommands::Update {
+                id: ticket.id.clone(),
+                title: None,
+                status: Some("merged".to_string()),
+                blocked_by: None,
+                workflow: None,
+                summary: None,
+                run_id: None,
+                write_frontmatter: false,
+                json: false,
+            },
+            &paths,
+        )
+        .unwrap();
+
+        assert!(
+            !workspace.exists(),
+            "merged ticket must release its run state"
+        );
+        assert!(store.get_loop(run_id).unwrap().is_some());
+        assert_eq!(
+            store.get_ticket(&ticket.id).unwrap().unwrap().status,
+            crate::tickets::TicketStatus::Merged
+        );
+    }
+
+    #[test]
+    fn project_size_quota_blocks_dispatch_before_creating_a_run() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let run_id = "20261211-210000-quot";
+        let run_dir = repo.join(".loops/runs").join(run_id);
+        let paths = cli_temp_paths(&tmp);
+        let store = OrchStore::open(&paths.orch_db_file()).unwrap();
+        let mut reg = sample_registered_loop(run_id);
+        reg.dir = run_dir.display().to_string();
+        reg.status = "PASS".to_string();
+        reg.engine_pid = None;
+        store.register_loop(&reg).unwrap();
+        let state = paths.state_dir.join("loops").join(run_id);
+        fs::create_dir_all(state.join("workspace/target")).unwrap();
+        fs::write(
+            state.join("workspace/target/blob.bin"),
+            vec![7u8; 64 * 1024],
+        )
+        .unwrap();
+
+        let mut retention = RetentionConfig {
+            max_project_size_bytes: Some(1024),
+            ..Default::default()
+        };
+        let err = check_project_size_quota(&paths, &retention, &repo, None).unwrap_err();
+        assert!(err.message.contains("max_project_size"), "{}", err.message);
+        assert!(
+            err.message.contains("loop gc"),
+            "the refusal points at the recovery command: {}",
+            err.message
+        );
+
+        retention.max_project_size_bytes = Some(1024 * 1024 * 1024);
+        check_project_size_quota(&paths, &retention, &repo, None).expect("under quota");
+    }
+
+    #[test]
+    fn run_list_is_scoped_to_the_current_project_unless_all_is_used() {
+        let tmp = TempDir::new().unwrap();
+        let repo_a = tmp.path().join("repo-a");
+        let repo_b = tmp.path().join("repo-b");
+        fs::create_dir_all(repo_a.join(".loops/runs/run-a")).unwrap();
+        fs::create_dir_all(repo_b.join(".loops/runs/run-b")).unwrap();
+        let mk = |id: &str, repo: &Path| {
+            let mut rec = sample_registered_loop(id);
+            rec.dir = repo.join(".loops/runs").join(id).display().to_string();
+            rec
+        };
+        let a = mk("run-a", &repo_a);
+        let b = mk("run-b", &repo_b);
+        let canonical_a = fs::canonicalize(&repo_a).unwrap();
+        assert!(run_belongs_to_repo(&a, &canonical_a));
+        assert!(!run_belongs_to_repo(&b, &canonical_a));
+        assert!(!format_run_list_line(&a).contains("órfã"));
+    }
+
     #[test]
     fn detached_engine_argv_includes_run_id() {
         let argv = detached_engine_argv("/usr/bin/tchelvis".to_string(), "20261207-220000-ab12");
         assert_eq!(
             argv,
-            vec!["/usr/bin/tchelvis", "loop", "engine", "20261207-220000-ab12"]
+            vec![
+                "/usr/bin/tchelvis",
+                "loop",
+                "engine",
+                "20261207-220000-ab12"
+            ]
         );
     }
 
@@ -8405,7 +10528,7 @@ mod tests {
         reg.created_at_ms = unix_now_ms();
         store.register_loop(&reg).unwrap();
 
-        cmd_clean(&paths, Some(run_id), true)
+        cmd_clean(&paths, Some(run_id), true, false)
             .map_err(|e| e.message)
             .expect("cmd_clean should remove stuck run without state.json");
         assert!(!run_dir.exists(), "stuck run_dir should be removed");
@@ -8421,8 +10544,8 @@ mod tests {
         let run_id = "20261207-220000-ac01";
         let run_dir = repo.join(".loops/runs").join(run_id);
         fs::create_dir_all(&run_dir).unwrap();
-        let _lock = FlockGuard::try_lock_exclusive(&run_dir.join("engine.lock"))
-            .expect("acquire lock");
+        let _lock =
+            FlockGuard::try_lock_exclusive(&run_dir.join("engine.lock")).expect("acquire lock");
 
         let paths = CockpitPaths {
             home_dir: tmp.path().to_path_buf(),
@@ -8440,7 +10563,7 @@ mod tests {
         reg.created_at_ms = unix_now_ms();
         store.register_loop(&reg).unwrap();
 
-        let err = cmd_clean(&paths, Some(run_id), true).unwrap_err();
+        let err = cmd_clean(&paths, Some(run_id), true, false).unwrap_err();
         assert!(err.message.contains("está ativa"), "got: {}", err.message);
         assert!(run_dir.exists(), "locked active run_dir must remain");
     }
@@ -8452,6 +10575,7 @@ mod tests {
             run_id: "20261201-150000-cd34".to_string(),
             workflow: "wf".to_string(),
             status: crate::loops::state::RunStatus::Pass,
+            failure_kind: None,
             reason: None,
             sandbox: "bwrap".to_string(),
             sandbox_exposures: Vec::new(),
@@ -8472,6 +10596,9 @@ mod tests {
             files: Vec::new(),
             summary: "tudo certo".to_string(),
             active_stage: None,
+            routing_notices: Vec::new(),
+            rework: Default::default(),
+            scope_violation: None,
         };
         let output = format_result(&state);
         let lines: Vec<&str> = output.lines().collect();
@@ -8483,6 +10610,20 @@ mod tests {
     struct TestLoopCli {
         #[command(subcommand)]
         cmd: LoopCommands,
+    }
+
+    #[test]
+    fn cli_parses_watch_with_optional_run_id() {
+        use clap::Parser;
+        let with_id =
+            TestLoopCli::try_parse_from(["loop", "watch", "20261211-210000-wa7c"]).unwrap();
+        assert!(matches!(
+            with_id.cmd,
+            LoopCommands::Watch { run_id: Some(ref id) } if id == "20261211-210000-wa7c"
+        ));
+
+        let latest = TestLoopCli::try_parse_from(["loop", "watch"]).unwrap();
+        assert!(matches!(latest.cmd, LoopCommands::Watch { run_id: None }));
     }
 
     #[test]
@@ -8539,9 +10680,114 @@ mod tests {
             def.cmd,
             LoopCommands::Stats {
                 since: None,
+                until: None,
+                project: None,
+                campaign: None,
+                workflow: None,
+                model: None,
+                status: None,
+                failure_kind: None,
                 by: StatsGroupByArg::Workflow,
-                json: false
+                cost_benefit: false,
+                json: false,
+                csv: false
             }
+        ));
+
+        let filtered = TestLoopCli::try_parse_from([
+            "loop",
+            "stats",
+            "--since",
+            "2026-12-01",
+            "--until",
+            "2026-12-02",
+            "--project",
+            "alpha",
+            "--campaign",
+            "camp-1",
+            "--workflow",
+            "wf",
+            "--model",
+            "sonnet",
+            "--status",
+            "PASS",
+            "--failure-kind",
+            "gate_failed",
+            "--by",
+            "failure-kind",
+            "--csv",
+        ])
+        .unwrap();
+        assert!(matches!(
+            filtered.cmd,
+            LoopCommands::Stats {
+                since: Some(ref since),
+                until: Some(ref until),
+                project: Some(ref project),
+                campaign: Some(ref campaign),
+                workflow: Some(ref workflow),
+                model: Some(ref model),
+                status: Some(ref status),
+                failure_kind: Some(ref failure_kind),
+                by: StatsGroupByArg::FailureKind,
+                cost_benefit: false,
+                json: false,
+                csv: true,
+            } if since == "2026-12-01"
+                && until == "2026-12-02"
+                && project == "alpha"
+                && campaign == "camp-1"
+                && workflow == "wf"
+                && model == "sonnet"
+                && status == "PASS"
+                && failure_kind == "gate_failed"
+        ));
+
+        for (by, expected) in [
+            ("workflow", StatsGroupByArg::Workflow),
+            ("provider", StatsGroupByArg::Provider),
+            ("model", StatsGroupByArg::Model),
+            ("failure_kind", StatsGroupByArg::FailureKind),
+            ("failure-kind", StatsGroupByArg::FailureKind),
+            ("project", StatsGroupByArg::Project),
+            ("campaign", StatsGroupByArg::Campaign),
+        ] {
+            let parsed = TestLoopCli::try_parse_from(["loop", "stats", "--by", by]).unwrap();
+            assert!(matches!(
+                parsed.cmd,
+                LoopCommands::Stats { by: got, .. } if got == expected
+            ));
+        }
+
+        let cost_benefit = TestLoopCli::try_parse_from([
+            "loop",
+            "stats",
+            "--cost-benefit",
+            "--by",
+            "model",
+            "--csv",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cost_benefit.cmd,
+            LoopCommands::Stats {
+                by: StatsGroupByArg::Model,
+                cost_benefit: true,
+                json: false,
+                csv: true,
+                ..
+            }
+        ));
+
+        let clean =
+            TestLoopCli::try_parse_from(["loop", "clean", "r1", "--purge", "--yes"]).unwrap();
+        assert!(matches!(
+            clean.cmd,
+            LoopCommands::Clean {
+                run_id: Some(ref id),
+                yes: true,
+                purge: true,
+            } if id == "r1"
         ));
 
         let custom = TestLoopCli::try_parse_from([
@@ -8558,8 +10804,17 @@ mod tests {
             custom.cmd,
             LoopCommands::Stats {
                 since: Some(ref s),
+                until: None,
+                project: None,
+                campaign: None,
+                workflow: None,
+                model: None,
+                status: None,
+                failure_kind: None,
                 by: StatsGroupByArg::Model,
-                json: true
+                cost_benefit: false,
+                json: true,
+                csv: false
             } if s == "2026-12-01"
         ));
     }
@@ -8575,6 +10830,11 @@ mod tests {
             tool_stall_secs: DEFAULT_TOOL_STALL_SECS,
             max_duration_secs: DEFAULT_MAX_DURATION_SECS,
             commit_on_pass: false,
+            smoke_gates: Vec::new(),
+            run_smoke: false,
+            tool_timeout_cap_secs: None,
+            tool_extension_slice_secs: None,
+            stage_timeouts: BTreeMap::new(),
             stages: vec![
                 Stage {
                     id: "implement".to_string(),
@@ -8634,6 +10894,7 @@ mod tests {
             run_id: "r-parent".to_string(),
             workflow: "wf".to_string(),
             status: crate::loops::state::RunStatus::Escalate,
+            failure_kind: None,
             reason: Some("parou".to_string()),
             sandbox: "inherited".to_string(),
             sandbox_exposures: Vec::new(),
@@ -8671,10 +10932,14 @@ mod tests {
                 stop: None,
                 tool_silence: None,
                 gate_retry: None,
+                tool_extensions: None,
             }],
             files: Vec::new(),
             summary: "resumo".to_string(),
             active_stage: None,
+            routing_notices: Vec::new(),
+            rework: Default::default(),
+            scope_violation: None,
         }
     }
 
@@ -8740,6 +11005,19 @@ mod tests {
     }
 
     #[test]
+    fn loop_run_parses_smoke_flag() {
+        use clap::Parser;
+
+        let parsed = TestLoopCli::try_parse_from(["loop", "run", "wf", "task", "--smoke"]).unwrap();
+        assert!(matches!(parsed.cmd, LoopCommands::Run { smoke: true, .. }));
+        let default = TestLoopCli::try_parse_from(["loop", "run", "wf", "task"]).unwrap();
+        assert!(matches!(
+            default.cmd,
+            LoopCommands::Run { smoke: false, .. }
+        ));
+    }
+
+    #[test]
     fn resume_from_ref_inspect_and_logs_json_cli_parsing() {
         use clap::Parser;
 
@@ -8763,8 +11041,27 @@ mod tests {
                 workflow: None,
                 ticket: Some(ref t),
                 detach: true,
+                interactive: false,
                 ..
             } if t == "ui/01"
+        ));
+        let run_interactive =
+            TestLoopCli::try_parse_from(["loop", "run", "wf", "task", "--interactive"]).unwrap();
+        assert!(matches!(
+            run_interactive.cmd,
+            LoopCommands::Run {
+                interactive: true,
+                ..
+            }
+        ));
+        let check_interactive =
+            TestLoopCli::try_parse_from(["loop", "check", "wf", "--interactive"]).unwrap();
+        assert!(matches!(
+            check_interactive.cmd,
+            LoopCommands::Check {
+                interactive: true,
+                ..
+            }
         ));
         assert!(TestLoopCli::try_parse_from([
             "loop",
@@ -8805,7 +11102,16 @@ mod tests {
                 detach: true,
                 verbose: true,
                 ..
-            } if run_id == "r-123" && n == "fix test" && st == "review"
+            } if run_id.as_deref() == Some("r-123") && n == "fix test" && st == "review"
+        ));
+        let resume_interactive =
+            TestLoopCli::try_parse_from(["loop", "resume", "r-123", "--interactive"]).unwrap();
+        assert!(matches!(
+            resume_interactive.cmd,
+            LoopCommands::Resume {
+                interactive: true,
+                ..
+            }
         ));
         assert!(TestLoopCli::try_parse_from([
             "loop",
@@ -8847,6 +11153,186 @@ mod tests {
                 json: true,
             } if id == "r-1"
         ));
+    }
+
+    fn init_test_paths(root: &Path) -> CockpitPaths {
+        CockpitPaths {
+            home_dir: root.join("home"),
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            state_dir: root.join("state"),
+            runtime_dir: root.join("state/run"),
+        }
+    }
+
+    #[test]
+    fn init_cli_separates_local_and_global() {
+        use clap::Parser;
+        let default = TestLoopCli::try_parse_from(["loop", "init"]).unwrap();
+        assert!(matches!(
+            default.cmd,
+            LoopCommands::Init {
+                local: false,
+                global: false
+            }
+        ));
+        let local = TestLoopCli::try_parse_from(["loop", "init", "--local"]).unwrap();
+        assert!(matches!(
+            local.cmd,
+            LoopCommands::Init {
+                local: true,
+                global: false
+            }
+        ));
+        let global = TestLoopCli::try_parse_from(["loop", "init", "--global"]).unwrap();
+        assert!(matches!(
+            global.cmd,
+            LoopCommands::Init {
+                local: false,
+                global: true
+            }
+        ));
+        assert!(TestLoopCli::try_parse_from(["loop", "init", "--local", "--global"]).is_err());
+    }
+
+    #[test]
+    fn init_local_creates_layout_and_preserves_user_files_without_global_config() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let paths = init_test_paths(tmp.path());
+
+        cmd_init_with(&paths, false, Some(repo.clone()), |_| {
+            panic!("local init must not prompt about the global config")
+        })
+        .unwrap();
+
+        for seg in [
+            "loops",
+            "workflows",
+            "roles",
+            "tickets",
+            "runs",
+            "loop-usage",
+        ] {
+            assert!(
+                repo.join(".loops").join(seg).is_dir(),
+                ".loops/{seg} must exist"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(repo.join(".loops/runs/.gitignore")).unwrap(),
+            "*\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join(".loops/loop-usage/.gitignore")).unwrap(),
+            "*\n"
+        );
+        for (name, content) in PRESET_WORKFLOWS {
+            assert_eq!(
+                fs::read_to_string(repo.join(".loops/loops").join(format!("{name}.toml"))).unwrap(),
+                *content
+            );
+        }
+        for (name, content) in DEFAULT_ROLES {
+            assert_eq!(
+                fs::read_to_string(repo.join(".loops/roles").join(format!("{name}.md"))).unwrap(),
+                *content
+            );
+        }
+        assert!(
+            !paths.config_dir.exists(),
+            "local init must not create ~/.config/tchelvis"
+        );
+
+        fs::write(repo.join(".loops/loops/worker.toml"), "user workflow\n").unwrap();
+        fs::write(repo.join(".loops/roles/worker.md"), "user role\n").unwrap();
+        cmd_init_with(&paths, false, Some(repo.clone()), |_| {
+            panic!("local init must not prompt about the global config")
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(repo.join(".loops/loops/worker.toml")).unwrap(),
+            "user workflow\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join(".loops/roles/worker.md")).unwrap(),
+            "user role\n"
+        );
+        assert!(!paths.config_dir.exists());
+    }
+
+    #[test]
+    fn init_local_outside_git_repo_is_a_usage_error_without_global_config() {
+        let tmp = TempDir::new().unwrap();
+        let paths = init_test_paths(tmp.path());
+
+        let err = cmd_init_with(&paths, false, None, |_| {
+            panic!("local init must not prompt about the global config")
+        })
+        .unwrap_err();
+        assert_eq!(err.code, EXIT_USAGE);
+        assert!(err.message.contains("repositório git"), "{}", err.message);
+        assert!(!paths.config_dir.exists());
+    }
+
+    #[test]
+    fn init_global_creates_private_config_and_repo_loops() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let paths = init_test_paths(tmp.path());
+
+        cmd_init_with(&paths, true, Some(repo.clone()), |_| {
+            panic!("confirm must not be called when loops.toml does not exist")
+        })
+        .unwrap();
+
+        let cfg_path = paths.config_dir.join("loops.toml");
+        assert_eq!(
+            fs::read_to_string(&cfg_path).unwrap(),
+            default_loops_toml_template()
+        );
+        assert_eq!(
+            fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        for seg in [
+            "loops",
+            "workflows",
+            "roles",
+            "tickets",
+            "runs",
+            "loop-usage",
+        ] {
+            assert!(repo.join(".loops").join(seg).is_dir());
+        }
+
+        fs::write(&cfg_path, "max_concurrent = 9\n").unwrap();
+        cmd_init_with(&paths, true, Some(repo), |_| false).unwrap();
+        assert_eq!(
+            fs::read_to_string(&cfg_path).unwrap(),
+            "max_concurrent = 9\n"
+        );
+    }
+
+    #[test]
+    fn init_global_outside_git_repo_only_creates_config() {
+        let tmp = TempDir::new().unwrap();
+        let paths = init_test_paths(tmp.path());
+
+        cmd_init_with(&paths, true, None, |_| {
+            panic!("confirm must not be called when loops.toml does not exist")
+        })
+        .unwrap();
+
+        let cfg_path = paths.config_dir.join("loops.toml");
+        assert!(cfg_path.is_file());
+        assert_eq!(
+            fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!tmp.path().join(".loops").exists());
     }
 
     #[test]
@@ -9033,15 +11519,9 @@ mod tests {
     fn loop_run_and_resume_parse_caller_flag() {
         use clap::Parser;
 
-        let run_caller = TestLoopCli::try_parse_from([
-            "loop",
-            "run",
-            "wf",
-            "task",
-            "--caller",
-            "25769803802",
-        ])
-        .unwrap();
+        let run_caller =
+            TestLoopCli::try_parse_from(["loop", "run", "wf", "task", "--caller", "25769803802"])
+                .unwrap();
         assert!(matches!(
             run_caller.cmd,
             LoopCommands::Run {
@@ -9051,14 +11531,8 @@ mod tests {
             } if c == "25769803802"
         ));
 
-        let resume_caller = TestLoopCli::try_parse_from([
-            "loop",
-            "resume",
-            "r-123",
-            "--caller",
-            "t1",
-        ])
-        .unwrap();
+        let resume_caller =
+            TestLoopCli::try_parse_from(["loop", "resume", "r-123", "--caller", "t1"]).unwrap();
         assert!(matches!(
             resume_caller.cmd,
             LoopCommands::Resume {
@@ -9066,21 +11540,28 @@ mod tests {
                 caller: Some(ref c),
                 detach: false,
                 ..
-            } if run_id == "r-123" && c == "t1"
+            } if run_id.as_deref() == Some("r-123") && c == "t1"
         ));
+        let resume_all_paused =
+            TestLoopCli::try_parse_from(["loop", "resume", "--all-paused"]).unwrap();
+        assert!(matches!(
+            resume_all_paused.cmd,
+            LoopCommands::Resume {
+                run_id: None,
+                all_paused: true,
+                ..
+            }
+        ));
+        assert!(TestLoopCli::try_parse_from(["loop", "resume", "r-123", "--all-paused"]).is_err());
+        assert!(TestLoopCli::try_parse_from(["loop", "resume"]).is_err());
     }
 
     #[test]
     fn resolve_loop_caller_source_precedence_and_validation() {
         // Explicit --caller wins over TCHELVIS_CALLER and ambient env.
         assert_eq!(
-            resolve_loop_caller_source(
-                Some(" pane-flag "),
-                Some("pane-env"),
-                Some("t1"),
-                false
-            )
-            .unwrap(),
+            resolve_loop_caller_source(Some(" pane-flag "), Some("pane-env"), Some("t1"), false)
+                .unwrap(),
             Some(LoopCallerSource::ExplicitFlag("pane-flag".to_string()))
         );
 
@@ -9103,8 +11584,7 @@ mod tests {
         );
 
         // Empty --caller is rejected.
-        let empty_err =
-            resolve_loop_caller_source(Some("   "), None, None, false).unwrap_err();
+        let empty_err = resolve_loop_caller_source(Some("   "), None, None, false).unwrap_err();
         assert!(empty_err.message.contains("--caller"));
 
         // Detached without any caller source is rejected.
@@ -9165,7 +11645,7 @@ mod tests {
         reg.status = "PASS".to_string();
         store.register_loop(&reg).unwrap();
 
-        cmd_clean(&paths, Some(run_id), true).expect("clean should succeed");
+        cmd_clean(&paths, Some(run_id), true, false).expect("clean should succeed");
         assert!(!run_dir.exists(), "run_dir should be removed");
         assert!(
             !ws_parent.exists(),
@@ -9175,6 +11655,215 @@ mod tests {
             cache_marker.is_file(),
             "build cache must NOT be removed by loop clean"
         );
+    }
+
+    #[test]
+    fn clean_without_purge_preserves_history_and_result_reads_it_from_db() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let run_id = "20261211-120000-hst1";
+        let run_dir = repo.join(".loops/runs").join(run_id);
+        fs::create_dir_all(&run_dir).unwrap();
+
+        let paths = CockpitPaths {
+            home_dir: tmp.path().to_path_buf(),
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            state_dir: tmp.path().join("state"),
+            runtime_dir: tmp.path().join("runtime"),
+        };
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        let store = OrchStore::open(&paths.orch_db_file()).unwrap();
+        let mut reg = sample_registered_loop(run_id);
+        reg.dir = run_dir.display().to_string();
+        reg.status = "PASS".to_string();
+        reg.engine_pid = None;
+        reg.engine_start_ticks = None;
+        reg.notify_state = "none".to_string();
+        store.register_loop(&reg).unwrap();
+
+        let mut state = test_parent_state(2, 3, "review", "OK");
+        state.run_id = run_id.to_string();
+        state.status = RunStatus::Pass;
+        state.failure_kind = None;
+        state.summary = "Everything verified cleanly".to_string();
+        state.files = vec!["src/a.rs".to_string(), "src/b.rs".to_string()];
+        record_loop_durable_history(&store, &state, Some("/repo"), Some("headless"), None, &[]);
+
+        cmd_clean(&paths, Some(run_id), true, false).expect("clean without purge");
+        assert!(!run_dir.exists());
+        let history = store
+            .get_loop_run_history(run_id)
+            .unwrap()
+            .expect("history survives clean");
+        assert!(history.cleaned_at_ms.is_some());
+        assert_eq!(history.status, "PASS");
+        assert_eq!(
+            history.summary.as_deref(),
+            Some("Everything verified cleanly")
+        );
+
+        let receipt = result_from_history(&history, true);
+        assert_eq!(receipt.status, "PASS");
+        assert_eq!(receipt.run_id, run_id);
+        assert_eq!(receipt.summary, "Everything verified cleanly");
+        assert_eq!(receipt.files, vec!["src/a.rs", "src/b.rs"]);
+        assert_eq!(receipt.branch.as_deref(), Some("loop/wf-r-parent"));
+        assert_eq!(receipt.current_cycle, 2);
+        assert_eq!(receipt.max_cycles, 3);
+
+        let usage_dir = repo.join(".loops/loop-usage");
+        let (runs, _) = crate::loops::usage_report::load_stats_runs(&store, Some(&usage_dir))
+            .expect("stats read from orch.db");
+        assert!(runs.iter().any(|r| r.run_id == run_id));
+
+        cmd_clean(&paths, Some(run_id), true, true).expect("clean with purge");
+        assert!(store.get_loop_run_history(run_id).unwrap().is_none());
+        assert!(store
+            .list_loops()
+            .unwrap()
+            .iter()
+            .all(|r| r.run_id != run_id));
+        assert!(store.list_loop_stage_executions(run_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn cmd_stats_reads_orch_db_without_a_git_repo() {
+        let tmp = TempDir::new().unwrap();
+        let paths = CockpitPaths {
+            home_dir: tmp.path().to_path_buf(),
+            config_dir: tmp.path().join("cfg"),
+            data_dir: tmp.path().join("data"),
+            state_dir: tmp.path().join("state"),
+            runtime_dir: tmp.path().join("runtime"),
+        };
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        let run_id = "20261211-140000-nogit";
+        let store = OrchStore::open(&paths.orch_db_file()).unwrap();
+        let mut history = LoopRunHistoryRecord::empty(run_id);
+        history.workflow = "code-review".to_string();
+        history.status = "PASS".to_string();
+        history.summary = Some("done".to_string());
+        history.started_at_ms = Some(10_000);
+        history.finished_at_ms = Some(12_000);
+        history.duration_ms = 2_000;
+        store.record_loop_run_history(&history).unwrap();
+        drop(store);
+
+        // `None` means no git repo was found: the legacy import is skipped but
+        // `orch.db` must still be readable (including multi-project filters).
+        let args = StatsArgs {
+            since: None,
+            until: None,
+            project: Some("/repo/alpha".to_string()),
+            campaign: None,
+            workflow: None,
+            model: None,
+            status: None,
+            failure_kind: None,
+            by: StatsGroupByArg::Project,
+            json: true,
+            csv: false,
+            cost_benefit: false,
+        };
+        cmd_stats_with_repo(&paths, args, None).expect("stats must work outside a git repo");
+        let runs = crate::loops::usage_report::load_stats_runs_from_store(
+            &OrchStore::open(&paths.orch_db_file()).unwrap(),
+        )
+        .unwrap();
+        assert!(runs.iter().any(|r| r.run_id == run_id));
+    }
+
+    #[test]
+    fn inherited_project_caches_are_not_counted_as_a_miss() {
+        assert_eq!(project_cache_outcome(true, true, false), None);
+        assert_eq!(project_cache_outcome(true, false, true), Some(true));
+        assert_eq!(project_cache_outcome(true, false, false), Some(false));
+        assert_eq!(project_cache_outcome(false, false, true), None);
+    }
+
+    #[test]
+    fn durable_history_redacts_secrets_and_persists_stage_usage() {
+        let store = OrchStore::open_in_memory().unwrap();
+        let secret = "sk-super-secret";
+        let mut state = test_parent_state(2, 3, "review", "OK");
+        state.run_id = "20261211-130000-sec1".to_string();
+        state.status = RunStatus::Error;
+        state.failure_kind = Some(FailureKind::GateFailed);
+        state.reason = Some(format!("falha com {secret}"));
+        state.summary = format!("resumo com {secret}");
+        state.files = vec!["src/a.rs".to_string()];
+        state.executions[0].usage = Usage {
+            turns: Some(2),
+            input_tokens: Some(100),
+            output_tokens: Some(40),
+            cache_read_tokens: Some(20),
+            cost_usd: Some(0.01),
+        };
+        state.executions[0].verdict = Some(crate::loops::verdict::Verdict::Pass);
+        state.rework = ReworkMetrics {
+            command_stage_reruns: 2,
+            cache_hits: 3,
+            cache_misses: 1,
+            cold_builds: 0,
+            cycle_retries: 1,
+            resume_chain_depth: 2,
+        };
+
+        record_loop_durable_history(
+            &store,
+            &state,
+            Some("/repo"),
+            Some("interactive"),
+            Some("20261210-120000-prev"),
+            &[secret.to_string()],
+        );
+
+        let history = store.get_loop_run_history(&state.run_id).unwrap().unwrap();
+        assert_eq!(history.status, "ERROR");
+        assert_eq!(history.failure_kind.as_deref(), Some("gate_failed"));
+        assert_eq!(history.project_root.as_deref(), Some("/repo"));
+        assert_eq!(history.execution_mode.as_deref(), Some("interactive"));
+        assert_eq!(
+            history.resumed_from.as_deref(),
+            Some("20261210-120000-prev")
+        );
+        assert_eq!(history.files, vec!["src/a.rs"]);
+        assert_eq!(history.branch.as_deref(), Some("loop/wf-r-parent"));
+        assert_eq!(history.commit_sha.as_deref(), Some("abc1234"));
+        let rework: ReworkMetrics = serde_json::from_str(
+            history
+                .rework_json
+                .as_deref()
+                .expect("rework_json persisted"),
+        )
+        .unwrap();
+        assert_eq!(rework.command_stage_reruns, 2);
+        assert_eq!(rework.cache_hits, 3);
+        assert_eq!(rework.resume_chain_depth, 2);
+        let stored_text = format!(
+            "{} {} {:?}",
+            history.summary.as_deref().unwrap_or(""),
+            history.reason.as_deref().unwrap_or(""),
+            history.files,
+        );
+        assert!(
+            !stored_text.contains(secret),
+            "secret leaked: {stored_text}"
+        );
+        assert!(stored_text.contains("[REDACTED]"));
+
+        let stages = store.list_loop_stage_executions(&state.run_id).unwrap();
+        assert_eq!(stages.len(), 1);
+        assert_eq!(stages[0].stage_id, "review");
+        assert_eq!(stages[0].provider.as_deref(), Some("claude"));
+        assert_eq!(stages[0].model.as_deref(), Some("haiku"));
+        assert_eq!(stages[0].verdict.as_deref(), Some("PASS"));
+        assert_eq!(stages[0].turns, Some(2));
+        assert_eq!(stages[0].input_tokens, Some(100));
+        assert_eq!(stages[0].output_tokens, Some(40));
+        assert_eq!(stages[0].cache_read_tokens, Some(20));
+        assert_eq!(stages[0].cost_usd, Some(0.01));
     }
 
     #[test]
@@ -9205,7 +11894,10 @@ mod tests {
         assert!(matches!(
             parsed_clean.cmd,
             LoopCommands::Cache {
-                action: CacheSubcommand::Clean { all: true, yes: true }
+                action: CacheSubcommand::Clean {
+                    all: true,
+                    yes: true
+                }
             }
         ));
 
@@ -9219,10 +11911,7 @@ mod tests {
         ));
 
         let parsed_gc = TestLoopCli::try_parse_from(["loop", "gc", "--dry-run"]).unwrap();
-        assert!(matches!(
-            parsed_gc.cmd,
-            LoopCommands::Gc { dry_run: true }
-        ));
+        assert!(matches!(parsed_gc.cmd, LoopCommands::Gc { dry_run: true }));
 
         let parsed_du = TestLoopCli::try_parse_from(["loop", "du", "--json"]).unwrap();
         assert!(matches!(parsed_du.cmd, LoopCommands::Du { json: true }));

@@ -535,6 +535,11 @@ mod tests {
             tool_stall_secs: 1200,
             max_duration_secs: 300,
             commit_on_pass: false,
+            smoke_gates: Vec::new(),
+            run_smoke: false,
+            tool_timeout_cap_secs: None,
+            tool_extension_slice_secs: None,
+            stage_timeouts: BTreeMap::new(),
             stages: vec![s1, s2, s3, s4],
         };
 
@@ -1198,6 +1203,11 @@ echo $$ > "{}"
             tool_stall_secs: 1200,
             max_duration_secs: 300,
             commit_on_pass: false,
+            smoke_gates: Vec::new(),
+            run_smoke: false,
+            tool_timeout_cap_secs: None,
+            tool_extension_slice_secs: None,
+            stage_timeouts: BTreeMap::new(),
             stages: vec![s1, cmd_stage, s3],
         };
 
@@ -1277,6 +1287,11 @@ echo $$ > "{}"
             tool_stall_secs: 1200,
             max_duration_secs: 300,
             commit_on_pass: false,
+            smoke_gates: Vec::new(),
+            run_smoke: false,
+            tool_timeout_cap_secs: None,
+            tool_extension_slice_secs: None,
+            stage_timeouts: BTreeMap::new(),
             stages: vec![s1, s2],
         };
 

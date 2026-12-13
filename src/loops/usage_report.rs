@@ -1,5 +1,8 @@
 use crate::loops::report::{escape_table_cell, format_duration_ms, sanitize_line};
-use crate::loops::state::{sum_usage, CostTotal, Execution, RunState, StopLimit, Total};
+use crate::loops::state::{
+    sum_usage, CostTotal, Execution, ReworkMetrics, RunState, StopLimit, Total,
+};
+use crate::orch::store::{LoopRunHistoryRecord, LoopStageExecutionRecord, OrchStore};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
@@ -84,6 +87,8 @@ pub struct UsageExecutionJson {
     pub escalated_from_cycle: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<String>,
     pub result_label: String,
 }
 
@@ -249,6 +254,11 @@ fn classify_stop_kind(exec: &Execution) -> Option<String> {
     None
 }
 
+/// Classifies why an execution stopped, for durable stage history.
+pub fn stop_kind_for_execution(exec: &Execution) -> Option<String> {
+    classify_stop_kind(exec)
+}
+
 /// Builds the structured, sanitized, and secret-redacted usage report for JSON serialization.
 pub fn build_usage_json(state: &RunState, extra_secrets: &[&str]) -> UsageReportJson {
     let run_id = sanitize_line(&state.run_id, None, extra_secrets);
@@ -351,6 +361,11 @@ pub fn build_usage_json(state: &RunState, extra_secrets: &[&str]) -> UsageReport
                 fallback_from,
                 escalated_from_cycle: exec.escalated_from_cycle,
                 stop_kind,
+                failure_kind: crate::loops::routing::failure_kind_for_execution(
+                    exec,
+                    state.failure_kind,
+                )
+                .map(|k| k.as_str().to_string()),
                 result_label,
             }
         })
@@ -726,6 +741,9 @@ pub enum StatsGroupBy {
     Workflow,
     Provider,
     Model,
+    FailureKind,
+    Project,
+    Campaign,
 }
 
 impl StatsGroupBy {
@@ -734,6 +752,9 @@ impl StatsGroupBy {
             Self::Workflow => "workflow",
             Self::Provider => "provider",
             Self::Model => "model",
+            Self::FailureKind => "failure_kind",
+            Self::Project => "project",
+            Self::Campaign => "campaign",
         }
     }
 
@@ -742,6 +763,9 @@ impl StatsGroupBy {
             Self::Workflow => "Workflow",
             Self::Provider => "Provider",
             Self::Model => "Model",
+            Self::FailureKind => "Failure kind",
+            Self::Project => "Project",
+            Self::Campaign => "Campaign",
         }
     }
 }
@@ -771,6 +795,18 @@ pub struct StatsRow {
     pub escalates: usize,
     pub fallbacks: usize,
     pub stalls: StallBreakdown,
+    #[serde(default)]
+    pub command_stage_reruns: u64,
+    #[serde(default)]
+    pub cache_hits: u64,
+    #[serde(default)]
+    pub cache_misses: u64,
+    #[serde(default)]
+    pub cold_builds: u64,
+    #[serde(default)]
+    pub cycle_retries: u64,
+    #[serde(default)]
+    pub resume_chain_depth: u64,
 }
 
 impl StatsRow {
@@ -791,7 +827,26 @@ impl StatsRow {
             escalates: 0,
             fallbacks: 0,
             stalls: StallBreakdown::default(),
+            command_stage_reruns: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+            cold_builds: 0,
+            cycle_retries: 0,
+            resume_chain_depth: 0,
         }
+    }
+
+    fn record_rework(&mut self, rework: &ReworkMetrics) {
+        self.command_stage_reruns = self
+            .command_stage_reruns
+            .saturating_add(rework.command_stage_reruns);
+        self.cache_hits = self.cache_hits.saturating_add(rework.cache_hits);
+        self.cache_misses = self.cache_misses.saturating_add(rework.cache_misses);
+        self.cold_builds = self.cold_builds.saturating_add(rework.cold_builds);
+        self.cycle_retries = self.cycle_retries.saturating_add(rework.cycle_retries);
+        self.resume_chain_depth = self
+            .resume_chain_depth
+            .saturating_add(rework.resume_chain_depth);
     }
 
     fn record_execution(&mut self, exec: &UsageExecutionJson) {
@@ -862,6 +917,24 @@ pub fn parse_since_ms(raw: &str) -> Result<i64> {
         }
     }
     bail!("data inválida para --since: '{raw}' (use YYYY-MM-DD ou RFC3339)")
+}
+
+/// Parses an `--until` filter. A bare date means the very end of that UTC day,
+/// so `--since X --until X` includes the whole day.
+pub fn parse_until_ms(raw: &str) -> Result<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("data vazia para --until (use YYYY-MM-DD ou RFC3339)");
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(dt.timestamp_millis());
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        if let Some(ndt) = date.and_hms_milli_opt(23, 59, 59, 999) {
+            return Ok(ndt.and_utc().timestamp_millis());
+        }
+    }
+    bail!("data inválida para --until: '{raw}' (use YYYY-MM-DD ou RFC3339)")
 }
 
 fn parse_run_id_timestamp_ms(run_id: &str) -> Option<i64> {
@@ -955,10 +1028,262 @@ pub fn load_usage_reports(usage_dir: &Path) -> Result<(Vec<UsageReportJson>, usi
     Ok((reports, skipped))
 }
 
+/// Filters applied to a set of runs before aggregation. Every field is optional.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatsFilter {
+    pub since_ms: Option<i64>,
+    pub until_ms: Option<i64>,
+    pub project: Option<String>,
+    pub campaign: Option<String>,
+    pub workflow: Option<String>,
+    pub model: Option<String>,
+    pub status: Option<String>,
+    pub failure_kind: Option<String>,
+}
+
+/// One run in the stats dataset, regardless of whether it came from `orch.db` or
+/// a legacy `.loops/loop-usage/*.json` report.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatsRun {
+    pub run_id: String,
+    pub workflow: String,
+    pub project: String,
+    pub campaign: String,
+    pub status: String,
+    pub failure_kind: Option<String>,
+    pub started_at_ms: Option<i64>,
+    /// Wall-clock duration of the run, used by the cost-benefit report.
+    pub duration_ms: u64,
+    /// Cycles consumed by the run, used by the cost-benefit report.
+    pub cycles: u32,
+    pub rework: ReworkMetrics,
+    pub executions: Vec<UsageExecutionJson>,
+}
+
+fn stats_run_from_report(report: &UsageReportJson) -> StatsRun {
+    StatsRun {
+        run_id: report.summary.run_id.clone(),
+        workflow: report.summary.workflow.clone(),
+        project: String::new(),
+        campaign: String::new(),
+        status: report.summary.status.clone(),
+        failure_kind: None,
+        started_at_ms: run_started_at_ms(report),
+        duration_ms: report.summary.total_duration_ms,
+        cycles: report.summary.current_cycle,
+        rework: ReworkMetrics::default(),
+        executions: report.executions.clone(),
+    }
+}
+
+fn provider_model(provider: Option<&str>, model: Option<&str>) -> String {
+    match (
+        provider.filter(|p| !p.trim().is_empty()),
+        model.filter(|m| !m.trim().is_empty()),
+    ) {
+        (Some(p), Some(m)) => format!("{p}:{m}"),
+        (Some(p), None) => p.to_string(),
+        (None, Some(m)) => m.to_string(),
+        (None, None) => "command".to_string(),
+    }
+}
+
+fn usage_execution_from_stage(exec: &LoopStageExecutionRecord) -> UsageExecutionJson {
+    let provider_model = provider_model(exec.provider.as_deref(), exec.model.as_deref());
+    let input_tokens = exec.input_tokens;
+    let cache_read_tokens = exec.cache_read_tokens;
+    UsageExecutionJson {
+        cycle: exec.cycle,
+        gate_retry: exec.gate_retry,
+        cycle_label: format_cycle_label(exec.cycle, exec.gate_retry),
+        stage_id: exec.stage_id.clone(),
+        role: exec.role.clone(),
+        provider_model,
+        turns: exec.turns,
+        input_tokens,
+        output_tokens: exec.output_tokens,
+        cache_read_tokens,
+        cache_hit_pct: compute_cache_hit_pct(
+            input_tokens.unwrap_or(0),
+            cache_read_tokens.unwrap_or(0),
+        ),
+        cost_usd: exec.cost_usd,
+        duration_ms: exec.duration_ms,
+        outcome: exec.outcome.clone(),
+        verdict: exec.verdict.clone(),
+        fallback_from: exec.fallback_from.clone(),
+        escalated_from_cycle: exec.escalated_from_cycle,
+        stop_kind: exec.stop_kind.clone(),
+        failure_kind: exec.failure_kind.clone(),
+        result_label: build_result_label(
+            &exec.outcome,
+            exec.verdict.as_deref(),
+            exec.escalated_from_cycle,
+            exec.fallback_from.as_deref(),
+        ),
+    }
+}
+
+fn stats_run_from_history(
+    history: &LoopRunHistoryRecord,
+    executions: &[LoopStageExecutionRecord],
+) -> StatsRun {
+    StatsRun {
+        run_id: history.run_id.clone(),
+        workflow: history.workflow.clone(),
+        project: history.project_root.clone().unwrap_or_default(),
+        campaign: history.campaign_id.clone().unwrap_or_default(),
+        status: history.status.clone(),
+        failure_kind: history.failure_kind.clone(),
+        started_at_ms: history
+            .started_at_ms
+            .or(history.finished_at_ms)
+            .or_else(|| parse_run_id_timestamp_ms(&history.run_id)),
+        duration_ms: history.duration_ms,
+        cycles: history.current_cycle,
+        rework: history
+            .rework_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default(),
+        executions: executions.iter().map(usage_execution_from_stage).collect(),
+    }
+}
+
+/// A row migrated from `loop_runs` has no durable history yet: no structured
+/// timestamps/summary and no stage executions. Such a row must not block the
+/// best-effort import of a legacy `.loops/loop-usage/<run_id>.json` report.
+fn history_is_migration_placeholder(history: &LoopRunHistoryRecord) -> bool {
+    history.started_at_ms.is_none() && history.finished_at_ms.is_none() && history.summary.is_none()
+}
+
+/// Reads structured run history and stage executions directly from `orch.db`.
+pub fn load_stats_runs_from_store(store: &OrchStore) -> Result<Vec<StatsRun>> {
+    let histories = store.list_loop_run_histories()?;
+    let mut runs = Vec::with_capacity(histories.len());
+    for history in histories {
+        // Usage reports are only written once a run is final; keep that contract.
+        if history.status == "RUNNING" {
+            continue;
+        }
+        let executions = store.list_loop_stage_executions(&history.run_id)?;
+        runs.push(stats_run_from_history(&history, &executions));
+    }
+    Ok(runs)
+}
+
+/// Loads the DB-backed runs and best-effort imports legacy usage reports whose
+/// `run_id` is not present in the DB yet. A run present in the DB only as a
+/// migration placeholder (no durable timestamps/summary and no executions) is
+/// replaced by its legacy report when available. Returns
+/// `(runs, skipped_legacy_files)`. Passing `None` as `usage_dir` skips the
+/// legacy import entirely, which keeps `loop stats` usable outside a git repo.
+pub fn load_stats_runs(
+    store: &OrchStore,
+    usage_dir: Option<&Path>,
+) -> Result<(Vec<StatsRun>, usize)> {
+    let histories = store.list_loop_run_histories()?;
+    let mut runs: Vec<StatsRun> = Vec::with_capacity(histories.len());
+    let mut placeholders: BTreeSet<String> = BTreeSet::new();
+    for history in &histories {
+        // Usage reports are only written once a run is final; keep that contract.
+        if history.status == "RUNNING" {
+            continue;
+        }
+        let executions = store.list_loop_stage_executions(&history.run_id)?;
+        if history_is_migration_placeholder(history) && executions.is_empty() {
+            placeholders.insert(history.run_id.clone());
+        }
+        runs.push(stats_run_from_history(history, &executions));
+    }
+    let Some(usage_dir) = usage_dir else {
+        return Ok((runs, 0));
+    };
+    let (reports, skipped) = load_usage_reports(usage_dir)?;
+    let mut index_by_id: BTreeMap<String, usize> = runs
+        .iter()
+        .enumerate()
+        .map(|(idx, run)| (run.run_id.clone(), idx))
+        .collect();
+    for report in reports {
+        let run_id = report.summary.run_id.clone();
+        if let Some(&idx) = index_by_id.get(&run_id) {
+            if placeholders.remove(&run_id) {
+                let mut imported = stats_run_from_report(&report);
+                // Keep durable dimensions already known from `loop_runs`.
+                if imported.project.is_empty() {
+                    imported.project = runs[idx].project.clone();
+                }
+                if imported.campaign.is_empty() {
+                    imported.campaign = runs[idx].campaign.clone();
+                }
+                if imported.failure_kind.is_none() {
+                    imported.failure_kind = runs[idx].failure_kind.clone();
+                }
+                if imported.started_at_ms.is_none() {
+                    imported.started_at_ms = runs[idx].started_at_ms;
+                }
+                runs[idx] = imported;
+            }
+        } else {
+            runs.push(stats_run_from_report(&report));
+            index_by_id.insert(run_id, runs.len() - 1);
+        }
+    }
+    Ok((runs, skipped))
+}
+
+fn matches_ci(filter: &Option<String>, value: &str) -> bool {
+    filter
+        .as_deref()
+        .is_none_or(|f| f.eq_ignore_ascii_case(value))
+}
+
+fn matches_optional_ci(filter: &Option<String>, value: Option<&str>) -> bool {
+    match filter {
+        None => true,
+        Some(f) => value.is_some_and(|v| v.eq_ignore_ascii_case(f)),
+    }
+}
+
+fn dimension_value(raw: &str) -> &str {
+    if raw.trim().is_empty() {
+        "-"
+    } else {
+        raw
+    }
+}
+
+fn matches_project(filter: &Option<String>, project: &str) -> bool {
+    let Some(wanted) = filter.as_deref() else {
+        return true;
+    };
+    let value = dimension_value(project);
+    if wanted.eq_ignore_ascii_case(value) {
+        return true;
+    }
+    std::path::Path::new(value)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(wanted))
+}
+
+fn execution_matches_model(exec: &UsageExecutionJson, wanted: &str) -> bool {
+    let pm = exec.provider_model.as_str();
+    if pm.eq_ignore_ascii_case(wanted) {
+        return true;
+    }
+    pm.split_once(':')
+        .is_some_and(|(_, model)| model.eq_ignore_ascii_case(wanted))
+}
+
 fn execution_group_key(exec: &UsageExecutionJson, by: StatsGroupBy) -> String {
     let pm = exec.provider_model.as_str();
     match by {
-        StatsGroupBy::Workflow => unreachable!("workflow grouping uses report.summary.workflow"),
+        StatsGroupBy::Workflow
+        | StatsGroupBy::FailureKind
+        | StatsGroupBy::Project
+        | StatsGroupBy::Campaign => unreachable!("run grouping uses StatsRun fields"),
         StatsGroupBy::Provider => {
             if pm == "command" {
                 "command".to_string()
@@ -980,10 +1305,27 @@ fn execution_group_key(exec: &UsageExecutionJson, by: StatsGroupBy) -> String {
     }
 }
 
-/// Aggregates usage reports into `LoopStats` filtered by `since_ms` and grouped by `by`.
-pub fn compute_loop_stats(
-    reports: &[UsageReportJson],
-    since_ms: Option<i64>,
+fn run_group_key(run: &StatsRun, by: StatsGroupBy) -> String {
+    match by {
+        StatsGroupBy::Workflow => dimension_value(&run.workflow).to_string(),
+        StatsGroupBy::FailureKind => run
+            .failure_kind
+            .as_deref()
+            .map(dimension_value)
+            .unwrap_or("-")
+            .to_string(),
+        StatsGroupBy::Project => dimension_value(&run.project).to_string(),
+        StatsGroupBy::Campaign => dimension_value(&run.campaign).to_string(),
+        StatsGroupBy::Provider | StatsGroupBy::Model => {
+            unreachable!("execution grouping uses execution_group_key")
+        }
+    }
+}
+
+/// Aggregates runs into `LoopStats` after applying `filter` and grouping by `by`.
+pub fn compute_loop_stats_with_filter(
+    runs: &[StatsRun],
+    filter: &StatsFilter,
     since_label: Option<&str>,
     by: StatsGroupBy,
 ) -> LoopStats {
@@ -995,16 +1337,43 @@ pub fn compute_loop_stats(
     let mut totals = StatsRow::empty("TOTAL");
     let mut rows_map: BTreeMap<String, StatsRow> = BTreeMap::new();
 
-    for report in reports {
-        if let Some(cutoff) = since_ms {
-            if !run_started_at_ms(report).is_some_and(|ts| ts >= cutoff) {
+    for run in runs {
+        if let Some(cutoff) = filter.since_ms {
+            if !run.started_at_ms.is_some_and(|ts| ts >= cutoff) {
                 continue;
             }
         }
+        if let Some(cutoff) = filter.until_ms {
+            if !run.started_at_ms.is_some_and(|ts| ts <= cutoff) {
+                continue;
+            }
+        }
+        if !matches_ci(&filter.workflow, &run.workflow)
+            || !matches_ci(&filter.status, &run.status)
+            || !matches_optional_ci(&filter.failure_kind, run.failure_kind.as_deref())
+            || !matches_project(&filter.project, &run.project)
+            || !matches_ci(&filter.campaign, dimension_value(&run.campaign))
+        {
+            continue;
+        }
+
+        let executions: Vec<&UsageExecutionJson> = if let Some(model) = filter.model.as_deref() {
+            let filtered: Vec<&UsageExecutionJson> = run
+                .executions
+                .iter()
+                .filter(|exec| execution_matches_model(exec, model))
+                .collect();
+            if filtered.is_empty() {
+                continue;
+            }
+            filtered
+        } else {
+            run.executions.iter().collect()
+        };
 
         total_runs += 1;
-        let is_pass = report.summary.status == "PASS";
-        match report.summary.status.as_str() {
+        let is_pass = run.status == "PASS";
+        match run.status.as_str() {
             "PASS" => pass_runs += 1,
             "ESCALATE" => escalate_runs += 1,
             "ERROR" => error_runs += 1,
@@ -1012,9 +1381,14 @@ pub fn compute_loop_stats(
             _ => {}
         }
 
+        totals.record_rework(&run.rework);
+
         match by {
-            StatsGroupBy::Workflow => {
-                let key = report.summary.workflow.clone();
+            StatsGroupBy::Workflow
+            | StatsGroupBy::FailureKind
+            | StatsGroupBy::Project
+            | StatsGroupBy::Campaign => {
+                let key = run_group_key(run, by);
                 let row = rows_map
                     .entry(key.clone())
                     .or_insert_with(|| StatsRow::empty(key));
@@ -1022,14 +1396,15 @@ pub fn compute_loop_stats(
                 if is_pass {
                     row.pass_runs += 1;
                 }
-                for exec in &report.executions {
+                row.record_rework(&run.rework);
+                for exec in &executions {
                     row.record_execution(exec);
                     totals.record_execution(exec);
                 }
             }
             StatsGroupBy::Provider | StatsGroupBy::Model => {
                 let mut touched: BTreeSet<String> = BTreeSet::new();
-                for exec in &report.executions {
+                for exec in &executions {
                     let key = execution_group_key(exec, by);
                     touched.insert(key.clone());
                     let row = rows_map
@@ -1044,6 +1419,7 @@ pub fn compute_loop_stats(
                         if is_pass {
                             row.pass_runs += 1;
                         }
+                        row.record_rework(&run.rework);
                     }
                 }
             }
@@ -1071,6 +1447,21 @@ pub fn compute_loop_stats(
         totals,
         rows,
     }
+}
+
+/// Aggregates usage reports into `LoopStats` filtered by `since_ms` and grouped by `by`.
+pub fn compute_loop_stats(
+    reports: &[UsageReportJson],
+    since_ms: Option<i64>,
+    since_label: Option<&str>,
+    by: StatsGroupBy,
+) -> LoopStats {
+    let runs: Vec<StatsRun> = reports.iter().map(stats_run_from_report).collect();
+    let filter = StatsFilter {
+        since_ms,
+        ..StatsFilter::default()
+    };
+    compute_loop_stats_with_filter(&runs, &filter, since_label, by)
 }
 
 /// Renders `LoopStats` as a clean aligned CLI table with totals and stall breakdown.
@@ -1107,10 +1498,13 @@ pub fn render_loop_stats_table(stats: &LoopStats) -> String {
     let key_header = match stats.group_by.as_str() {
         "provider" => StatsGroupBy::Provider.column_header(),
         "model" => StatsGroupBy::Model.column_header(),
+        "failure_kind" => StatsGroupBy::FailureKind.column_header(),
+        "project" => StatsGroupBy::Project.column_header(),
+        "campaign" => StatsGroupBy::Campaign.column_header(),
         _ => StatsGroupBy::Workflow.column_header(),
     };
 
-    let format_cells = |row: &StatsRow| -> [String; 10] {
+    let format_cells = |row: &StatsRow| -> [String; 11] {
         [
             row.key.clone(),
             format!("{}/{}", row.pass_runs, row.runs),
@@ -1128,6 +1522,15 @@ pub fn render_loop_stats_table(stats: &LoopStats) -> String {
                 "{}/{}/{}",
                 row.stalls.stall, row.stalls.tool_stall, row.stalls.zero_output
             ),
+            format!(
+                "{}/{}/{}/{}/{}/{}",
+                row.command_stage_reruns,
+                row.cache_hits,
+                row.cache_misses,
+                row.cold_builds,
+                row.cycle_retries,
+                row.resume_chain_depth
+            ),
         ]
     };
 
@@ -1142,12 +1545,13 @@ pub fn render_loop_stats_table(stats: &LoopStats) -> String {
         "Duração".to_string(),
         "G/E/F".to_string(),
         "Stalls (S/T/Z)".to_string(),
+        "Rework (R/H/M/C/Y/D)".to_string(),
     ];
 
-    let mut table_rows: Vec<[String; 10]> = stats.rows.iter().map(format_cells).collect();
+    let mut table_rows: Vec<[String; 11]> = stats.rows.iter().map(format_cells).collect();
     let total_cells = format_cells(&stats.totals);
 
-    let mut widths = [0usize; 10];
+    let mut widths = [0usize; 11];
     for (i, h) in headers.iter().enumerate() {
         widths[i] = widths[i].max(h.chars().count());
     }
@@ -1157,7 +1561,7 @@ pub fn render_loop_stats_table(stats: &LoopStats) -> String {
         }
     }
 
-    let write_line = |out: &mut String, cols: &[String; 10]| {
+    let write_line = |out: &mut String, cols: &[String; 11]| {
         for (i, col) in cols.iter().enumerate() {
             if i > 0 {
                 out.push_str("  ");
@@ -1194,7 +1598,479 @@ pub fn render_loop_stats_table(stats: &LoopStats) -> String {
         "\nStalls: stall={}, tool_stall={}, zero_output={}",
         stats.totals.stalls.stall, stats.totals.stalls.tool_stall, stats.totals.stalls.zero_output,
     );
+    let rework = &stats.totals;
+    let _ = writeln!(
+        out,
+        "Rework: command_stage_reruns={}, cache_hits={}, cache_misses={}, cold_builds={}, cycle_retries={}, resume_chain_depth={}",
+        rework.command_stage_reruns,
+        rework.cache_hits,
+        rework.cache_misses,
+        rework.cold_builds,
+        rework.cycle_retries,
+        rework.resume_chain_depth,
+    );
 
+    out
+}
+
+fn csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+fn csv_row(fields: &[String]) -> String {
+    let mut line = fields
+        .iter()
+        .map(|f| csv_field(f))
+        .collect::<Vec<_>>()
+        .join(",");
+    line.push('\n');
+    line
+}
+
+/// Renders `LoopStats` as CSV (header, one row per group, then TOTAL).
+pub fn render_loop_stats_csv(stats: &LoopStats) -> String {
+    let mut out = String::new();
+    out.push_str(
+        "group_by,key,runs,pass_runs,executions,turns,input_tokens,output_tokens,\
+         cache_read_tokens,cache_hit_pct,cost_usd,duration_ms,gate_retries,escalates,\
+         fallbacks,stalls_stall,stalls_tool_stall,stalls_zero_output,command_stage_reruns,\
+         cache_hits,cache_misses,cold_builds,cycle_retries,resume_chain_depth\n",
+    );
+    let render = |row: &StatsRow, out: &mut String| {
+        let cache = row
+            .cache_hit_pct
+            .filter(|v| v.is_finite())
+            .map(|v| format!("{v:.4}"))
+            .unwrap_or_default();
+        let fields = vec![
+            stats.group_by.clone(),
+            row.key.clone(),
+            row.runs.to_string(),
+            row.pass_runs.to_string(),
+            row.executions.to_string(),
+            row.turns.to_string(),
+            row.input_tokens.to_string(),
+            row.output_tokens.to_string(),
+            row.cache_read_tokens.to_string(),
+            cache,
+            format!("{:.6}", row.cost_usd),
+            row.duration_ms.to_string(),
+            row.gate_retries.to_string(),
+            row.escalates.to_string(),
+            row.fallbacks.to_string(),
+            row.stalls.stall.to_string(),
+            row.stalls.tool_stall.to_string(),
+            row.stalls.zero_output.to_string(),
+            row.command_stage_reruns.to_string(),
+            row.cache_hits.to_string(),
+            row.cache_misses.to_string(),
+            row.cold_builds.to_string(),
+            row.cycle_retries.to_string(),
+            row.resume_chain_depth.to_string(),
+        ];
+        out.push_str(&csv_row(&fields));
+    };
+    for row in &stats.rows {
+        render(row, &mut out);
+    }
+    render(&stats.totals, &mut out);
+    out
+}
+
+/// One group in the cost-benefit report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CostBenefitRow {
+    pub key: String,
+    pub runs: usize,
+    pub pass_runs: usize,
+    pub pass_rate: f64,
+    pub median_duration_ms: u64,
+    pub avg_cycles: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_cost_per_pass_usd: Option<f64>,
+    pub failure_kinds: BTreeMap<String, usize>,
+}
+
+/// Cost-benefit aggregate over runs from `orch.db`/legacy usage reports.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CostBenefitReport {
+    pub group_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    pub total_runs: usize,
+    pub pass_runs: usize,
+    pub pass_rate: f64,
+    pub median_duration_ms: u64,
+    pub avg_cycles: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_cost_per_pass_usd: Option<f64>,
+    pub failure_kinds: BTreeMap<String, usize>,
+    pub rows: Vec<CostBenefitRow>,
+}
+
+#[derive(Default)]
+struct CostBenefitAcc {
+    runs: usize,
+    pass_runs: usize,
+    durations: Vec<u64>,
+    cycles_total: u64,
+    cost_usd: f64,
+    cost_seen: bool,
+    failure_kinds: BTreeMap<String, usize>,
+}
+
+impl CostBenefitAcc {
+    fn add_run(&mut self, pass: bool, duration_ms: u64, cycles: u32) {
+        self.runs += 1;
+        if pass {
+            self.pass_runs += 1;
+        }
+        self.durations.push(duration_ms);
+        self.cycles_total = self.cycles_total.saturating_add(u64::from(cycles));
+    }
+
+    fn add_cost(&mut self, cost: Option<f64>) {
+        if let Some(cost) = cost.filter(|c| c.is_finite()) {
+            self.cost_usd += cost;
+            self.cost_seen = true;
+        }
+    }
+
+    fn add_failure(&mut self, kind: Option<&str>) {
+        if let Some(kind) = kind.filter(|k| !k.trim().is_empty()) {
+            *self.failure_kinds.entry(kind.to_string()).or_default() += 1;
+        }
+    }
+
+    fn finish(self, key: String) -> CostBenefitRow {
+        let mut durations = self.durations;
+        durations.sort_unstable();
+        let median_duration_ms = if durations.is_empty() {
+            0
+        } else {
+            let mid = durations.len() / 2;
+            if durations.len().is_multiple_of(2) {
+                durations[mid - 1].saturating_add(durations[mid]) / 2
+            } else {
+                durations[mid]
+            }
+        };
+        let pass_rate = if self.runs == 0 {
+            0.0
+        } else {
+            self.pass_runs as f64 / self.runs as f64
+        };
+        let avg_cycles = if self.runs == 0 {
+            0.0
+        } else {
+            self.cycles_total as f64 / self.runs as f64
+        };
+        let avg_cost_per_pass_usd = if self.pass_runs == 0 || !self.cost_seen {
+            None
+        } else {
+            Some(self.cost_usd / self.pass_runs as f64)
+        };
+        CostBenefitRow {
+            key,
+            runs: self.runs,
+            pass_runs: self.pass_runs,
+            pass_rate,
+            median_duration_ms,
+            avg_cycles,
+            avg_cost_per_pass_usd,
+            failure_kinds: self.failure_kinds,
+        }
+    }
+}
+
+fn exec_failure_label(exec: &UsageExecutionJson) -> Option<&str> {
+    exec.failure_kind
+        .as_deref()
+        .or(match exec.outcome.as_str() {
+            "OK" | "PASS" | "RUNNING" => None,
+            "CANCELLED" => Some("cancelled"),
+            "STALLED" => Some("stalled"),
+            "SCOPE_VIOLATION" => Some("scope_violation"),
+            "RETRY" | "MALFORMED_VERDICT" => Some("review_rejected"),
+            "TIMEOUT" | "MAX_DURATION" => Some("model_timeout"),
+            _ => Some("gate_failed"),
+        })
+}
+
+/// Aggregates pass rate, median duration, average cycles, average cost per PASS and failure-kind
+/// counts. Data comes from the same filtered run set as `loop stats`.
+pub fn compute_cost_benefit(
+    runs: &[StatsRun],
+    filter: &StatsFilter,
+    since_label: Option<&str>,
+    by: StatsGroupBy,
+) -> CostBenefitReport {
+    let mut rows_map: BTreeMap<String, CostBenefitAcc> = BTreeMap::new();
+    let mut totals = CostBenefitAcc::default();
+
+    for run in runs {
+        if let Some(cutoff) = filter.since_ms {
+            if !run.started_at_ms.is_some_and(|ts| ts >= cutoff) {
+                continue;
+            }
+        }
+        if let Some(cutoff) = filter.until_ms {
+            if !run.started_at_ms.is_some_and(|ts| ts <= cutoff) {
+                continue;
+            }
+        }
+        if !matches_ci(&filter.workflow, &run.workflow)
+            || !matches_ci(&filter.status, &run.status)
+            || !matches_optional_ci(&filter.failure_kind, run.failure_kind.as_deref())
+            || !matches_project(&filter.project, &run.project)
+            || !matches_ci(&filter.campaign, dimension_value(&run.campaign))
+        {
+            continue;
+        }
+        let executions: Vec<&UsageExecutionJson> = if let Some(model) = filter.model.as_deref() {
+            let filtered: Vec<&UsageExecutionJson> = run
+                .executions
+                .iter()
+                .filter(|exec| execution_matches_model(exec, model))
+                .collect();
+            if filtered.is_empty() {
+                continue;
+            }
+            filtered
+        } else {
+            run.executions.iter().collect()
+        };
+        let is_pass = run.status == "PASS";
+        totals.add_run(is_pass, run.duration_ms, run.cycles);
+        totals.add_failure(run.failure_kind.as_deref());
+        for exec in &executions {
+            totals.add_cost(exec.cost_usd);
+        }
+
+        match by {
+            StatsGroupBy::Workflow
+            | StatsGroupBy::FailureKind
+            | StatsGroupBy::Project
+            | StatsGroupBy::Campaign => {
+                let key = run_group_key(run, by);
+                let row = rows_map.entry(key.clone()).or_default();
+                row.add_run(is_pass, run.duration_ms, run.cycles);
+                row.add_failure(run.failure_kind.as_deref());
+                for exec in &executions {
+                    row.add_cost(exec.cost_usd);
+                }
+            }
+            StatsGroupBy::Provider | StatsGroupBy::Model => {
+                let mut per_run: BTreeMap<String, (u64, f64, bool)> = BTreeMap::new();
+                for exec in &executions {
+                    let key = execution_group_key(exec, by);
+                    let entry = per_run.entry(key).or_insert((0, 0.0, false));
+                    entry.0 = entry.0.saturating_add(exec.duration_ms);
+                    if let Some(cost) = exec.cost_usd.filter(|c| c.is_finite()) {
+                        entry.1 += cost;
+                        entry.2 = true;
+                    }
+                    let failure = exec_failure_label(exec).map(str::to_string);
+                    let row = rows_map.entry(execution_group_key(exec, by)).or_default();
+                    row.add_failure(failure.as_deref());
+                }
+                for (key, (_duration, cost, cost_seen)) in per_run {
+                    let row = rows_map.entry(key.clone()).or_default();
+                    row.add_run(is_pass, run.duration_ms, run.cycles);
+                    if cost_seen {
+                        row.add_cost(Some(cost));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut rows: Vec<CostBenefitRow> = rows_map
+        .into_iter()
+        .map(|(key, acc)| acc.finish(key))
+        .collect();
+    rows.sort_by(|a, b| {
+        b.pass_rate
+            .partial_cmp(&a.pass_rate)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    let total = totals.finish("TOTAL".to_string());
+    CostBenefitReport {
+        group_by: by.as_str().to_string(),
+        since: since_label.map(str::to_string),
+        total_runs: total.runs,
+        pass_runs: total.pass_runs,
+        pass_rate: total.pass_rate,
+        median_duration_ms: total.median_duration_ms,
+        avg_cycles: total.avg_cycles,
+        avg_cost_per_pass_usd: total.avg_cost_per_pass_usd,
+        failure_kinds: total.failure_kinds,
+        rows,
+    }
+}
+
+fn format_pass_rate(rate: f64) -> String {
+    format!("{:.1}%", rate * 100.0)
+}
+
+fn format_cost_per_pass(cost: Option<f64>) -> String {
+    match cost {
+        Some(cost) if cost.is_finite() => format!("${cost:.4}"),
+        _ => "-".to_string(),
+    }
+}
+
+fn format_failure_kinds(kinds: &BTreeMap<String, usize>) -> String {
+    if kinds.is_empty() {
+        return "-".to_string();
+    }
+    kinds
+        .iter()
+        .map(|(kind, count)| format!("{kind}={count}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Renders the cost-benefit report as a CLI table.
+pub fn render_cost_benefit_table(report: &CostBenefitReport) -> String {
+    let mut out = String::new();
+    let since_part = report
+        .since
+        .as_deref()
+        .map(|s| format!(" desde {s}"))
+        .unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "Custo-benefício (por {}{}) — {} runs ({} PASS, {})",
+        report.group_by,
+        since_part,
+        report.total_runs,
+        report.pass_runs,
+        format_pass_rate(report.pass_rate),
+    );
+    if report.rows.is_empty() {
+        let _ = writeln!(out, "(nenhum dado)");
+        return out;
+    }
+    let headers = [
+        "Key".to_string(),
+        "PASS%".to_string(),
+        "Runs".to_string(),
+        "Duração mediana".to_string(),
+        "Ciclos médios".to_string(),
+        "Custo/PASS".to_string(),
+        "Falhas".to_string(),
+    ];
+    let format_cells = |row: &CostBenefitRow| -> [String; 7] {
+        [
+            row.key.clone(),
+            format_pass_rate(row.pass_rate),
+            row.runs.to_string(),
+            format_duration_ms(row.median_duration_ms),
+            format!("{:.1}", row.avg_cycles),
+            format_cost_per_pass(row.avg_cost_per_pass_usd),
+            format_failure_kinds(&row.failure_kinds),
+        ]
+    };
+    let total = CostBenefitRow {
+        key: "TOTAL".to_string(),
+        runs: report.total_runs,
+        pass_runs: report.pass_runs,
+        pass_rate: report.pass_rate,
+        median_duration_ms: report.median_duration_ms,
+        avg_cycles: report.avg_cycles,
+        avg_cost_per_pass_usd: report.avg_cost_per_pass_usd,
+        failure_kinds: report.failure_kinds.clone(),
+    };
+    let table_rows: Vec<[String; 7]> = report.rows.iter().map(format_cells).collect();
+    let total_cells = format_cells(&total);
+    let mut widths = [0usize; 7];
+    for (i, h) in headers.iter().enumerate() {
+        widths[i] = h.chars().count();
+    }
+    for row in table_rows.iter().chain(std::iter::once(&total_cells)) {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.chars().count());
+        }
+    }
+    let write_line = |out: &mut String, cols: &[String; 7]| {
+        for (i, col) in cols.iter().enumerate() {
+            if i > 0 {
+                out.push_str("  ");
+            }
+            let pad = widths[i].saturating_sub(col.chars().count());
+            if i == 0 {
+                out.push_str(col);
+                for _ in 0..pad {
+                    out.push(' ');
+                }
+            } else {
+                for _ in 0..pad {
+                    out.push(' ');
+                }
+                out.push_str(col);
+            }
+        }
+        out.push('\n');
+    };
+    let sep_len: usize = widths.iter().sum::<usize>() + (widths.len() - 1) * 2;
+    let sep = "-".repeat(sep_len);
+    out.push('\n');
+    write_line(&mut out, &headers);
+    let _ = writeln!(out, "{sep}");
+    for row in table_rows {
+        write_line(&mut out, &row);
+    }
+    let _ = writeln!(out, "{sep}");
+    write_line(&mut out, &total_cells);
+    out
+}
+
+/// Renders the cost-benefit report as CSV.
+pub fn render_cost_benefit_csv(report: &CostBenefitReport) -> String {
+    let mut out = String::new();
+    out.push_str(
+        "group_by,key,runs,pass_runs,pass_rate,median_duration_ms,avg_cycles,\
+         avg_cost_per_pass_usd,failure_kinds\n",
+    );
+    let render = |row: &CostBenefitRow, out: &mut String| {
+        let cost = row
+            .avg_cost_per_pass_usd
+            .filter(|v| v.is_finite())
+            .map(|v| format!("{v:.6}"))
+            .unwrap_or_default();
+        let fields = vec![
+            report.group_by.clone(),
+            row.key.clone(),
+            row.runs.to_string(),
+            row.pass_runs.to_string(),
+            format!("{:.6}", row.pass_rate),
+            row.median_duration_ms.to_string(),
+            format!("{:.6}", row.avg_cycles),
+            cost,
+            format_failure_kinds(&row.failure_kinds),
+        ];
+        out.push_str(&csv_row(&fields));
+    };
+    for row in &report.rows {
+        render(row, &mut out);
+    }
+    let total = CostBenefitRow {
+        key: "TOTAL".to_string(),
+        runs: report.total_runs,
+        pass_runs: report.pass_runs,
+        pass_rate: report.pass_rate,
+        median_duration_ms: report.median_duration_ms,
+        avg_cycles: report.avg_cycles,
+        avg_cost_per_pass_usd: report.avg_cost_per_pass_usd,
+        failure_kinds: report.failure_kinds.clone(),
+    };
+    render(&total, &mut out);
     out
 }
 
@@ -1213,6 +2089,7 @@ mod tests {
             run_id: "20261201-120000-abcd".to_string(),
             workflow: "code-review".to_string(),
             status: RunStatus::Pass,
+            failure_kind: None,
             reason: None,
             sandbox: "ai-jail".to_string(),
             sandbox_exposures: Vec::new(),
@@ -1257,6 +2134,7 @@ mod tests {
                     stop: None,
                     tool_silence: None,
                     gate_retry: None,
+                    tool_extensions: None,
                 },
                 Execution {
                     cycle: 1,
@@ -1279,6 +2157,7 @@ mod tests {
                     stop: None,
                     tool_silence: None,
                     gate_retry: Some(1),
+                    tool_extensions: None,
                 },
                 Execution {
                     cycle: 2,
@@ -1307,11 +2186,15 @@ mod tests {
                     stop: None,
                     tool_silence: None,
                     gate_retry: None,
+                    tool_extensions: None,
                 },
             ],
             files: Vec::new(),
             summary: "ok".to_string(),
             active_stage: None,
+            routing_notices: Vec::new(),
+            rework: Default::default(),
+            scope_violation: None,
         }
     }
 
@@ -1393,6 +2276,7 @@ mod tests {
             stop: None,
             tool_silence: None,
             gate_retry: None,
+            tool_extensions: None,
         });
 
         let json = build_usage_json(&state, &[]);
@@ -1814,5 +2698,551 @@ mod tests {
             table.contains("Stalls: stall=1, tool_stall=1, zero_output=1"),
             "{table}"
         );
+    }
+
+    fn history(
+        run_id: &str,
+        workflow: &str,
+        project: &str,
+        campaign: &str,
+        status: &str,
+        failure_kind: Option<&str>,
+        started_at_ms: i64,
+    ) -> LoopRunHistoryRecord {
+        LoopRunHistoryRecord {
+            run_id: run_id.to_string(),
+            project_root: Some(project.to_string()),
+            campaign_id: Some(campaign.to_string()),
+            ticket_id: None,
+            workflow: workflow.to_string(),
+            status: status.to_string(),
+            failure_kind: failure_kind.map(str::to_string),
+            reason: None,
+            summary: Some(format!("summary for {run_id}")),
+            branch: None,
+            commit_sha: None,
+            current_cycle: 1,
+            max_cycles: 2,
+            files: Vec::new(),
+            resumed_from: None,
+            execution_mode: Some("headless".to_string()),
+            started_at_ms: Some(started_at_ms),
+            finished_at_ms: Some(started_at_ms + 1_000),
+            duration_ms: 1_000,
+            rework_json: None,
+            cleaned_at_ms: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage(
+        run_id: &str,
+        seq: i64,
+        provider: &str,
+        model: &str,
+        turns: u64,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cost_usd: f64,
+    ) -> LoopStageExecutionRecord {
+        LoopStageExecutionRecord {
+            run_id: run_id.to_string(),
+            seq,
+            cycle: 1,
+            gate_retry: None,
+            stage_id: "implement".to_string(),
+            role: "worker".to_string(),
+            provider: Some(provider.to_string()),
+            model: Some(model.to_string()),
+            outcome: "OK".to_string(),
+            verdict: None,
+            stop_kind: None,
+            fallback_from: None,
+            escalated_from_cycle: None,
+            turns: Some(turns),
+            input_tokens: Some(input_tokens),
+            output_tokens: Some(output_tokens),
+            cache_read_tokens: Some(cache_read_tokens),
+            cost_usd: Some(cost_usd),
+            duration_ms: 1_000,
+            started_at_ms: 1_000,
+            finished_at_ms: Some(2_000),
+            failure_kind: None,
+        }
+    }
+
+    fn stats_fixture() -> (tempfile::TempDir, OrchStore, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let usage_dir = tmp.path().join("loop-usage");
+        std::fs::create_dir_all(&usage_dir).unwrap();
+        let store = OrchStore::open_in_memory().unwrap();
+
+        store
+            .record_loop_run_history(&history(
+                "run-a",
+                "code-review",
+                "/repo/alpha",
+                "camp-1",
+                "PASS",
+                None,
+                10_000,
+            ))
+            .unwrap();
+        store
+            .replace_loop_stage_executions(
+                "run-a",
+                &[stage("run-a", 0, "claude", "sonnet", 2, 100, 40, 20, 0.01)],
+            )
+            .unwrap();
+        store
+            .record_loop_run_history(&history(
+                "run-b",
+                "fix-bug",
+                "/repo/beta",
+                "camp-2",
+                "ERROR",
+                Some("gate_failed"),
+                20_000,
+            ))
+            .unwrap();
+        store
+            .replace_loop_stage_executions(
+                "run-b",
+                &[stage("run-b", 0, "agy", "gemini-test", 1, 50, 20, 5, 0.0)],
+            )
+            .unwrap();
+        store
+            .record_loop_run_history(&history(
+                "run-c",
+                "code-review",
+                "/repo/alpha",
+                "camp-1",
+                "ESCALATE",
+                Some("review_rejected"),
+                30_000,
+            ))
+            .unwrap();
+        store
+            .replace_loop_stage_executions(
+                "run-c",
+                &[stage("run-c", 0, "claude", "opus", 3, 200, 80, 40, 0.02)],
+            )
+            .unwrap();
+
+        // Legacy report absent from the DB is imported; a duplicate run_id is skipped.
+        let legacy = build_usage_json(&sample_state(), &[]);
+        std::fs::write(
+            usage_dir.join("20261201-120000-abcd.json"),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+        let mut duplicate = legacy.clone();
+        duplicate.summary.run_id = "run-a".to_string();
+        std::fs::write(
+            usage_dir.join("run-a.json"),
+            serde_json::to_vec(&duplicate).unwrap(),
+        )
+        .unwrap();
+        (tmp, store, usage_dir)
+    }
+
+    #[test]
+    fn stats_read_orch_db_filters_groupings_and_imports_legacy() {
+        let (_tmp, store, usage_dir) = stats_fixture();
+        let (runs, skipped) = load_stats_runs(&store, Some(&usage_dir)).unwrap();
+        assert_eq!(skipped, 0);
+        let ids: BTreeSet<&str> = runs.iter().map(|r| r.run_id.as_str()).collect();
+        assert!(ids.contains("run-a"));
+        assert!(ids.contains("20261201-120000-abcd"));
+        assert_eq!(
+            runs.iter()
+                .filter(|r| r.run_id == "20261201-120000-abcd")
+                .count(),
+            1
+        );
+
+        let all = compute_loop_stats_with_filter(
+            &runs,
+            &StatsFilter::default(),
+            None,
+            StatsGroupBy::Workflow,
+        );
+        assert_eq!(all.total_runs, 4);
+
+        let since = compute_loop_stats_with_filter(
+            &runs,
+            &StatsFilter {
+                since_ms: Some(15_000),
+                ..StatsFilter::default()
+            },
+            None,
+            StatsGroupBy::Workflow,
+        );
+        assert_eq!(since.total_runs, 2);
+
+        let until = compute_loop_stats_with_filter(
+            &runs,
+            &StatsFilter {
+                until_ms: Some(15_000),
+                ..StatsFilter::default()
+            },
+            None,
+            StatsGroupBy::Workflow,
+        );
+        assert_eq!(until.total_runs, 2);
+
+        let project = compute_loop_stats_with_filter(
+            &runs,
+            &StatsFilter {
+                project: Some("alpha".to_string()),
+                ..StatsFilter::default()
+            },
+            None,
+            StatsGroupBy::Project,
+        );
+        assert_eq!(project.total_runs, 2);
+        assert_eq!(project.rows.len(), 1);
+        assert_eq!(project.rows[0].key, "/repo/alpha");
+
+        let campaign = compute_loop_stats_with_filter(
+            &runs,
+            &StatsFilter {
+                campaign: Some("camp-2".to_string()),
+                ..StatsFilter::default()
+            },
+            None,
+            StatsGroupBy::Campaign,
+        );
+        assert_eq!(campaign.total_runs, 1);
+        assert_eq!(campaign.rows[0].key, "camp-2");
+
+        let by_failure = compute_loop_stats_with_filter(
+            &runs,
+            &StatsFilter {
+                failure_kind: Some("review_rejected".to_string()),
+                ..StatsFilter::default()
+            },
+            None,
+            StatsGroupBy::FailureKind,
+        );
+        assert_eq!(by_failure.total_runs, 1);
+        assert_eq!(by_failure.rows[0].key, "review_rejected");
+
+        let by_model = compute_loop_stats_with_filter(
+            &runs,
+            &StatsFilter {
+                model: Some("opus".to_string()),
+                ..StatsFilter::default()
+            },
+            None,
+            StatsGroupBy::Model,
+        );
+        assert_eq!(by_model.total_runs, 1);
+        assert_eq!(by_model.totals.executions, 1);
+        assert_eq!(by_model.rows[0].key, "opus");
+
+        let by_status = compute_loop_stats_with_filter(
+            &runs,
+            &StatsFilter {
+                status: Some("ERROR".to_string()),
+                ..StatsFilter::default()
+            },
+            None,
+            StatsGroupBy::Workflow,
+        );
+        assert_eq!(by_status.total_runs, 1);
+        assert_eq!(by_status.rows[0].key, "fix-bug");
+
+        let by_workflow = compute_loop_stats_with_filter(
+            &runs,
+            &StatsFilter {
+                workflow: Some("code-review".to_string()),
+                ..StatsFilter::default()
+            },
+            None,
+            StatsGroupBy::Project,
+        );
+        assert_eq!(by_workflow.total_runs, 3);
+        let keys: BTreeSet<&str> = by_workflow.rows.iter().map(|r| r.key.as_str()).collect();
+        assert!(keys.contains("/repo/alpha"));
+        assert!(keys.contains("-"));
+    }
+
+    #[test]
+    fn stats_imports_legacy_report_for_migrated_placeholder_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let usage_dir = tmp.path().join("loop-usage");
+        std::fs::create_dir_all(&usage_dir).unwrap();
+        let store = OrchStore::open_in_memory().unwrap();
+        let run_id = "20261205-133000-mig1";
+
+        // A row migrated from `loop_runs`: final status, but no structured
+        // history and no stage executions recorded yet.
+        let mut placeholder = LoopRunHistoryRecord::empty(run_id);
+        placeholder.workflow = "code-review".to_string();
+        placeholder.status = "ERROR".to_string();
+        placeholder.project_root = Some("/repo/migrated".to_string());
+        placeholder.campaign_id = Some("camp-mig".to_string());
+        placeholder.failure_kind = Some("gate_failed".to_string());
+        store.record_loop_run_history(&placeholder).unwrap();
+
+        let mut legacy = build_usage_json(&sample_state(), &[]);
+        legacy.summary.run_id = run_id.to_string();
+        legacy.summary.started_at_ms = None;
+        legacy.summary.finished_at_ms = None;
+        std::fs::write(
+            usage_dir.join(format!("{run_id}.json")),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let (runs, skipped) = load_stats_runs(&store, Some(&usage_dir)).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(runs.iter().filter(|r| r.run_id == run_id).count(), 1);
+        let run = runs.iter().find(|r| r.run_id == run_id).unwrap();
+        assert!(
+            !run.executions.is_empty(),
+            "legacy executions must be imported"
+        );
+        assert_eq!(run.executions.len(), legacy.executions.len());
+        assert_eq!(run.project, "/repo/migrated");
+        assert_eq!(run.campaign, "camp-mig");
+        assert_eq!(run.failure_kind.as_deref(), Some("gate_failed"));
+        assert_eq!(run.started_at_ms, parse_run_id_timestamp_ms(run_id));
+    }
+
+    #[test]
+    fn stats_json_and_csv_emit_new_dimensions() {
+        let (_tmp, store, usage_dir) = stats_fixture();
+        let (runs, _) = load_stats_runs(&store, Some(&usage_dir)).unwrap();
+        let stats = compute_loop_stats_with_filter(
+            &runs,
+            &StatsFilter {
+                project: Some("/repo/alpha".to_string()),
+                ..StatsFilter::default()
+            },
+            None,
+            StatsGroupBy::FailureKind,
+        );
+
+        let json = serde_json::to_value(&stats).unwrap();
+        assert_eq!(json["group_by"], "failure_kind");
+        assert_eq!(json["total_runs"], 2);
+        assert!(json["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["key"] == "-"));
+
+        let csv = render_loop_stats_csv(&stats);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert!(lines[0].starts_with("group_by,key,runs,"), "{}", lines[0]);
+        assert_eq!(lines.len(), stats.rows.len() + 2, "{csv}");
+        assert!(csv.contains("TOTAL"), "{csv}");
+        assert!(csv.contains("failure_kind,-,"), "{csv}");
+    }
+
+    #[test]
+    fn stats_aggregate_and_render_rework_metrics() {
+        let mut first = stats_run("run-rw1", "PASS", None, 1_000, 1, Vec::new());
+        first.rework = ReworkMetrics {
+            command_stage_reruns: 2,
+            cache_hits: 3,
+            cache_misses: 1,
+            cold_builds: 1,
+            cycle_retries: 1,
+            resume_chain_depth: 2,
+        };
+        let mut second = stats_run(
+            "run-rw2",
+            "ERROR",
+            Some("gate_failed"),
+            1_000,
+            1,
+            Vec::new(),
+        );
+        second.rework = ReworkMetrics {
+            command_stage_reruns: 1,
+            cache_hits: 2,
+            cache_misses: 2,
+            cold_builds: 0,
+            cycle_retries: 2,
+            resume_chain_depth: 3,
+        };
+        let stats = compute_loop_stats_with_filter(
+            &[first, second],
+            &StatsFilter::default(),
+            None,
+            StatsGroupBy::Workflow,
+        );
+
+        assert_eq!(stats.totals.command_stage_reruns, 3);
+        assert_eq!(stats.totals.cache_hits, 5);
+        assert_eq!(stats.totals.cache_misses, 3);
+        assert_eq!(stats.totals.cold_builds, 1);
+        assert_eq!(stats.totals.cycle_retries, 3);
+        assert_eq!(stats.totals.resume_chain_depth, 5);
+        let row = stats.rows.iter().find(|row| row.key == "wf").unwrap();
+        assert_eq!(row.command_stage_reruns, 3);
+        assert_eq!(row.cache_hits, 5);
+
+        let table = render_loop_stats_table(&stats);
+        assert!(table.contains("Rework (R/H/M/C/Y/D)"), "{table}");
+        assert!(
+            table.contains(
+                "Rework: command_stage_reruns=3, cache_hits=5, cache_misses=3, cold_builds=1, cycle_retries=3, resume_chain_depth=5"
+            ),
+            "{table}"
+        );
+
+        let csv = render_loop_stats_csv(&stats);
+        assert!(csv.contains("command_stage_reruns"), "{csv}");
+        assert!(
+            csv.contains("3,5,3,1,3,5"),
+            "rework counters missing from TOTAL row: {csv}"
+        );
+
+        let json = serde_json::to_value(&stats).unwrap();
+        assert_eq!(json["totals"]["command_stage_reruns"], 3);
+        assert_eq!(json["totals"]["cache_hits"], 5);
+        assert_eq!(json["totals"]["resume_chain_depth"], 5);
+    }
+
+    #[test]
+    fn parse_until_ms_accepts_dates_rfc3339_and_rejects_invalid() {
+        let end_of_day = parse_until_ms("2026-12-01").unwrap();
+        let midday = parse_until_ms("2026-12-01T12:00:00Z").unwrap();
+        assert!(midday < end_of_day);
+        assert!(parse_until_ms("").is_err());
+        assert!(parse_until_ms("nope").is_err());
+    }
+    fn stats_run(
+        run_id: &str,
+        status: &str,
+        failure_kind: Option<&str>,
+        duration_ms: u64,
+        cycles: u32,
+        execs: Vec<UsageExecutionJson>,
+    ) -> StatsRun {
+        StatsRun {
+            run_id: run_id.to_string(),
+            workflow: "wf".to_string(),
+            project: "/repo".to_string(),
+            campaign: String::new(),
+            status: status.to_string(),
+            failure_kind: failure_kind.map(str::to_string),
+            started_at_ms: Some(1_000),
+            duration_ms,
+            cycles,
+            rework: ReworkMetrics::default(),
+            executions: execs,
+        }
+    }
+
+    fn exec(
+        provider: &str,
+        model: &str,
+        cost: f64,
+        outcome: &str,
+        failure_kind: Option<&str>,
+    ) -> UsageExecutionJson {
+        UsageExecutionJson {
+            cycle: 1,
+            gate_retry: None,
+            cycle_label: "1".to_string(),
+            stage_id: "implement".to_string(),
+            role: "worker".to_string(),
+            provider_model: format!("{provider}:{model}"),
+            turns: Some(1),
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            cache_read_tokens: Some(0),
+            cache_hit_pct: Some(0.0),
+            cost_usd: Some(cost),
+            duration_ms: 100,
+            outcome: outcome.to_string(),
+            verdict: None,
+            fallback_from: None,
+            escalated_from_cycle: None,
+            stop_kind: None,
+            failure_kind: failure_kind.map(str::to_string),
+            result_label: outcome.to_string(),
+        }
+    }
+
+    #[test]
+    fn cost_benefit_computes_pass_rate_median_cycles_and_cost_per_pass() {
+        let runs = vec![
+            stats_run(
+                "r1",
+                "PASS",
+                None,
+                1_000,
+                2,
+                vec![exec("claude", "sonnet", 0.10, "PASS", None)],
+            ),
+            stats_run(
+                "r2",
+                "PASS",
+                None,
+                3_000,
+                4,
+                vec![exec("claude", "sonnet", 0.20, "PASS", None)],
+            ),
+            stats_run(
+                "r3",
+                "ERROR",
+                Some("gate_failed"),
+                2_000,
+                1,
+                vec![exec("claude", "sonnet", 0.30, "ERROR", Some("gate_failed"))],
+            ),
+            stats_run(
+                "r4",
+                "ERROR",
+                Some("infra"),
+                5_000,
+                1,
+                vec![exec("agy", "gemini", 0.0, "ERROR", Some("infra"))],
+            ),
+        ];
+        let report =
+            compute_cost_benefit(&runs, &StatsFilter::default(), None, StatsGroupBy::Model);
+        assert_eq!(report.group_by, "model");
+        assert_eq!(report.total_runs, 4);
+        assert_eq!(report.pass_runs, 2);
+        assert!((report.pass_rate - 0.5).abs() < 1e-9);
+        assert_eq!(report.median_duration_ms, 2_500);
+        assert!((report.avg_cycles - 2.0).abs() < 1e-9);
+        assert!((report.avg_cost_per_pass_usd.unwrap() - 0.30).abs() < 1e-9);
+        assert_eq!(report.failure_kinds.get("gate_failed"), Some(&1));
+        assert_eq!(report.failure_kinds.get("infra"), Some(&1));
+
+        let sonnet = report.rows.iter().find(|r| r.key == "sonnet").unwrap();
+        assert_eq!(sonnet.runs, 3);
+        assert_eq!(sonnet.pass_runs, 2);
+        assert!((sonnet.pass_rate - 2.0 / 3.0).abs() < 1e-9);
+        assert_eq!(sonnet.median_duration_ms, 2_000);
+        assert!((sonnet.avg_cycles - 7.0 / 3.0).abs() < 1e-9);
+        assert!((sonnet.avg_cost_per_pass_usd.unwrap() - 0.30).abs() < 1e-9);
+
+        let gemini = report.rows.iter().find(|r| r.key == "gemini").unwrap();
+        assert_eq!(gemini.pass_runs, 0);
+        assert_eq!(gemini.avg_cost_per_pass_usd, None);
+
+        let table = render_cost_benefit_table(&report);
+        assert!(table.contains("PASS%"), "{table}");
+        assert!(table.contains("Custo/PASS"), "{table}");
+        assert!(table.contains("sonnet"), "{table}");
+        let csv = render_cost_benefit_csv(&report);
+        assert!(
+            csv.starts_with("group_by,key,runs,pass_runs,pass_rate"),
+            "{csv}"
+        );
+        assert!(csv.contains("TOTAL"), "{csv}");
+        let json = serde_json::to_value(&report).unwrap();
+        assert!(json.get("avg_cost_per_pass_usd").is_some());
+        assert_eq!(json["rows"].as_array().unwrap().len(), report.rows.len());
     }
 }

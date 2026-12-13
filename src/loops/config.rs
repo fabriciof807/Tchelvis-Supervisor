@@ -1,11 +1,16 @@
-use crate::loops::workflow::RoleDefaults;
+use crate::loops::smoke::{self, GateConfig};
+use crate::loops::workflow::{RoleDefaults, Workflow, MAX_TIMEOUT_SECS};
+use crate::tickets::TicketStatus;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 pub const DEFAULT_MAX_CONCURRENT: u32 = 2;
 pub const DEFAULT_MAX_HEAVY: u32 = 1;
 pub const DEFAULT_KEEP_ESCALATED_SECS: u64 = 48 * 3600;
+/// How long before the effective stage limit the interactive mode warns the agent.
+pub const DEFAULT_WARN_BEFORE_TIMEOUT_SECS: u64 = 5 * 60;
 pub const UNSANDBOXED_GATE_ERROR: &str = "sandbox 'none' exige allow_unsandboxed = true em ~/.config/tchelvis/loops.toml: o agente roda sem isolamento, com seu HOME, sua rede e seus terminais";
 
 /// Where tchelvis keeps its own configuration and state: never visible to a stage.
@@ -212,7 +217,12 @@ pub struct RetentionConfig {
     #[serde(default)]
     pub max_total_size_bytes: Option<u64>,
     #[serde(default)]
+    pub max_project_size_bytes: Option<u64>,
+    #[serde(default)]
     pub min_free_disk_bytes: Option<u64>,
+    /// Remove the run's workspace/overlays when a linked ticket is marked `merged`.
+    #[serde(default)]
+    pub clean_on_merge: bool,
 }
 
 impl Default for RetentionConfig {
@@ -221,9 +231,40 @@ impl Default for RetentionConfig {
             on_finish: RetentionOnFinish::None,
             keep_escalated_for_secs: DEFAULT_KEEP_ESCALATED_SECS,
             max_total_size_bytes: None,
+            max_project_size_bytes: None,
             min_free_disk_bytes: None,
+            clean_on_merge: false,
         }
     }
+}
+
+/// Project-level overrides for `[retention]` in `<repo>/.loops/config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProjectRetentionConfig {
+    pub max_project_size_bytes: Option<u64>,
+    pub clean_on_merge: Option<bool>,
+}
+
+/// Effective per-project disk quota: the project override wins over the global value.
+pub fn effective_max_project_size_bytes(
+    global: &RetentionConfig,
+    project: Option<&ProjectLoopsConfig>,
+) -> Option<u64> {
+    project
+        .and_then(|p| p.retention.as_ref())
+        .and_then(|r| r.max_project_size_bytes)
+        .or(global.max_project_size_bytes)
+}
+
+/// Whether a ticket marked `merged` should clean its run workspace/overlays.
+pub fn effective_clean_on_merge(
+    global: &RetentionConfig,
+    project: Option<&ProjectLoopsConfig>,
+) -> bool {
+    project
+        .and_then(|p| p.retention.as_ref())
+        .and_then(|r| r.clean_on_merge)
+        .unwrap_or(global.clean_on_merge)
 }
 
 /// Parses human-readable byte sizes such as `"60G"`, `"20GiB"`, `"512M"`, `"100MB"`, `"1024"`.
@@ -232,9 +273,7 @@ pub fn parse_size_bytes(raw: &str) -> Result<u64> {
     if s.is_empty() {
         bail!("tamanho vazio");
     }
-    let split = s
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(s.len());
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let (num_str, unit_raw) = s.split_at(split);
     if num_str.is_empty() {
         bail!("tamanho inválido '{raw}'");
@@ -266,9 +305,7 @@ pub fn parse_duration_secs(raw: &str) -> Result<u64> {
     if s.is_empty() {
         bail!("duração vazia");
     }
-    let split = s
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(s.len());
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let (num_str, unit_raw) = s.split_at(split);
     if num_str.is_empty() {
         bail!("duração inválida '{raw}'");
@@ -305,17 +342,578 @@ pub enum DirtyTreeCheck {
     FromHead,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ProjectStageTimeoutConfig {
+    #[serde(default)]
+    pub model_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub tool_timeout_cap_secs: Option<u64>,
+    #[serde(default)]
+    pub tool_extension_slice_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProjectTimeoutsConfig {
+    pub defaults: ProjectStageTimeoutConfig,
+    pub stages: BTreeMap<String, ProjectStageTimeoutConfig>,
+}
+
+/// Prefix reserved for branch/worktree pairs a campaign is allowed to merge into.
+pub const DEFAULT_INTEGRATION_PREFIX: &str = "integration/";
+/// Maximum tickets the campaign dispatcher runs at the same time when unset in config.
+pub const DEFAULT_CAMPAIGN_MAX_PARALLEL: u32 = 2;
+/// How many times a `tool_timeout` is retried before the ticket needs a decision.
+pub const DEFAULT_AUTO_RESUME_TOOL_TIMEOUTS: u32 = 1;
+
+pub const AUTO_MERGE_GATE_GREEN: &str = "gate_green";
+pub const AUTO_MERGE_REVIEW_APPROVED: &str = "review_approved";
+pub const AUTO_MERGE_SCOPE_OK: &str = "scope_ok";
+pub const AUTO_MERGE_NO_CONFLICTS: &str = "no_conflicts";
+
+pub const AUTO_MERGE_REQUIREMENTS: &[&str] = &[
+    AUTO_MERGE_GATE_GREEN,
+    AUTO_MERGE_REVIEW_APPROVED,
+    AUTO_MERGE_SCOPE_OK,
+    AUTO_MERGE_NO_CONFLICTS,
+];
+
+fn default_auto_merge_require() -> Vec<String> {
+    AUTO_MERGE_REQUIREMENTS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+fn default_mark_ticket() -> TicketStatus {
+    TicketStatus::Merged
+}
+
+/// Opt-in policy that turns a `PASS` loop into a safe `--no-ff` merge on the campaign's
+/// integration branch. It never pushes and refuses `main`/`master` or branches outside
+/// [`DEFAULT_INTEGRATION_PREFIX`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CampaignAutoMergeConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Target branch; `None` means `integration/<campaign>`.
+    #[serde(default)]
+    pub into: Option<String>,
+    #[serde(default = "default_auto_merge_require")]
+    pub require: Vec<String>,
+    #[serde(default = "default_mark_ticket")]
+    pub mark_ticket: TicketStatus,
+    #[serde(default)]
+    pub post_merge_gate: Vec<String>,
+    #[serde(default = "default_true")]
+    pub clean_workspace_on_merge: bool,
+    #[serde(default)]
+    pub allow_unsandboxed_auto_merge: bool,
+}
+
+impl Default for CampaignAutoMergeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            into: None,
+            require: default_auto_merge_require(),
+            mark_ticket: TicketStatus::Merged,
+            post_merge_gate: Vec::new(),
+            clean_workspace_on_merge: true,
+            allow_unsandboxed_auto_merge: false,
+        }
+    }
+}
+
+impl CampaignAutoMergeConfig {
+    /// Refuses branches a campaign must never write to and fills in the campaign branch when
+    /// `into` is omitted. The returned branch is already normalized (no `refs/heads/`).
+    pub fn effective_into(&self, campaign_id: &str, integration_prefix: &str) -> Result<String> {
+        let prefix = normalize_integration_prefix(integration_prefix)?;
+        let raw = self
+            .into
+            .clone()
+            .unwrap_or_else(|| format!("{prefix}{campaign_id}"));
+        validate_integration_branch(&raw, &prefix)
+    }
+
+    /// Validates the whole policy. It is called by project config parsing and again when a
+    /// campaign starts, so a value cannot be smuggled in through `campaigns.config_json`.
+    pub fn validate(&self, integration_prefix: &str) -> Result<()> {
+        let prefix = normalize_integration_prefix(integration_prefix)?;
+        if let Some(into) = &self.into {
+            validate_integration_branch(into, &prefix)?;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for requirement in &self.require {
+            let requirement = requirement.trim();
+            if !AUTO_MERGE_REQUIREMENTS.contains(&requirement) {
+                bail!(
+                    "pré-condição desconhecida em [campaign.auto_merge].require: '{requirement}' (esperado: {})",
+                    AUTO_MERGE_REQUIREMENTS.join(", ")
+                );
+            }
+            if !seen.insert(requirement.to_string()) {
+                bail!("pré-condição repetida em [campaign.auto_merge].require: '{requirement}'");
+            }
+        }
+        if !matches!(self.mark_ticket, TicketStatus::Merged | TicketStatus::Done) {
+            bail!("[campaign.auto_merge].mark_ticket deve ser 'merged' ou 'done'");
+        }
+        for cmd in &self.post_merge_gate {
+            if cmd.trim().is_empty() || cmd.contains('\0') {
+                bail!("comando vazio ou inválido em [campaign.auto_merge].post_merge_gate");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn requires(&self, requirement: &str) -> bool {
+        self.require.iter().any(|r| r.trim() == requirement)
+    }
+}
+
+/// Project-level campaign defaults, loaded from `[campaign]` in `.loops/config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProjectCampaignConfig {
+    pub max_parallel: Option<u32>,
+    pub auto_resume_tool_timeouts: Option<u32>,
+    pub integration_prefix: Option<String>,
+    pub auto_merge: Option<CampaignAutoMergeConfig>,
+}
+
+impl ProjectCampaignConfig {
+    pub fn integration_prefix(&self) -> Result<String> {
+        normalize_integration_prefix(
+            self.integration_prefix
+                .as_deref()
+                .unwrap_or(DEFAULT_INTEGRATION_PREFIX),
+        )
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProjectCampaignConfig {
+    #[serde(default)]
+    max_parallel: Option<u32>,
+    #[serde(default)]
+    auto_resume_tool_timeouts: Option<u32>,
+    #[serde(default)]
+    integration_prefix: Option<String>,
+    #[serde(default)]
+    auto_merge: Option<CampaignAutoMergeConfig>,
+}
+
+/// Normalizes the configured integration prefix and refuses dangerous ones. A trailing slash is
+/// added so `integration` and `integration/` mean the same thing.
+pub fn normalize_integration_prefix(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        bail!("prefixo de integração inválido: '{raw}'");
+    }
+    if trimmed == "main"
+        || trimmed == "master"
+        || trimmed == "refs/heads/main"
+        || trimmed == "refs/heads/master"
+    {
+        bail!("prefixo de integração não pode apontar para main/master: '{raw}'");
+    }
+    let candidate = trimmed
+        .trim_start_matches("refs/heads/")
+        .trim_end_matches('/');
+    if candidate.is_empty() || candidate == "main" || candidate == "master" {
+        bail!("prefixo de integração inválido: '{raw}'");
+    }
+    validate_git_branch_component(candidate)?;
+    Ok(format!("{candidate}/"))
+}
+
+/// Validates a campaign target branch against the configured prefix. `main`/`master` are always
+/// refused, even when a broken prefix would otherwise admit them.
+pub fn validate_integration_branch(raw: &str, integration_prefix: &str) -> Result<String> {
+    let prefix = normalize_integration_prefix(integration_prefix)?;
+    let branch = raw.trim().trim_start_matches("refs/heads/");
+    if branch.is_empty() {
+        bail!("branch de integração vazia");
+    }
+    if branch == "main" || branch == "master" {
+        bail!("campanha não pode fazer merge em '{branch}'; use uma branch sob '{prefix}'");
+    }
+    validate_git_branch_component(branch)?;
+    if !branch.starts_with(&prefix) || branch.len() == prefix.len() {
+        bail!("branch de integração '{branch}' está fora do prefixo configurado '{prefix}'");
+    }
+    Ok(branch.to_string())
+}
+
+fn validate_git_branch_component(branch: &str) -> Result<()> {
+    if branch.starts_with('-') || branch.ends_with('/') || branch.contains("//") {
+        bail!("branch git inválida: '{branch}'");
+    }
+    if branch.contains(|c: char| {
+        c.is_whitespace() || c.is_control() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    }) || branch.contains("..")
+        || branch.contains("@{")
+        || branch == "."
+        || branch == ".."
+        || branch.ends_with(".lock")
+    {
+        bail!("branch git inválida: '{branch}'");
+    }
+    for component in branch.split('/') {
+        if component.is_empty() || component.starts_with('.') || component.ends_with('.') {
+            bail!("branch git inválida: '{branch}'");
+        }
+    }
+    Ok(())
+}
+
+/// Evidence-based model routing. `auto_demote` is opt-in and only ever moves to the first
+/// model explicitly approved in a stage's `fallback` list; it never invents a model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutingConfig {
+    #[serde(default)]
+    pub auto_demote: bool,
+    #[serde(default = "default_consecutive_failures")]
+    pub consecutive_failures: u32,
+    #[serde(default = "default_window_hours")]
+    pub window_hours: u32,
+}
+
+fn default_consecutive_failures() -> u32 {
+    3
+}
+
+fn default_window_hours() -> u32 {
+    24
+}
+
+impl Default for RoutingConfig {
+    fn default() -> Self {
+        Self {
+            auto_demote: false,
+            consecutive_failures: default_consecutive_failures(),
+            window_hours: default_window_hours(),
+        }
+    }
+}
+
+impl RoutingConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.consecutive_failures == 0 {
+            bail!("'consecutive_failures' em [routing] deve ser maior que zero");
+        }
+        if self.window_hours == 0 {
+            bail!("'window_hours' em [routing] deve ser maior que zero");
+        }
+        if self.window_hours > 24 * 365 {
+            bail!("'window_hours' em [routing] deve ser no máximo 8760 (1 ano)");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ProjectLoopsConfig {
-    #[serde(default)]
     pub dirty_tree_policy: Option<DirtyTreePolicy>,
-    #[serde(default)]
     pub dirty_tree_ignore: Option<Vec<String>>,
-    #[serde(default)]
     pub build_cache: Option<ProjectBuildCacheConfig>,
-    #[serde(default)]
     pub caches: Option<ProjectCachesConfig>,
+    pub retention: Option<ProjectRetentionConfig>,
+    pub timeouts: ProjectTimeoutsConfig,
+    pub campaign: Option<ProjectCampaignConfig>,
+    pub routing: Option<RoutingConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum TomlDuration {
+    Int(i64),
+    Str(String),
+}
+
+impl TomlDuration {
+    fn from_toml(key: &str, value: &toml::Value) -> Result<Self> {
+        match value {
+            toml::Value::Integer(v) => Ok(Self::Int(*v)),
+            toml::Value::String(s) => Ok(Self::Str(s.clone())),
+            _ => bail!("campo '{key}' deve ser uma duração (ex.: '30m') ou segundos inteiros"),
+        }
+    }
+
+    fn to_secs(&self, key: &str) -> Result<u64> {
+        let secs = match self {
+            Self::Int(v) => u64::try_from(*v)
+                .map_err(|_| anyhow::anyhow!("duração inválida em '{key}': {v}"))?,
+            Self::Str(s) => parse_duration_secs(s)?,
+        };
+        if secs == 0 || secs > MAX_TIMEOUT_SECS {
+            bail!("duração em '{key}' deve estar entre 1 e {MAX_TIMEOUT_SECS} (recebido {secs})");
+        }
+        Ok(secs)
+    }
+
+    /// Like [`TomlDuration::to_secs`], but `0` is accepted so a setting can be disabled.
+    fn to_secs_allow_zero(&self, key: &str) -> Result<u64> {
+        let secs = match self {
+            Self::Int(v) => u64::try_from(*v)
+                .map_err(|_| anyhow::anyhow!("duração inválida em '{key}': {v}"))?,
+            Self::Str(s) => parse_duration_secs(s)?,
+        };
+        if secs > MAX_TIMEOUT_SECS {
+            bail!("duração em '{key}' deve estar entre 0 e {MAX_TIMEOUT_SECS} (recebido {secs})");
+        }
+        Ok(secs)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProjectLoopsConfig {
+    #[serde(default)]
+    dirty_tree_policy: Option<DirtyTreePolicy>,
+    #[serde(default)]
+    dirty_tree_ignore: Option<Vec<String>>,
+    #[serde(default)]
+    build_cache: Option<ProjectBuildCacheConfig>,
+    #[serde(default)]
+    caches: Option<ProjectCachesConfig>,
+    #[serde(default)]
+    retention: Option<RawProjectRetentionConfig>,
+    #[serde(default)]
+    model_timeout: Option<TomlDuration>,
+    #[serde(default)]
+    stage_timeout_secs: Option<TomlDuration>,
+    #[serde(default)]
+    tool_timeout_cap: Option<TomlDuration>,
+    #[serde(default)]
+    tool_extension_slice: Option<TomlDuration>,
+    #[serde(default)]
+    stages: Option<toml::Value>,
+    #[serde(default)]
+    campaign: Option<RawProjectCampaignConfig>,
+    #[serde(default)]
+    routing: Option<RoutingConfig>,
+}
+
+fn parse_stage_timeout_config(
+    label: &str,
+    table: &toml::map::Map<String, toml::Value>,
+) -> Result<ProjectStageTimeoutConfig> {
+    let mut model_timeout = None;
+    let mut explicit_model_timeout = false;
+    let mut timeout_alias = false;
+    let mut tool_timeout_cap = None;
+    let mut tool_extension_slice = None;
+    for (key, value) in table {
+        let dur = TomlDuration::from_toml(key, value)?;
+        match key.as_str() {
+            "model_timeout" => {
+                explicit_model_timeout = true;
+                model_timeout = Some(dur.to_secs(key)?);
+            }
+            "stage_timeout_secs" | "timeout_secs" => {
+                timeout_alias = true;
+                if model_timeout.is_none() {
+                    model_timeout = Some(dur.to_secs(key)?);
+                }
+            }
+            "tool_timeout_cap" => tool_timeout_cap = Some(dur.to_secs(key)?),
+            "tool_extension_slice" => tool_extension_slice = Some(dur.to_secs(key)?),
+            other => bail!("chave desconhecida em '{label}': '{other}'"),
+        }
+    }
+    if explicit_model_timeout && timeout_alias {
+        bail!("'model_timeout' e 'stage_timeout_secs'/'timeout_secs' são mutuamente exclusivos em '{label}'");
+    }
+    if let (Some(cap), Some(model)) = (tool_timeout_cap, model_timeout) {
+        if cap < model {
+            bail!("'tool_timeout_cap' ({cap}) não pode ser menor que 'model_timeout' ({model}) em '{label}'");
+        }
+    }
+    Ok(ProjectStageTimeoutConfig {
+        model_timeout_secs: model_timeout,
+        tool_timeout_cap_secs: tool_timeout_cap,
+        tool_extension_slice_secs: tool_extension_slice,
+    })
+}
+
+pub fn parse_project_loops_config(raw: &str) -> Result<ProjectLoopsConfig> {
+    let parsed: RawProjectLoopsConfig = toml::from_str(raw)?;
+    if parsed.model_timeout.is_some() && parsed.stage_timeout_secs.is_some() {
+        bail!("'model_timeout' e 'stage_timeout_secs' são mutuamente exclusivos");
+    }
+    let mut defaults = ProjectStageTimeoutConfig {
+        model_timeout_secs: parsed
+            .model_timeout
+            .as_ref()
+            .map(|d| d.to_secs("model_timeout"))
+            .transpose()?
+            .or(parsed
+                .stage_timeout_secs
+                .as_ref()
+                .map(|d| d.to_secs("stage_timeout_secs"))
+                .transpose()?),
+        tool_timeout_cap_secs: parsed
+            .tool_timeout_cap
+            .as_ref()
+            .map(|d| d.to_secs("tool_timeout_cap"))
+            .transpose()?,
+        tool_extension_slice_secs: parsed
+            .tool_extension_slice
+            .as_ref()
+            .map(|d| d.to_secs("tool_extension_slice"))
+            .transpose()?,
+    };
+
+    let mut stages = BTreeMap::new();
+    let mut stages_has_model_timeout = false;
+    if let Some(value) = parsed.stages {
+        let table = value
+            .as_table()
+            .ok_or_else(|| anyhow::anyhow!("[stages] deve ser uma tabela"))?;
+        for (key, value) in table {
+            if value.is_table() {
+                let cfg = parse_stage_timeout_config(
+                    &format!("stages.{key}"),
+                    value.as_table().expect("checked"),
+                )?;
+                stages.insert(key.clone(), cfg);
+                continue;
+            }
+            let dur = TomlDuration::from_toml(key, value)?;
+            match key.as_str() {
+                "model_timeout" | "stage_timeout_secs" => {
+                    if stages_has_model_timeout {
+                        bail!("'model_timeout' e 'stage_timeout_secs' são mutuamente exclusivos em [stages]");
+                    }
+                    stages_has_model_timeout = true;
+                    defaults.model_timeout_secs = Some(dur.to_secs(key)?);
+                }
+                "tool_timeout_cap" => defaults.tool_timeout_cap_secs = Some(dur.to_secs(key)?),
+                "tool_extension_slice" => {
+                    defaults.tool_extension_slice_secs = Some(dur.to_secs(key)?);
+                }
+                other => bail!("chave desconhecida em [stages]: '{other}'"),
+            }
+        }
+    }
+    if let (Some(cap), Some(model)) = (defaults.tool_timeout_cap_secs, defaults.model_timeout_secs)
+    {
+        if cap < model {
+            bail!("'tool_timeout_cap' ({cap}) não pode ser menor que 'model_timeout' ({model})");
+        }
+    }
+
+    let retention = parsed
+        .retention
+        .map(|raw| -> Result<ProjectRetentionConfig> {
+            let max_project_size_bytes = match raw.max_project_size.as_deref() {
+                None => None,
+                Some(s) => Some(parse_size_bytes(s).with_context(|| {
+                    format!("valor inválido em [retention].max_project_size: '{s}'")
+                })?),
+            };
+            Ok(ProjectRetentionConfig {
+                max_project_size_bytes,
+                clean_on_merge: raw.clean_on_merge,
+            })
+        })
+        .transpose()?;
+
+    let campaign = parsed.campaign.map(|raw| ProjectCampaignConfig {
+        max_parallel: raw.max_parallel,
+        auto_resume_tool_timeouts: raw.auto_resume_tool_timeouts,
+        integration_prefix: raw.integration_prefix,
+        auto_merge: raw.auto_merge,
+    });
+    if let Some(campaign) = &campaign {
+        validate_project_campaign_config(campaign)
+            .context("configuração inválida em [campaign]")?;
+    }
+    if let Some(routing) = &parsed.routing {
+        routing
+            .validate()
+            .context("configuração inválida em [routing]")?;
+    }
+
+    Ok(ProjectLoopsConfig {
+        dirty_tree_policy: parsed.dirty_tree_policy,
+        dirty_tree_ignore: parsed.dirty_tree_ignore,
+        build_cache: parsed.build_cache,
+        caches: parsed.caches,
+        retention,
+        timeouts: ProjectTimeoutsConfig { defaults, stages },
+        campaign,
+        routing: parsed.routing,
+    })
+}
+
+pub fn validate_project_campaign_config(campaign: &ProjectCampaignConfig) -> Result<()> {
+    if campaign.max_parallel == Some(0) {
+        bail!("'max_parallel' deve ser maior que zero");
+    }
+    let prefix = campaign.integration_prefix()?;
+    if let Some(auto_merge) = &campaign.auto_merge {
+        auto_merge.validate(&prefix)?;
+    }
+    Ok(())
+}
+
+/// Applies `.loops/config.toml` timeout defaults and per-stage overrides to a parsed workflow.
+/// `[stages.<id>]` wins over `[stages]`, which wins over the config top level and the workflow.
+pub fn apply_project_timeouts(wf: &mut Workflow, project: &ProjectLoopsConfig) -> Result<()> {
+    let defaults = &project.timeouts.defaults;
+    if let Some(secs) = defaults.model_timeout_secs {
+        wf.stage_timeout_secs = secs;
+    }
+    if let Some(secs) = defaults.tool_timeout_cap_secs {
+        wf.tool_timeout_cap_secs = Some(secs);
+    }
+    if let Some(secs) = defaults.tool_extension_slice_secs {
+        wf.tool_extension_slice_secs = Some(secs);
+    }
+    if let Some(cap) = wf.tool_timeout_cap_secs {
+        if cap < wf.stage_timeout_secs {
+            bail!(
+                "'tool_timeout_cap' ({cap}) não pode ser menor que 'model_timeout' ({})",
+                wf.stage_timeout_secs
+            );
+        }
+    }
+
+    for (stage_id, cfg) in &project.timeouts.stages {
+        let entry = wf.stage_timeouts.entry(stage_id.clone()).or_default();
+        if let Some(secs) = cfg.model_timeout_secs {
+            entry.model_timeout_secs = Some(secs);
+        }
+        if let Some(secs) = cfg.tool_timeout_cap_secs {
+            entry.tool_timeout_cap_secs = Some(secs);
+        }
+        if let Some(secs) = cfg.tool_extension_slice_secs {
+            entry.tool_extension_slice_secs = Some(secs);
+        }
+        let model_timeout = entry
+            .model_timeout_secs
+            .or_else(|| {
+                wf.stages
+                    .iter()
+                    .find(|s| &s.id == stage_id)
+                    .and_then(|s| s.timeout_secs)
+            })
+            .unwrap_or(wf.stage_timeout_secs);
+        if let Some(cap) = entry.tool_timeout_cap_secs {
+            if cap < model_timeout {
+                bail!(
+                    "etapa '{stage_id}': 'tool_timeout_cap' ({cap}) não pode ser menor que 'model_timeout' ({model_timeout})"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,14 +934,25 @@ pub struct LoopsConfig {
     /// Ask before a run drives `agy` (see `loops::agy_notice`); `false` skips the question.
     #[serde(default = "default_agy_warning")]
     pub agy_warning: bool,
+    #[serde(default = "default_warn_before_timeout_secs")]
+    pub warn_before_timeout_secs: u64,
     #[serde(default)]
     pub dirty_tree_policy: DirtyTreePolicy,
     #[serde(default = "default_dirty_tree_ignore")]
     pub dirty_tree_ignore: Vec<String>,
+    #[serde(default)]
+    pub routing: RoutingConfig,
+    /// `[[gate.smoke]]` defaults merged into every loop run.
+    #[serde(default)]
+    pub gate: GateConfig,
 }
 
 fn default_agy_warning() -> bool {
     true
+}
+
+fn default_warn_before_timeout_secs() -> u64 {
+    DEFAULT_WARN_BEFORE_TIMEOUT_SECS
 }
 
 fn default_dirty_tree_ignore() -> Vec<String> {
@@ -377,9 +986,15 @@ struct RawLoopsConfig {
     #[serde(default = "default_agy_warning")]
     agy_warning: bool,
     #[serde(default)]
+    warn_before_timeout: Option<TomlDuration>,
+    #[serde(default)]
     dirty_tree_policy: DirtyTreePolicy,
     #[serde(default = "default_dirty_tree_ignore")]
     dirty_tree_ignore: Vec<String>,
+    #[serde(default)]
+    routing: RoutingConfig,
+    #[serde(default)]
+    gate: Option<toml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -391,8 +1006,21 @@ struct RawRetentionConfig {
     keep_escalated_for: Option<String>,
     #[serde(default)]
     max_total_size: Option<String>,
+    #[serde(default, alias = "max_project_size_bytes")]
+    max_project_size: Option<String>,
     #[serde(default)]
     min_free_disk: Option<String>,
+    #[serde(default)]
+    clean_on_merge: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProjectRetentionConfig {
+    #[serde(default, alias = "max_project_size_bytes")]
+    max_project_size: Option<String>,
+    #[serde(default)]
+    clean_on_merge: Option<bool>,
 }
 
 fn default_preflight_valid_hours() -> u32 {
@@ -564,6 +1192,12 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
             crate::loops::workflow::validate_model_name(model)
                 .map_err(|e| anyhow::anyhow!("[defaults.{role}]: {e}"))?;
         }
+        crate::loops::workflow::validate_ladder(
+            &format!("[defaults.{role}]"),
+            &def.ladder,
+            &def.escalate,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
         crate::loops::workflow::validate_fallback_and_escalate(
             &format!("[defaults.{role}]"),
             &def.fallback,
@@ -654,7 +1288,9 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
                 bail!("valor desconhecido em [sandbox.build_cache].promote: '{other}' (use 'on_pass' ou 'manual')")
             }
         };
-        let max_size_gb = raw_bc.max_size_gb.unwrap_or(DEFAULT_BUILD_CACHE_MAX_SIZE_GB);
+        let max_size_gb = raw_bc
+            .max_size_gb
+            .unwrap_or(DEFAULT_BUILD_CACHE_MAX_SIZE_GB);
         if !(1..=MAX_BUILD_CACHE_MAX_SIZE_GB).contains(&max_size_gb) {
             bail!(
                 "'max_size_gb' em [sandbox.build_cache] deve ficar entre 1 e {MAX_BUILD_CACHE_MAX_SIZE_GB}"
@@ -693,28 +1329,37 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
         };
         let keep_escalated_for_secs = match raw_ret.keep_escalated_for.as_deref() {
             None => DEFAULT_KEEP_ESCALATED_SECS,
-            Some(s) => parse_duration_secs(s)
-                .with_context(|| format!("valor inválido em [retention].keep_escalated_for: '{s}'"))?,
+            Some(s) => parse_duration_secs(s).with_context(|| {
+                format!("valor inválido em [retention].keep_escalated_for: '{s}'")
+            })?,
         };
-        let max_total_size_bytes = match raw_ret.max_total_size.as_deref() {
+        let max_total_size_bytes =
+            match raw_ret.max_total_size.as_deref() {
+                None => None,
+                Some(s) => Some(parse_size_bytes(s).with_context(|| {
+                    format!("valor inválido em [retention].max_total_size: '{s}'")
+                })?),
+            };
+        let max_project_size_bytes = match raw_ret.max_project_size.as_deref() {
             None => None,
-            Some(s) => Some(
-                parse_size_bytes(s)
-                    .with_context(|| format!("valor inválido em [retention].max_total_size: '{s}'"))?,
-            ),
+            Some(s) => Some(parse_size_bytes(s).with_context(|| {
+                format!("valor inválido em [retention].max_project_size: '{s}'")
+            })?),
         };
-        let min_free_disk_bytes = match raw_ret.min_free_disk.as_deref() {
-            None => None,
-            Some(s) => Some(
-                parse_size_bytes(s)
-                    .with_context(|| format!("valor inválido em [retention].min_free_disk: '{s}'"))?,
-            ),
-        };
+        let min_free_disk_bytes =
+            match raw_ret.min_free_disk.as_deref() {
+                None => None,
+                Some(s) => Some(parse_size_bytes(s).with_context(|| {
+                    format!("valor inválido em [retention].min_free_disk: '{s}'")
+                })?),
+            };
         RetentionConfig {
             on_finish,
             keep_escalated_for_secs,
             max_total_size_bytes,
+            max_project_size_bytes,
             min_free_disk_bytes,
+            clean_on_merge: raw_ret.clean_on_merge,
         }
     } else {
         RetentionConfig::default()
@@ -725,6 +1370,12 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
         .iter()
         .map(|path| validate_dirty_tree_ignore_path(path))
         .collect::<Result<Vec<_>>>()?;
+
+    let gate = GateConfig {
+        smoke: smoke::parse_gate(parsed.gate.as_ref()).map_err(|errs| {
+            anyhow::anyhow!("configuração loops.toml inválida ({})", errs.join("; "))
+        })?,
+    };
 
     Ok(LoopsConfig {
         max_concurrent: parsed.max_concurrent,
@@ -741,8 +1392,19 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
             valid_hours: parsed.preflight.valid_hours,
         },
         agy_warning: parsed.agy_warning,
+        warn_before_timeout_secs: parsed
+            .warn_before_timeout
+            .as_ref()
+            .map(|d| d.to_secs_allow_zero("warn_before_timeout"))
+            .transpose()?
+            .unwrap_or(DEFAULT_WARN_BEFORE_TIMEOUT_SECS),
         dirty_tree_policy: parsed.dirty_tree_policy,
         dirty_tree_ignore,
+        routing: {
+            parsed.routing.validate()?;
+            parsed.routing
+        },
+        gate,
     })
 }
 
@@ -872,7 +1534,7 @@ pub fn load_project_loops_config(repo_root: &Path) -> Result<Option<ProjectLoops
             });
         }
     };
-    let mut parsed: ProjectLoopsConfig = toml::from_str(&raw)
+    let mut parsed = parse_project_loops_config(&raw)
         .with_context(|| format!("configuração inválida em {}", cfg_path.display()))?;
     if let Some(paths) = &parsed.dirty_tree_ignore {
         let normalized = paths
@@ -1222,6 +1884,43 @@ model = "claude-sonnet-4"
         assert!(parse_loops_config("[preflight]\nvalid_hours = 169\n").is_err());
         assert!(parse_loops_config("[preflight]\nmode = \"bogus\"\n").is_err());
         assert!(parse_loops_config("[preflight]\nextra = true\n").is_err());
+    }
+
+    #[test]
+    fn gate_smoke_is_parsed_and_validated_from_config() {
+        let cfg = parse_loops_config(
+            r#"
+[[gate.smoke]]
+name = "binary"
+cmd = "./app --help"
+timeout = "2m"
+fail_on_stderr = ["panicked"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.gate.smoke.len(), 1);
+        assert_eq!(cfg.gate.smoke[0].name, "binary");
+        assert_eq!(cfg.gate.smoke[0].timeout_ms, 120_000);
+
+        for invalid in [
+            r#"
+[[gate.smoke]]
+name = "mixed"
+cmd = "true"
+start_cmd = "sleep 1"
+health_cmd = "true"
+"#,
+            r#"
+[[gate.smoke]]
+name = "half"
+start_cmd = "sleep 1"
+"#,
+        ] {
+            assert!(
+                parse_loops_config(invalid).is_err(),
+                "expected config failure for: {invalid}"
+            );
+        }
     }
 
     #[test]
@@ -1580,5 +2279,239 @@ warm_cmds = [
         )
         .unwrap();
         assert!(load_project_loops_config(dir.path()).is_err());
+    }
+
+    #[test]
+    fn parses_campaign_auto_merge_defaults_and_accepts_integration_branch() {
+        let raw = r#"
+[campaign]
+max_parallel = 3
+auto_resume_tool_timeouts = 2
+
+[campaign.auto_merge]
+enabled = true
+into = "integration/camp-1"
+post_merge_gate = ["cargo test --lib"]
+"#;
+        let proj = parse_project_loops_config(raw).unwrap();
+        let campaign = proj.campaign.expect("campaign block");
+        assert_eq!(campaign.max_parallel, Some(3));
+        assert_eq!(campaign.auto_resume_tool_timeouts, Some(2));
+        let policy = campaign.auto_merge.unwrap();
+        assert!(policy.enabled);
+        assert_eq!(
+            policy.effective_into("camp-1", "integration/").unwrap(),
+            "integration/camp-1"
+        );
+        assert!(policy.requires(AUTO_MERGE_GATE_GREEN));
+        assert!(policy.requires(AUTO_MERGE_REVIEW_APPROVED));
+        assert!(policy.requires(AUTO_MERGE_SCOPE_OK));
+        assert!(policy.requires(AUTO_MERGE_NO_CONFLICTS));
+        assert_eq!(policy.mark_ticket, TicketStatus::Merged);
+        assert!(policy.clean_workspace_on_merge);
+        assert!(!policy.allow_unsandboxed_auto_merge);
+    }
+
+    #[test]
+    fn campaign_auto_merge_refuses_main_master_and_branches_outside_the_prefix() {
+        for into in [
+            "main",
+            "master",
+            "refs/heads/main",
+            "release/1.0",
+            "integration",
+        ] {
+            let raw = format!("[campaign.auto_merge]\nenabled = true\ninto = \"{into}\"\n");
+            assert!(
+                parse_project_loops_config(&raw).is_err(),
+                "into={into:?} must be refused"
+            );
+        }
+        let ok = parse_project_loops_config(
+            "[campaign]\nintegration_prefix = \"integration\"\n\n[campaign.auto_merge]\nenabled = true\ninto = \"integration/camp\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ok.campaign.unwrap().auto_merge.unwrap().into.as_deref(),
+            Some("integration/camp")
+        );
+
+        for bad in [
+            "[campaign]\nmax_parallel = 0\n",
+            "[campaign.auto_merge]\nrequire = [\"unknown\"]\n",
+            "[campaign.auto_merge]\nmark_ticket = \"cancelled\"\n",
+            "[campaign.auto_merge]\npost_merge_gate = [\"  \"]\n",
+        ] {
+            assert!(parse_project_loops_config(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn parses_project_timeouts_with_stage_precedence() {
+        let raw = r#"
+model_timeout = "30m"
+tool_timeout_cap = "60m"
+tool_extension_slice = "5m"
+
+[stages]
+model_timeout = "20m"
+tool_timeout_cap = "40m"
+tool_extension_slice = "4m"
+
+[stages.implement]
+model_timeout = "10m"
+tool_timeout_cap = "25m"
+tool_extension_slice = "1m"
+"#;
+        let proj = parse_project_loops_config(raw).unwrap();
+        assert_eq!(proj.timeouts.defaults.model_timeout_secs, Some(1200));
+        assert_eq!(proj.timeouts.defaults.tool_timeout_cap_secs, Some(2400));
+        assert_eq!(proj.timeouts.defaults.tool_extension_slice_secs, Some(240));
+        let implement = &proj.timeouts.stages["implement"];
+        assert_eq!(implement.model_timeout_secs, Some(600));
+        assert_eq!(implement.tool_timeout_cap_secs, Some(1500));
+        assert_eq!(implement.tool_extension_slice_secs, Some(60));
+
+        let mut wf = crate::loops::workflow::parse_workflow(
+            r#"
+name = "w"
+stage_timeout_secs = 1800
+max_duration_secs = 7200
+
+[[stages]]
+id = "implement"
+command = "true"
+on_pass = "done"
+on_fail = "implement"
+"#,
+            &crate::loops::workflow::RoleDefaults::new(),
+        )
+        .unwrap();
+        apply_project_timeouts(&mut wf, &proj).unwrap();
+        assert_eq!(wf.stage_timeout_secs, 1200);
+        assert_eq!(wf.tool_timeout_cap_secs, Some(2400));
+        assert_eq!(wf.tool_extension_slice_secs, Some(240));
+        assert_eq!(wf.stage_timeouts["implement"].model_timeout_secs, Some(600));
+        assert_eq!(
+            wf.stage_timeouts["implement"].tool_timeout_cap_secs,
+            Some(1500)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_project_timeouts() {
+        for raw in [
+            "model_timeout = \"0s\"\n",
+            "model_timeout = \"30m\"\nstage_timeout_secs = 60\n",
+            "tool_timeout_cap = \"30m\"\nmodel_timeout = \"60m\"\n",
+            "[stages]\nbogus = 1\n",
+        ] {
+            assert!(parse_project_loops_config(raw).is_err(), "{raw:?}");
+        }
+
+        let mut wf = crate::loops::workflow::parse_workflow(
+            r#"
+name = "w"
+stage_timeout_secs = 60
+max_duration_secs = 300
+
+[[stages]]
+id = "gate"
+command = "true"
+on_pass = "done"
+on_fail = "gate"
+"#,
+            &crate::loops::workflow::RoleDefaults::new(),
+        )
+        .unwrap();
+        let raw = "tool_timeout_cap = \"30s\"\n";
+        let proj = parse_project_loops_config(raw).unwrap();
+        assert!(apply_project_timeouts(&mut wf, &proj).is_err());
+    }
+    #[test]
+    fn routing_defaults_are_opt_in_and_validated() {
+        let default: RoutingConfig = toml::from_str("").unwrap();
+        assert!(!default.auto_demote);
+        assert_eq!(default.consecutive_failures, 3);
+        assert_eq!(default.window_hours, 24);
+        assert!(default.validate().is_ok());
+
+        let project = parse_project_loops_config(
+            r#"
+[routing]
+auto_demote = true
+consecutive_failures = 4
+window_hours = 12
+"#,
+        )
+        .unwrap();
+        let routing = project.routing.unwrap();
+        assert!(routing.auto_demote);
+        assert_eq!(routing.consecutive_failures, 4);
+        assert_eq!(routing.window_hours, 12);
+
+        for raw in [
+            "[routing]\nconsecutive_failures = 0\n",
+            "[routing]\nwindow_hours = 0\n",
+            "[routing]\nwindow_hours = 8761\n",
+        ] {
+            assert!(parse_project_loops_config(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn retention_parses_project_quota_and_clean_on_merge_with_project_override() {
+        let global = parse_loops_config(
+            r#"
+[retention]
+max_project_size = "5G"
+clean_on_merge = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            global.retention.max_project_size_bytes,
+            Some(5 * 1024 * 1024 * 1024)
+        );
+        assert!(global.retention.clean_on_merge);
+        assert!(!RetentionConfig::default().clean_on_merge);
+
+        let aliased = parse_loops_config(
+            r#"
+[retention]
+max_project_size_bytes = "2G"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            aliased.retention.max_project_size_bytes,
+            Some(2 * 1024 * 1024 * 1024)
+        );
+
+        let project = parse_project_loops_config(
+            r#"
+[retention]
+max_project_size = "1G"
+clean_on_merge = false
+"#,
+        )
+        .unwrap();
+        let project_ret = project.retention.as_ref().unwrap();
+        assert_eq!(project_ret.max_project_size_bytes, Some(1024 * 1024 * 1024));
+        assert_eq!(project_ret.clean_on_merge, Some(false));
+
+        assert_eq!(
+            effective_max_project_size_bytes(&global.retention, Some(&project)),
+            Some(1024 * 1024 * 1024)
+        );
+        assert!(!effective_clean_on_merge(&global.retention, Some(&project)));
+        assert!(effective_clean_on_merge(&global.retention, None));
+        assert_eq!(
+            effective_max_project_size_bytes(&global.retention, None),
+            Some(5 * 1024 * 1024 * 1024)
+        );
+
+        assert!(parse_loops_config("[retention]\nmax_project_size = \"0\"\n").is_err());
+        assert!(parse_project_loops_config("[retention]\nmax_project_size = \"bad\"\n").is_err());
     }
 }

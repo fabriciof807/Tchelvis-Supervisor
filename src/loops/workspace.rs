@@ -12,6 +12,11 @@ pub trait Workspace {
     fn restore(&mut self, tree: &str) -> Result<()>;
     fn diff(&self, tree: &str) -> Result<String>;
     fn changed_files(&self, tree: &str) -> Result<Vec<String>>;
+    /// Bounded `git diff --stat` for just `paths`, used to explain scope violations.
+    /// Backends that cannot produce a diffstat may keep the default (empty).
+    fn diff_stat(&self, _tree: &str, _paths: &[String]) -> Result<String> {
+        Ok(String::new())
+    }
     fn publish(&mut self, tree: &str, message: &str) -> Result<()>;
     fn path(&self) -> &Path;
 }
@@ -1166,10 +1171,9 @@ impl Workspace for GitWorkspace {
                     excludes_path.display()
                 )
             })?;
-            add_cmd.arg("-c").arg(format!(
-                "core.excludesFile={}",
-                excludes_path.display()
-            ));
+            add_cmd
+                .arg("-c")
+                .arg(format!("core.excludesFile={}", excludes_path.display()));
         }
         add_cmd.args(["add", "-A", "--", ".", ":!.tchelvis-loop"]);
         run_git_checked(add_cmd, "falha no snapshot (git add)")?;
@@ -1315,6 +1319,29 @@ impl Workspace for GitWorkspace {
             .map(|s| String::from_utf8_lossy(s).into_owned())
             .collect();
         Ok(files)
+    }
+
+    fn diff_stat(&self, tree: &str, paths: &[String]) -> Result<String> {
+        validate_object_id(tree, "diff_stat tree")?;
+        if paths.is_empty() {
+            return Ok(String::new());
+        }
+        let mut cmd = main_git_dir_cmd(&self.main_git_dir);
+        cmd.args([
+            "diff",
+            "--stat",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--submodule=short",
+            &self.base_tree,
+            tree,
+            "--",
+        ]);
+        for path in paths {
+            cmd.arg(format!(":(literal){path}"));
+        }
+        let (text, _) = run_bounded_git_diff(cmd, MAX_DIFF_BYTES)?;
+        Ok(text)
     }
 
     fn publish(&mut self, tree: &str, message: &str) -> Result<()> {

@@ -456,13 +456,8 @@ impl OrchDeliveryCoordinator {
         tracker: &FleetTracker,
         now_ms: i64,
     ) -> Result<DeliveryOutcome> {
-        Self::deliver_pending_pointers_with_runtime(
-            store,
-            Arc::new(mux.clone()),
-            tracker,
-            now_ms,
-        )
-        .await
+        Self::deliver_pending_pointers_with_runtime(store, Arc::new(mux.clone()), tracker, now_ms)
+            .await
     }
 
     pub async fn deliver_pending_pointers_with_runtime(
@@ -1176,7 +1171,8 @@ mod tests {
         tracker.apply_snapshot(vec![make_terminal("t1", "live", "idle")], 1_000);
 
         let (raw_logs, _log_guard) = capture_info_logs();
-        let mut scheduler = DeliveryScheduler::with_timeout(Arc::new(herdr), Duration::from_millis(50));
+        let mut scheduler =
+            DeliveryScheduler::with_timeout(Arc::new(herdr), Duration::from_millis(50));
 
         // 1. Scheduling spawns background send and returns immediately without waiting on hc
         let start = std::time::Instant::now();
