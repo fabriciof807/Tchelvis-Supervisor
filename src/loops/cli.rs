@@ -530,6 +530,8 @@ struct FrozenRunConfig {
     #[serde(default)]
     allowed_files: Vec<String>,
     #[serde(default)]
+    scope_ignore: Vec<String>,
+    #[serde(default)]
     domain_skills: BTreeMap<String, String>,
     #[serde(default)]
     build_cache: Option<BuildCacheConfig>,
@@ -2909,6 +2911,7 @@ fn auth_loops_config(paths: &CockpitPaths) -> Result<LoopsConfig, LoopError> {
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
+            scope_ignore: Vec::new(),
             routing: crate::loops::config::RoutingConfig::default(),
             gate: crate::loops::smoke::GateConfig::default(),
         }),
@@ -4698,6 +4701,7 @@ async fn cmd_run(
         resumed_from: None,
         parent_branch: None,
         allowed_files,
+        scope_ignore: crate::loops::config::resolve_scope_ignore(&cfg, project_cfg.as_ref()),
         domain_skills,
         build_cache: frozen_build_cache,
         build_cache_project_id: frozen_build_cache_project_id,
@@ -5750,6 +5754,7 @@ async fn cmd_resume_one(
         resumed_from: Some(parent_run_id.clone()),
         parent_branch,
         allowed_files: parent_frozen.allowed_files.clone(),
+        scope_ignore: parent_frozen.scope_ignore.clone(),
         domain_skills: parent_frozen.domain_skills.clone(),
         build_cache: frozen_build_cache,
         build_cache_project_id: frozen_build_cache_project_id,
@@ -6368,6 +6373,7 @@ async fn run_frozen_engine_with_cancel(
             caller: frozen.caller,
             cancel: cancel_for_thread,
             allowed_files: frozen.allowed_files,
+            scope_ignore: frozen.scope_ignore,
             domain_skills: frozen.domain_skills,
             routing_notices: frozen.routing_notices,
         };
@@ -10069,6 +10075,7 @@ mod tests {
             resumed_from: None,
             parent_branch: None,
             allowed_files: Vec::new(),
+            scope_ignore: Vec::new(),
             domain_skills: BTreeMap::new(),
             build_cache: None,
             build_cache_project_id: None,
