@@ -567,6 +567,7 @@ on_fail = "gate"
         caller: None,
         cancel: Arc::new(AtomicBool::new(false)),
         allowed_files: Vec::new(),
+        scope_ignore: Vec::new(),
         domain_skills: BTreeMap::new(),
         routing_notices: Vec::new(),
     };
@@ -723,6 +724,7 @@ on_fail = "build"
         caller: None,
         cancel: Arc::new(AtomicBool::new(false)),
         allowed_files: Vec::new(),
+        scope_ignore: Vec::new(),
         domain_skills: BTreeMap::new(),
         routing_notices: Vec::new(),
     };
@@ -752,6 +754,7 @@ on_fail = "build"
         caller: None,
         cancel: Arc::new(AtomicBool::new(false)),
         allowed_files: Vec::new(),
+        scope_ignore: Vec::new(),
         domain_skills: BTreeMap::new(),
         routing_notices: Vec::new(),
     };
