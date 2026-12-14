@@ -1119,6 +1119,7 @@ pub struct EngineConfig {
     pub caller: Option<CallerInfo>,
     pub cancel: Arc<AtomicBool>,
     pub allowed_files: Vec<String>,
+    pub scope_ignore: Vec<String>,
     pub domain_skills: BTreeMap<String, String>,
     #[doc(hidden)]
     pub routing_notices: Vec<RoutingNotice>,
@@ -1541,6 +1542,14 @@ pub(crate) fn patterns_may_overlap(a: &str, b: &str) -> bool {
 }
 
 pub(crate) fn find_scope_violations(changed: &[String], allowed: &[String]) -> Vec<String> {
+    find_scope_violations_with_ignore(changed, allowed, &[])
+}
+
+pub(crate) fn find_scope_violations_with_ignore(
+    changed: &[String],
+    allowed: &[String],
+    scope_ignore: &[String],
+) -> Vec<String> {
     if allowed.is_empty() {
         return Vec::new();
     }
@@ -1553,6 +1562,12 @@ pub(crate) fn find_scope_violations(changed: &[String], allowed: &[String]) -> V
         let base = path.rsplit('/').next().unwrap_or(path);
         if base == ".gitattributes" || base == ".gitmodules" {
             violations.push(path.to_string());
+            continue;
+        }
+        if scope_ignore
+            .iter()
+            .any(|pat| pattern_matches_path(path, pat))
+        {
             continue;
         }
         if !allowed.iter().any(|pat| pattern_matches_path(path, pat)) {
@@ -3848,8 +3863,11 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         if stage.edits && !self.config.allowed_files.is_empty() {
                             match self.workspace.changed_files(&new_tree) {
                                 Ok(changed) => {
-                                    let violations =
-                                        find_scope_violations(&changed, &self.config.allowed_files);
+                                    let violations = find_scope_violations_with_ignore(
+                                        &changed,
+                                        &self.config.allowed_files,
+                                        &self.config.scope_ignore,
+                                    );
                                     if !violations.is_empty() {
                                         current_tree = Some(new_tree.clone());
                                         let stat = truncate_chars(
@@ -4495,6 +4513,7 @@ on_retry = "implement"
             caller: None,
             cancel: Arc::new(AtomicBool::new(false)),
             allowed_files: Vec::new(),
+            scope_ignore: Vec::new(),
             domain_skills: BTreeMap::new(),
             routing_notices: Vec::new(),
         }
@@ -8834,6 +8853,23 @@ on_fail = "implement"
                 "crates/ui/.gitmodules".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn scope_ignore_skips_matching_sidecars_but_keeps_security_and_scope_checks() {
+        let changed = vec![
+            "game/presentation/hud/combat_hud.gd".to_string(),
+            "game/presentation/hud/combat_hud.gd.uid".to_string(),
+            "game/other.gd".to_string(),
+            ".gitattributes".to_string(),
+        ];
+        let allowed = vec!["game/presentation/hud/combat_hud.gd".to_string()];
+        let ignore = vec!["**/*.gd.uid".to_string(), ".gitattributes".to_string()];
+        assert_eq!(
+            find_scope_violations_with_ignore(&changed, &allowed, &ignore),
+            vec!["game/other.gd".to_string(), ".gitattributes".to_string()]
+        );
+        assert!(find_scope_violations_with_ignore(&changed, &[], &ignore).is_empty());
     }
 
     #[test]

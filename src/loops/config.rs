@@ -620,6 +620,7 @@ impl RoutingConfig {
 pub struct ProjectLoopsConfig {
     pub dirty_tree_policy: Option<DirtyTreePolicy>,
     pub dirty_tree_ignore: Option<Vec<String>>,
+    pub scope_ignore: Option<Vec<String>>,
     pub build_cache: Option<ProjectBuildCacheConfig>,
     pub caches: Option<ProjectCachesConfig>,
     pub retention: Option<ProjectRetentionConfig>,
@@ -677,6 +678,8 @@ struct RawProjectLoopsConfig {
     dirty_tree_policy: Option<DirtyTreePolicy>,
     #[serde(default)]
     dirty_tree_ignore: Option<Vec<String>>,
+    #[serde(default)]
+    scope_ignore: Option<Vec<String>>,
     #[serde(default)]
     build_cache: Option<ProjectBuildCacheConfig>,
     #[serde(default)]
@@ -843,6 +846,7 @@ pub fn parse_project_loops_config(raw: &str) -> Result<ProjectLoopsConfig> {
     Ok(ProjectLoopsConfig {
         dirty_tree_policy: parsed.dirty_tree_policy,
         dirty_tree_ignore: parsed.dirty_tree_ignore,
+        scope_ignore: parsed.scope_ignore,
         build_cache: parsed.build_cache,
         caches: parsed.caches,
         retention,
@@ -941,6 +945,8 @@ pub struct LoopsConfig {
     #[serde(default = "default_dirty_tree_ignore")]
     pub dirty_tree_ignore: Vec<String>,
     #[serde(default)]
+    pub scope_ignore: Vec<String>,
+    #[serde(default)]
     pub routing: RoutingConfig,
     /// `[[gate.smoke]]` defaults merged into every loop run.
     #[serde(default)]
@@ -991,6 +997,8 @@ struct RawLoopsConfig {
     dirty_tree_policy: DirtyTreePolicy,
     #[serde(default = "default_dirty_tree_ignore")]
     dirty_tree_ignore: Vec<String>,
+    #[serde(default)]
+    scope_ignore: Vec<String>,
     #[serde(default)]
     routing: RoutingConfig,
     #[serde(default)]
@@ -1371,6 +1379,12 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
         .map(|path| validate_dirty_tree_ignore_path(path))
         .collect::<Result<Vec<_>>>()?;
 
+    let scope_ignore = parsed
+        .scope_ignore
+        .iter()
+        .map(|pat| validate_scope_ignore_pattern(pat))
+        .collect::<Result<Vec<_>>>()?;
+
     let gate = GateConfig {
         smoke: smoke::parse_gate(parsed.gate.as_ref()).map_err(|errs| {
             anyhow::anyhow!("configuração loops.toml inválida ({})", errs.join("; "))
@@ -1400,6 +1414,7 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
             .unwrap_or(DEFAULT_WARN_BEFORE_TIMEOUT_SECS),
         dirty_tree_policy: parsed.dirty_tree_policy,
         dirty_tree_ignore,
+        scope_ignore,
         routing: {
             parsed.routing.validate()?;
             parsed.routing
@@ -1543,6 +1558,13 @@ pub fn load_project_loops_config(repo_root: &Path) -> Result<Option<ProjectLoops
             .collect::<Result<Vec<_>>>()?;
         parsed.dirty_tree_ignore = Some(normalized);
     }
+    if let Some(patterns) = &parsed.scope_ignore {
+        let normalized = patterns
+            .iter()
+            .map(|p| validate_scope_ignore_pattern(p))
+            .collect::<Result<Vec<_>>>()?;
+        parsed.scope_ignore = Some(normalized);
+    }
     if let Some(bc) = &mut parsed.build_cache {
         for cmd in &mut bc.warm_cmds {
             if cmd.contains('\0') || cmd.trim().is_empty() {
@@ -1611,6 +1633,33 @@ pub fn resolve_dirty_tree_check(
             DirtyTreeCheck::IgnorePaths(paths)
         }
     }
+}
+
+pub fn validate_scope_ignore_pattern(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        bail!("scope_ignore não aceita padrão vazio ou '.'");
+    }
+    if trimmed.contains('\0') {
+        bail!("scope_ignore contém byte nulo: '{raw}'");
+    }
+    let normalized = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    if normalized.starts_with('/') {
+        bail!("scope_ignore deve usar caminho/glob relativo à raiz do repo: '{raw}'");
+    }
+    if normalized.split('/').any(|seg| seg == "..") {
+        bail!("scope_ignore deve usar caminho/glob normalizado sem '..': '{raw}'");
+    }
+    Ok(normalized.to_string())
+}
+
+pub fn resolve_scope_ignore(
+    global_cfg: &LoopsConfig,
+    project_cfg: Option<&ProjectLoopsConfig>,
+) -> Vec<String> {
+    project_cfg
+        .and_then(|p| p.scope_ignore.clone())
+        .unwrap_or_else(|| global_cfg.scope_ignore.clone())
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -2080,6 +2129,27 @@ escalate = [{ from_cycle = 2, use = "pi:bare" }]
         for raw in cases {
             assert!(parse_loops_config(raw).is_err(), "expected err for:\n{raw}");
         }
+    }
+
+    #[test]
+    fn scope_ignore_parses_and_validates_global_and_project_configs() {
+        let global = parse_loops_config("scope_ignore = [\"**/*.gd.uid\", \"./**/*.tscn.uid\"]\n")
+            .unwrap();
+        assert_eq!(global.scope_ignore, vec!["**/*.gd.uid", "**/*.tscn.uid"]);
+
+        let proj = parse_project_loops_config("scope_ignore = [\"game/**/*.uid\"]\n").unwrap();
+        assert_eq!(
+            resolve_scope_ignore(&global, Some(&proj)),
+            vec!["game/**/*.uid"]
+        );
+        assert_eq!(
+            resolve_scope_ignore(&global, None),
+            vec!["**/*.gd.uid", "**/*.tscn.uid"]
+        );
+
+        assert!(parse_loops_config("scope_ignore = [\"../escape\"]\n").is_err());
+        assert!(parse_loops_config("scope_ignore = [\"/etc/passwd\"]\n").is_err());
+        assert!(parse_loops_config("scope_ignore = [\"\"]\n").is_err());
     }
 
     #[test]
