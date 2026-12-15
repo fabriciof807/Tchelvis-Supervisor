@@ -97,6 +97,7 @@ pub struct ProbeRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SplitProbeTargets {
     pub required: Vec<ProbeTarget>,
+    pub deferred: Vec<ProbeTarget>,
     pub fallback_only: Vec<ProbeTarget>,
 }
 
@@ -126,6 +127,15 @@ fn push_probe_target<'a>(
 }
 
 pub fn probe_targets_split(workflow: &Workflow) -> SplitProbeTargets {
+    probe_targets_split_for_start(workflow, 1, None)
+}
+
+pub fn probe_targets_split_for_start(
+    workflow: &Workflow,
+    start_cycle: u32,
+    start_stage: Option<&str>,
+) -> SplitProbeTargets {
+    let _ = start_stage;
     let stage_by_id: BTreeMap<&str, &Stage> =
         workflow.stages.iter().map(|s| (s.id.as_str(), s)).collect();
 
@@ -165,6 +175,8 @@ pub fn probe_targets_split(workflow: &Workflow) -> SplitProbeTargets {
 
     let mut required: Vec<ProbeTarget> = Vec::new();
     let mut req_index: BTreeMap<(&'static str, Option<&str>), usize> = BTreeMap::new();
+    let mut deferred: Vec<ProbeTarget> = Vec::new();
+    let mut deferred_index: BTreeMap<(&'static str, Option<&str>), usize> = BTreeMap::new();
     for st in &ordered {
         if st.is_command() {
             continue;
@@ -180,15 +192,41 @@ pub fn probe_targets_split(workflow: &Workflow) -> SplitProbeTargets {
             &st.id,
         );
         for esc in &st.escalate {
-            push_probe_target(
-                &mut required,
-                &mut req_index,
-                esc.choice.provider,
-                esc.choice.model.as_deref(),
-                &st.id,
-            );
+            if esc.from_cycle > start_cycle {
+                push_probe_target(
+                    &mut deferred,
+                    &mut deferred_index,
+                    esc.choice.provider,
+                    esc.choice.model.as_deref(),
+                    &st.id,
+                );
+            } else {
+                push_probe_target(
+                    &mut required,
+                    &mut req_index,
+                    esc.choice.provider,
+                    esc.choice.model.as_deref(),
+                    &st.id,
+                );
+            }
         }
     }
+
+    // A target that is required by any stage is never deferred, even if an earlier stage
+    // scheduled it as a future escalation.
+    let mut deferred_filtered: Vec<ProbeTarget> = Vec::with_capacity(deferred.len());
+    for target in deferred {
+        if let Some(req) = required.iter_mut().find(|req| req.choice == target.choice) {
+            for stage_id in target.stage_ids {
+                if !req.stage_ids.contains(&stage_id) {
+                    req.stage_ids.push(stage_id);
+                }
+            }
+        } else {
+            deferred_filtered.push(target);
+        }
+    }
+    let deferred = deferred_filtered;
 
     let mut fallback_only: Vec<ProbeTarget> = Vec::new();
     let mut fb_index: BTreeMap<(&'static str, Option<&str>), usize> = BTreeMap::new();
@@ -198,7 +236,7 @@ pub fn probe_targets_split(workflow: &Workflow) -> SplitProbeTargets {
         }
         for fb in &st.fallback {
             let key = (fb.provider.as_str(), fb.model.as_deref());
-            if req_index.contains_key(&key) {
+            if req_index.contains_key(&key) || deferred.iter().any(|target| target.choice == *fb) {
                 continue;
             }
             push_probe_target(
@@ -213,6 +251,7 @@ pub fn probe_targets_split(workflow: &Workflow) -> SplitProbeTargets {
 
     SplitProbeTargets {
         required,
+        deferred,
         fallback_only,
     }
 }
@@ -1238,7 +1277,7 @@ echo $$ > "{}"
     }
 
     #[test]
-    fn probe_targets_split_puts_escalate_in_required_and_dedups_fallback() {
+    fn probe_targets_split_promotes_due_escalations_and_dedups_fallback() {
         use crate::loops::models::CycleEscalation;
 
         let mut s1 = make_stage("implement", Provider::Claude, Some("haiku"));
@@ -1297,7 +1336,8 @@ echo $$ > "{}"
             stages: vec![s1, s2],
         };
 
-        let split = probe_targets_split(&wf);
+        // At cycle 2, the cycle-2 escalation is already due and the cycle-3 one is deferred.
+        let split = probe_targets_split_for_start(&wf, 2, None);
         assert_eq!(
             split.required,
             vec![
@@ -1324,6 +1364,7 @@ echo $$ > "{}"
                 },
             ]
         );
+        assert!(split.deferred.is_empty());
         assert_eq!(
             split.fallback_only,
             vec![ProbeTarget {
@@ -1334,5 +1375,87 @@ echo $$ > "{}"
                 stage_ids: vec!["implement".to_string(), "review".to_string()],
             }]
         );
+    }
+
+    #[test]
+    fn probe_targets_split_defers_future_escalations_and_promotes_on_resume_cycle() {
+        use crate::loops::models::CycleEscalation;
+
+        let mut s1 = make_stage("implement", Provider::Claude, Some("haiku"));
+        s1.escalate = vec![
+            CycleEscalation {
+                from_cycle: 2,
+                choice: ModelChoice {
+                    provider: Provider::Claude,
+                    model: Some("sonnet".to_string()),
+                },
+            },
+            CycleEscalation {
+                from_cycle: 3,
+                choice: ModelChoice {
+                    provider: Provider::Claude,
+                    model: Some("opus".to_string()),
+                },
+            },
+        ];
+        s1.fallback = vec![ModelChoice {
+            provider: Provider::Pi,
+            model: Some("glm".to_string()),
+        }];
+
+        let wf = Workflow {
+            name: "deferred-wf".to_string(),
+            description: "desc".to_string(),
+            max_cycles: 4,
+            stage_timeout_secs: 60,
+            stall_secs: 60,
+            tool_stall_secs: 1200,
+            max_duration_secs: 300,
+            commit_on_pass: false,
+            smoke_gates: Vec::new(),
+            run_smoke: false,
+            tool_timeout_cap_secs: None,
+            tool_extension_slice_secs: None,
+            stage_timeouts: BTreeMap::new(),
+            stages: vec![s1],
+        };
+
+        let target = |provider, model: &str| ProbeTarget {
+            choice: ModelChoice {
+                provider,
+                model: Some(model.to_string()),
+            },
+            stage_ids: vec!["implement".to_string()],
+        };
+        let glm = ProbeTarget {
+            choice: ModelChoice {
+                provider: Provider::Pi,
+                model: Some("glm".to_string()),
+            },
+            stage_ids: vec!["implement".to_string()],
+        };
+
+        let at_cycle_1 = probe_targets_split(&wf);
+        assert_eq!(at_cycle_1, probe_targets_split_for_start(&wf, 1, None));
+        assert_eq!(at_cycle_1.required, vec![target(Provider::Claude, "haiku")]);
+        assert_eq!(
+            at_cycle_1.deferred,
+            vec![
+                target(Provider::Claude, "sonnet"),
+                target(Provider::Claude, "opus"),
+            ]
+        );
+        assert_eq!(at_cycle_1.fallback_only, vec![glm.clone()]);
+
+        let at_cycle_2 = probe_targets_split_for_start(&wf, 2, None);
+        assert_eq!(
+            at_cycle_2.required,
+            vec![
+                target(Provider::Claude, "haiku"),
+                target(Provider::Claude, "sonnet"),
+            ]
+        );
+        assert_eq!(at_cycle_2.deferred, vec![target(Provider::Claude, "opus")]);
+        assert_eq!(at_cycle_2.fallback_only, vec![glm]);
     }
 }

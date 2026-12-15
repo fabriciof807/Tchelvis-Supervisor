@@ -53,8 +53,8 @@ use crate::loops::models::{
     ProjectModels, StageResolution, WorkflowOrigin,
 };
 use crate::loops::preflight::{
-    probe_targets_split, run_preflight_with_options, ProbeFailure, ProbeMethod, ProbeRecord,
-    ProbeTarget,
+    probe_targets_split, probe_targets_split_for_start, run_preflight_with_options, ProbeFailure,
+    ProbeMethod, ProbeRecord, ProbeTarget,
 };
 use crate::loops::process::SystemClock;
 use crate::loops::report::render_report_with_secrets;
@@ -3505,6 +3505,7 @@ fn cmd_check(
     let all_targets: Vec<ProbeTarget> = split
         .required
         .iter()
+        .chain(split.deferred.iter())
         .chain(split.fallback_only.iter())
         .cloned()
         .collect();
@@ -3831,6 +3832,8 @@ fn run_three_level_preflight(
     cfg: &LoopsConfig,
     sandbox: &(dyn Sandbox + Sync),
     workflow: &Workflow,
+    start_cycle: u32,
+    start_stage: Option<&str>,
     run_id: &str,
     opencode_key: Option<&str>,
     extra_secrets: &[String],
@@ -3838,10 +3841,11 @@ fn run_three_level_preflight(
 ) -> Result<ThreeLevelPreflightOutput, LoopError> {
     let ev_path = evidence_store_path(paths);
     let cancel = install_cancel_signal_flag();
-    let split = probe_targets_split(workflow);
+    let split = probe_targets_split_for_start(workflow, start_cycle, start_stage);
     let all_targets: Vec<ProbeTarget> = split
         .required
         .iter()
+        .chain(split.deferred.iter())
         .chain(split.fallback_only.iter())
         .cloned()
         .collect();
@@ -3919,7 +3923,25 @@ fn run_three_level_preflight(
         &initial_identities,
         now_ms,
     );
-    if let Some(fail_msg) = format_plan_failures(&planned, extra_secrets) {
+    let deferred_checks = build_free_checks_for_targets(
+        &split.deferred,
+        &free_outcomes,
+        &paths.home_dir,
+        sandbox.agy_state_dir(),
+        opencode_key,
+        sandbox.kind(),
+    );
+    let deferred_planned = plan_preflight(
+        &split.deferred,
+        &deferred_checks,
+        &evidence,
+        &cfg.preflight,
+        &initial_identities,
+        now_ms,
+    );
+    let mut level1_planned = planned.clone();
+    level1_planned.extend(deferred_planned);
+    if let Some(fail_msg) = format_plan_failures(&level1_planned, extra_secrets) {
         return Err(LoopError::err(fail_msg));
     }
 
@@ -4624,6 +4646,8 @@ async fn cmd_run(
         &cfg,
         sandbox.as_ref(),
         &resolution.workflow,
+        1,
+        None,
         &run_id,
         opencode_key.as_deref(),
         &extra_secrets,
@@ -5136,9 +5160,10 @@ fn preflight_all_paused(
     let mut targets: Vec<ProbeTarget> = Vec::new();
     for workflow in &workflows {
         let split = probe_targets_split(workflow);
-        // Only required targets block the resume; fallback-only targets are advisory, matching
-        // `run_three_level_preflight`.
+        // Required and deferred targets block the resume; fallback-only targets are advisory,
+        // matching `run_three_level_preflight`.
         targets.extend(split.required);
+        targets.extend(split.deferred);
     }
     // Active provider latches must be checked even when no paused run still uses that provider;
     // otherwise `resume --all-paused` would clear them without validating the credentials.
@@ -5603,6 +5628,8 @@ async fn cmd_resume_one(
         &cfg,
         sandbox.as_ref(),
         &workflow,
+        resume_pt.start_cycle,
+        Some(resume_pt.start_stage.as_str()),
         &new_run_id,
         opencode_key.as_deref(),
         &extra_secrets,
@@ -11020,6 +11047,217 @@ mod tests {
                 .unwrap()
                 .max_cycles,
             4
+        );
+    }
+
+    struct PreflightTestSandbox {
+        path_env: String,
+        home_dir: PathBuf,
+    }
+
+    impl Sandbox for PreflightTestSandbox {
+        fn kind(&self) -> &'static str {
+            "fake"
+        }
+
+        fn check(&self, _workspace: &Path) -> anyhow::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+
+        fn wrap(
+            &self,
+            argv: &[std::ffi::OsString],
+            workspace: &Path,
+        ) -> anyhow::Result<crate::loops::sandbox::SandboxedCommand> {
+            Ok(crate::loops::sandbox::SandboxedCommand {
+                argv: argv.to_vec(),
+                env: vec![
+                    (
+                        std::ffi::OsString::from("PATH"),
+                        std::ffi::OsString::from(&self.path_env),
+                    ),
+                    (
+                        std::ffi::OsString::from("HOME"),
+                        self.home_dir.as_os_str().to_owned(),
+                    ),
+                ],
+                cwd: workspace.to_path_buf(),
+            })
+        }
+    }
+
+    fn preflight_test_config() -> LoopsConfig {
+        LoopsConfig {
+            max_concurrent: DEFAULT_MAX_CONCURRENT,
+            max_heavy: DEFAULT_MAX_HEAVY,
+            auto_approve_in_sandbox: true,
+            allow_unsandboxed: false,
+            env_pass: Vec::new(),
+            sandbox: SandboxConfig::Inherited,
+            build_cache: Default::default(),
+            retention: RetentionConfig::default(),
+            defaults: RoleDefaults::default(),
+            preflight: PreflightConfig::default(),
+            agy_warning: false,
+            warn_before_timeout_secs: DEFAULT_WARN_BEFORE_TIMEOUT_SECS,
+            dirty_tree_policy: crate::loops::config::DirtyTreePolicy::default(),
+            dirty_tree_ignore: Vec::new(),
+            scope_ignore: Vec::new(),
+            routing: crate::loops::config::RoutingConfig::default(),
+            gate: crate::loops::smoke::GateConfig::default(),
+        }
+    }
+
+    fn deferred_preflight_workflow(escalation: crate::loops::models::CycleEscalation) -> Workflow {
+        use crate::loops::workflow::{GateMode, Stage};
+        Workflow {
+            name: "deferred-preflight".to_string(),
+            description: String::new(),
+            max_cycles: 3,
+            stage_timeout_secs: DEFAULT_STAGE_TIMEOUT_SECS,
+            stall_secs: DEFAULT_STALL_SECS,
+            tool_stall_secs: DEFAULT_TOOL_STALL_SECS,
+            max_duration_secs: DEFAULT_MAX_DURATION_SECS,
+            commit_on_pass: false,
+            smoke_gates: Vec::new(),
+            run_smoke: false,
+            tool_timeout_cap_secs: None,
+            tool_extension_slice_secs: None,
+            stage_timeouts: BTreeMap::new(),
+            stages: vec![Stage {
+                id: "implement".to_string(),
+                role: "worker".to_string(),
+                provider: Some(Provider::Claude),
+                model: Some("haiku".to_string()),
+                command: None,
+                checks: Vec::new(),
+                gate_mode: GateMode::FailFast,
+                expect_fail: false,
+                timeout_secs: None,
+                max_output_bytes: None,
+                gate_retries: 0,
+                reads: Vec::new(),
+                writes: None,
+                edits: true,
+                next: Some("done".to_string()),
+                verdict_gate: false,
+                on_pass: None,
+                on_retry: None,
+                on_fail: None,
+                fallback: Vec::new(),
+                escalate: vec![escalation],
+                heavy: false,
+                diff_only: false,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn preflight_fails_hard_on_deferred_level1_auth_error_but_skips_level3_probe() {
+        use crate::loops::models::CycleEscalation;
+
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let bin = tmp.path().join("bin");
+        let state = tmp.path().join("state");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(state.join("loops")).unwrap();
+
+        let probe_trace = tmp.path().join("claude-probes.log");
+        let claude_script = r#"#!/usr/bin/env sh
+if [ "$1" = "auth" ]; then
+  printf '%s\n' '{"loggedIn":true,"email":"user@example.com","orgId":"org","orgName":"Org","loginExpiresAt":"2026-12-09T00:00:00Z"}'
+else
+  printf '%s\n' "$*" >> "__TRACE__"
+  printf '%s\n' '{"type":"result","is_error":false,"result":"OK","num_turns":1,"usage":{"input_tokens":1,"output_tokens":1}}'
+fi
+"#
+        .replace("__TRACE__", &probe_trace.display().to_string());
+        crate::test_support::write_executable(bin.join("claude"), &claude_script);
+        crate::test_support::write_executable(bin.join("opencode"), "#!/usr/bin/env sh\nexit 0\n");
+
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let sandbox = PreflightTestSandbox {
+            path_env: format!("{}:{orig_path}", bin.display()),
+            home_dir: home.clone(),
+        };
+        let paths = CockpitPaths {
+            home_dir: home,
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+            state_dir: state,
+            runtime_dir: tmp.path().join("runtime"),
+        };
+        let cfg = preflight_test_config();
+
+        // A deferred target still gets Level-1 auth checks and fails hard before any run.
+        let broken = deferred_preflight_workflow(CycleEscalation {
+            from_cycle: 2,
+            choice: ModelChoice {
+                provider: Provider::Opencode,
+                model: Some("opencode-go/paid".to_string()),
+            },
+        });
+        let err = match run_three_level_preflight(
+            &paths,
+            &cfg,
+            &sandbox,
+            &broken,
+            1,
+            None,
+            "preflight-deferred-fail",
+            None,
+            &[],
+            false,
+        ) {
+            Ok(_) => panic!("deferred Level-1 auth failure must abort preflight"),
+            Err(err) => err,
+        };
+        assert!(
+            err.message.contains("pré-verificação falhou"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("OPENCODE_API_KEY"), "{}", err.message);
+        assert!(
+            !probe_trace.exists(),
+            "no Level-3 probe should run when deferred Level-1 auth is broken"
+        );
+
+        // Healthy deferred model without evidence is skipped by Level 3; only required runs.
+        let healthy = deferred_preflight_workflow(CycleEscalation {
+            from_cycle: 2,
+            choice: ModelChoice {
+                provider: Provider::Claude,
+                model: Some("opus".to_string()),
+            },
+        });
+        let output = match run_three_level_preflight(
+            &paths,
+            &cfg,
+            &sandbox,
+            &healthy,
+            1,
+            None,
+            "preflight-deferred-skip",
+            None,
+            &[],
+            false,
+        ) {
+            Ok(output) => output,
+            Err(err) => panic!("healthy deferred preflight failed: {}", err.message),
+        };
+        assert_eq!(output.preflight_records.len(), 1);
+        assert_eq!(output.preflight_records[0].model.as_deref(), Some("haiku"));
+        let trace = fs::read_to_string(&probe_trace).unwrap_or_default();
+        assert!(
+            trace.contains("haiku"),
+            "required target should be probed: {trace:?}"
+        );
+        assert!(
+            !trace.contains("opus"),
+            "deferred target must not be probed in loop run: {trace:?}"
         );
     }
 
