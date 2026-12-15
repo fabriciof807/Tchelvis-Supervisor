@@ -298,7 +298,19 @@ for line in prompt.splitlines():
         if token and "/" not in token:
             writes_name = token
 
-if writes_name is None:
+is_diff_only = "--tools" in argv and (argv.index("--tools") + 1 < len(argv)) and argv[argv.index("--tools") + 1] == ""
+result_text = "done"
+
+if is_diff_only:
+    verdict = os.environ.get("LOOP_TEST_GATE_VERDICT", "PASS")
+    summary = "Everything verified cleanly"
+    if os.environ.get("LOOP_TEST_ESCAPE_ANSI") == "1":
+        summary = "Clean \x1b[31mANSI\x1b[0m and control\x07 text"
+    leak = os.environ.get("LOOP_TEST_LEAK_SECRET")
+    if leak:
+        summary = f"Summary with secret {leak}"
+    result_text = f"Notes\n\n{summary}\nCONFIDENCE: HIGH\nVERDICT: {verdict}\n"
+elif writes_name is None:
     if os.environ.get("LOOP_TEST_EDIT_WORKSPACE", "1") == "1":
         (cwd / "agent_work.txt").write_text("implemented by fake worker\n")
 else:
@@ -322,7 +334,7 @@ print(json.dumps({
     "num_turns": 2,
     "total_cost_usd": 0.01,
     "usage": {"input_tokens": 100, "output_tokens": 40, "cache_read_input_tokens": 20},
-    "result": "done"
+    "result": result_text
 }))
 "#;
         common::write_executable(self.bin_dir.join("claude"), claude_script);
@@ -395,6 +407,7 @@ for line in prompt.splitlines():
         if token and "/" not in token:
             writes_name = token
 
+response_text = None
 if writes_name and os.environ.get("LOOP_TEST_AGY_MISSING_OUT") != "1":
     out_path = pathlib.Path.cwd() / ".tchelvis-loop" / "out" / writes_name
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -403,14 +416,24 @@ if writes_name and os.environ.get("LOOP_TEST_AGY_MISSING_OUT") != "1":
     else:
         verdict = os.environ.get("LOOP_TEST_GATE_VERDICT", "PASS")
         out_path.write_text(f"Reviewed OK\nVERDICT: {verdict}\n")
+elif writes_name is None and "VERDICT:" in prompt and os.environ.get("LOOP_TEST_AGY_MISSING_OUT") != "1":
+    if os.environ.get("LOOP_TEST_AGY_MALFORMED_VERDICT") == "1":
+        response_text = "Reviewed without a verdict line\n"
+    else:
+        verdict = os.environ.get("LOOP_TEST_GATE_VERDICT", "PASS")
+        response_text = f"Reviewed OK\nCONFIDENCE: HIGH\nVERDICT: {verdict}\n"
+
+res_obj = {
+    "status": "SUCCESS",
+    "usage": {"input_tokens": 50, "output_tokens": 20, "cache_read_tokens": 5}
+}
+if response_text is not None:
+    res_obj["response"] = response_text
 
 print(json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "state": "DONE"}}))
 print(json.dumps({
     "event": "result",
-    "result": {
-        "status": "SUCCESS",
-        "usage": {"input_tokens": 50, "output_tokens": 20, "cache_read_tokens": 5}
-    }
+    "result": res_obj
 }))
 "#;
         common::write_executable(self.bin_dir.join("agy"), agy_script);
