@@ -246,7 +246,7 @@ pub fn resolve_agy_credential(home_dir: &Path, state_dir: Option<&Path>) -> Opti
         })
 }
 
-fn apply_extra_env(env: &mut Vec<(OsString, OsString)>, extra_env: &[(&str, &str)]) {
+pub(crate) fn apply_extra_env(env: &mut Vec<(OsString, OsString)>, extra_env: &[(&str, &str)]) {
     for &(k, v) in extra_env {
         if let Some(entry) = env.iter_mut().find(|(ek, _)| ek == std::ffi::OsStr::new(k)) {
             entry.1 = OsString::from(v);

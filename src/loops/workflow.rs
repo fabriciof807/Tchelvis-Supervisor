@@ -96,6 +96,7 @@ const STAGE_KEYS: &[&str] = &[
     "escalate",
     "heavy",
     "diff_only",
+    "autofix",
 ];
 
 const RESERVED_READ_AND_WRITE: &[&str] = &["state.json", "report.md", "report.html", "logs"];
@@ -378,6 +379,77 @@ fn is_default_gate_mode(m: &GateMode) -> bool {
     *m == GateMode::FailFast
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AutofixMode {
+    #[default]
+    Off,
+    Auto,
+    Command(String),
+}
+
+impl Serialize for AutofixMode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Off => serializer.serialize_bool(false),
+            Self::Auto => serializer.serialize_bool(true),
+            Self::Command(cmd) => serializer.serialize_str(cmd),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AutofixMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct AutofixVisitor;
+
+        impl serde::de::Visitor<'_> for AutofixVisitor {
+            type Value = AutofixMode;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("booleano ou string de comando para 'autofix'")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(if value {
+                    AutofixMode::Auto
+                } else {
+                    AutofixMode::Off
+                })
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                if value.trim().is_empty() {
+                    return Err(E::custom("'autofix' não pode ser vazio"));
+                }
+                if value.contains('\0') {
+                    return Err(E::custom("'autofix' não pode conter byte nulo"));
+                }
+                if value.len() > MAX_COMMAND_BYTES {
+                    return Err(E::custom(format!(
+                        "'autofix' excede {MAX_COMMAND_BYTES} bytes"
+                    )));
+                }
+                Ok(AutofixMode::Command(value.to_string()))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                self.visit_str(&value)
+            }
+        }
+
+        deserializer.deserialize_any(AutofixVisitor)
+    }
+}
+
+fn is_default_autofix(m: &AutofixMode) -> bool {
+    *m == AutofixMode::Off
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stage {
     pub id: String,
@@ -416,6 +488,8 @@ pub struct Stage {
     pub heavy: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub diff_only: bool,
+    #[serde(default, skip_serializing_if = "is_default_autofix")]
+    pub autofix: AutofixMode,
 }
 
 impl Stage {
@@ -618,6 +692,7 @@ pub struct UnresolvedStage {
     pub escalate: Vec<CycleEscalation>,
     pub heavy: bool,
     pub diff_only: bool,
+    pub autofix: AutofixMode,
 }
 
 impl UnresolvedStage {
@@ -1007,6 +1082,7 @@ pub fn parse_workflow(raw: &str, defaults: &RoleDefaults) -> Result<Workflow, Ve
                 escalate: s.escalate,
                 heavy: s.heavy,
                 diff_only: s.diff_only,
+                autofix: s.autofix,
             })
             .collect(),
     })
@@ -1502,6 +1578,42 @@ fn parse_workflow_inner(
             }
         };
 
+        let autofix = match st.get("autofix") {
+            None => AutofixMode::Off,
+            Some(_) if !is_gate => {
+                errors.push(format!(
+                    "etapa '{label}': 'autofix' só é permitido em etapas com 'command' ou 'checks'"
+                ));
+                AutofixMode::Off
+            }
+            Some(toml::Value::Boolean(false)) => AutofixMode::Off,
+            Some(toml::Value::Boolean(true)) => AutofixMode::Auto,
+            Some(toml::Value::String(s)) => {
+                if s.trim().is_empty() {
+                    errors.push(format!("etapa '{label}': 'autofix' não pode ser vazio"));
+                    AutofixMode::Off
+                } else if s.contains('\0') {
+                    errors.push(format!(
+                        "etapa '{label}': 'autofix' não pode conter byte nulo"
+                    ));
+                    AutofixMode::Off
+                } else if s.len() > MAX_COMMAND_BYTES {
+                    errors.push(format!(
+                        "etapa '{label}': 'autofix' excede {MAX_COMMAND_BYTES} bytes"
+                    ));
+                    AutofixMode::Off
+                } else {
+                    AutofixMode::Command(s.clone())
+                }
+            }
+            Some(_) => {
+                errors.push(format!(
+                    "etapa '{label}': campo 'autofix' deve ser booleano ou string"
+                ));
+                AutofixMode::Off
+            }
+        };
+
         let diff_only = match st.get("diff_only") {
             None => false,
             Some(toml::Value::Boolean(b)) => *b,
@@ -1897,6 +2009,7 @@ fn parse_workflow_inner(
                 escalate,
                 heavy,
                 diff_only,
+                autofix,
             },
             valid_id: id_valid,
             valid_reads,
@@ -4216,5 +4329,84 @@ on_retry = "review"
 "#;
         let wf = parse_workflow(valid, &defaults).expect("valid diff_only stage");
         assert!(wf.stages[0].diff_only);
+    }
+
+    #[test]
+    fn autofix_parses_false_true_and_command_and_rejects_llm_or_empty() {
+        let workflow = |autofix_line: &str| {
+            format!(
+                r#"name = "w"
+[[stages]]
+id = "gate"
+command = "true"
+{autofix_line}
+on_pass = "done"
+on_fail = "gate"
+"#
+            )
+        };
+
+        let omitted = parse_workflow(&workflow(""), &RoleDefaults::new()).unwrap();
+        assert_eq!(omitted.stages[0].autofix, AutofixMode::Off);
+
+        let off = parse_workflow(&workflow("autofix = false"), &RoleDefaults::new()).unwrap();
+        assert_eq!(off.stages[0].autofix, AutofixMode::Off);
+
+        let auto = parse_workflow(&workflow("autofix = true"), &RoleDefaults::new()).unwrap();
+        assert_eq!(auto.stages[0].autofix, AutofixMode::Auto);
+
+        let cmd = parse_workflow(
+            &workflow(r#"autofix = "cargo fmt --all""#),
+            &RoleDefaults::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            cmd.stages[0].autofix,
+            AutofixMode::Command("cargo fmt --all".to_string())
+        );
+
+        let json = serde_json::to_string(&cmd.stages[0]).unwrap();
+        assert!(json.contains(r#""autofix":"cargo fmt --all""#));
+        let json_default = serde_json::to_string(&off.stages[0]).unwrap();
+        assert!(!json_default.contains("autofix"));
+
+        let llm = r#"
+name = "w"
+[[stages]]
+id = "implement"
+role = "worker"
+provider = "claude"
+autofix = true
+edits = true
+next = "done"
+"#;
+        let errs = parse_workflow(llm, &RoleDefaults::new()).unwrap_err();
+        assert!(errs.join("\n").contains("autofix"), "{errs:?}");
+
+        let too_long = format!("autofix = \"{}\"", "x".repeat(MAX_COMMAND_BYTES + 1));
+        let invalid = [
+            workflow("autofix = \"\""),
+            workflow(r#"autofix = "   ""#),
+            workflow("autofix = 1"),
+            workflow(&too_long),
+        ];
+        for raw in invalid {
+            assert!(
+                parse_workflow(&raw, &RoleDefaults::new()).is_err(),
+                "expected invalid autofix to fail: {raw}"
+            );
+        }
+
+        let nul = workflow("autofix = \"a\\u0000b\"");
+        assert!(parse_workflow(&nul, &RoleDefaults::new()).is_err());
+
+        let direct: AutofixMode = serde_json::from_str("true").unwrap();
+        assert_eq!(direct, AutofixMode::Auto);
+        let direct: AutofixMode = serde_json::from_str("false").unwrap();
+        assert_eq!(direct, AutofixMode::Off);
+        let direct: AutofixMode = serde_json::from_str("\"ruff format\"").unwrap();
+        assert_eq!(direct, AutofixMode::Command("ruff format".to_string()));
+        assert!(serde_json::from_str::<AutofixMode>("\"\"").is_err());
+        assert!(serde_json::from_str::<AutofixMode>("1").is_err());
     }
 }

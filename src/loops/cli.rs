@@ -9030,6 +9030,7 @@ mod tests {
             escalate: Vec::new(),
             heavy: false,
             diff_only: false,
+            autofix: Default::default(),
         };
         let wf = |provider: Provider| crate::loops::workflow::Workflow {
             name: "wf".to_string(),
@@ -9164,6 +9165,7 @@ mod tests {
             escalate: Vec::new(),
             heavy: false,
             diff_only: false,
+            autofix: Default::default(),
         };
         let wf = crate::loops::workflow::Workflow {
             name: "wf".to_string(),
@@ -9232,6 +9234,7 @@ mod tests {
             escalate: Vec::new(),
             heavy: false,
             diff_only: false,
+            autofix: Default::default(),
         };
         let wf = crate::loops::workflow::Workflow {
             name: "wf".to_string(),
@@ -9947,6 +9950,7 @@ mod tests {
                     escalate: Vec::new(),
                     heavy: false,
                     diff_only: false,
+                    autofix: Default::default(),
                 },
                 Stage {
                     id: "gate".to_string(),
@@ -9972,6 +9976,7 @@ mod tests {
                     escalate: Vec::new(),
                     heavy: false,
                     diff_only: false,
+                    autofix: Default::default(),
                 },
             ],
         };
@@ -10033,6 +10038,7 @@ mod tests {
                     }],
                     heavy: false,
                     diff_only: false,
+                    autofix: Default::default(),
                 },
                 Stage {
                     id: "gate".to_string(),
@@ -10058,6 +10064,7 @@ mod tests {
                     escalate: Vec::new(),
                     heavy: false,
                     diff_only: false,
+                    autofix: Default::default(),
                 },
             ],
         };
@@ -10247,6 +10254,7 @@ mod tests {
                     }],
                     heavy: false,
                     diff_only: false,
+                    autofix: Default::default(),
                 },
                 Stage {
                     id: "gate".to_string(),
@@ -10272,6 +10280,7 @@ mod tests {
                     escalate: Vec::new(),
                     heavy: false,
                     diff_only: false,
+                    autofix: Default::default(),
                 },
             ],
         };
@@ -10903,6 +10912,7 @@ mod tests {
                     escalate: Vec::new(),
                     heavy: false,
                     diff_only: false,
+                    autofix: Default::default(),
                 },
                 Stage {
                     id: "review".to_string(),
@@ -10928,6 +10938,7 @@ mod tests {
                     escalate: Vec::new(),
                     heavy: false,
                     diff_only: false,
+                    autofix: Default::default(),
                 },
             ],
         }
@@ -11148,6 +11159,7 @@ mod tests {
                 escalate: vec![escalation],
                 heavy: false,
                 diff_only: false,
+                autofix: Default::default(),
             }],
         }
     }

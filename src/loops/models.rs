@@ -1,8 +1,8 @@
 use crate::loops::config::parse_loops_config;
 use crate::loops::workflow::{
     ladder_escalations, ladder_primary, line_at, toml_error_reason, validate_fallback_and_escalate,
-    validate_ladder, validate_model_name, validate_pi_model, GateMode, Provider, RoleDefaults,
-    Stage, UnresolvedWorkflow, Workflow,
+    validate_ladder, validate_model_name, validate_pi_model, AutofixMode, GateMode, Provider,
+    RoleDefaults, Stage, UnresolvedWorkflow, Workflow,
 };
 pub use crate::loops::workflow::{parse_model_choice, CycleEscalation, ModelChoice};
 use anyhow::{bail, Context, Result};
@@ -421,6 +421,7 @@ pub fn resolve_workflow(
                 fallback: Vec::new(),
                 escalate: Vec::new(),
                 heavy: st.heavy,
+                autofix: st.autofix,
             });
             continue;
         }
@@ -561,6 +562,7 @@ pub fn resolve_workflow(
             fallback,
             escalate,
             heavy: st.heavy,
+            autofix: st.autofix,
         });
     }
 
@@ -783,7 +785,44 @@ pub fn write_default_in_toml_file(
     write_atomic_file(path, updated.as_bytes(), mode)
 }
 
+fn base_autofix_script_bytes(repo_root: &Path) -> Option<Vec<u8>> {
+    let loops = repo_root.join(".loops");
+    let loops_meta = fs::symlink_metadata(&loops).ok()?;
+    if loops_meta.file_type().is_symlink() || !loops_meta.file_type().is_dir() {
+        return None;
+    }
+    let path = loops.join("autofix.sh");
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    if meta.len() > MAX_MODELS_TOML_BYTES as u64 {
+        return None;
+    }
+    fs::read(path).ok()
+}
+
+fn hash_autofix_mode(hasher: &mut Sha256, mode: &AutofixMode) {
+    hasher.update(b"autofix\0");
+    match mode {
+        AutofixMode::Off => hasher.update(b"off\0"),
+        AutofixMode::Auto => hasher.update(b"auto\0"),
+        AutofixMode::Command(cmd) => {
+            hasher.update(b"cmd\0");
+            hasher.update(cmd.as_bytes());
+            hasher.update(b"\0");
+        }
+    }
+}
+
 pub fn repo_choices_digest(resolution: &WorkflowResolution) -> Option<String> {
+    repo_choices_digest_with_repo(resolution, None)
+}
+
+pub fn repo_choices_digest_with_repo(
+    resolution: &WorkflowResolution,
+    repo_root: Option<&Path>,
+) -> Option<String> {
     let mut repo_stages: Vec<&StageResolution> = resolution
         .stages
         .iter()
@@ -821,6 +860,16 @@ pub fn repo_choices_digest(resolution: &WorkflowResolution) -> Option<String> {
             hasher.update(b"expect_fail\0");
             hasher.update(if st.expect_fail { b"1" } else { b"0" });
             hasher.update(b"\0");
+            if let Some(stage) = resolution
+                .workflow
+                .stages
+                .iter()
+                .find(|stage| stage.id == st.stage_id)
+            {
+                hash_autofix_mode(&mut hasher, &stage.autofix);
+            } else {
+                hash_autofix_mode(&mut hasher, &AutofixMode::Off);
+            }
         }
         if st.from_repo {
             if let Some(choice) = &st.choice {
@@ -858,6 +907,11 @@ pub fn repo_choices_digest(resolution: &WorkflowResolution) -> Option<String> {
             }
         }
         hasher.update(b"\n");
+    }
+    if let Some(bytes) = repo_root.and_then(base_autofix_script_bytes) {
+        hasher.update(b"autofix_sh\0");
+        hasher.update(&bytes);
+        hasher.update(b"\0");
     }
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(digest.len() * 2);
@@ -898,7 +952,7 @@ pub fn is_confirmed(
     repo_root: &Path,
     resolution: &WorkflowResolution,
 ) -> Result<bool> {
-    let Some(expected) = repo_choices_digest(resolution) else {
+    let Some(expected) = repo_choices_digest_with_repo(resolution, Some(repo_root)) else {
         return Ok(true);
     };
     let canonical_repo = fs::canonicalize(repo_root)
@@ -917,7 +971,7 @@ pub fn record_confirmation(
     repo_root: &Path,
     resolution: &WorkflowResolution,
 ) -> Result<()> {
-    let Some(digest) = repo_choices_digest(resolution) else {
+    let Some(digest) = repo_choices_digest_with_repo(resolution, Some(repo_root)) else {
         return Ok(());
     };
     let canonical_repo = fs::canonicalize(repo_root)
@@ -1799,5 +1853,135 @@ on_fail = "implement"
         )
         .unwrap();
         assert_ne!(d1, repo_choices_digest(&res4).unwrap());
+    }
+
+    #[test]
+    fn repo_choices_digest_hashes_autofix_command_and_base_autofix_sh_without_forcing_confirm_on_presets(
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".loops")).unwrap();
+        let script = repo.join(".loops/autofix.sh");
+        fs::write(&script, "#!/bin/sh\necho v1\n").unwrap();
+
+        let repo_wf = |autofix: &str| {
+            format!(
+                r#"name = "repo-autofix"
+[[stages]]
+id = "gate"
+command = "true"
+{autofix}
+on_pass = "done"
+on_fail = "gate"
+"#
+            )
+        };
+
+        let res_off = resolve_workflow(
+            parse_workflow_unresolved(&repo_wf("autofix = false")).unwrap(),
+            WorkflowOrigin::Repo,
+            &[],
+            None,
+            &RoleDefaults::new(),
+        )
+        .unwrap();
+        assert!(res_off.needs_confirmation());
+        let d_off = repo_choices_digest_with_repo(&res_off, Some(&repo)).unwrap();
+
+        let res_auto = resolve_workflow(
+            parse_workflow_unresolved(&repo_wf("autofix = true")).unwrap(),
+            WorkflowOrigin::Repo,
+            &[],
+            None,
+            &RoleDefaults::new(),
+        )
+        .unwrap();
+        let d_auto = repo_choices_digest_with_repo(&res_auto, Some(&repo)).unwrap();
+        assert_ne!(d_off, d_auto);
+
+        let res_cmd = resolve_workflow(
+            parse_workflow_unresolved(&repo_wf(r#"autofix = "cargo fmt""#)).unwrap(),
+            WorkflowOrigin::Repo,
+            &[],
+            None,
+            &RoleDefaults::new(),
+        )
+        .unwrap();
+        assert!(res_cmd.needs_confirmation());
+        let d_cmd = repo_choices_digest_with_repo(&res_cmd, Some(&repo)).unwrap();
+        assert_ne!(d_auto, d_cmd);
+
+        let res_cmd2 = resolve_workflow(
+            parse_workflow_unresolved(&repo_wf(r#"autofix = "ruff format""#)).unwrap(),
+            WorkflowOrigin::Repo,
+            &[],
+            None,
+            &RoleDefaults::new(),
+        )
+        .unwrap();
+        assert_ne!(
+            d_cmd,
+            repo_choices_digest_with_repo(&res_cmd2, Some(&repo)).unwrap()
+        );
+
+        fs::write(&script, "#!/bin/sh\necho v2\n").unwrap();
+        let d_auto2 = repo_choices_digest_with_repo(&res_auto, Some(&repo)).unwrap();
+        assert_ne!(d_auto, d_auto2);
+
+        // Preset without repo choices never forces confirmation or a digest even with autofix.sh.
+        let res_preset = resolve_workflow(
+            parse_workflow_unresolved(&repo_wf("autofix = true")).unwrap(),
+            WorkflowOrigin::Preset,
+            &[],
+            None,
+            &RoleDefaults::new(),
+        )
+        .unwrap();
+        assert!(!res_preset.needs_confirmation());
+        assert!(repo_choices_digest_with_repo(&res_preset, Some(&repo)).is_none());
+
+        // Once repo confirmation is active (project models), preset digest tracks autofix.sh.
+        let mut global = RoleDefaults::new();
+        global.insert(
+            "worker".into(),
+            RoleDefault {
+                provider: Provider::Claude,
+                model: None,
+                fallback: Vec::new(),
+                escalate: Vec::new(),
+                ladder: Vec::new(),
+            },
+        );
+        let preset_wf = r#"name = "preset-autofix"
+[[stages]]
+id = "implement"
+role = "worker"
+edits = true
+next = "gate"
+
+[[stages]]
+id = "gate"
+command = "true"
+autofix = true
+on_pass = "done"
+on_fail = "implement"
+"#;
+        let project = parse_project_models(
+            "[defaults.worker]\nprovider = \"opencode\"\nmodel = \"zai/glm-5.3-flash\"\n",
+        )
+        .unwrap();
+        let res_repo_preset = resolve_workflow(
+            parse_workflow_unresolved(preset_wf).unwrap(),
+            WorkflowOrigin::Preset,
+            &[],
+            Some(&project),
+            &global,
+        )
+        .unwrap();
+        assert!(res_repo_preset.needs_confirmation());
+        let d_preset_v2 = repo_choices_digest_with_repo(&res_repo_preset, Some(&repo)).unwrap();
+        fs::write(&script, "#!/bin/sh\necho v3\n").unwrap();
+        let d_preset_v3 = repo_choices_digest_with_repo(&res_repo_preset, Some(&repo)).unwrap();
+        assert_ne!(d_preset_v2, d_preset_v3);
     }
 }

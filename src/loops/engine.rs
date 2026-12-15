@@ -22,8 +22,8 @@ use crate::loops::process::{
 use crate::loops::report::{parse_cycle_artifact, render_report_with_secrets, sanitize_multiline};
 use crate::loops::routing::RoutingNotice;
 use crate::loops::sandbox::{
-    wrap_for_command, wrap_for_provider, wrap_for_provider_readonly_empty, Sandbox,
-    SandboxedCommand,
+    apply_extra_env, wrap_for_command, wrap_for_provider, wrap_for_provider_readonly_empty,
+    Sandbox, SandboxedCommand,
 };
 use crate::loops::smoke::{self, SmokeRequest, SmokeResult};
 use crate::loops::state::{
@@ -36,8 +36,8 @@ use crate::loops::verdict::{
     parse_confidence, parse_verdict, summary_line, Confidence, MAX_SUMMARY_CHARS,
 };
 use crate::loops::workflow::{
-    format_duration_secs, EffectiveStageTimeouts, GateMode, ModelChoice, Provider, Stage, Workflow,
-    DEFAULT_COMMAND_ARTIFACT_BYTES,
+    format_duration_secs, AutofixMode, EffectiveStageTimeouts, GateMode, ModelChoice, Provider,
+    Stage, Workflow, DEFAULT_COMMAND_ARTIFACT_BYTES,
 };
 use crate::loops::workspace::{DiffStats, Workspace};
 use regex::Regex;
@@ -208,6 +208,12 @@ pub trait StageRunner {
         self.run(req)
     }
 
+    /// Runs a transactional autofix command inside the configured sandbox. The default
+    /// implementation delegates to the regular runner so scripted/test runners can observe it.
+    fn run_autofix(&mut self, req: StageRequest<'_>, _extra_env: &[(&str, &str)]) -> StageResult {
+        self.run_with_budget(req, None)
+    }
+
     /// Runs one `[[gate.smoke]]` entry. The default implementation has no sandbox; the production
     /// runner overrides it to reuse the run's `bwrap` sandbox.
     fn run_smoke_gate(&mut self, req: SmokeRequest<'_>) -> SmokeResult {
@@ -309,8 +315,9 @@ impl<'a> ProcessStageRunner<'a> {
         command: &str,
         extra_refs: &[&str],
         budget: Option<&mut ToolTimeoutBudget>,
+        extra_env: &[(&str, &str)],
     ) -> StageResult {
-        let sandboxed = match wrap_for_command(self.sandbox, command, req.workspace) {
+        let mut sandboxed = match wrap_for_command(self.sandbox, command, req.workspace) {
             Ok(s) => s,
             Err(e) => {
                 return StageResult {
@@ -323,6 +330,7 @@ impl<'a> ProcessStageRunner<'a> {
                 };
             }
         };
+        apply_extra_env(&mut sandboxed.env, extra_env);
 
         let mut sampler = WorkspaceSampler::new(req.workspace, self.clock)
             .with_extra_dirs(self.sandbox.extra_activity_dirs())
@@ -813,7 +821,7 @@ impl<'a> ProcessStageRunner<'a> {
             .or_else(|| req.stage.checks.first().map(String::as_str))
         {
             let extra_refs: Vec<&str> = self.extra_secrets.iter().map(|s| s.as_str()).collect();
-            return self.run_command_stage(&req, cmd_str, &extra_refs, budget);
+            return self.run_command_stage(&req, cmd_str, &extra_refs, budget, &[]);
         }
 
         let choice = req.choice.clone().unwrap_or_else(|| ModelChoice {
@@ -1112,6 +1120,25 @@ impl<'a> StageRunner for ProcessStageRunner<'a> {
         budget: Option<&mut ToolTimeoutBudget>,
     ) -> StageResult {
         self.run_inner(req, budget)
+    }
+
+    fn run_autofix(&mut self, req: StageRequest<'_>, extra_env: &[(&str, &str)]) -> StageResult {
+        let Some(cmd_str) = req
+            .command_override
+            .or(req.stage.command.as_deref())
+            .or_else(|| req.stage.checks.first().map(String::as_str))
+        else {
+            return StageResult {
+                outcome: StageOutcome::Error,
+                usage: Usage::default(),
+                error: Some("comando de autofix ausente".to_string()),
+                response_text: None,
+                stop: None,
+                tool_silence: None,
+            };
+        };
+        let extra_refs: Vec<&str> = self.extra_secrets.iter().map(|s| s.as_str()).collect();
+        self.run_command_stage(&req, cmd_str, &extra_refs, None, extra_env)
     }
 }
 
@@ -1751,6 +1778,7 @@ pub(crate) fn patterns_may_overlap(a: &str, b: &str) -> bool {
     segments_may_overlap(&sa, &sb)
 }
 
+#[allow(dead_code)]
 pub(crate) fn find_scope_violations(changed: &[String], allowed: &[String]) -> Vec<String> {
     find_scope_violations_with_ignore(changed, allowed, &[])
 }
@@ -1940,6 +1968,124 @@ fn update_current_tree(
         *tree_cache = None;
     }
     *current_tree = Some(tree);
+}
+
+fn path_is_regular_non_symlink(root: &Path, rel: &str) -> bool {
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        return false;
+    }
+    let mut cur = root.to_path_buf();
+    let mut saw_component = false;
+    for component in rel_path.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                saw_component = true;
+                cur.push(part);
+                let Ok(meta) = fs::symlink_metadata(&cur) else {
+                    return false;
+                };
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    if !saw_component {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(&cur) else {
+        return false;
+    };
+    !meta.file_type().is_symlink() && meta.file_type().is_file()
+}
+
+fn filter_autofix_changed_files(root: &Path, changed: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for raw in changed {
+        let rel = normalize_rel_path(raw);
+        if rel.is_empty() || !path_is_regular_non_symlink(root, rel) {
+            continue;
+        }
+        if seen.insert(rel.to_string()) {
+            out.push(rel.to_string());
+        }
+    }
+    out
+}
+
+fn detect_rust_edition(workspace: &Path) -> String {
+    let Ok(raw) = fs::read_to_string(workspace.join("Cargo.toml")) else {
+        return "2021".to_string();
+    };
+    let Ok(value) = toml::from_str::<toml::Value>(&raw) else {
+        return "2021".to_string();
+    };
+    let edition = value
+        .get("package")
+        .and_then(|p| p.get("edition"))
+        .and_then(toml::Value::as_str)
+        .or_else(|| {
+            value
+                .get("workspace")
+                .and_then(|w| w.get("package"))
+                .and_then(|p| p.get("edition"))
+                .and_then(toml::Value::as_str)
+        });
+    match edition {
+        Some(edition) if matches!(edition, "2015" | "2018" | "2021" | "2024") => {
+            edition.to_string()
+        }
+        _ => "2021".to_string(),
+    }
+}
+
+fn build_auto_autofix_command(workspace: &Path) -> String {
+    let edition = detect_rust_edition(workspace);
+    format!(
+        r#"set -u
+f="${{TCHELVIS_CHANGED_FILES:-.tchelvis-loop/in/changed-files.nul}}"
+[ -f "$f" ] || exit 0
+if command -v rustfmt >/dev/null 2>&1; then
+  xargs -0 -- sh -c 'for p do case "$p" in *.rs) printf "%s\0" "$p";; esac; done' < "$f" | xargs -0 -r -- rustfmt --edition {edition} -- || true
+fi
+if command -v ruff >/dev/null 2>&1; then
+  xargs -0 -- sh -c 'for p do case "$p" in *.py) printf "%s\0" "$p";; esac; done' < "$f" | xargs -0 -r -- ruff format -- || true
+fi
+if [ -x ./node_modules/.bin/biome ]; then
+  xargs -0 -- sh -c 'for p do case "$p" in *.js|*.ts|*.jsx|*.tsx|*.json|*.css) printf "%s\0" "$p";; esac; done' < "$f" | xargs -0 -r -- ./node_modules/.bin/biome format --write -- || true
+elif [ -x ./node_modules/.bin/prettier ]; then
+  xargs -0 -- sh -c 'for p do case "$p" in *.js|*.ts|*.jsx|*.tsx|*.json|*.css) printf "%s\0" "$p";; esac; done' < "$f" | xargs -0 -r -- ./node_modules/.bin/prettier --write -- || true
+fi
+if command -v gofmt >/dev/null 2>&1; then
+  xargs -0 -- sh -c 'for p do case "$p" in *.go) printf "%s\0" "$p";; esac; done' < "$f" | xargs -0 -r -- gofmt -w -- || true
+fi
+exit 0
+"#
+    )
+}
+
+fn append_log_text(path: &Path, text: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let needs_newline = fs::read(path)
+        .ok()
+        .and_then(|bytes| bytes.last().copied())
+        .is_some_and(|last| last != b'\n');
+    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
+        return;
+    };
+    if needs_newline {
+        let _ = file.write_all(b"\n");
+    }
+    let _ = file.write_all(text.as_bytes());
+    if !text.ends_with('\n') {
+        let _ = file.write_all(b"\n");
+    }
 }
 
 pub struct Engine<W: Workspace, R: StageRunner, C: Clock> {
@@ -2852,6 +2998,349 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         Vec::with_capacity(checks_to_run.len());
                     let mut aborted_gate = false;
                     let is_legacy_single = stage.command.is_some() && checks_to_run.len() == 1;
+                    let mut autofix_formatted_count: usize = 0;
+
+                    if stage.autofix != AutofixMode::Off {
+                        let pre_autofix_tree =
+                            current_tree.as_deref().unwrap_or_default().to_string();
+                        let raw_changed = match current_tree_cache(
+                            &mut tree_cache,
+                            &pre_autofix_tree,
+                        )
+                        .changed_files(&self.workspace)
+                        {
+                            Ok(files) => files,
+                            Err(e) => {
+                                end_run(
+                                    RunStatus::Error,
+                                    Some(format!(
+                                        "falha ao listar arquivos alterados para autofix da etapa '{}': {e:#}",
+                                        stage.id
+                                    )),
+                                    None,
+                                );
+                                break;
+                            }
+                        };
+                        let filtered_changed =
+                            filter_autofix_changed_files(self.workspace.path(), &raw_changed);
+                        if !filtered_changed.is_empty() {
+                            exec_seq += 1;
+                            let autofix_log_rel = format!(
+                                "logs/c{current_cycle}-{exec_seq:02}-{}-autofix.log",
+                                stage.id
+                            );
+                            let autofix_log_path = self.config.run_dir.join(&autofix_log_rel);
+                            let mut nul_bytes = Vec::new();
+                            for path in &filtered_changed {
+                                nul_bytes.extend_from_slice(path.as_bytes());
+                                nul_bytes.push(0);
+                            }
+                            let temp_path = self
+                                .config
+                                .run_dir
+                                .join(format!(".changed-files-{current_cycle}-{exec_seq}.nul"));
+                            if let Err(e) = fs::write(&temp_path, &nul_bytes) {
+                                end_run(
+                                    RunStatus::Error,
+                                    Some(format!(
+                                        "falha ao gravar lista de arquivos alterados para autofix da etapa '{}': {e:#}",
+                                        stage.id
+                                    )),
+                                    None,
+                                );
+                                break;
+                            }
+                            let prepared = prepare_exchange(
+                                self.workspace.path(),
+                                &[("changed-files.nul".to_string(), temp_path.clone())],
+                            );
+                            let _ = fs::remove_file(&temp_path);
+                            if let Err(e) = prepared {
+                                end_run(
+                                    RunStatus::Error,
+                                    Some(format!(
+                                        "falha ao preparar lista de arquivos alterados para autofix da etapa '{}': {e:#}",
+                                        stage.id
+                                    )),
+                                    None,
+                                );
+                                break;
+                            }
+                            let mut autofix_notes = Vec::new();
+                            let autofix_command = match &stage.autofix {
+                                AutofixMode::Off => unreachable!("autofix off handled above"),
+                                AutofixMode::Command(cmd) => cmd.clone(),
+                                AutofixMode::Auto => {
+                                    let autofix_sh_changed = raw_changed.iter().any(|path| {
+                                        normalize_rel_path(path) == ".loops/autofix.sh"
+                                    });
+                                    let autofix_sh_regular = path_is_regular_non_symlink(
+                                        self.workspace.path(),
+                                        ".loops/autofix.sh",
+                                    );
+                                    let autofix_sh_present = fs::symlink_metadata(
+                                        self.workspace.path().join(".loops/autofix.sh"),
+                                    )
+                                    .is_ok()
+                                        || fs::symlink_metadata(
+                                            self.workspace.path().join(".loops"),
+                                        )
+                                        .is_ok_and(|meta| meta.file_type().is_symlink());
+                                    if autofix_sh_changed {
+                                        autofix_notes.push(
+                                            "[tchelvis: .loops/autofix.sh foi criado ou alterado pelo worker; script recusado pelo autofix]"
+                                                .to_string(),
+                                        );
+                                    } else if autofix_sh_present && !autofix_sh_regular {
+                                        autofix_notes.push(
+                                            "[tchelvis: .loops/autofix.sh não é um arquivo regular ou é symlink; script recusado pelo autofix]"
+                                                .to_string(),
+                                        );
+                                    }
+                                    if !autofix_sh_changed && autofix_sh_regular {
+                                        "sh .loops/autofix.sh".to_string()
+                                    } else {
+                                        build_auto_autofix_command(self.workspace.path())
+                                    }
+                                }
+                            };
+                            let autofix_elapsed =
+                                self.clock.monotonic_ms().saturating_sub(gate_started_mono);
+                            let autofix_stage_remaining =
+                                stage_timeout_ms.saturating_sub(autofix_elapsed);
+                            let autofix_loop_elapsed = self
+                                .clock
+                                .monotonic_ms()
+                                .saturating_sub(start_mono_ms)
+                                .saturating_sub(total_queued_ms);
+                            let autofix_loop_remaining =
+                                max_dur_ms.saturating_sub(autofix_loop_elapsed);
+                            let autofix_timeout_ms = 60_000u64
+                                .min(autofix_stage_remaining)
+                                .min(autofix_loop_remaining);
+                            if autofix_timeout_ms == 0 {
+                                if autofix_loop_remaining == 0 {
+                                    end_run(
+                                        RunStatus::Escalate,
+                                        Some(
+                                            "tempo máximo do loop atingido (MAX_DURATION)"
+                                                .to_string(),
+                                        ),
+                                        None,
+                                    );
+                                } else {
+                                    end_run_with_kind(
+                                        RunStatus::Escalate,
+                                        FailureKind::ToolTimeout,
+                                        Some(
+                                            "tempo limite da etapa atingido (STAGE_TIMEOUT)"
+                                                .to_string(),
+                                        ),
+                                        None,
+                                    );
+                                }
+                                break;
+                            }
+                            let result = self.runner.run_autofix(
+                                StageRequest {
+                                    run_id: &self.config.run_id,
+                                    cycle: current_cycle,
+                                    exec_seq,
+                                    stage,
+                                    command_override: Some(autofix_command.as_str()),
+                                    choice: None,
+                                    workspace: self.workspace.path(),
+                                    prompt: "",
+                                    diff_only_active: false,
+                                    log_path: &autofix_log_path,
+                                    limits: Limits {
+                                        timeout: Duration::from_millis(autofix_timeout_ms),
+                                        stall: Duration::from_millis(autofix_timeout_ms),
+                                    },
+                                    tool_stall: Duration::from_millis(autofix_timeout_ms),
+                                    cancel: &self.config.cancel,
+                                    pulse: &pulse,
+                                },
+                                &[(
+                                    "TCHELVIS_CHANGED_FILES",
+                                    ".tchelvis-loop/in/changed-files.nul",
+                                )],
+                            );
+                            if let Some(err) = write_error() {
+                                end_run(RunStatus::Error, Some(err), None);
+                                break;
+                            }
+                            if matches!(result.outcome, StageOutcome::Cancelled) {
+                                end_run(
+                                    RunStatus::Cancelled,
+                                    Some("execução cancelada".to_string()),
+                                    None,
+                                );
+                                break;
+                            }
+                            let log_infra = if matches!(result.outcome, StageOutcome::Ok) {
+                                None
+                            } else {
+                                infra_error_from_log(&autofix_log_path, extra_secrets)
+                            };
+                            let infra_candidate = result
+                                .error
+                                .clone()
+                                .filter(|err| infra::classify_error(err, None).is_some())
+                                .or(log_infra);
+                            if let Some(pause) = infra_candidate
+                                .as_deref()
+                                .and_then(|err| infra::classify_error(err, None))
+                                .filter(|pause| pause.signal.pauses_before_fallback())
+                            {
+                                let msg = pause.reason;
+                                end_run(RunStatus::Paused, Some(msg), None);
+                                break;
+                            }
+
+                            match self.workspace.snapshot() {
+                                Ok(post_autofix_tree) => {
+                                    if post_autofix_tree != pre_autofix_tree {
+                                        let between = match self.workspace.changed_files_between(
+                                            &pre_autofix_tree,
+                                            &post_autofix_tree,
+                                        ) {
+                                            Ok(paths) => paths,
+                                            Err(e) => {
+                                                end_run(
+                                                    RunStatus::Error,
+                                                    Some(format!(
+                                                        "falha ao verificar alterações do autofix da etapa '{}': {e:#}",
+                                                        stage.id
+                                                    )),
+                                                    None,
+                                                );
+                                                break;
+                                            }
+                                        };
+                                        let touched: Vec<String> = if let Some(paths) = between {
+                                            paths
+                                        } else {
+                                            let pre_set: BTreeSet<&str> = raw_changed
+                                                .iter()
+                                                .map(|path| normalize_rel_path(path))
+                                                .collect();
+                                            let post_changed = match current_tree_cache(
+                                                &mut tree_cache,
+                                                &post_autofix_tree,
+                                            )
+                                            .changed_files(&self.workspace)
+                                            {
+                                                Ok(files) => files,
+                                                Err(e) => {
+                                                    end_run(
+                                                        RunStatus::Error,
+                                                        Some(format!(
+                                                            "falha ao verificar alterações do autofix da etapa '{}': {e:#}",
+                                                            stage.id
+                                                        )),
+                                                        None,
+                                                    );
+                                                    break;
+                                                }
+                                            };
+                                            let mut touched = filtered_changed.clone();
+                                            for path in post_changed {
+                                                if !pre_set.contains(normalize_rel_path(&path)) {
+                                                    touched.push(path);
+                                                }
+                                            }
+                                            touched
+                                        };
+                                        let touched_norm: Vec<String> = touched
+                                            .iter()
+                                            .map(|path| normalize_rel_path(path).to_string())
+                                            .filter(|path| !path.is_empty())
+                                            .collect();
+                                        let filtered_set: BTreeSet<&str> =
+                                            filtered_changed.iter().map(String::as_str).collect();
+                                        let mut breach_reasons = Vec::new();
+                                        for path in &touched_norm {
+                                            if !filtered_set.contains(path.as_str()) {
+                                                breach_reasons.push(format!(
+                                                    "fora dos arquivos do worker: {path}"
+                                                ));
+                                            }
+                                            let base = path.rsplit('/').next().unwrap_or(path);
+                                            if base == ".gitattributes" || base == ".gitmodules" {
+                                                breach_reasons
+                                                    .push(format!("arquivo git protegido: {path}"));
+                                            }
+                                        }
+                                        let scope_violations = find_scope_violations_with_ignore(
+                                            &touched_norm,
+                                            &self.config.allowed_files,
+                                            &self.config.scope_ignore,
+                                        );
+                                        if !scope_violations.is_empty() {
+                                            breach_reasons.push(format!(
+                                                "fora de allowed_files: {}",
+                                                scope_violations.join(", ")
+                                            ));
+                                        }
+                                        if breach_reasons.is_empty() {
+                                            autofix_formatted_count = touched_norm.len();
+                                            update_current_tree(
+                                                &mut current_tree,
+                                                &mut tree_cache,
+                                                post_autofix_tree,
+                                            );
+                                            passed_gates.clear();
+                                        } else {
+                                            if let Err(e) =
+                                                self.workspace.restore(&pre_autofix_tree)
+                                            {
+                                                end_run(
+                                                    RunStatus::Error,
+                                                    Some(format!(
+                                                        "falha ao reverter alterações fora do escopo do autofix da etapa '{}': {e:#}",
+                                                        stage.id
+                                                    )),
+                                                    None,
+                                                );
+                                                break;
+                                            }
+                                            update_current_tree(
+                                                &mut current_tree,
+                                                &mut tree_cache,
+                                                pre_autofix_tree.clone(),
+                                            );
+                                            autofix_notes.push(format!(
+                                                "[tchelvis: autofix alterou arquivos fora do escopo ({}); alterações revertidas]",
+                                                breach_reasons.join("; ")
+                                            ));
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    end_run(
+                                        RunStatus::Error,
+                                        Some(format!(
+                                            "falha ao capturar snapshot após autofix da etapa '{}': {e:#}",
+                                            stage.id
+                                        )),
+                                        None,
+                                    );
+                                    break;
+                                }
+                            }
+                            if !autofix_notes.is_empty() {
+                                append_log_text(
+                                    &autofix_log_path,
+                                    &format!("{}\n", autofix_notes.join("\n")),
+                                );
+                            }
+                        }
+                    }
+                    if aborted_gate {
+                        break;
+                    }
 
                     for (chk_idx, cmd_str) in checks_to_run.iter().enumerate() {
                         let loop_elapsed = self
@@ -3421,7 +3910,16 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             };
 
                         match content_res {
-                            Ok(content) => {
+                            Ok(mut content) => {
+                                if !gate_passed
+                                    && out_name == "gate.log"
+                                    && autofix_formatted_count > 0
+                                {
+                                    content = format!(
+                                        "[tchelvis: autofix formatou {} arquivo(s) antes dos checks]\n{}",
+                                        autofix_formatted_count, content
+                                    );
+                                }
                                 if let Err(e) =
                                     write_text_file(&self.config.run_dir.join(out_name), &content)
                                 {
@@ -10025,5 +10523,410 @@ on_retry = "review"
         let state = Engine::new(make_config(&tmp, wf), ws, runner, FakeClock::new()).run();
         assert_eq!(state.status, RunStatus::Pass, "{:?}", state.reason);
         assert_eq!(state.summary, "Arquivo de saída");
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum AutofixTestEntry {
+        File(Vec<u8>),
+        Link(PathBuf),
+    }
+
+    struct AutofixTestWorkspace {
+        root: PathBuf,
+        base_tree: Option<String>,
+        snapshots: BTreeMap<String, BTreeMap<String, AutofixTestEntry>>,
+        restores: Vec<String>,
+    }
+
+    impl AutofixTestWorkspace {
+        fn new(root: PathBuf) -> Self {
+            fs::create_dir_all(&root).unwrap();
+            Self {
+                root,
+                base_tree: None,
+                snapshots: BTreeMap::new(),
+                restores: Vec::new(),
+            }
+        }
+
+        fn scan_dir(root: &Path, dir: &Path, out: &mut BTreeMap<String, AutofixTestEntry>) {
+            let Ok(read_dir) = fs::read_dir(dir) else {
+                return;
+            };
+            let mut entries: Vec<_> = read_dir.flatten().collect();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let name = entry.file_name();
+                if dir == root
+                    && (name == std::ffi::OsStr::new(".tchelvis-loop")
+                        || name == std::ffi::OsStr::new(".git"))
+                {
+                    continue;
+                }
+                let path = entry.path();
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    if let Ok(target) = fs::read_link(&path) {
+                        out.insert(rel, AutofixTestEntry::Link(target));
+                    }
+                } else if meta.file_type().is_dir() {
+                    Self::scan_dir(root, &path, out);
+                } else if meta.file_type().is_file() {
+                    out.insert(rel, AutofixTestEntry::File(fs::read(&path).unwrap()));
+                }
+            }
+        }
+
+        fn scan_all(&self) -> BTreeMap<String, AutofixTestEntry> {
+            let mut out = BTreeMap::new();
+            Self::scan_dir(&self.root, &self.root, &mut out);
+            out
+        }
+
+        fn tree_id(entries: &BTreeMap<String, AutofixTestEntry>) -> String {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            for (path, entry) in entries {
+                path.hash(&mut hasher);
+                match entry {
+                    AutofixTestEntry::File(bytes) => {
+                        0u8.hash(&mut hasher);
+                        bytes.hash(&mut hasher);
+                    }
+                    AutofixTestEntry::Link(target) => {
+                        1u8.hash(&mut hasher);
+                        target.hash(&mut hasher);
+                    }
+                }
+            }
+            format!("tree-{:x}", hasher.finish())
+        }
+
+        fn capture(&mut self) -> String {
+            let entries = self.scan_all();
+            let id = Self::tree_id(&entries);
+            self.snapshots.insert(id.clone(), entries);
+            if self.base_tree.is_none() {
+                self.base_tree = Some(id.clone());
+            }
+            id
+        }
+
+        fn clear_root(&self) {
+            let Ok(read_dir) = fs::read_dir(&self.root) else {
+                return;
+            };
+            for entry in read_dir.flatten() {
+                let name = entry.file_name();
+                if name == std::ffi::OsStr::new(".tchelvis-loop")
+                    || name == std::ffi::OsStr::new(".git")
+                {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                    let _ = fs::remove_dir_all(&path);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+
+        fn diff_maps(
+            a: &BTreeMap<String, AutofixTestEntry>,
+            b: &BTreeMap<String, AutofixTestEntry>,
+        ) -> Vec<String> {
+            let mut keys = BTreeSet::new();
+            keys.extend(a.keys());
+            keys.extend(b.keys());
+            keys.into_iter()
+                .filter(|key| a.get(*key) != b.get(*key))
+                .cloned()
+                .collect()
+        }
+
+        fn write(&self, rel: &str, content: &str) {
+            let path = self.root.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, content).unwrap();
+        }
+    }
+
+    impl Workspace for AutofixTestWorkspace {
+        fn snapshot(&mut self) -> Result<String> {
+            Ok(self.capture())
+        }
+
+        fn restore(&mut self, tree: &str) -> Result<()> {
+            self.restores.push(tree.to_string());
+            let entries = self
+                .snapshots
+                .get(tree)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("tree inexistente: {tree}"))?;
+            self.clear_root();
+            for (rel, entry) in entries {
+                let path = self.root.join(&rel);
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                match entry {
+                    AutofixTestEntry::File(bytes) => fs::write(path, bytes)?,
+                    AutofixTestEntry::Link(target) => {
+                        let _ = fs::remove_file(&path);
+                        std::os::unix::fs::symlink(target, path)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn diff(&self, _tree: &str) -> Result<String> {
+            Ok(String::new())
+        }
+
+        fn changed_files(&self, tree: &str) -> Result<Vec<String>> {
+            let base = self
+                .base_tree
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("base ausente"))?;
+            let a = self
+                .snapshots
+                .get(base)
+                .ok_or_else(|| anyhow::anyhow!("snapshot base ausente"))?;
+            let b = self
+                .snapshots
+                .get(tree)
+                .ok_or_else(|| anyhow::anyhow!("snapshot ausente: {tree}"))?;
+            Ok(Self::diff_maps(a, b))
+        }
+
+        fn changed_files_between(&self, from: &str, to: &str) -> Result<Option<Vec<String>>> {
+            let a = self
+                .snapshots
+                .get(from)
+                .ok_or_else(|| anyhow::anyhow!("snapshot ausente: {from}"))?;
+            let b = self
+                .snapshots
+                .get(to)
+                .ok_or_else(|| anyhow::anyhow!("snapshot ausente: {to}"))?;
+            Ok(Some(Self::diff_maps(a, b)))
+        }
+
+        fn publish(&mut self, _tree: &str, _message: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn path(&self) -> &Path {
+            &self.root
+        }
+    }
+
+    #[test]
+    fn autofix_filters_deleted_and_symlinks_refuses_worker_modified_autofix_sh_and_rolls_back_scope_breach(
+    ) {
+        let wf_raw = |autofix_line: &str, max_cycles: u32| {
+            format!(
+                r#"name = "autofix-test"
+description = "test"
+max_cycles = {max_cycles}
+stage_timeout_secs = 60
+stall_secs = 15
+max_duration_secs = 300
+
+[[stages]]
+id = "implement"
+role = "worker"
+reads = ["input.md"]
+edits = true
+next = "gate"
+
+[[stages]]
+id = "gate"
+command = "true"
+{autofix_line}
+writes = "gate.log"
+on_pass = "done"
+on_fail = "implement"
+"#
+            )
+        };
+
+        // 1. Deleted files and symlinks are filtered out of changed-files.nul; a worker-modified
+        //    .loops/autofix.sh is refused with a warning in the autofix log.
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = AutofixTestWorkspace::new(tmp.path().join("ws"));
+            ws.write("allowed.rs", "fn a() {}\n");
+            ws.write("deleted.txt", "remove me\n");
+            ws.write("link.txt", "will become a symlink\n");
+            ws.write(".loops/autofix.sh", "#!/bin/sh\necho base\n");
+            let wf = parse_workflow(&wf_raw("autofix = true", 2), &base_defaults()).unwrap();
+            let mut runner = ScriptedRunner::new();
+            runner.push(|req| {
+                fs::write(req.workspace.join("allowed.rs"), "fn a(){}\n").unwrap();
+                fs::remove_file(req.workspace.join("deleted.txt")).unwrap();
+                fs::remove_file(req.workspace.join("link.txt")).unwrap();
+                std::os::unix::fs::symlink("allowed.rs", req.workspace.join("link.txt")).unwrap();
+                fs::write(
+                    req.workspace.join(".loops/autofix.sh"),
+                    "#!/bin/sh\necho worker-edited\n",
+                )
+                .unwrap();
+                StageResult::default()
+            });
+            runner.push(|req| {
+                let command = req.command_override.unwrap_or("");
+                assert!(
+                    !command.contains("sh .loops/autofix.sh"),
+                    "worker-edited script must not run: {command}"
+                );
+                let raw =
+                    fs::read(req.workspace.join(".tchelvis-loop/in/changed-files.nul")).unwrap();
+                let files: Vec<String> = raw
+                    .split(|byte| *byte == 0)
+                    .filter(|part| !part.is_empty())
+                    .map(|part| String::from_utf8_lossy(part).into_owned())
+                    .collect();
+                assert!(files.iter().any(|path| path == "allowed.rs"), "{files:?}");
+                assert!(!files.iter().any(|path| path == "deleted.txt"), "{files:?}");
+                assert!(!files.iter().any(|path| path == "link.txt"), "{files:?}");
+                StageResult::default()
+            });
+            runner.push(|_| StageResult::default());
+            let cfg = make_config(&tmp, wf);
+            let run_dir = cfg.run_dir.clone();
+            let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
+            assert_eq!(state.status, RunStatus::Pass);
+            assert_eq!(
+                state.executions.len(),
+                2,
+                "autofix must not add an Execution row"
+            );
+            let logs_dir = run_dir.join("logs");
+            let autofix_log = fs::read_dir(&logs_dir)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.ends_with("-autofix.log"))
+                })
+                .expect("autofix log");
+            let log_text = fs::read_to_string(autofix_log).unwrap();
+            assert!(log_text.contains(".loops/autofix.sh"), "{log_text}");
+            assert!(log_text.contains("recusado"), "{log_text}");
+        }
+
+        // 2. Out-of-scope autofix edits are rolled back silently (no SCOPE_VIOLATION) and logged.
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = AutofixTestWorkspace::new(tmp.path().join("ws"));
+            ws.write("allowed.rs", "base\n");
+            let wf =
+                parse_workflow(&wf_raw(r#"autofix = "custom-fix""#, 2), &base_defaults()).unwrap();
+            let mut runner = ScriptedRunner::new();
+            runner.push(|req| {
+                fs::write(req.workspace.join("allowed.rs"), "worker\n").unwrap();
+                StageResult::default()
+            });
+            runner.push(|req| {
+                fs::write(req.workspace.join("allowed.rs"), "formatted\n").unwrap();
+                fs::write(req.workspace.join("outside.txt"), "rogue\n").unwrap();
+                StageResult::default()
+            });
+            runner.push(|_| StageResult::default());
+            let mut cfg = make_config(&tmp, wf);
+            cfg.allowed_files = vec!["allowed.rs".to_string()];
+            let run_dir = cfg.run_dir.clone();
+            let ws_root = cfg.run_dir.parent().unwrap().join("ws");
+            let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
+            assert_eq!(state.status, RunStatus::Pass);
+            assert_eq!(state.failure_kind, None);
+            assert_eq!(
+                state.executions.len(),
+                2,
+                "autofix must not add an Execution row"
+            );
+            assert!(!ws_root.join("outside.txt").exists());
+            assert_eq!(
+                fs::read_to_string(ws_root.join("allowed.rs")).unwrap(),
+                "worker\n"
+            );
+            let autofix_log = fs::read_dir(run_dir.join("logs"))
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.ends_with("-autofix.log"))
+                })
+                .expect("autofix log");
+            let log_text = fs::read_to_string(autofix_log).unwrap();
+            assert!(log_text.contains("fora do escopo"), "{log_text}");
+            assert!(log_text.contains("revertidas"), "{log_text}");
+        }
+
+        // 3. A clean autofix updates current_tree, keeps formatted content, does not add an
+        //    Execution row, and prefixes a failed gate.log.
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = AutofixTestWorkspace::new(tmp.path().join("ws"));
+            let wf =
+                parse_workflow(&wf_raw(r#"autofix = "custom-fix""#, 1), &base_defaults()).unwrap();
+            let mut runner = ScriptedRunner::new();
+            runner.push(|req| {
+                fs::write(req.workspace.join("allowed.rs"), "fn a(){}\n").unwrap();
+                StageResult::default()
+            });
+            runner.push(|req| {
+                fs::write(req.workspace.join("allowed.rs"), "fn a() {}\n").unwrap();
+                StageResult::default()
+            });
+            runner.push(|req| {
+                fs::write(req.log_path, "boom\n").unwrap();
+                StageResult {
+                    outcome: StageOutcome::NonZeroExit(1),
+                    ..StageResult::default()
+                }
+            });
+            let mut cfg = make_config(&tmp, wf);
+            cfg.allowed_files = vec!["allowed.rs".to_string()];
+            let run_dir = cfg.run_dir.clone();
+            let ws_root = cfg.run_dir.parent().unwrap().join("ws");
+            let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
+            assert_eq!(state.status, RunStatus::Escalate);
+            assert_ne!(state.failure_kind, Some(FailureKind::ScopeViolation));
+            assert_eq!(
+                state.executions.len(),
+                2,
+                "autofix must not add an Execution row"
+            );
+            assert_eq!(
+                fs::read_to_string(ws_root.join("allowed.rs")).unwrap(),
+                "fn a() {}\n"
+            );
+            let gate_log = fs::read_to_string(run_dir.join("gate.log")).unwrap();
+            assert!(
+                gate_log
+                    .starts_with("[tchelvis: autofix formatou 1 arquivo(s) antes dos checks]\n"),
+                "{gate_log}"
+            );
+            assert!(gate_log.contains("boom"), "{gate_log}");
+        }
     }
 }

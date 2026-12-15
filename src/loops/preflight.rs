@@ -548,6 +548,7 @@ mod tests {
             escalate: Vec::new(),
             heavy: false,
             diff_only: false,
+            autofix: Default::default(),
         }
     }
 
@@ -1230,6 +1231,7 @@ echo $$ > "{}"
             escalate: Vec::new(),
             heavy: false,
             diff_only: false,
+            autofix: Default::default(),
         };
 
         let mut s3 = make_stage("repair", Provider::Agy, Some("gemini-test"));

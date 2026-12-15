@@ -88,6 +88,7 @@ mod tests {
             escalate: Vec::new(),
             heavy: false,
             diff_only: false,
+            autofix: Default::default(),
         }
     }
 

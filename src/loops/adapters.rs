@@ -1833,6 +1833,7 @@ mod tests {
             escalate: Vec::new(),
             heavy: false,
             diff_only: false,
+            autofix: Default::default(),
         };
         let prompt = build_prompt(
             "Voce e o critic.",
@@ -1879,6 +1880,7 @@ mod tests {
             escalate: Vec::new(),
             heavy: false,
             diff_only: false,
+            autofix: Default::default(),
         };
         let long_tail = "x".repeat(300);
         let gates = vec![
@@ -1987,6 +1989,7 @@ mod tests {
             escalate: Vec::new(),
             heavy: false,
             diff_only: false,
+            autofix: Default::default(),
         };
         let gates: Vec<PassedGate> = (0..18)
             .map(|i| PassedGate {
@@ -2476,6 +2479,7 @@ mod tests {
             escalate: Vec::new(),
             heavy: false,
             diff_only: true,
+            autofix: Default::default(),
         };
         let input = "Implemente a correção";
         let diff = format!("{}\n", "linha de diff com acentuação é\n".repeat(5_000));

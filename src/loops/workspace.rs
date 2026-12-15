@@ -39,6 +39,14 @@ pub trait Workspace {
         })
     }
     fn changed_files(&self, tree: &str) -> Result<Vec<String>>;
+    /// Paths changed between two workspace snapshots, when the backend can diff trees directly.
+    fn changed_files_between(
+        &self,
+        _from_tree: &str,
+        _to_tree: &str,
+    ) -> Result<Option<Vec<String>>> {
+        Ok(None)
+    }
     /// Bounded `git diff --stat` for just `paths`, used to explain scope violations.
     /// Backends that cannot produce a diffstat may keep the default (empty).
     fn diff_stat(&self, _tree: &str, _paths: &[String]) -> Result<String> {
@@ -1417,6 +1425,30 @@ impl Workspace for GitWorkspace {
             .map(|s| String::from_utf8_lossy(s).into_owned())
             .collect();
         Ok(files)
+    }
+
+    fn changed_files_between(&self, from_tree: &str, to_tree: &str) -> Result<Option<Vec<String>>> {
+        validate_object_id(from_tree, "changed_files_between from tree")?;
+        validate_object_id(to_tree, "changed_files_between to tree")?;
+        let mut cmd = main_git_dir_cmd(&self.main_git_dir);
+        cmd.args([
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--submodule=short",
+            from_tree,
+            to_tree,
+        ]);
+        let out = run_git_checked(cmd, "falha ao listar arquivos alterados pelo autofix")?;
+        let files = out
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        Ok(Some(files))
     }
 
     fn diff_stat(&self, tree: &str, paths: &[String]) -> Result<String> {
