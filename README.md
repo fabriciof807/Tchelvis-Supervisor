@@ -58,7 +58,8 @@ Tchelvis v2 focuses on three local-first pillars backed by a single SQLite WAL s
 
 1. **Orchestrator & Sandboxed Loops (`tchelvis orch`, `tchelvis loop`)**
    - Event-driven parent-child agent orchestration over Herdr (`hc`, default), `tmux`, or custom multiplexer terminals with zero polling and deterministic wakeups.
-   - Declarative multi-agent loops (`worker-reviewer-critic`, `spec-feature`, `planner-worker-tester-critic`, `worker-gate-review`, or custom `.loops/loops/*.toml`) running headless in a `bwrap` (or `inherited` / opt-in `none`) sandbox.
+   - Declarative multi-agent loops (`worker-reviewer`, `worker-reviewer-critic`, `planner-worker-reviewer`, `worker`, or custom `.loops/loops/*.toml`) running headless in a `bwrap` (or `inherited` / opt-in `none`) sandbox.
+   - Token- and time-efficient loop execution: tool-less `diff_only` L1 reviewers (with 1x tool fallback on low confidence or truncated diffs), transactional sandboxed `autofix` inside `gate` stages, conditional lazy `critic` stages (`on_escalate`, `[stages.when]`, `[critic].sensitive_paths`), deferred preflight for cycle 2+ escalations, and non-destructive `warn_stall_secs` silence warnings.
    - Configurable working-tree cleanliness via `dirty_tree_policy` (`ignore_paths` by default, ignoring `.loops`, `.work`, `.tickets`, `AGENTS.md`), per-project overrides in `.loops/config.toml`, `--strict`, and `--from-head`.
    - Deterministic `gate_cmds` injection into loop gate stages via `--ticket <id>` or repeatable `--gate-cmd <cmd>`.
 2. **Unified Tickets + DAG in `orch.db` (`tchelvis ticket`)**
