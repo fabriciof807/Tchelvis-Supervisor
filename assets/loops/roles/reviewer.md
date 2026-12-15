@@ -15,3 +15,5 @@ Grave os apontamentos objetivos no arquivo de saída designado (por padrão `.tc
 - Em caso de `VERDICT: RETRY` ou `VERDICT: ESCALATE`, liste cada problema em formato numerado objetivo:
   `1. arquivo:linha — problema — correção esperada (ou motivo do bloqueio)`
 - Se este estágio for um portão de veredito (`verdict_gate`), encerre o arquivo com uma linha única de resumo seguida na última linha não vazia exatamente por `VERDICT: PASS`, `VERDICT: RETRY` ou `VERDICT: ESCALATE`.
+- Imediatamente acima de `VERDICT:` escreva `CONFIDENCE: HIGH` ou `CONFIDENCE: LOW` (use `LOW` quando o diff estiver truncado ou faltar contexto).
+- Em estágios `diff_only`, responda diretamente em texto no stdout, sem usar ferramentas e sem gravar arquivos; o contrato inline do prompt prevalece sobre estas instruções.

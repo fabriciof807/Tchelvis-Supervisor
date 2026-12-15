@@ -106,7 +106,7 @@ fn read_artifact_safe(dir: &Path, name: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn parse_cycle_artifact(name: &str) -> Option<(u32, u32, &str)> {
+pub(crate) fn parse_cycle_artifact(name: &str) -> Option<(u32, u32, &str)> {
     let rest = name.strip_prefix('c')?;
     let (cycle_str, after_cycle) = rest.split_once('-')?;
     let cycle: u32 = cycle_str.parse().ok()?;

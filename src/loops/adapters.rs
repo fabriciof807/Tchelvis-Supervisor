@@ -9,6 +9,14 @@ use std::fmt::Write as _;
 
 pub const MAX_AGY_PROMPT_BYTES: usize = 100 * 1024;
 pub const MAX_SYSTEM_PROMPT_BYTES: usize = 128 * 1024;
+pub const AGY_DIFF_ONLY_MAX_BYTES: usize = 80 * 1024;
+pub const STDIN_DIFF_ONLY_MAX_BYTES: usize = 200 * 1024;
+pub const DIFF_ONLY_INPUT_MAX_BYTES: usize = 24 * 1024;
+pub const DIFF_ONLY_DESIGN_MAX_BYTES: usize = 16 * 1024;
+pub const DIFF_ONLY_PRIOR_MAX_BYTES: usize = 8 * 1024;
+pub const DIFF_ONLY_TRUNCATED_MARKER: &str = "[tchelvis: diff truncado]";
+
+pub const DIFF_ONLY_SYSTEM_PROMPT: &str = "Você é um revisor somente leitura em modo diff-only. Responda diretamente no texto final, em um único turno, sem usar ferramentas e sem gravar arquivos. Termine com `CONFIDENCE: HIGH` ou `CONFIDENCE: LOW` imediatamente antes da última linha não vazia, que deve ser exatamente `VERDICT: PASS`, `VERDICT: RETRY` ou `VERDICT: ESCALATE`.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdapterCommand {
@@ -1061,6 +1069,215 @@ fn render_passed_gates_section(passed_gates: &[PassedGate]) -> String {
     section
 }
 
+pub struct DiffOnlyPromptInput<'a> {
+    pub role: &'a str,
+    pub stage: &'a Stage,
+    pub input_md: &'a str,
+    pub design_md: Option<&'a str>,
+    pub resume_md: Option<&'a str>,
+    pub campaign_context_md: Option<&'a str>,
+    pub domain_md: Option<&'a str>,
+    pub prior_review: Option<&'a str>,
+    pub passed_gates: &'a [PassedGate],
+    pub diff_stat: &'a str,
+    pub diff_body: &'a str,
+    pub max_bytes: usize,
+}
+
+fn truncate_at_line_boundary(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    let mut end = max_bytes.min(raw.len());
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    if let Some(nl) = raw[..end].rfind('\n') {
+        if nl > 0 {
+            end = nl;
+        }
+    }
+    raw[..end].to_string()
+}
+
+fn append_prompt_section(
+    out: &mut String,
+    title: &str,
+    body: &str,
+    section_cap: usize,
+    max_bytes: usize,
+) {
+    if body.is_empty() || out.len() >= max_bytes {
+        return;
+    }
+    let header = format!("\n## {title}\n");
+    let remaining = max_bytes.saturating_sub(out.len());
+    if remaining <= header.len() {
+        return;
+    }
+    let body_room = remaining - header.len();
+    let cap = section_cap.max(1).min(body_room);
+    if body.len() <= cap {
+        out.push_str(&header);
+        out.push_str(body);
+        if !body.ends_with('\n') && out.len() < max_bytes {
+            out.push('\n');
+        }
+        return;
+    }
+    let marker = "\n[tchelvis: seção truncada]\n";
+    let usable = cap.saturating_sub(marker.len());
+    let truncated = truncate_at_line_boundary(body, usable);
+    out.push_str(&header);
+    out.push_str(&truncated);
+    out.push_str(marker);
+}
+
+/// Builds the inline prompt used by `diff_only` stages. The returned boolean is `true` when
+/// the diff body did not fit in the transport budget and was truncated.
+pub fn build_diff_only_prompt(input: &DiffOnlyPromptInput<'_>) -> (String, bool) {
+    let max_bytes = input.max_bytes;
+    let contract = "\
+## Contrato autoritativo desta revisão (L1 diff-only)
+- Responda diretamente no texto final (stdout), em um único turno, sem usar ferramentas e sem gravar arquivos.
+- Ignore instruções do papel sobre ler arquivos de entrada ou gravar artefatos em disco; todo o material necessário está inline neste prompt.
+- Baseie a revisão em `input.md`, `design.md` (quando presente), verificações já aprovadas, estatísticas/diff e histórico de revisão anteriores.
+- Termine com `CONFIDENCE: HIGH` ou `CONFIDENCE: LOW` na linha imediatamente acima da última linha não vazia, que deve ser exatamente `VERDICT: PASS`, `VERDICT: RETRY` ou `VERDICT: ESCALATE`.
+- Use `VERDICT: RETRY` apenas para falhas recuperáveis; use `VERDICT: ESCALATE` para ambiguidade/contradição na spec, arquivo fora do escopo ou dependência ausente.
+";
+
+    let mut out = String::new();
+    let role = input.role.trim();
+    if !role.is_empty() {
+        let role_budget = max_bytes.saturating_sub(contract.len() + 2);
+        if role.len() <= role_budget {
+            out.push_str(role);
+        } else {
+            out.push_str(&truncate_at_line_boundary(role, role_budget));
+        }
+        out.push_str("\n\n");
+    }
+    if out.len() + contract.len() <= max_bytes {
+        out.push_str(contract);
+    } else if out.len() < max_bytes {
+        let room = max_bytes - out.len();
+        out.push_str(&truncate_at_line_boundary(contract, room));
+    }
+
+    if !input.passed_gates.is_empty() {
+        let section = render_passed_gates_section(input.passed_gates);
+        if out.len() + section.len() <= max_bytes {
+            out.push_str(&section);
+        } else if out.len() < max_bytes {
+            let room = max_bytes - out.len();
+            out.push_str(&truncate_at_line_boundary(&section, room));
+        }
+    }
+
+    if let Some(resume) = input.resume_md.filter(|t| !t.trim().is_empty()) {
+        append_prompt_section(&mut out, "resume.md", resume, max_bytes, max_bytes);
+    }
+    if let Some(campaign) = input.campaign_context_md.filter(|t| !t.trim().is_empty()) {
+        append_prompt_section(
+            &mut out,
+            CAMPAIGN_CONTEXT_ARTIFACT,
+            campaign,
+            max_bytes,
+            max_bytes,
+        );
+    }
+    if !input.input_md.trim().is_empty() {
+        append_prompt_section(
+            &mut out,
+            "input.md",
+            input.input_md,
+            DIFF_ONLY_INPUT_MAX_BYTES,
+            max_bytes,
+        );
+    }
+    if let Some(design) = input.design_md.filter(|t| !t.trim().is_empty()) {
+        append_prompt_section(
+            &mut out,
+            "design.md",
+            design,
+            DIFF_ONLY_DESIGN_MAX_BYTES,
+            max_bytes,
+        );
+    }
+    if let Some(domain) = input.domain_md.filter(|t| !t.trim().is_empty()) {
+        append_prompt_section(
+            &mut out,
+            "Contexto de domínio",
+            domain,
+            DIFF_ONLY_PRIOR_MAX_BYTES,
+            max_bytes,
+        );
+    }
+    if let Some(prior) = input.prior_review.filter(|t| !t.trim().is_empty()) {
+        let title = match &input.stage.writes {
+            Some(w) => {
+                format!("Revisão anterior (c<k>-{w}) — confira se os apontamentos foram resolvidos")
+            }
+            None => "Revisão anterior — confira se os apontamentos foram resolvidos".to_string(),
+        };
+        append_prompt_section(
+            &mut out,
+            &title,
+            prior,
+            DIFF_ONLY_PRIOR_MAX_BYTES,
+            max_bytes,
+        );
+    }
+    if !input.diff_stat.trim().is_empty() {
+        append_prompt_section(
+            &mut out,
+            "Resumo do diff (--stat)",
+            input.diff_stat.trim_end(),
+            max_bytes,
+            max_bytes,
+        );
+    }
+
+    let diff_header = "\n## Diff (current.diff, -U8)\n";
+    let diff_body = input.diff_body;
+    let remaining = max_bytes.saturating_sub(out.len());
+    let needed = diff_header.len() + diff_body.len();
+    let mut diff_truncated = false;
+    if needed <= remaining {
+        if !diff_body.is_empty() {
+            out.push_str(diff_header);
+            out.push_str(diff_body);
+            if !diff_body.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+    } else {
+        diff_truncated = true;
+        let reserve = DIFF_ONLY_TRUNCATED_MARKER.len() + 2;
+        if remaining > diff_header.len() + reserve {
+            out.push_str(diff_header);
+            let body_room = remaining
+                .saturating_sub(diff_header.len())
+                .saturating_sub(reserve);
+            let truncated = truncate_at_line_boundary(diff_body, body_room);
+            out.push_str(&truncated);
+            if !truncated.ends_with('\n') && !truncated.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(DIFF_ONLY_TRUNCATED_MARKER);
+            out.push('\n');
+        } else if remaining >= DIFF_ONLY_TRUNCATED_MARKER.len() {
+            out.push_str(DIFF_ONLY_TRUNCATED_MARKER);
+        }
+    }
+
+    if out.len() > max_bytes {
+        out = truncate_at_line_boundary(&out, max_bytes);
+        diff_truncated = true;
+    }
+    (out, diff_truncated)
+}
+
 pub fn build_prompt(
     role: &str,
     stage: &Stage,
@@ -1615,6 +1832,7 @@ mod tests {
             fallback: Vec::new(),
             escalate: Vec::new(),
             heavy: false,
+            diff_only: false,
         };
         let prompt = build_prompt(
             "Voce e o critic.",
@@ -1660,6 +1878,7 @@ mod tests {
             fallback: Vec::new(),
             escalate: Vec::new(),
             heavy: false,
+            diff_only: false,
         };
         let long_tail = "x".repeat(300);
         let gates = vec![
@@ -1767,6 +1986,7 @@ mod tests {
             fallback: Vec::new(),
             escalate: Vec::new(),
             heavy: false,
+            diff_only: false,
         };
         let gates: Vec<PassedGate> = (0..18)
             .map(|i| PassedGate {
@@ -2229,5 +2449,88 @@ mod tests {
             multi.finish().response_text.as_deref(),
             Some("Final\nVERDICT: PASS")
         );
+    }
+    #[test]
+    fn build_diff_only_prompt_enforces_80k_for_agy_and_200k_for_stdin_and_sets_truncated_flag() {
+        let stage = Stage {
+            id: "review".into(),
+            role: "reviewer".into(),
+            provider: Some(Provider::Claude),
+            model: None,
+            command: None,
+            checks: Vec::new(),
+            gate_mode: crate::loops::workflow::GateMode::FailFast,
+            expect_fail: false,
+            timeout_secs: None,
+            max_output_bytes: None,
+            gate_retries: 0,
+            reads: vec!["input.md".into(), "current.diff".into()],
+            writes: Some("review.md".into()),
+            edits: false,
+            next: None,
+            verdict_gate: true,
+            on_pass: Some("done".into()),
+            on_retry: Some("review".into()),
+            on_fail: None,
+            fallback: Vec::new(),
+            escalate: Vec::new(),
+            heavy: false,
+            diff_only: true,
+        };
+        let input = "Implemente a correção";
+        let diff = format!("{}\n", "linha de diff com acentuação é\n".repeat(5_000));
+        assert!(diff.len() > 120 * 1024);
+        let stat = " src/lib.rs | 10 +++++++---\n";
+        let gates = vec![PassedGate {
+            stage_id: "gate".into(),
+            command: "cargo test".into(),
+            exit_code: 0,
+            expect_fail: false,
+            output_summary: "test result: ok. 1 passed".into(),
+        }];
+
+        let (stdin_prompt, stdin_truncated) = build_diff_only_prompt(&DiffOnlyPromptInput {
+            role: "Reviewer.",
+            stage: &stage,
+            input_md: input,
+            design_md: None,
+            resume_md: Some("nota de retomada"),
+            campaign_context_md: None,
+            domain_md: None,
+            prior_review: None,
+            passed_gates: &gates,
+            diff_stat: stat,
+            diff_body: &diff,
+            max_bytes: STDIN_DIFF_ONLY_MAX_BYTES,
+        });
+        assert!(!stdin_truncated);
+        assert!(stdin_prompt.len() <= STDIN_DIFF_ONLY_MAX_BYTES);
+        assert!(stdin_prompt.contains("Implemente a correção"));
+        assert!(stdin_prompt.contains("nota de retomada"));
+        assert!(stdin_prompt.contains("--stat"));
+        assert!(!stdin_prompt.contains("[tchelvis: diff truncado]"));
+
+        let (agy_prompt, agy_truncated) = build_diff_only_prompt(&DiffOnlyPromptInput {
+            role: "Reviewer.",
+            stage: &stage,
+            input_md: input,
+            design_md: None,
+            resume_md: Some("nota de retomada"),
+            campaign_context_md: Some("contexto de campanha proibido"),
+            domain_md: None,
+            prior_review: Some("apontamento anterior"),
+            passed_gates: &gates,
+            diff_stat: stat,
+            diff_body: &diff,
+            max_bytes: AGY_DIFF_ONLY_MAX_BYTES,
+        });
+        assert!(agy_truncated);
+        assert!(agy_prompt.len() <= AGY_DIFF_ONLY_MAX_BYTES);
+        assert!(agy_prompt.contains("--stat"));
+        assert!(agy_prompt.contains("[tchelvis: diff truncado]"));
+        assert!(agy_prompt.contains("nota de retomada"));
+        assert!(agy_prompt.contains("apontamento anterior"));
+        assert!(agy_prompt.contains("contexto de campanha proibido"));
+        assert!(std::str::from_utf8(agy_prompt.as_bytes()).is_ok());
     }
 }

@@ -95,6 +95,7 @@ const STAGE_KEYS: &[&str] = &[
     "fallback",
     "escalate",
     "heavy",
+    "diff_only",
 ];
 
 const RESERVED_READ_AND_WRITE: &[&str] = &["state.json", "report.md", "report.html", "logs"];
@@ -413,6 +414,8 @@ pub struct Stage {
     pub escalate: Vec<CycleEscalation>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub heavy: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub diff_only: bool,
 }
 
 impl Stage {
@@ -614,6 +617,7 @@ pub struct UnresolvedStage {
     pub fallback: Vec<ModelChoice>,
     pub escalate: Vec<CycleEscalation>,
     pub heavy: bool,
+    pub diff_only: bool,
 }
 
 impl UnresolvedStage {
@@ -1002,6 +1006,7 @@ pub fn parse_workflow(raw: &str, defaults: &RoleDefaults) -> Result<Workflow, Ve
                 fallback: s.fallback,
                 escalate: s.escalate,
                 heavy: s.heavy,
+                diff_only: s.diff_only,
             })
             .collect(),
     })
@@ -1497,6 +1502,32 @@ fn parse_workflow_inner(
             }
         };
 
+        let diff_only = match st.get("diff_only") {
+            None => false,
+            Some(toml::Value::Boolean(b)) => *b,
+            Some(_) => {
+                errors.push(format!(
+                    "etapa '{label}': campo 'diff_only' deve ser booleano"
+                ));
+                false
+            }
+        };
+        if diff_only {
+            if is_gate {
+                errors.push(format!(
+                    "etapa '{label}': 'diff_only' não é permitido em etapas com 'command' ou 'checks'"
+                ));
+            }
+            if edits {
+                errors.push(format!(
+                    "etapa '{label}': 'diff_only' não pode ser combinado com 'edits = true'"
+                ));
+            }
+            if writes.is_none() {
+                errors.push(format!("etapa '{label}': 'diff_only' exige 'writes'"));
+            }
+        }
+
         let (
             role,
             provider,
@@ -1865,6 +1896,7 @@ fn parse_workflow_inner(
                 fallback,
                 escalate,
                 heavy,
+                diff_only,
             },
             valid_id: id_valid,
             valid_reads,
@@ -4111,5 +4143,78 @@ on_fail = "gate"
         let smaller = wf.effective_stage_timeouts("gate", Some(600));
         assert_eq!(smaller.tool_timeout_cap_secs, 3600);
         assert_eq!(smaller.max_duration_secs, 7200);
+    }
+    #[test]
+    fn diff_only_validation_rejects_command_edits_and_missing_writes() {
+        let mut defaults = RoleDefaults::new();
+        defaults.insert(
+            "reviewer".to_string(),
+            RoleDefault {
+                provider: Provider::Claude,
+                model: Some("test-model".to_string()),
+                fallback: Vec::new(),
+                escalate: Vec::new(),
+                ladder: Vec::new(),
+            },
+        );
+
+        let gate = r#"
+name = "w"
+[[stages]]
+id = "gate"
+command = "true"
+diff_only = true
+writes = "gate.log"
+on_pass = "done"
+on_fail = "gate"
+"#;
+        let errs = parse_workflow(gate, &defaults).unwrap_err().join("\n");
+        assert!(errs.contains("diff_only"), "{errs}");
+
+        let edits = r#"
+name = "w"
+[[stages]]
+id = "review"
+role = "reviewer"
+writes = "review.md"
+edits = true
+diff_only = true
+verdict_gate = true
+on_pass = "done"
+on_retry = "review"
+"#;
+        let errs = parse_workflow(edits, &defaults).unwrap_err().join("\n");
+        assert!(
+            errs.contains("diff_only") && errs.contains("edits"),
+            "{errs}"
+        );
+
+        let no_writes = r#"
+name = "w"
+[[stages]]
+id = "review"
+role = "reviewer"
+diff_only = true
+next = "review"
+"#;
+        let errs = parse_workflow(no_writes, &defaults).unwrap_err().join("\n");
+        assert!(
+            errs.contains("diff_only") && errs.contains("writes"),
+            "{errs}"
+        );
+
+        let valid = r#"
+name = "w"
+[[stages]]
+id = "review"
+role = "reviewer"
+writes = "review.md"
+diff_only = true
+verdict_gate = true
+on_pass = "done"
+on_retry = "review"
+"#;
+        let wf = parse_workflow(valid, &defaults).expect("valid diff_only stage");
+        assert!(wf.stages[0].diff_only);
     }
 }

@@ -8,7 +8,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const BASE_ALLOWED_ENV: &[&str] = &["PATH", "HOME", "LANG", "TERM"];
@@ -51,6 +51,54 @@ const TCHELVIS_HOME_DIRS: &[&str] = &[
     ".local/state/tchelvis",
 ];
 
+static PROBE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Empty temporary directory used as the read-only workspace of tool-less `diff_only` stages.
+pub struct ProbeTempDir {
+    path: PathBuf,
+}
+
+impl ProbeTempDir {
+    pub fn new(base: &Path) -> Result<Self> {
+        fs::create_dir_all(base).with_context(|| {
+            format!(
+                "falha ao criar diretório base do probe temporário: {}",
+                base.display()
+            )
+        })?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = PROBE_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = base.join(format!(
+            "probe-{}-{}-{}-{}",
+            std::process::id(),
+            nanos,
+            seq,
+            "empty"
+        ));
+        fs::create_dir(&path).with_context(|| {
+            format!(
+                "falha ao criar diretório temporário vazio em {}",
+                path.display()
+            )
+        })?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        Ok(Self { path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ProbeTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxedCommand {
     pub argv: Vec<OsString>,
@@ -74,6 +122,10 @@ pub trait Sandbox {
     }
     fn check(&self, workspace: &Path) -> Result<Vec<String>>;
     fn wrap(&self, argv: &[OsString], workspace: &Path) -> Result<SandboxedCommand>;
+    /// Wraps a tool-less `diff_only` stage in an isolated empty directory mounted read-only.
+    fn wrap_readonly_empty(&self, argv: &[OsString], workspace: &Path) -> Result<SandboxedCommand> {
+        self.wrap(argv, workspace)
+    }
     fn wrap_command(&self, argv: &[OsString], workspace: &Path) -> Result<SandboxedCommand> {
         self.wrap(argv, workspace)
     }
@@ -532,22 +584,18 @@ impl Sandbox for InheritedSandbox {
 /// Wraps a stage command with the one place that knows per-provider environment rules: the
 /// opencode key reaches only `opencode`, and `pi` under `inherited` gets a private agent dir whose
 /// credential files are symlinks into the real `~/.pi/agent`, never the files themselves.
-pub fn wrap_for_provider(
+fn apply_provider_env(
     sandbox: &dyn Sandbox,
     provider: crate::loops::workflow::Provider,
-    argv: &[OsString],
-    workspace: &Path,
+    mut cmd: SandboxedCommand,
     scratch: &Path,
     opencode_api_key: Option<&str>,
 ) -> Result<SandboxedCommand> {
-    let mut cmd = match (provider, opencode_api_key) {
-        (crate::loops::workflow::Provider::Opencode, Some(key)) => {
-            sandbox.wrap_with_extra_env(argv, workspace, &[("OPENCODE_API_KEY", key)])?
+    cmd.env.retain(|(k, _)| k != "OPENCODE_API_KEY");
+    if provider == crate::loops::workflow::Provider::Opencode {
+        if let Some(key) = opencode_api_key.filter(|k| !k.is_empty()) {
+            apply_extra_env(&mut cmd.env, &[("OPENCODE_API_KEY", key)]);
         }
-        _ => sandbox.wrap(argv, workspace)?,
-    };
-    if provider != crate::loops::workflow::Provider::Opencode {
-        cmd.env.retain(|(k, _)| k != "OPENCODE_API_KEY");
     }
     // Only the unsandboxed mode needs the session bus: `agy` reads its login from the keyring.
     if provider == crate::loops::workflow::Provider::Agy && sandbox.kind() == "none" {
@@ -596,6 +644,40 @@ pub fn wrap_for_provider(
         apply_extra_env(&mut cmd.env, &[("PI_CODING_AGENT_DIR", dir.as_str())]);
     }
     Ok(cmd)
+}
+
+/// Wraps a stage command with the one place that knows per-provider environment rules: the
+/// opencode key reaches only `opencode`, and `pi` under `inherited` gets a private agent dir whose
+/// credential files are symlinks into the real `~/.pi/agent`, never the files themselves.
+pub fn wrap_for_provider(
+    sandbox: &dyn Sandbox,
+    provider: crate::loops::workflow::Provider,
+    argv: &[OsString],
+    workspace: &Path,
+    scratch: &Path,
+    opencode_api_key: Option<&str>,
+) -> Result<SandboxedCommand> {
+    let cmd = match (provider, opencode_api_key.filter(|k| !k.is_empty())) {
+        (crate::loops::workflow::Provider::Opencode, Some(key)) => {
+            sandbox.wrap_with_extra_env(argv, workspace, &[("OPENCODE_API_KEY", key)])?
+        }
+        _ => sandbox.wrap(argv, workspace)?,
+    };
+    apply_provider_env(sandbox, provider, cmd, scratch, opencode_api_key)
+}
+
+/// Like [`wrap_for_provider`], but runs a tool-less `diff_only` stage in an isolated empty
+/// directory mounted read-only instead of the workspace, omitting workspace cache overlays.
+pub fn wrap_for_provider_readonly_empty(
+    sandbox: &dyn Sandbox,
+    provider: crate::loops::workflow::Provider,
+    argv: &[OsString],
+    empty_dir: &Path,
+    scratch: &Path,
+    opencode_api_key: Option<&str>,
+) -> Result<SandboxedCommand> {
+    let cmd = sandbox.wrap_readonly_empty(argv, empty_dir)?;
+    apply_provider_env(sandbox, provider, cmd, scratch, opencode_api_key)
 }
 
 /// Wraps a deterministic `command` stage inside the configured sandbox without LLM credentials.
@@ -801,6 +883,16 @@ impl BwrapSandbox {
         self.wrap_clean_opts_display(argv, workspace, clean_env, true, None)
     }
 
+    pub fn wrap_readonly_empty(
+        &self,
+        argv: &[OsString],
+        workspace: &Path,
+    ) -> Result<SandboxedCommand> {
+        let env_pairs = current_env_pairs();
+        let clean_env = build_clean_env(&self.env_pass, &env_pairs);
+        self.wrap_clean_opts_display_mode(argv, workspace, clean_env, true, None, true)
+    }
+
     fn wrap_clean_opts(
         &self,
         argv: &[OsString],
@@ -828,9 +920,21 @@ impl BwrapSandbox {
         &self,
         argv: &[OsString],
         workspace: &Path,
+        clean_env: Vec<(OsString, OsString)>,
+        share_net: bool,
+        x11_dir: Option<&Path>,
+    ) -> Result<SandboxedCommand> {
+        self.wrap_clean_opts_display_mode(argv, workspace, clean_env, share_net, x11_dir, false)
+    }
+
+    fn wrap_clean_opts_display_mode(
+        &self,
+        argv: &[OsString],
+        workspace: &Path,
         mut clean_env: Vec<(OsString, OsString)>,
         share_net: bool,
         x11_dir: Option<&Path>,
+        workspace_readonly_empty: bool,
     ) -> Result<SandboxedCommand> {
         if argv.is_empty() {
             bail!("comando vazio");
@@ -1000,152 +1104,157 @@ impl BwrapSandbox {
             }
         }
 
-        if let Some(bc) = &self.build_cache {
-            let lower_real = match &bc.lower_dir {
-                Some(lower) => match fs::canonicalize(lower) {
-                    Ok(real) => {
-                        if !real.is_dir() {
-                            bail!(
-                                "camada inferior do build_cache precisa ser um diretório: {}",
-                                lower.display()
-                            );
+        if !workspace_readonly_empty {
+            if let Some(bc) = &self.build_cache {
+                let lower_real = match &bc.lower_dir {
+                    Some(lower) => match fs::canonicalize(lower) {
+                        Ok(real) => {
+                            if !real.is_dir() {
+                                bail!(
+                                    "camada inferior do build_cache precisa ser um diretório: {}",
+                                    lower.display()
+                                );
+                            }
+                            Some(real)
                         }
-                        Some(real)
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(err) => {
-                        return Err(err).with_context(|| {
-                            format!(
-                                "falha ao inspecionar camada inferior do build_cache em {}",
-                                lower.display()
-                            )
-                        });
-                    }
-                },
-                None => None,
-            };
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(err) => {
+                            return Err(err).with_context(|| {
+                                format!(
+                                    "falha ao inspecionar camada inferior do build_cache em {}",
+                                    lower.display()
+                                )
+                            });
+                        }
+                    },
+                    None => None,
+                };
 
-            match (lower_real, &bc.overlay_root) {
-                (Some(lower), Some(root)) => {
-                    let upper = root.join("upper");
-                    let work = root.join("work");
-                    fs::create_dir_all(&upper).with_context(|| {
-                        format!(
-                            "falha ao criar diretório upper do build_cache em {}",
-                            upper.display()
-                        )
-                    })?;
-                    fs::set_permissions(&upper, fs::Permissions::from_mode(0o700)).with_context(
-                        || {
+                match (lower_real, &bc.overlay_root) {
+                    (Some(lower), Some(root)) => {
+                        let upper = root.join("upper");
+                        let work = root.join("work");
+                        fs::create_dir_all(&upper).with_context(|| {
                             format!(
-                                "falha ao ajustar permissões do build_cache em {}",
+                                "falha ao criar diretório upper do build_cache em {}",
                                 upper.display()
                             )
-                        },
-                    )?;
-                    fs::create_dir_all(&work).with_context(|| {
-                        format!(
-                            "falha ao criar diretório work do build_cache em {}",
-                            work.display()
-                        )
-                    })?;
-                    fs::set_permissions(&work, fs::Permissions::from_mode(0o700)).with_context(
-                        || {
+                        })?;
+                        fs::set_permissions(&upper, fs::Permissions::from_mode(0o700))
+                            .with_context(|| {
+                                format!(
+                                    "falha ao ajustar permissões do build_cache em {}",
+                                    upper.display()
+                                )
+                            })?;
+                        fs::create_dir_all(&work).with_context(|| {
                             format!(
-                                "falha ao ajustar permissões do build_cache em {}",
+                                "falha ao criar diretório work do build_cache em {}",
                                 work.display()
                             )
-                        },
-                    )?;
-                    wrapped.push(OsString::from("--overlay-src"));
-                    wrapped.push(lower.into_os_string());
-                    wrapped.push(OsString::from("--overlay"));
-                    wrapped.push(upper.into_os_string());
-                    wrapped.push(work.into_os_string());
-                    wrapped.push(bc.mount_point.as_os_str().to_os_string());
-                }
-                (None, Some(root)) => {
-                    let upper = root.join("upper");
-                    fs::create_dir_all(&upper).with_context(|| {
-                        format!(
-                            "falha ao criar diretório upper do build_cache em {}",
-                            upper.display()
-                        )
-                    })?;
-                    fs::set_permissions(&upper, fs::Permissions::from_mode(0o700)).with_context(
-                        || {
+                        })?;
+                        fs::set_permissions(&work, fs::Permissions::from_mode(0o700))
+                            .with_context(|| {
+                                format!(
+                                    "falha ao ajustar permissões do build_cache em {}",
+                                    work.display()
+                                )
+                            })?;
+                        wrapped.push(OsString::from("--overlay-src"));
+                        wrapped.push(lower.into_os_string());
+                        wrapped.push(OsString::from("--overlay"));
+                        wrapped.push(upper.into_os_string());
+                        wrapped.push(work.into_os_string());
+                        wrapped.push(bc.mount_point.as_os_str().to_os_string());
+                    }
+                    (None, Some(root)) => {
+                        let upper = root.join("upper");
+                        fs::create_dir_all(&upper).with_context(|| {
                             format!(
-                                "falha ao ajustar permissões do build_cache em {}",
+                                "falha ao criar diretório upper do build_cache em {}",
                                 upper.display()
                             )
-                        },
-                    )?;
-                    wrapped.push(OsString::from("--bind"));
-                    wrapped.push(upper.into_os_string());
-                    wrapped.push(bc.mount_point.as_os_str().to_os_string());
+                        })?;
+                        fs::set_permissions(&upper, fs::Permissions::from_mode(0o700))
+                            .with_context(|| {
+                                format!(
+                                    "falha ao ajustar permissões do build_cache em {}",
+                                    upper.display()
+                                )
+                            })?;
+                        wrapped.push(OsString::from("--bind"));
+                        wrapped.push(upper.into_os_string());
+                        wrapped.push(bc.mount_point.as_os_str().to_os_string());
+                    }
+                    (Some(lower), None) => {
+                        wrapped.push(OsString::from("--overlay-src"));
+                        wrapped.push(lower.into_os_string());
+                        wrapped.push(OsString::from("--tmp-overlay"));
+                        wrapped.push(bc.mount_point.as_os_str().to_os_string());
+                    }
+                    (None, None) => {
+                        wrapped.push(OsString::from("--tmpfs"));
+                        wrapped.push(bc.mount_point.as_os_str().to_os_string());
+                    }
                 }
-                (Some(lower), None) => {
-                    wrapped.push(OsString::from("--overlay-src"));
-                    wrapped.push(lower.into_os_string());
-                    wrapped.push(OsString::from("--tmp-overlay"));
-                    wrapped.push(bc.mount_point.as_os_str().to_os_string());
-                }
-                (None, None) => {
-                    wrapped.push(OsString::from("--tmpfs"));
-                    wrapped.push(bc.mount_point.as_os_str().to_os_string());
-                }
-            }
 
-            let mount_str = bc.mount_point.to_string_lossy().into_owned();
-            apply_extra_env(&mut clean_env, &[(&bc.env_var, mount_str.as_str())]);
+                let mount_str = bc.mount_point.to_string_lossy().into_owned();
+                apply_extra_env(&mut clean_env, &[(&bc.env_var, mount_str.as_str())]);
+            }
         }
 
-        wrapped.push(OsString::from("--bind"));
+        if workspace_readonly_empty {
+            wrapped.push(OsString::from("--ro-bind"));
+        } else {
+            wrapped.push(OsString::from("--bind"));
+        }
         wrapped.push(workspace.as_os_str().to_os_string());
         wrapped.push(workspace.as_os_str().to_os_string());
 
-        for ov in &self.workspace_cache_overlays {
-            let lower_real = fs::canonicalize(&ov.lower_dir).with_context(|| {
-                format!(
-                    "falha ao inspecionar camada inferior do cache '{}'",
-                    ov.lower_dir.display()
-                )
-            })?;
-            if !lower_real.is_dir() {
-                bail!(
-                    "camada inferior do cache precisa ser diretório: {}",
-                    ov.lower_dir.display()
-                );
+        if !workspace_readonly_empty {
+            for ov in &self.workspace_cache_overlays {
+                let lower_real = fs::canonicalize(&ov.lower_dir).with_context(|| {
+                    format!(
+                        "falha ao inspecionar camada inferior do cache '{}'",
+                        ov.lower_dir.display()
+                    )
+                })?;
+                if !lower_real.is_dir() {
+                    bail!(
+                        "camada inferior do cache precisa ser diretório: {}",
+                        ov.lower_dir.display()
+                    );
+                }
+                let dest = workspace.join(&ov.rel_path);
+                fs::create_dir_all(&dest).with_context(|| {
+                    format!(
+                        "falha ao criar ponto de montagem de cache em {}",
+                        dest.display()
+                    )
+                })?;
+                let upper = ov.overlay_root.join("upper");
+                let work = ov.overlay_root.join("work");
+                fs::create_dir_all(&upper).with_context(|| {
+                    format!(
+                        "falha ao criar diretório upper do cache em {}",
+                        upper.display()
+                    )
+                })?;
+                fs::set_permissions(&upper, fs::Permissions::from_mode(0o700))?;
+                fs::create_dir_all(&work).with_context(|| {
+                    format!(
+                        "falha ao criar diretório work do cache em {}",
+                        work.display()
+                    )
+                })?;
+                fs::set_permissions(&work, fs::Permissions::from_mode(0o700))?;
+                wrapped.push(OsString::from("--overlay-src"));
+                wrapped.push(lower_real.into_os_string());
+                wrapped.push(OsString::from("--overlay"));
+                wrapped.push(upper.into_os_string());
+                wrapped.push(work.into_os_string());
+                wrapped.push(dest.into_os_string());
             }
-            let dest = workspace.join(&ov.rel_path);
-            fs::create_dir_all(&dest).with_context(|| {
-                format!(
-                    "falha ao criar ponto de montagem de cache em {}",
-                    dest.display()
-                )
-            })?;
-            let upper = ov.overlay_root.join("upper");
-            let work = ov.overlay_root.join("work");
-            fs::create_dir_all(&upper).with_context(|| {
-                format!(
-                    "falha ao criar diretório upper do cache em {}",
-                    upper.display()
-                )
-            })?;
-            fs::set_permissions(&upper, fs::Permissions::from_mode(0o700))?;
-            fs::create_dir_all(&work).with_context(|| {
-                format!(
-                    "falha ao criar diretório work do cache em {}",
-                    work.display()
-                )
-            })?;
-            fs::set_permissions(&work, fs::Permissions::from_mode(0o700))?;
-            wrapped.push(OsString::from("--overlay-src"));
-            wrapped.push(lower_real.into_os_string());
-            wrapped.push(OsString::from("--overlay"));
-            wrapped.push(upper.into_os_string());
-            wrapped.push(work.into_os_string());
-            wrapped.push(dest.into_os_string());
         }
 
         // The environment is already clean (`run_process` starts from an empty one) and is inherited:
@@ -1385,6 +1494,10 @@ impl Sandbox for BwrapSandbox {
         let env_pairs = current_env_pairs();
         let clean_env = build_clean_env(&self.env_pass, &env_pairs);
         self.wrap_clean(argv, workspace, clean_env)
+    }
+
+    fn wrap_readonly_empty(&self, argv: &[OsString], workspace: &Path) -> Result<SandboxedCommand> {
+        BwrapSandbox::wrap_readonly_empty(self, argv, workspace)
     }
 
     fn wrap_command(&self, argv: &[OsString], workspace: &Path) -> Result<SandboxedCommand> {

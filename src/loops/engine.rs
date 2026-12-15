@@ -1,9 +1,11 @@
 use crate::loops::adapters::{
-    build_prompt, command as adapter_command, summarize_gate_output, AdapterResult, EventParser,
-    PassedGate,
+    build_diff_only_prompt, build_prompt, command as adapter_command, command_with_options,
+    summarize_gate_output, AdapterResult, CommandOptions, DiffOnlyPromptInput, EventParser,
+    PassedGate, AGY_DIFF_ONLY_MAX_BYTES, DIFF_ONLY_SYSTEM_PROMPT, STDIN_DIFF_ONLY_MAX_BYTES,
 };
 use crate::loops::artifacts::{
-    collect_output, prepare_exchange, CAMPAIGN_CONTEXT_ARTIFACT, EXCHANGE_DIR, OUT_DIR,
+    collect_output, prepare_exchange, CAMPAIGN_CONTEXT_ARTIFACT, EXCHANGE_DIR, MAX_ARTIFACT_BYTES,
+    OUT_DIR,
 };
 use crate::loops::disk::{check_min_free_disk, DiskSpaceProbe};
 use crate::loops::heavy_queue::{AcquireOutcome, HeavyQueue};
@@ -12,14 +14,17 @@ use crate::loops::interactive::{
     InteractiveEvent, InteractiveIo, InteractivePoll, InteractiveSession,
 };
 use crate::loops::models::ModelSource;
-use crate::loops::preflight::ProbeRecord;
+use crate::loops::preflight::{ProbeRecord, ProbeTempDir};
 use crate::loops::process::{
     run_process_with_budget, Clock, DeadlineAction, Limits, Outcome, StopSnapshot,
     ToolExtensionTracker, ToolTimeoutBudget, ToolWatch, DEFAULT_CPU_DELTA_THRESHOLD_MS,
 };
-use crate::loops::report::{render_report_with_secrets, sanitize_multiline};
+use crate::loops::report::{parse_cycle_artifact, render_report_with_secrets, sanitize_multiline};
 use crate::loops::routing::RoutingNotice;
-use crate::loops::sandbox::{wrap_for_command, wrap_for_provider, Sandbox, SandboxedCommand};
+use crate::loops::sandbox::{
+    wrap_for_command, wrap_for_provider, wrap_for_provider_readonly_empty, Sandbox,
+    SandboxedCommand,
+};
 use crate::loops::smoke::{self, SmokeRequest, SmokeResult};
 use crate::loops::state::{
     redact_loop_text, sanitize_single_line, save_state, ActiveStage, CallerInfo, Execution,
@@ -27,7 +32,9 @@ use crate::loops::state::{
     StopLimit, StopProcess, ToolSignal, ToolSilence, ToolSource, Usage, LOOP_STATE_SCHEMA_VERSION,
 };
 use crate::loops::usage_report::write_usage_report;
-use crate::loops::verdict::{parse_verdict, summary_line, MAX_SUMMARY_CHARS};
+use crate::loops::verdict::{
+    parse_confidence, parse_verdict, summary_line, Confidence, MAX_SUMMARY_CHARS,
+};
 use crate::loops::workflow::{
     format_duration_secs, EffectiveStageTimeouts, GateMode, ModelChoice, Provider, Stage, Workflow,
     DEFAULT_COMMAND_ARTIFACT_BYTES,
@@ -118,15 +125,55 @@ impl Default for StageResult {
 
 /// Run-level input artifacts injected into every stage regardless of its declared `reads`.
 /// Resume notes and the feature's shared context always travel with the run.
+#[allow(dead_code)]
 pub(crate) fn run_level_reads(run_dir: &Path) -> Vec<(String, PathBuf)> {
+    collect_run_level_reads(run_dir, false)
+}
+
+/// Run-level reads for a specific stage: `resume.md` always travels; `campaign-context.md` is
+/// omitted for `diff_only` stages unless explicitly declared in `stage.reads`.
+pub fn run_level_reads_for_stage(run_dir: &Path, stage: &Stage) -> Vec<(String, PathBuf)> {
+    let omit_campaign =
+        stage.diff_only && !stage.reads.iter().any(|r| r == CAMPAIGN_CONTEXT_ARTIFACT);
+    collect_run_level_reads(run_dir, omit_campaign)
+}
+
+fn collect_run_level_reads(run_dir: &Path, omit_campaign: bool) -> Vec<(String, PathBuf)> {
     let mut reads = Vec::new();
-    for name in ["resume.md", CAMPAIGN_CONTEXT_ARTIFACT] {
+    let names: &[&str] = if omit_campaign {
+        &["resume.md"]
+    } else {
+        &["resume.md", CAMPAIGN_CONTEXT_ARTIFACT]
+    };
+    for name in names {
         let path = run_dir.join(name);
         if path.is_file() {
             reads.push((name.to_string(), path));
         }
     }
     reads
+}
+
+fn latest_archived_artifact(run_dir: &Path, writes: &str) -> Option<String> {
+    let entries = fs::read_dir(run_dir).ok()?;
+    let mut best: Option<(u32, u32, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some((cycle, gate_retry, artifact)) = parse_cycle_artifact(&name) else {
+            continue;
+        };
+        if artifact != writes {
+            continue;
+        }
+        let key = (cycle, gate_retry);
+        if best
+            .as_ref()
+            .is_none_or(|(best_cycle, best_gate, _)| key > (*best_cycle, *best_gate))
+        {
+            best = Some((cycle, gate_retry, entry.path()));
+        }
+    }
+    best.and_then(|(_, _, path)| fs::read_to_string(path).ok())
 }
 
 pub struct StageRequest<'a> {
@@ -140,6 +187,8 @@ pub struct StageRequest<'a> {
     pub choice: Option<ModelChoice>,
     pub workspace: &'a Path,
     pub prompt: &'a str,
+    /// True while a `diff_only` stage runs with its inline L1 prompt.
+    pub diff_only_active: bool,
     pub log_path: &'a Path,
     pub limits: Limits,
     pub tool_stall: Duration,
@@ -773,7 +822,8 @@ impl<'a> ProcessStageRunner<'a> {
         });
         let provider = choice.provider;
 
-        if self.execution_mode.is_interactive() {
+        // `diff_only` is always one-shot headless, even when the run is in interactive mode.
+        if self.execution_mode.is_interactive() && !req.stage.diff_only {
             let secrets = self.extra_secrets.clone();
             let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
             return self.run_interactive_stage(
@@ -785,8 +835,22 @@ impl<'a> ProcessStageRunner<'a> {
             );
         }
         let extra_refs: Vec<&str> = self.extra_secrets.iter().map(|s| s.as_str()).collect();
+        let toolless_diff_only =
+            req.diff_only_active && matches!(provider, Provider::Claude | Provider::Pi);
 
-        let cmd = match adapter_command(provider, choice.model.as_deref(), req.prompt) {
+        let cmd = match if toolless_diff_only {
+            command_with_options(
+                provider,
+                choice.model.as_deref(),
+                req.prompt,
+                CommandOptions {
+                    no_tools: true,
+                    system_prompt: Some(DIFF_ONLY_SYSTEM_PROMPT),
+                },
+            )
+        } else {
+            adapter_command(provider, choice.model.as_deref(), req.prompt)
+        } {
             Ok(c) => c,
             Err(e) => {
                 return StageResult {
@@ -800,15 +864,67 @@ impl<'a> ProcessStageRunner<'a> {
             }
         };
 
-        let sandboxed = match wrap_for_provider(
-            self.sandbox,
-            provider,
-            &cmd.argv,
-            req.workspace,
-            // One scratch directory per stage execution, so a stage never inherits another's files.
-            &req.log_path.with_extension("scratch"),
-            self.opencode_api_key.as_deref(),
-        ) {
+        let scratch = req.log_path.with_extension("scratch");
+        let mut isolated_dir: Option<ProbeTempDir> = None;
+        let sandboxed = if toolless_diff_only {
+            let log_dir = req.log_path.parent().unwrap_or_else(|| Path::new("."));
+            let run_dir = if log_dir.file_name().and_then(|n| n.to_str()) == Some("logs") {
+                log_dir.parent().unwrap_or(log_dir)
+            } else {
+                log_dir
+            };
+            let scratch_root = run_dir.join("scratch");
+            if let Err(e) = fs::create_dir_all(&scratch_root) {
+                return StageResult {
+                    outcome: StageOutcome::Error,
+                    usage: Usage::default(),
+                    error: Some(sanitize_reason(
+                        &format!("falha ao criar diretório isolado para diff_only: {e:#}"),
+                        &extra_refs,
+                    )),
+                    response_text: None,
+                    stop: None,
+                    tool_silence: None,
+                };
+            }
+            let dir = match ProbeTempDir::new_in(&scratch_root, "tchelvis-diff-only-") {
+                Ok(d) => d,
+                Err(e) => {
+                    return StageResult {
+                        outcome: StageOutcome::Error,
+                        usage: Usage::default(),
+                        error: Some(sanitize_reason(
+                            &format!("falha ao criar diretório temporário para diff_only: {e:#}"),
+                            &extra_refs,
+                        )),
+                        response_text: None,
+                        stop: None,
+                        tool_silence: None,
+                    };
+                }
+            };
+            let wrapped = wrap_for_provider_readonly_empty(
+                self.sandbox,
+                provider,
+                &cmd.argv,
+                dir.path(),
+                &scratch,
+                self.opencode_api_key.as_deref(),
+            );
+            isolated_dir = Some(dir);
+            wrapped
+        } else {
+            wrap_for_provider(
+                self.sandbox,
+                provider,
+                &cmd.argv,
+                req.workspace,
+                // One scratch directory per stage execution, so a stage never inherits another's files.
+                &scratch,
+                self.opencode_api_key.as_deref(),
+            )
+        };
+        let sandboxed = match sandboxed {
             Ok(s) => s,
             Err(e) => {
                 return StageResult {
@@ -821,13 +937,20 @@ impl<'a> ProcessStageRunner<'a> {
                 };
             }
         };
+        let _isolated_dir = isolated_dir;
 
         // The monitor asks the parser what is open while `on_line` feeds it, so the parser is
         // shared through a `RefCell` rather than moved into one closure.
         let parser = RefCell::new(EventParser::new(provider));
-        let mut sampler = WorkspaceSampler::new(req.workspace, self.clock)
-            .with_extra_dirs(self.sandbox.extra_activity_dirs())
-            .with_skip_target(self.sandbox.build_cache_upper().is_some());
+        let mut sampler = if toolless_diff_only {
+            None
+        } else {
+            Some(
+                WorkspaceSampler::new(req.workspace, self.clock)
+                    .with_extra_dirs(self.sandbox.extra_activity_dirs())
+                    .with_skip_target(self.sandbox.build_cache_upper().is_some()),
+            )
+        };
         let pulse = req.pulse;
         let mut tool_watch = ToolWatch {
             limit: req.tool_stall,
@@ -849,12 +972,13 @@ impl<'a> ProcessStageRunner<'a> {
             },
             &mut |silent_for_ms| {
                 pulse(false);
-                if sampler.sample_if_silent(silent_for_ms) {
-                    pulse(true);
-                    true
-                } else {
-                    false
+                if let Some(sampler) = sampler.as_mut() {
+                    if sampler.sample_if_silent(silent_for_ms) {
+                        pulse(true);
+                        return true;
+                    }
                 }
+                false
             },
             Some(&mut tool_watch),
             budget,
@@ -2604,6 +2728,11 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                 .saturating_mul(1000);
             let stall_ms = self.config.workflow.stall_secs.saturating_mul(1000);
             let mut total_queued_ms: u64 = 0;
+            #[allow(unused_assignments)]
+            let mut last_review_confidence: Option<Confidence> = None;
+            #[allow(unused_assignments)]
+            let mut last_diff_truncated = false;
+            let mut tool_fallback_used: BTreeSet<String> = BTreeSet::new();
 
             loop {
                 if let Some(err) = write_error() {
@@ -2813,6 +2942,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                 choice: None,
                                 workspace: self.workspace.path(),
                                 prompt: "",
+                                diff_only_active: false,
                                 log_path: &log_path,
                                 limits: Limits {
                                     timeout: Duration::from_millis(chk_timeout_ms),
@@ -3474,6 +3604,10 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     break;
                 };
 
+                let fallback_key = format!("{}:{}", current_cycle, stage.id);
+                let diff_only_active =
+                    stage.diff_only && !tool_fallback_used.contains(&fallback_key);
+
                 if stage.reads.iter().any(|r| r == "current.diff") {
                     let Some(tree) = current_tree.as_deref() else {
                         end_run(
@@ -3483,8 +3617,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         );
                         break;
                     };
+                    let context_lines = if stage.diff_only { 8 } else { 3 };
                     match current_tree_cache(&mut tree_cache, tree)
-                        .diff_with_context(&self.workspace, 3)
+                        .diff_with_context(&self.workspace, context_lines)
                     {
                         Ok(diff_text) => {
                             if let Err(e) = write_text_file(
@@ -3521,10 +3656,17 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                 }
                 // Shared feature context (and resume notes) is injected into every stage,
                 // even when the stage does not declare it in its reads.
-                for (name, path) in run_level_reads(&self.config.run_dir) {
+                for (name, path) in run_level_reads_for_stage(&self.config.run_dir, stage) {
                     if !available_reads.iter().any(|n| n == &name) {
                         available_reads.push(name.clone());
                         reads_to_copy.push((name, path));
+                    }
+                }
+                if stage.diff_only {
+                    let l1_path = self.config.run_dir.join("l1-review.md");
+                    if l1_path.is_file() && !available_reads.iter().any(|n| n == "l1-review.md") {
+                        available_reads.push("l1-review.md".to_string());
+                        reads_to_copy.push(("l1-review.md".to_string(), l1_path));
                     }
                 }
                 if stage.edits || stage.reads.iter().any(|r| r == "domain") {
@@ -3537,29 +3679,11 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     }
                 }
 
-                if let Err(e) = prepare_exchange(self.workspace.path(), &reads_to_copy) {
-                    end_run(
-                        RunStatus::Error,
-                        Some(format!(
-                            "falha ao preparar artefatos de entrada para '{}': {e:#}",
-                            stage.id
-                        )),
-                        None,
-                    );
-                    break;
-                }
-
                 let is_retry = current_cycle > 1 || gate_retries_used.values().any(|&v| v > 0);
-                let mut prompt =
-                    build_prompt(role_text, stage, &available_reads, &passed_gates, is_retry);
-                append_stage_budget_prompt(
-                    &mut prompt,
-                    &effective_timeouts,
-                    self.expected_build_secs,
-                );
                 let (candidates, escalated_from_cycle) =
                     select_stage_candidates(stage, current_cycle, &failed_models_in_run);
                 let base_model_source = self.model_sources.get(&stage.id).copied();
+                let mut exchange_prepared = false;
 
                 struct SettledAttempt {
                     choice: ModelChoice,
@@ -3573,6 +3697,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     duration_ms: u64,
                     tool_extensions: Option<u32>,
                     tool_active_at_timeout: bool,
+                    diff_truncated: bool,
                 }
 
                 let mut prev_failed_display: Option<String> = None;
@@ -3592,6 +3717,140 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     exec_seq += 1;
                     let log_rel = format!("logs/c{current_cycle}-{exec_seq:02}-{}.log", stage.id);
                     let log_path = self.config.run_dir.join(&log_rel);
+
+                    let mut attempt_diff_truncated = false;
+                    let prompt = if diff_only_active {
+                        let Some(tree) = current_tree.as_deref() else {
+                            end_run(
+                                RunStatus::Error,
+                                Some("árvore atual ausente ao gerar prompt diff_only".to_string()),
+                                None,
+                            );
+                            abort_loop = true;
+                            break;
+                        };
+                        let diff_stat = match current_tree_cache(&mut tree_cache, tree)
+                            .diff_stat_all(&self.workspace)
+                        {
+                            Ok(stat) => stat,
+                            Err(e) => {
+                                end_run(
+                                    RunStatus::Error,
+                                    Some(format!("falha ao gerar --stat do diff: {e:#}")),
+                                    None,
+                                );
+                                abort_loop = true;
+                                break;
+                            }
+                        };
+                        let diff_body = match current_tree_cache(&mut tree_cache, tree)
+                            .diff_with_context(&self.workspace, 8)
+                        {
+                            Ok(diff) => diff,
+                            Err(e) => {
+                                end_run(
+                                    RunStatus::Error,
+                                    Some(format!("falha ao gerar diff da revisão: {e:#}")),
+                                    None,
+                                );
+                                abort_loop = true;
+                                break;
+                            }
+                        };
+                        let input_md = fs::read_to_string(self.config.run_dir.join("input.md"))
+                            .unwrap_or_else(|_| self.config.input_prompt.clone());
+                        let design_md = if stage.reads.iter().any(|r| r == "design.md") {
+                            fs::read_to_string(self.config.run_dir.join("design.md")).ok()
+                        } else {
+                            None
+                        };
+                        let resume_md =
+                            fs::read_to_string(self.config.run_dir.join("resume.md")).ok();
+                        let campaign_context_md =
+                            if stage.reads.iter().any(|r| r == CAMPAIGN_CONTEXT_ARTIFACT) {
+                                fs::read_to_string(
+                                    self.config.run_dir.join(CAMPAIGN_CONTEXT_ARTIFACT),
+                                )
+                                .ok()
+                            } else {
+                                None
+                            };
+                        let domain_md = if stage.reads.iter().any(|r| r == "domain") {
+                            let mut parts = String::new();
+                            for (name, content) in &self.config.domain_skills {
+                                parts.push_str(&format!("### {name}\n{content}\n\n"));
+                            }
+                            (!parts.is_empty()).then_some(parts)
+                        } else {
+                            None
+                        };
+                        let prior_review = stage
+                            .writes
+                            .as_deref()
+                            .and_then(|w| latest_archived_artifact(&self.config.run_dir, w));
+                        let transport_budget = if choice.provider == Provider::Agy {
+                            AGY_DIFF_ONLY_MAX_BYTES
+                        } else {
+                            STDIN_DIFF_ONLY_MAX_BYTES
+                        };
+                        let mut suffix = String::new();
+                        append_stage_budget_prompt(
+                            &mut suffix,
+                            &effective_timeouts,
+                            self.expected_build_secs,
+                        );
+                        let prompt_budget = transport_budget.saturating_sub(suffix.len());
+                        let (mut built, truncated) = build_diff_only_prompt(&DiffOnlyPromptInput {
+                            role: role_text,
+                            stage,
+                            input_md: &input_md,
+                            design_md: design_md.as_deref(),
+                            resume_md: resume_md.as_deref(),
+                            campaign_context_md: campaign_context_md.as_deref(),
+                            domain_md: domain_md.as_deref(),
+                            prior_review: prior_review.as_deref(),
+                            passed_gates: &passed_gates,
+                            diff_stat: &diff_stat,
+                            diff_body: &diff_body,
+                            max_bytes: prompt_budget,
+                        });
+                        built.push_str(&suffix);
+                        attempt_diff_truncated = truncated;
+                        built
+                    } else {
+                        let mut built = build_prompt(
+                            role_text,
+                            stage,
+                            &available_reads,
+                            &passed_gates,
+                            is_retry,
+                        );
+                        append_stage_budget_prompt(
+                            &mut built,
+                            &effective_timeouts,
+                            self.expected_build_secs,
+                        );
+                        built
+                    };
+
+                    let needs_exchange = !exchange_prepared
+                        && (!diff_only_active
+                            || !matches!(choice.provider, Provider::Claude | Provider::Pi));
+                    if needs_exchange {
+                        if let Err(e) = prepare_exchange(self.workspace.path(), &reads_to_copy) {
+                            end_run(
+                                RunStatus::Error,
+                                Some(format!(
+                                    "falha ao preparar artefatos de entrada para '{}': {e:#}",
+                                    stage.id
+                                )),
+                                None,
+                            );
+                            abort_loop = true;
+                            break;
+                        }
+                        exchange_prepared = true;
+                    }
 
                     {
                         let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -3642,6 +3901,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             choice: Some(choice.clone()),
                             workspace: self.workspace.path(),
                             prompt: &prompt,
+                            diff_only_active,
                             log_path: &log_path,
                             limits: Limits {
                                 timeout: Duration::from_millis(attempt_timeout_ms),
@@ -3755,29 +4015,33 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             });
                         }
 
-                        if let Some(prev) = current_tree.as_deref() {
-                            match self.workspace.snapshot() {
-                                Ok(tree) if tree != prev => {
-                                    if let Err(e) = self.workspace.restore(prev) {
-                                        let msg = format!(
+                        let skip_snapshot_for_isolated = diff_only_active
+                            && matches!(choice.provider, Provider::Claude | Provider::Pi);
+                        if !skip_snapshot_for_isolated {
+                            if let Some(prev) = current_tree.as_deref() {
+                                match self.workspace.snapshot() {
+                                    Ok(tree) if tree != prev => {
+                                        if let Err(e) = self.workspace.restore(prev) {
+                                            let msg = format!(
                                             "falha ao restaurar workspace antes de fallback em '{}': {e:#}",
                                             stage.id
                                         );
+                                            end_run(RunStatus::Error, Some(msg), None);
+                                            abort_loop = true;
+                                            break;
+                                        }
+                                    }
+                                    Err(e) if stage.edits => {
+                                        let msg = format!(
+                                        "falha ao capturar snapshot antes de fallback em '{}': {e:#}",
+                                        stage.id
+                                    );
                                         end_run(RunStatus::Error, Some(msg), None);
                                         abort_loop = true;
                                         break;
                                     }
+                                    _ => {}
                                 }
-                                Err(e) if stage.edits => {
-                                    let msg = format!(
-                                        "falha ao capturar snapshot antes de fallback em '{}': {e:#}",
-                                        stage.id
-                                    );
-                                    end_run(RunStatus::Error, Some(msg), None);
-                                    abort_loop = true;
-                                    break;
-                                }
-                                _ => {}
                             }
                         }
 
@@ -3801,6 +4065,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         duration_ms: stage_duration_ms,
                         tool_extensions,
                         tool_active_at_timeout,
+                        diff_truncated: attempt_diff_truncated,
                     });
                     break;
                 }
@@ -3820,15 +4085,18 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     duration_ms: stage_duration_ms,
                     tool_extensions,
                     tool_active_at_timeout,
+                    diff_truncated: settled_diff_truncated,
                 }) = settled_attempt
                 else {
                     break;
                 };
 
+                let isolated_toolless =
+                    diff_only_active && matches!(choice.provider, Provider::Claude | Provider::Pi);
                 // A stage that did not finish well: an editor's work is kept for the branch, and a
                 // reader's edits are undone. Best effort, the run is ending anyway.
                 let finished = result.outcome == StageOutcome::Ok && result.error.is_none();
-                if !finished {
+                if !finished && !isolated_toolless {
                     if let Ok(tree) = self.workspace.snapshot() {
                         if stage.edits {
                             update_current_tree(&mut current_tree, &mut tree_cache, tree);
@@ -3840,6 +4108,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     }
                 }
 
+                let execution_confidence = std::cell::Cell::new(None);
                 let push_exec = |outcome: &str, verdict: Option<_>, err: Option<String>| {
                     let clean_err = err.map(|e| sanitize_reason(&e, extra_secrets));
                     let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -3869,7 +4138,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         tool_silence: result.tool_silence,
                         gate_retry: None,
                         tool_extensions,
-                        confidence: None,
+                        confidence: execution_confidence.get(),
                     });
                 };
 
@@ -3974,7 +4243,50 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                 // Collect declared output artifact.
                 let mut collected_output: Option<String> = None;
                 if let Some(out_name) = &stage.writes {
-                    match collect_output(self.workspace.path(), out_name) {
+                    let content_result: anyhow::Result<String> = if diff_only_active {
+                        let response_text = result.response_text.clone();
+                        let selected =
+                            if matches!(choice.provider, Provider::Agy | Provider::Opencode) {
+                                let needs_fallback = response_text
+                                    .as_deref()
+                                    .is_none_or(|text| parse_verdict(text).is_none());
+                                if needs_fallback {
+                                    match collect_output(self.workspace.path(), out_name) {
+                                        Ok(file_text) => Ok(file_text),
+                                        Err(file_err) => match response_text {
+                                            Some(text) => Ok(text),
+                                            None => Err(file_err),
+                                        },
+                                    }
+                                } else {
+                                    Ok(response_text.unwrap_or_default())
+                                }
+                            } else {
+                                response_text.ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "provider '{}' não retornou texto de resposta para '{}'",
+                                        choice.provider.as_str(),
+                                        out_name
+                                    )
+                                })
+                            };
+                        selected.and_then(|raw| {
+                            let clean = redact_loop_text(&raw, extra_secrets);
+                            if clean.len() > MAX_ARTIFACT_BYTES {
+                                anyhow::bail!(
+                                    "resposta de '{}' excede o limite de {} bytes ({} bytes)",
+                                    out_name,
+                                    MAX_ARTIFACT_BYTES,
+                                    clean.len()
+                                );
+                            }
+                            Ok(clean)
+                        })
+                    } else {
+                        collect_output(self.workspace.path(), out_name)
+                    };
+
+                    match content_result {
                         Ok(content) => {
                             if let Err(e) =
                                 write_text_file(&self.config.run_dir.join(out_name), &content)
@@ -3997,7 +4309,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         }
                         Err(e) => {
                             // If a read-only stage also touched the workspace, revert before failing.
-                            if !stage.edits {
+                            if !stage.edits && !isolated_toolless {
                                 if let (Some(prev), Ok(snap)) =
                                     (current_tree.as_deref(), self.workspace.snapshot())
                                 {
@@ -4019,11 +4331,12 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
 
                 // Snapshot and enforce `edits = false`.
                 let prev_tree = current_tree.as_deref().unwrap_or_default().to_string();
-                match self.workspace.snapshot() {
-                    Ok(new_tree) => {
-                        if !stage.edits && new_tree != prev_tree {
-                            let restore_err = self.workspace.restore(&prev_tree).err();
-                            let msg = match restore_err {
+                if !isolated_toolless {
+                    match self.workspace.snapshot() {
+                        Ok(new_tree) => {
+                            if !stage.edits && new_tree != prev_tree {
+                                let restore_err = self.workspace.restore(&prev_tree).err();
+                                let msg = match restore_err {
                                 Some(re) => format!(
                                     "etapa '{}' (edits=false) alterou o workspace e falhou ao restaurar: {re:#}",
                                     stage.id
@@ -4033,58 +4346,59 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                     stage.id
                                 ),
                             };
-                            push_exec("ERROR", None, Some(msg.clone()));
-                            end_run(RunStatus::Error, Some(msg), None);
-                            break;
-                        }
-                        if stage.edits && new_tree != prev_tree {
-                            passed_gates.clear();
-                        }
-                        if stage.edits && !self.config.allowed_files.is_empty() {
-                            let changed = current_tree_cache(&mut tree_cache, &new_tree)
-                                .changed_files(&self.workspace);
-                            match changed {
-                                Ok(changed) => {
-                                    let violations = find_scope_violations_with_ignore(
-                                        &changed,
-                                        &self.config.allowed_files,
-                                        &self.config.scope_ignore,
-                                    );
-                                    if !violations.is_empty() {
-                                        current_tree = Some(new_tree.clone());
-                                        let stat = truncate_chars(
-                                            self.workspace
-                                                .diff_stat(&new_tree, &violations)
-                                                .unwrap_or_default()
-                                                .trim(),
-                                            MAX_SCOPE_STAT_CHARS,
-                                            "\n[tchelvis: stat truncado]\n",
-                                        );
-                                        let diff_excerpt = scope_diff_excerpt(
-                                            &current_tree_cache(&mut tree_cache, &new_tree)
-                                                .diff_with_context(&self.workspace, 3)
-                                                .unwrap_or_default(),
-                                            &violations,
-                                            MAX_SCOPE_DIFF_CHARS,
-                                        );
-                                        let suggestion = scope_files_suggestion(
+                                push_exec("ERROR", None, Some(msg.clone()));
+                                end_run(RunStatus::Error, Some(msg), None);
+                                break;
+                            }
+                            if stage.edits && new_tree != prev_tree {
+                                passed_gates.clear();
+                            }
+                            if stage.edits && !self.config.allowed_files.is_empty() {
+                                let changed = current_tree_cache(&mut tree_cache, &new_tree)
+                                    .changed_files(&self.workspace);
+                                match changed {
+                                    Ok(changed) => {
+                                        let violations = find_scope_violations_with_ignore(
+                                            &changed,
                                             &self.config.allowed_files,
-                                            &violations,
+                                            &self.config.scope_ignore,
                                         );
-                                        {
-                                            let mut guard =
-                                                shared.lock().unwrap_or_else(|e| e.into_inner());
-                                            guard.state.scope_violation =
-                                                Some(ScopeViolationDetail {
-                                                    stage_id: stage.id.clone(),
-                                                    allowed: self.config.allowed_files.clone(),
-                                                    violations: violations.clone(),
-                                                    stat: stat.clone(),
-                                                    diff_excerpt: diff_excerpt.clone(),
-                                                    suggestion: suggestion.clone(),
-                                                });
-                                        }
-                                        let msg = format!(
+                                        if !violations.is_empty() {
+                                            current_tree = Some(new_tree.clone());
+                                            let stat = truncate_chars(
+                                                self.workspace
+                                                    .diff_stat(&new_tree, &violations)
+                                                    .unwrap_or_default()
+                                                    .trim(),
+                                                MAX_SCOPE_STAT_CHARS,
+                                                "\n[tchelvis: stat truncado]\n",
+                                            );
+                                            let diff_excerpt = scope_diff_excerpt(
+                                                &current_tree_cache(&mut tree_cache, &new_tree)
+                                                    .diff_with_context(&self.workspace, 3)
+                                                    .unwrap_or_default(),
+                                                &violations,
+                                                MAX_SCOPE_DIFF_CHARS,
+                                            );
+                                            let suggestion = scope_files_suggestion(
+                                                &self.config.allowed_files,
+                                                &violations,
+                                            );
+                                            {
+                                                let mut guard = shared
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                guard.state.scope_violation =
+                                                    Some(ScopeViolationDetail {
+                                                        stage_id: stage.id.clone(),
+                                                        allowed: self.config.allowed_files.clone(),
+                                                        violations: violations.clone(),
+                                                        stat: stat.clone(),
+                                                        diff_excerpt: diff_excerpt.clone(),
+                                                        suggestion: suggestion.clone(),
+                                                    });
+                                            }
+                                            let msg = format!(
                                             "etapa '{}' alterou arquivos fora do escopo permitido (owns/files): {}. --stat: {}. Sugestão para `files:` no frontmatter: {}. Resumo do diff: {}",
                                             stage.id,
                                             violations.join(", "),
@@ -4092,43 +4406,77 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                             suggestion.replace('\n', " | "),
                                             diff_excerpt.replace('\n', " | "),
                                         );
-                                        push_exec("SCOPE_VIOLATION", None, Some(msg.clone()));
-                                        end_run_with_kind(
-                                            RunStatus::Escalate,
-                                            FailureKind::ScopeViolation,
-                                            Some(msg),
-                                            None,
-                                        );
+                                            push_exec("SCOPE_VIOLATION", None, Some(msg.clone()));
+                                            end_run_with_kind(
+                                                RunStatus::Escalate,
+                                                FailureKind::ScopeViolation,
+                                                Some(msg),
+                                                None,
+                                            );
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let msg = format!(
+                                        "falha ao verificar escopo de arquivos após '{}': {e:#}",
+                                        stage.id
+                                    );
+                                        push_exec("ERROR", None, Some(msg.clone()));
+                                        end_run(RunStatus::Error, Some(msg), None);
                                         break;
                                     }
                                 }
-                                Err(e) => {
+                            }
+                            update_current_tree(&mut current_tree, &mut tree_cache, new_tree);
+                        }
+                        Err(e) => {
+                            let msg =
+                                format!("falha ao capturar snapshot após '{}': {e:#}", stage.id);
+                            push_exec("ERROR", None, Some(msg.clone()));
+                            end_run(RunStatus::Error, Some(msg), None);
+                            break;
+                        }
+                    }
+                }
+
+                if stage.verdict_gate {
+                    let output_text = collected_output.as_deref().unwrap_or("");
+                    let confidence = parse_confidence(output_text);
+                    execution_confidence.set(Some(confidence));
+                    last_review_confidence = Some(confidence);
+                    last_diff_truncated = settled_diff_truncated;
+                    match parse_verdict(output_text) {
+                        Some(crate::loops::verdict::Verdict::Pass) => {
+                            let should_tool_fallback = diff_only_active
+                                && stage.diff_only
+                                && stage.on_pass.as_deref() == Some("done")
+                                && (last_review_confidence == Some(Confidence::Low)
+                                    || last_diff_truncated)
+                                && !tool_fallback_used.contains(&fallback_key);
+                            if should_tool_fallback {
+                                if let Err(e) = write_text_file(
+                                    &self.config.run_dir.join("l1-review.md"),
+                                    output_text,
+                                ) {
                                     let msg = format!(
-                                        "falha ao verificar escopo de arquivos após '{}': {e:#}",
-                                        stage.id
+                                        "falha ao salvar revisão L1 para fallback com ferramentas: {e:#}"
                                     );
                                     push_exec("ERROR", None, Some(msg.clone()));
                                     end_run(RunStatus::Error, Some(msg), None);
                                     break;
                                 }
                             }
-                        }
-                        update_current_tree(&mut current_tree, &mut tree_cache, new_tree);
-                    }
-                    Err(e) => {
-                        let msg = format!("falha ao capturar snapshot após '{}': {e:#}", stage.id);
-                        push_exec("ERROR", None, Some(msg.clone()));
-                        end_run(RunStatus::Error, Some(msg), None);
-                        break;
-                    }
-                }
-
-                if stage.verdict_gate {
-                    let output_text = collected_output.as_deref().unwrap_or("");
-                    match parse_verdict(output_text) {
-                        Some(crate::loops::verdict::Verdict::Pass) => {
                             push_exec("PASS", Some(crate::loops::verdict::Verdict::Pass), None);
                             let sum = summary_line(output_text);
+                            if should_tool_fallback {
+                                tool_fallback_used.insert(fallback_key.clone());
+                                malformed_retried = false;
+                                if let Err(err) = persist_now() {
+                                    end_run(RunStatus::Error, Some(err), None);
+                                    break;
+                                }
+                                continue;
+                            }
                             match stage.on_pass.as_deref() {
                                 Some("done") => {
                                     end_run(RunStatus::Pass, None, Some(sum));
@@ -6337,6 +6685,7 @@ on_fail = "gate"
             choice: None,
             workspace: ws.path(),
             prompt: "faça algo",
+            diff_only_active: false,
             log_path: &log_path,
             limits: Limits {
                 timeout: Duration::from_secs(100_000),
@@ -6732,6 +7081,7 @@ on_fail = "gate"
             choice: None,
             workspace: ws.path(),
             prompt: "faça algo",
+            diff_only_active: false,
             log_path: &log_path,
             limits: Limits {
                 timeout: Duration::from_secs(30),
@@ -6960,6 +7310,7 @@ on_fail = "gate"
                 }),
                 workspace: ws.path(),
                 prompt: "faça algo",
+                diff_only_active: false,
                 log_path: &log_path,
                 limits: Limits {
                     timeout: Duration::from_secs(600),
@@ -7046,6 +7397,7 @@ on_fail = "gate"
                 }),
                 workspace: ws.path(),
                 prompt: "faça algo",
+                diff_only_active: false,
                 log_path: &log_path,
                 limits: Limits {
                     timeout: Duration::from_secs(3_600),
@@ -7113,6 +7465,7 @@ on_fail = "gate"
                 }),
                 workspace: ws.path(),
                 prompt: "faça algo",
+                diff_only_active: false,
                 log_path: &log_path,
                 limits: Limits {
                     timeout: Duration::from_secs(3_600),
@@ -7205,6 +7558,7 @@ on_fail = "gate"
                     }),
                     workspace: ws.path(),
                     prompt: "faça algo",
+                    diff_only_active: false,
                     log_path: &log_path,
                     limits: Limits {
                         timeout: Duration::from_secs(300),
@@ -9387,5 +9741,289 @@ on_fail = "implement"
             "{prompt}"
         );
         assert!(prompt.contains("`expected_build`: 15m (900s)"), "{prompt}");
+    }
+    struct DiffOnlyWorkspace {
+        root: PathBuf,
+        diff_text: String,
+        stat_text: String,
+        snapshot_calls: Arc<Mutex<usize>>,
+    }
+
+    impl DiffOnlyWorkspace {
+        fn new(root: PathBuf, diff_text: String) -> Self {
+            fs::create_dir_all(&root).unwrap();
+            Self {
+                root,
+                diff_text,
+                stat_text: " src/lib.rs | 3 ++-\n".to_string(),
+                snapshot_calls: Arc::new(Mutex::new(0)),
+            }
+        }
+    }
+
+    impl Workspace for DiffOnlyWorkspace {
+        fn snapshot(&mut self) -> Result<String> {
+            *self.snapshot_calls.lock().unwrap() += 1;
+            Ok("tree-0".to_string())
+        }
+
+        fn restore(&mut self, _tree: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn diff(&self, _tree: &str) -> Result<String> {
+            Ok(self.diff_text.clone())
+        }
+
+        fn diff_with_context(&self, _tree: &str, _context_lines: u32) -> Result<String> {
+            Ok(self.diff_text.clone())
+        }
+
+        fn diff_stat_all(&self, _tree: &str) -> Result<String> {
+            Ok(self.stat_text.clone())
+        }
+
+        fn changed_files(&self, _tree: &str) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+
+        fn publish(&mut self, _tree: &str, _message: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn path(&self) -> &Path {
+            &self.root
+        }
+    }
+
+    fn diff_only_defaults() -> RoleDefaults {
+        let mut defaults = RoleDefaults::new();
+        defaults.insert(
+            "reviewer".to_string(),
+            RoleDefault {
+                provider: Provider::Claude,
+                model: None,
+                fallback: Vec::new(),
+                escalate: Vec::new(),
+                ladder: Vec::new(),
+            },
+        );
+        defaults
+    }
+
+    fn single_review_workflow(extra_stage: &str, extra_workflow: &str) -> Workflow {
+        let raw = format!(
+            r#"
+name = "diff-only"
+description = "test"
+max_cycles = 3
+stage_timeout_secs = 60
+stall_secs = 30
+max_duration_secs = 300
+{extra_workflow}
+
+[[stages]]
+id = "review"
+role = "reviewer"
+provider = "claude"
+reads = ["input.md", "current.diff"]
+writes = "review.md"
+diff_only = true
+verdict_gate = true
+on_pass = "done"
+on_retry = "review"
+{extra_stage}
+"#
+        );
+        parse_workflow(&raw, &diff_only_defaults()).unwrap()
+    }
+
+    #[test]
+    fn diff_only_cross_provider_fallback_claude_to_agy_rerenders_prompt_under_80k() {
+        let tmp = TempDir::new().unwrap();
+        let big_diff = format!("{}\n", "diff line with accents ção\n".repeat(6_000));
+        assert!(big_diff.len() > 120 * 1024);
+        let ws = DiffOnlyWorkspace::new(tmp.path().join("ws"), big_diff);
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let first_prompts = prompts.clone();
+        let second_prompts = prompts.clone();
+        let mut runner = ScriptedRunner::new();
+        runner.push(move |req| {
+            first_prompts.lock().unwrap().push(req.prompt.to_string());
+            StageResult {
+                outcome: StageOutcome::Error,
+                error: Some("falha simulada no claude".to_string()),
+                ..StageResult::default()
+            }
+        });
+        runner.push(move |req| {
+            second_prompts.lock().unwrap().push(req.prompt.to_string());
+            StageResult {
+                outcome: StageOutcome::Ok,
+                response_text: Some("ok\nCONFIDENCE: HIGH\nVERDICT: PASS\n".to_string()),
+                ..StageResult::default()
+            }
+        });
+        runner.push(|req| {
+            write_out(
+                req.workspace,
+                "review.md",
+                "Revisão com ferramentas\nCONFIDENCE: HIGH\nVERDICT: PASS\n",
+            );
+            StageResult::default()
+        });
+        let wf = single_review_workflow("fallback = [\"agy:gemini-test\"]", "");
+        let cfg = make_config(&tmp, wf);
+        let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
+        assert_eq!(state.status, RunStatus::Pass, "{:?}", state.reason);
+        assert_eq!(state.executions.len(), 3, "claude, agy, tool fallback");
+        assert_eq!(state.executions[1].provider, Some(Provider::Agy));
+        let prompts = prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[0].len() <= STDIN_DIFF_ONLY_MAX_BYTES);
+        assert!(
+            prompts[1].len() <= AGY_DIFF_ONLY_MAX_BYTES,
+            "agy prompt = {}",
+            prompts[1].len()
+        );
+        assert!(prompts[1].contains("[tchelvis: diff truncado]"));
+        assert!(prompts[1].contains("--stat"));
+    }
+
+    #[test]
+    fn diff_only_keeps_resume_md_drops_campaign_context_and_includes_prior_review_on_cycle2() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let first_prompts = prompts.clone();
+        let second_prompts = prompts.clone();
+        let mut runner = ScriptedRunner::new();
+        runner.push(move |req| {
+            first_prompts.lock().unwrap().push(req.prompt.to_string());
+            StageResult {
+                outcome: StageOutcome::Ok,
+                response_text: Some(
+                    "Revisão inicial\nCONFIDENCE: HIGH\nVERDICT: RETRY\n".to_string(),
+                ),
+                ..StageResult::default()
+            }
+        });
+        runner.push(move |req| {
+            second_prompts.lock().unwrap().push(req.prompt.to_string());
+            StageResult {
+                outcome: StageOutcome::Ok,
+                response_text: Some("Revisão final\nCONFIDENCE: HIGH\nVERDICT: PASS\n".to_string()),
+                ..StageResult::default()
+            }
+        });
+        let wf = single_review_workflow("", "");
+        let cfg = make_config(&tmp, wf);
+        fs::create_dir_all(&cfg.run_dir).unwrap();
+        fs::write(cfg.run_dir.join("resume.md"), "nota de retomada preservada").unwrap();
+        fs::write(
+            cfg.run_dir.join("campaign-context.md"),
+            "contexto de campanha omitido",
+        )
+        .unwrap();
+        let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
+        assert_eq!(state.status, RunStatus::Pass, "{:?}", state.reason);
+        assert_eq!(state.current_cycle, 2);
+        let prompts = prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        for prompt in prompts.iter() {
+            assert!(prompt.contains("nota de retomada preservada"), "{prompt}");
+            assert!(!prompt.contains("contexto de campanha omitido"), "{prompt}");
+        }
+        assert!(prompts[1].contains("Revisão inicial"), "{}", prompts[1]);
+        assert!(prompts[1].contains("CONFIDENCE: HIGH"), "{}", prompts[1]);
+    }
+
+    #[test]
+    fn diff_only_in_criticless_workflow_runs_one_tool_fallback_on_low_confidence_or_truncation() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let mut runner = ScriptedRunner::new();
+        runner.push(|_req| StageResult {
+            outcome: StageOutcome::Ok,
+            response_text: Some("Revisão L1\nCONFIDENCE: LOW\nVERDICT: PASS\n".to_string()),
+            ..StageResult::default()
+        });
+        runner.push(|req| {
+            assert!(
+                !req.diff_only_active,
+                "segunda revisão deve usar ferramentas"
+            );
+            let l1 = fs::read_to_string(
+                req.workspace
+                    .join(EXCHANGE_DIR)
+                    .join(IN_DIR)
+                    .join("l1-review.md"),
+            )
+            .unwrap();
+            assert!(l1.contains("Revisão L1"));
+            write_out(
+                req.workspace,
+                "review.md",
+                "Revisão L2\nCONFIDENCE: HIGH\nVERDICT: PASS\n",
+            );
+            StageResult::default()
+        });
+        let wf = single_review_workflow("", "");
+        let state = Engine::new(make_config(&tmp, wf), ws, runner, FakeClock::new()).run();
+        assert_eq!(state.status, RunStatus::Pass, "{:?}", state.reason);
+        assert_eq!(state.executions.len(), 2);
+        assert_eq!(state.executions[0].confidence, Some(Confidence::Low));
+        assert_eq!(state.executions[1].confidence, Some(Confidence::High));
+    }
+
+    #[test]
+    fn diff_only_toolless_claude_uses_isolated_ro_temp_dir_and_skips_post_snapshot() {
+        let tmp = TempDir::new().unwrap();
+        let ws = DiffOnlyWorkspace::new(tmp.path().join("ws"), "diff body\n".to_string());
+        let snapshots = ws.snapshot_calls.clone();
+        let mut runner = ScriptedRunner::new();
+        runner.push(|_req| StageResult {
+            outcome: StageOutcome::Ok,
+            response_text: Some("ok\nCONFIDENCE: HIGH\nVERDICT: PASS\n".to_string()),
+            ..StageResult::default()
+        });
+        let wf = single_review_workflow("", "");
+        let state = Engine::new(make_config(&tmp, wf), ws, runner, FakeClock::new()).run();
+        assert_eq!(state.status, RunStatus::Pass, "{:?}", state.reason);
+        assert_eq!(*snapshots.lock().unwrap(), 1, "apenas o snapshot inicial");
+        let prompts = &state.executions;
+        assert_eq!(prompts.len(), 1);
+        assert!(
+            !tmp.path()
+                .join("ws")
+                .join(EXCHANGE_DIR)
+                .join(IN_DIR)
+                .exists(),
+            "prepare_exchange deve ser omitido para claude diff_only"
+        );
+    }
+
+    #[test]
+    fn diff_only_tool_capable_agy_falls_back_to_out_file_if_stdout_lacks_verdict() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let mut runner = ScriptedRunner::new();
+        runner.push(|req| {
+            write_out(
+                req.workspace,
+                "review.md",
+                "Arquivo de saída\nCONFIDENCE: HIGH\nVERDICT: PASS\n",
+            );
+            StageResult {
+                outcome: StageOutcome::Ok,
+                response_text: Some("sem veredito no stdout".to_string()),
+                ..StageResult::default()
+            }
+        });
+        let mut wf = single_review_workflow("", "");
+        wf.stages[0].provider = Some(Provider::Agy);
+        let state = Engine::new(make_config(&tmp, wf), ws, runner, FakeClock::new()).run();
+        assert_eq!(state.status, RunStatus::Pass, "{:?}", state.reason);
+        assert_eq!(state.summary, "Arquivo de saída");
     }
 }

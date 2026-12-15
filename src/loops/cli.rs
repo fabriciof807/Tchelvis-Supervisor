@@ -3295,7 +3295,7 @@ fn check_header(workflow: &str, kind: &str) -> String {
 fn interactive_providers(wf: &Workflow) -> Vec<Provider> {
     let mut providers = BTreeSet::new();
     for stage in &wf.stages {
-        if stage.is_command() {
+        if stage.is_command() || stage.diff_only {
             continue;
         }
         if let Some(provider) = stage.provider {
@@ -9002,6 +9002,7 @@ mod tests {
             fallback: Vec::new(),
             escalate: Vec::new(),
             heavy: false,
+            diff_only: false,
         };
         let wf = |provider: Provider| crate::loops::workflow::Workflow {
             name: "wf".to_string(),
@@ -9135,6 +9136,7 @@ mod tests {
             fallback: Vec::new(),
             escalate: Vec::new(),
             heavy: false,
+            diff_only: false,
         };
         let wf = crate::loops::workflow::Workflow {
             name: "wf".to_string(),
@@ -9202,6 +9204,7 @@ mod tests {
             fallback: Vec::new(),
             escalate: Vec::new(),
             heavy: false,
+            diff_only: false,
         };
         let wf = crate::loops::workflow::Workflow {
             name: "wf".to_string(),
@@ -9916,6 +9919,7 @@ mod tests {
                     fallback: Vec::new(),
                     escalate: Vec::new(),
                     heavy: false,
+                    diff_only: false,
                 },
                 Stage {
                     id: "gate".to_string(),
@@ -9940,6 +9944,7 @@ mod tests {
                     fallback: Vec::new(),
                     escalate: Vec::new(),
                     heavy: false,
+                    diff_only: false,
                 },
             ],
         };
@@ -10000,6 +10005,7 @@ mod tests {
                         },
                     }],
                     heavy: false,
+                    diff_only: false,
                 },
                 Stage {
                     id: "gate".to_string(),
@@ -10024,6 +10030,7 @@ mod tests {
                     fallback: Vec::new(),
                     escalate: Vec::new(),
                     heavy: false,
+                    diff_only: false,
                 },
             ],
         };
@@ -10212,6 +10219,7 @@ mod tests {
                         },
                     }],
                     heavy: false,
+                    diff_only: false,
                 },
                 Stage {
                     id: "gate".to_string(),
@@ -10236,6 +10244,7 @@ mod tests {
                     fallback: Vec::new(),
                     escalate: Vec::new(),
                     heavy: false,
+                    diff_only: false,
                 },
             ],
         };
@@ -10866,6 +10875,7 @@ mod tests {
                     fallback: Vec::new(),
                     escalate: Vec::new(),
                     heavy: false,
+                    diff_only: false,
                 },
                 Stage {
                     id: "review".to_string(),
@@ -10890,6 +10900,7 @@ mod tests {
                     fallback: Vec::new(),
                     escalate: Vec::new(),
                     heavy: false,
+                    diff_only: false,
                 },
             ],
         }

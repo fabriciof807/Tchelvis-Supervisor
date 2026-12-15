@@ -25,6 +25,7 @@ id = "review"
 role = "reviewer"
 reads = ["input.md", "current.diff"]
 writes = "review.md"
+diff_only = true
 verdict_gate = true
 on_pass = "critic"
 on_retry = "implement"

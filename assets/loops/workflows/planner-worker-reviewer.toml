@@ -30,6 +30,7 @@ on_fail = "implement"
 [[stages]]
 id = "review"
 role = "reviewer"
+diff_only = true
 reads = ["input.md", "design.md", "current.diff"]
 writes = "review.md"
 verdict_gate = true
