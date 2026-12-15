@@ -1,9 +1,14 @@
 use crate::herdr::FleetTracker;
+use crate::loops::config::DEFAULT_WARN_STALL_SECS;
+use crate::loops::live_watch::load_watch_config;
 use crate::loops::state::{load_state, save_state, RunState, RunStatus};
+use crate::loops::workflow::effective_warn_stall_secs;
 use crate::orch::store::{LoopRunRecord, OrchStore};
 use anyhow::Result;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub trait ProcTable: Send + Sync {
     fn is_alive(&self, pid: u32, expected_start_ticks: Option<u64>) -> bool;
@@ -63,17 +68,113 @@ fn caller_is_alive_for_delivery(tracker: &FleetTracker, rec: &LoopRunRecord) -> 
 /// How long a registered loop may take to report its engine process.
 pub const ENGINE_START_GRACE_MS: i64 = 60_000;
 
+/// How long a frozen engine heartbeat must remain unchanged (in daemon monotonic time)
+/// before a non-destructive heartbeat-stall warning is emitted.
+pub const HEARTBEAT_STALL_SECS: u64 = 120;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeartbeatObservation {
+    pub changed: bool,
+    pub stalled: bool,
+}
+
+/// Monotonic per-run heartbeat tracker kept by the daemon across watch ticks.
+///
+/// Wall-clock jumps (sleep/suspend) cannot fake a frozen heartbeat because elapsed time is
+/// measured with `Instant`; a single observation never warns, keeping
+/// `live_engine_with_old_heartbeat_is_not_killed` intact.
+#[derive(Debug, Default)]
+pub struct HeartbeatStallTracker {
+    seen: HashMap<String, (i64, Instant)>,
+}
+
+impl HeartbeatStallTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn observe_at(
+        &mut self,
+        run_id: &str,
+        heartbeat_at_ms: i64,
+        mono_now: Instant,
+    ) -> HeartbeatObservation {
+        match self.seen.get(run_id).copied() {
+            Some((last_hb, first_seen)) if last_hb == heartbeat_at_ms => {
+                let elapsed = mono_now.saturating_duration_since(first_seen);
+                HeartbeatObservation {
+                    changed: false,
+                    stalled: elapsed >= Duration::from_secs(HEARTBEAT_STALL_SECS),
+                }
+            }
+            _ => {
+                self.seen
+                    .insert(run_id.to_string(), (heartbeat_at_ms, mono_now));
+                HeartbeatObservation {
+                    changed: true,
+                    stalled: false,
+                }
+            }
+        }
+    }
+
+    pub fn clear(&mut self, run_id: &str) {
+        self.seen.remove(run_id);
+    }
+
+    pub fn is_tracking(&self, run_id: &str) -> bool {
+        self.seen.contains_key(run_id)
+    }
+}
+
 pub fn watch_loops(
     store: &OrchStore,
     tracker: &FleetTracker,
     procs: &dyn ProcTable,
     now_ms: i64,
 ) -> Result<usize> {
+    let mut heartbeat_tracker = HeartbeatStallTracker::new();
+    watch_loops_with_tracker(store, tracker, procs, now_ms, &mut heartbeat_tracker)
+}
+
+pub fn watch_loops_with_tracker(
+    store: &OrchStore,
+    tracker: &FleetTracker,
+    procs: &dyn ProcTable,
+    now_ms: i64,
+    heartbeat_tracker: &mut HeartbeatStallTracker,
+) -> Result<usize> {
+    watch_loops_with_tracker_at(
+        store,
+        tracker,
+        procs,
+        now_ms,
+        heartbeat_tracker,
+        Instant::now(),
+    )
+}
+
+pub fn watch_loops_with_tracker_at(
+    store: &OrchStore,
+    tracker: &FleetTracker,
+    procs: &dyn ProcTable,
+    now_ms: i64,
+    heartbeat_tracker: &mut HeartbeatStallTracker,
+    mono_now: Instant,
+) -> Result<usize> {
     let mut updates = 0usize;
     for rec in store.list_watchable_loops()? {
         let run_id = rec.run_id.clone();
         // One loop that cannot be updated must not keep the others from being noticed.
-        match watch_one(store, tracker, procs, rec, now_ms) {
+        match watch_one(
+            store,
+            tracker,
+            procs,
+            rec,
+            now_ms,
+            heartbeat_tracker,
+            mono_now,
+        ) {
             Ok(n) => updates += n,
             Err(err) => tracing::warn!(run = %run_id, "loop watch failed: {err:#}"),
         }
@@ -177,17 +278,139 @@ pub fn reconcile_run_state(
     state
 }
 
+fn load_warn_stall_secs(dir: &Path) -> u64 {
+    if let Ok(Some(config)) = load_watch_config(dir) {
+        return config.warn_stall_secs.unwrap_or_else(|| {
+            effective_warn_stall_secs(&config.workflow, DEFAULT_WARN_STALL_SECS)
+        });
+    }
+    // A partially written/minimal frozen.json (e.g. tests) still carries the effective value.
+    if let Ok(raw) = fs::read_to_string(dir.join("frozen.json")) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(secs) = value.get("warn_stall_secs").and_then(|v| v.as_u64()) {
+                return secs;
+            }
+            if let Some(secs) = value
+                .get("workflow")
+                .and_then(|wf| wf.get("warn_stall_secs"))
+                .and_then(|v| v.as_u64())
+            {
+                return secs;
+            }
+        }
+    }
+    DEFAULT_WARN_STALL_SECS
+}
+
+fn watch_running_warnings(
+    store: &OrchStore,
+    rec: &LoopRunRecord,
+    state: &RunState,
+    procs: &dyn ProcTable,
+    now_ms: i64,
+    heartbeat_tracker: &mut HeartbeatStallTracker,
+    mono_now: Instant,
+) -> Result<usize> {
+    let mut updates = 0usize;
+    let dir = Path::new(&rec.dir);
+    let caller_terminal = rec.caller_terminal.as_deref().unwrap_or_default();
+    if caller_terminal.is_empty() {
+        return Ok(0);
+    }
+
+    let warn_stall_secs = load_warn_stall_secs(dir);
+    let warn_stall_ms = warn_stall_secs.saturating_mul(1000).min(i64::MAX as u64) as i64;
+    let active = state
+        .active_stage
+        .as_ref()
+        .filter(|_| state.status == RunStatus::Running);
+    let idle_ms = now_ms.saturating_sub(state.last_activity_at_ms);
+    let stage_silent = active.is_some() && warn_stall_secs > 0 && idle_ms >= warn_stall_ms;
+
+    let engine_alive = rec
+        .engine_pid
+        .map(|pid| procs.is_alive(pid, rec.engine_start_ticks))
+        .or_else(|| {
+            state
+                .engine_pid
+                .map(|pid| procs.is_alive(pid, state.engine_start_ticks))
+        })
+        .unwrap_or(false);
+    let observation = heartbeat_tracker.observe_at(&rec.run_id, state.heartbeat_at_ms, mono_now);
+    let after_start_grace = now_ms.saturating_sub(state.started_at_ms) > ENGINE_START_GRACE_MS;
+    let heartbeat_stalled = engine_alive && after_start_grace && observation.stalled;
+
+    if stage_silent {
+        if let Some(stage) = active {
+            let msg_id = format!("msg_loop_warn_{}_{}", rec.run_id, stage.started_at_ms);
+            let body = format!(
+                "[tchelvis] aviso: etapa '{}' (c{}) sem atividade há {}s — loop continua rodando (use 'tchelvis loop watch {}' ou 'stop')",
+                stage.stage_id,
+                state.current_cycle,
+                idle_ms.max(0) / 1000,
+                rec.run_id,
+            );
+            if store.record_loop_warning(&rec.run_id, &msg_id, caller_terminal, &body, now_ms)? {
+                updates += 1;
+            }
+        }
+    }
+
+    if heartbeat_stalled {
+        let msg_id = format!("msg_loop_warn_{}_hb_{}", rec.run_id, state.heartbeat_at_ms);
+        let body = format!(
+            "[tchelvis] aviso: heartbeat do loop {} está congelado há mais de {}s — loop continua rodando (use 'tchelvis loop watch {}' ou 'stop')",
+            rec.run_id, HEARTBEAT_STALL_SECS, rec.run_id,
+        );
+        if store.record_loop_warning(&rec.run_id, &msg_id, caller_terminal, &body, now_ms)? {
+            updates += 1;
+        }
+    }
+
+    // Auto-cancel warnings as soon as the run recovers (activity/heartbeat flowing again) or
+    // has no active stage anymore. Keep them alive while either condition is still stalled.
+    if !stage_silent && !heartbeat_stalled {
+        let acked = store.ack_loop_warnings(&rec.run_id, None, now_ms)?;
+        if acked > 0 {
+            updates += 1;
+        }
+    }
+    Ok(updates)
+}
+
 fn watch_one(
     store: &OrchStore,
     tracker: &FleetTracker,
     procs: &dyn ProcTable,
     mut rec: LoopRunRecord,
     now_ms: i64,
+    heartbeat_tracker: &mut HeartbeatStallTracker,
+    mono_now: Instant,
 ) -> Result<usize> {
     let mut updates = 0usize;
     if rec.status == "RUNNING" {
         let Some(status) = ended_status(&rec, procs, now_ms) else {
-            return Ok(0);
+            if !caller_is_alive_for_delivery(tracker, &rec) {
+                heartbeat_tracker.clear(&rec.run_id);
+                if store.stall_loop_warnings(&rec.run_id)? > 0 {
+                    updates += 1;
+                }
+                return Ok(updates);
+            }
+            let state = load_state(Path::new(&rec.dir)).ok();
+            let Some(state) = state else {
+                return Ok(0);
+            };
+            updates += watch_running_warnings(
+                store,
+                &rec,
+                &state,
+                procs,
+                now_ms,
+                heartbeat_tracker,
+                mono_now,
+            )?;
+            return Ok(updates);
         };
         store.record_loop_final(&rec.run_id, status.as_str(), now_ms)?;
         updates += 1;
@@ -195,6 +418,7 @@ fn watch_one(
             rec = refreshed;
         }
     }
+    heartbeat_tracker.clear(&rec.run_id);
 
     if matches!(rec.notify_state.as_str(), "pending" | "delivered") {
         if store.sync_loop_notify_state(&rec.run_id, now_ms)? {
@@ -217,7 +441,8 @@ fn watch_one(
 mod tests {
     use super::*;
     use crate::loops::state::{
-        load_state, save_state, CallerInfo, RunState, RunStatus, LOOP_STATE_SCHEMA_VERSION,
+        load_state, save_state, ActiveStage, CallerInfo, RunState, RunStatus,
+        LOOP_STATE_SCHEMA_VERSION,
     };
     use crate::orch::store::LoopRunRecord;
     use crate::orch::{
@@ -981,5 +1206,134 @@ mod tests {
         assert_eq!(reconciled.status, RunStatus::Running);
         assert_eq!(reconciled.reason, None);
         assert_eq!(reconciled.finished_at_ms, None);
+    }
+
+    #[test]
+    fn watch_loops_emits_one_warning_on_silent_stage_and_auto_cancels_on_recovery() {
+        let tmp = TempDir::new().unwrap();
+        let run_dir = tmp.path().join("run-silent");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let mut state = sample_run_state(&run_dir, "run-silent", 7101, 41, 2_000);
+        state.active_stage = Some(ActiveStage {
+            stage_id: "implement".to_string(),
+            role: "worker".to_string(),
+            provider: None,
+            started_at_ms: 2_000,
+        });
+        state.last_activity_at_ms = 2_000;
+        save_state(&run_dir, &state).unwrap();
+
+        let store = OrchStore::open_in_memory().unwrap();
+        store
+            .register_loop(&sample_loop_rec(
+                "run-silent",
+                &run_dir,
+                7101,
+                41,
+                Some(("t1", 1_000)),
+            ))
+            .unwrap();
+        let procs = FakeProcTable {
+            alive: HashMap::from([(7101, 41)]),
+        };
+        let mut tracker = FleetTracker::new();
+        tracker.apply_snapshot(vec![make_terminal("t1", 1_000, "running")], 302_000);
+
+        // Healthy run (idle < warn_stall_secs) produces zero messages.
+        let updates = watch_loops(&store, &tracker, &procs, 2_500).unwrap();
+        assert_eq!(updates, 0);
+        assert!(store
+            .list_messages_for_run("loop_run-silent")
+            .unwrap()
+            .is_empty());
+
+        // Silent for the default 300s emits exactly one deduplicated warning.
+        watch_loops(&store, &tracker, &procs, 302_000).unwrap();
+        watch_loops(&store, &tracker, &procs, 302_001).unwrap();
+        let msgs = store.list_messages_for_run("loop_run-silent").unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].id, "msg_loop_warn_run-silent_2000");
+        assert_eq!(msgs[0].pointer_state, PointerState::Pending);
+        assert_eq!(
+            store.get_loop("run-silent").unwrap().unwrap().status,
+            "RUNNING"
+        );
+
+        // Activity resumes -> pending warning is auto-cancelled.
+        state.last_activity_at_ms = 303_000;
+        state.heartbeat_at_ms = 303_000;
+        save_state(&run_dir, &state).unwrap();
+        watch_loops(&store, &tracker, &procs, 303_500).unwrap();
+        let msgs = store.list_messages_for_run("loop_run-silent").unwrap();
+        assert_eq!(msgs[0].pointer_state, PointerState::Acknowledged);
+        assert!(store.pending_pointer_targets(303_500).unwrap().is_empty());
+    }
+
+    #[test]
+    fn watch_loops_monotonic_heartbeat_stall_ignores_wall_clock_jumps_and_preserves_existing_test()
+    {
+        let tmp = TempDir::new().unwrap();
+        let run_dir = tmp.path().join("run-hb");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let state = sample_run_state(&run_dir, "run-hb", 7201, 51, 2_000);
+        save_state(&run_dir, &state).unwrap();
+
+        let store = OrchStore::open_in_memory().unwrap();
+        store
+            .register_loop(&sample_loop_rec(
+                "run-hb",
+                &run_dir,
+                7201,
+                51,
+                Some(("t1", 1_000)),
+            ))
+            .unwrap();
+        let procs = FakeProcTable {
+            alive: HashMap::from([(7201, 51)]),
+        };
+        let mut tracker = FleetTracker::new();
+        tracker.apply_snapshot(vec![make_terminal("t1", 1_000, "running")], 500_000);
+
+        let mut heartbeat_tracker = HeartbeatStallTracker::new();
+        let base = Instant::now();
+        // Single pass with an old wall-clock heartbeat never warns.
+        let updates = watch_loops_with_tracker_at(
+            &store,
+            &tracker,
+            &procs,
+            99_999_999,
+            &mut heartbeat_tracker,
+            base,
+        )
+        .unwrap();
+        assert_eq!(updates, 0);
+        assert!(store
+            .list_messages_for_run("loop_run-hb")
+            .unwrap()
+            .is_empty());
+
+        // Unchanged heartbeat across >= 120s of monotonic daemon elapsed warns once.
+        watch_loops_with_tracker_at(
+            &store,
+            &tracker,
+            &procs,
+            99_999_999,
+            &mut heartbeat_tracker,
+            base + Duration::from_secs(HEARTBEAT_STALL_SECS + 1),
+        )
+        .unwrap();
+        watch_loops_with_tracker_at(
+            &store,
+            &tracker,
+            &procs,
+            99_999_999,
+            &mut heartbeat_tracker,
+            base + Duration::from_secs(HEARTBEAT_STALL_SECS + 2),
+        )
+        .unwrap();
+        let msgs = store.list_messages_for_run("loop_run-hb").unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].id, "msg_loop_warn_run-hb_hb_2000");
+        assert_eq!(msgs[0].pointer_state, PointerState::Pending);
     }
 }

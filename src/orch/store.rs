@@ -1936,6 +1936,7 @@ impl OrchStore {
             "UPDATE messages
              SET pointer_state = 'delivery_stalled'
              WHERE pointer_state = 'delivered'
+               AND id NOT LIKE 'msg_loop_warn_%'
                AND next_retry_at_ms IS NOT NULL
                AND next_retry_at_ms <= ?1
                AND delivery_attempts >= ?2",
@@ -1946,6 +1947,7 @@ impl OrchStore {
             "UPDATE messages
              SET pointer_state = 'pending'
              WHERE pointer_state = 'delivered'
+               AND id NOT LIKE 'msg_loop_warn_%'
                AND next_retry_at_ms IS NOT NULL
                AND next_retry_at_ms <= ?1
                AND delivery_attempts < ?2",
@@ -1967,11 +1969,15 @@ impl OrchStore {
             "SELECT target_terminal,
                     run_id,
                     SUM(CASE WHEN pointer_state = 'pending'
-                              AND NOT (substr(id, 1, 9) = 'msg_loop_' AND created_at_ms > ?2)
+                              AND NOT (substr(id, 1, 9) = 'msg_loop_'
+                                       AND substr(id, 1, 14) != 'msg_loop_warn_'
+                                       AND created_at_ms > ?2)
                              THEN 1 ELSE 0 END) AS pending_cnt,
                     SUM(CASE WHEN pointer_state = 'delivered' AND (next_retry_at_ms IS NULL OR next_retry_at_ms > ?1) THEN 1 ELSE 0 END) AS active_delivered_cnt,
                     MIN(CASE WHEN pointer_state = 'pending'
-                              AND NOT (substr(id, 1, 9) = 'msg_loop_' AND created_at_ms > ?2)
+                              AND NOT (substr(id, 1, 9) = 'msg_loop_'
+                                       AND substr(id, 1, 14) != 'msg_loop_warn_'
+                                       AND created_at_ms > ?2)
                              THEN created_at_ms END) AS oldest_pending_created_ms
              FROM messages
              WHERE pointer_state IN ('pending', 'delivered')
@@ -2941,6 +2947,119 @@ impl OrchStore {
         Ok(())
     }
 
+    /// Records a non-destructive stall warning for a running loop.
+    ///
+    /// Warnings are delivered immediately (no end-notice grace period) and never touch
+    /// `loop_runs.notify_state`, which remains reserved for the final notice.
+    pub fn record_loop_warning(
+        &self,
+        run_id: &str,
+        msg_id: &str,
+        caller_terminal: &str,
+        body: &str,
+        now_ms: i64,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let orch_run_id = format!("loop_{run_id}");
+        let caller_created_ms: Option<i64> = tx
+            .query_row(
+                "SELECT caller_created_ms FROM loop_runs WHERE run_id = ?1",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let run_title = format!("Loop {run_id}");
+        let from_handle = format!("loop:{run_id}");
+
+        tx.execute(
+            "INSERT OR IGNORE INTO runs (
+                id, title, coordinator_terminal, coordinator_created_ms, status, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?5)",
+            params![
+                orch_run_id,
+                run_title,
+                caller_terminal,
+                caller_created_ms.unwrap_or(now_ms),
+                now_ms,
+            ],
+        )?;
+
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO messages (
+                id, run_id, task_id, dispatch_id, from_handle, to_handle, target_terminal,
+                msg_type, outcome, body, pointer_state, pointer_terminal, delivery_attempts,
+                next_retry_at_ms, delivered_at_ms, acknowledged_at_ms, created_at_ms
+             ) VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?4, 'status', NULL, ?5, 'pending', NULL, 0, NULL, NULL, NULL, ?6)",
+            params![
+                msg_id,
+                orch_run_id,
+                from_handle,
+                caller_terminal,
+                body,
+                now_ms,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(inserted > 0)
+    }
+
+    fn ack_loop_warnings_tx(
+        tx: &Transaction<'_>,
+        run_id: &str,
+        caller_terminal: Option<&str>,
+        now_ms: i64,
+    ) -> Result<usize> {
+        let changed = tx.execute(
+            "UPDATE messages
+             SET pointer_state = 'acknowledged', acknowledged_at_ms = ?3
+             WHERE id LIKE 'msg_loop_warn_' || ?1 || '_%'
+               AND (?2 IS NULL OR target_terminal = ?2)
+               AND pointer_state IN ('pending', 'delivered', 'delivery_stalled')",
+            params![run_id, caller_terminal, now_ms],
+        )?;
+        Ok(changed)
+    }
+
+    /// Auto-cancels pending/delivered/stalled warnings of a loop without touching its end notice.
+    pub fn ack_loop_warnings(
+        &self,
+        run_id: &str,
+        caller_terminal: Option<&str>,
+        now_ms: i64,
+    ) -> Result<usize> {
+        let mut conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = Self::ack_loop_warnings_tx(&tx, run_id, caller_terminal, now_ms)?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Stalls pending warning pointers of a loop whose caller terminal is no longer alive.
+    pub fn stall_loop_warnings(&self, run_id: &str) -> Result<usize> {
+        let conn = self.conn.lock().expect("orch sqlite mutex poisoned");
+        let changed = conn.execute(
+            "UPDATE messages
+             SET pointer_state = 'delivery_stalled'
+             WHERE id LIKE 'msg_loop_warn_' || ?1 || '_%'
+               AND pointer_state = 'pending'",
+            params![run_id],
+        )?;
+        Ok(changed)
+    }
+
+    fn finalize_loop_warning_run_tx(tx: &Transaction<'_>, run_id: &str, now_ms: i64) -> Result<()> {
+        tx.execute(
+            "UPDATE runs
+             SET status = 'completed', updated_at_ms = ?2
+             WHERE id = 'loop_' || ?1",
+            params![run_id, now_ms],
+        )?;
+        Self::ack_loop_warnings_tx(tx, run_id, None, now_ms)?;
+        Ok(())
+    }
+
     pub fn record_loop_final(
         &self,
         run_id: &str,
@@ -2981,6 +3100,7 @@ impl OrchStore {
                  WHERE run_id = ?1",
                 params![run_id, status, now_ms],
             )?;
+            Self::finalize_loop_warning_run_tx(&tx, run_id, now_ms)?;
             tx.commit()?;
             return Ok(None);
         }
@@ -3024,6 +3144,13 @@ impl OrchStore {
                  WHERE run_id = ?1",
                 params![run_id, status, orch_run_id, now_ms],
             )?;
+            tx.execute(
+                "UPDATE runs
+                 SET status = 'completed', updated_at_ms = ?2
+                 WHERE id = ?1",
+                params![orch_run_id, now_ms],
+            )?;
+            Self::ack_loop_warnings_tx(&tx, run_id, None, now_ms)?;
 
             if inserted == 0 {
                 tx.commit()?;
@@ -3041,6 +3168,7 @@ impl OrchStore {
                  WHERE run_id = ?1",
                 params![run_id, status, now_ms],
             )?;
+            Self::finalize_loop_warning_run_tx(&tx, run_id, now_ms)?;
             tx.commit()?;
             Ok(None)
         }
@@ -3072,6 +3200,13 @@ impl OrchStore {
              SET pointer_state = 'delivery_stalled'
              WHERE id = ?1 AND pointer_state = 'pending'",
             params![msg_id],
+        )?;
+        tx.execute(
+            "UPDATE messages
+             SET pointer_state = 'delivery_stalled'
+             WHERE id LIKE 'msg_loop_warn_' || ?1 || '_%'
+               AND pointer_state = 'pending'",
+            params![run_id],
         )?;
         tx.commit()?;
         Ok(changed > 0)
@@ -4669,6 +4804,144 @@ mod tests {
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
         }
+    }
+
+    #[test]
+    fn record_loop_warning_creates_active_run_bypasses_grace_skips_requeue_and_acks_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = OrchStore::open_in_memory().unwrap();
+        let mut rec = sample_loop("warn-run", tmp.path().to_str().unwrap());
+        rec.caller_terminal = Some("t1".to_string());
+        rec.caller_created_ms = Some(1_000);
+        store.register_loop(&rec).unwrap();
+
+        let msg_id = "msg_loop_warn_warn-run_2000";
+        assert!(store
+            .record_loop_warning("warn-run", msg_id, "t1", "etapa silenciosa", 10_000)
+            .unwrap());
+        assert!(!store
+            .record_loop_warning("warn-run", msg_id, "t1", "etapa silenciosa", 10_001)
+            .unwrap());
+
+        let run = store.get_run("loop_warn-run").unwrap().unwrap();
+        assert_eq!(run.status, RunStatus::Active);
+        assert_eq!(
+            store.get_loop("warn-run").unwrap().unwrap().notify_state,
+            "none"
+        );
+
+        // Warnings bypass the 30s end-notice grace even immediately after creation.
+        let targets = store.pending_pointer_targets(10_002).unwrap();
+        let target = targets
+            .iter()
+            .find(|t| t.run_id == "loop_warn-run")
+            .expect("warning is immediately visible");
+        assert_eq!(target.pending_count, 1);
+        assert_eq!(target.oldest_pending_created_ms, 10_000);
+
+        // After the first delivery the warning is not requeued nor stalled again.
+        assert_eq!(
+            store
+                .mark_pointer_delivered("t1", "loop_warn-run", 10_100)
+                .unwrap(),
+            1
+        );
+        let (requeued, stalled) = store
+            .requeue_expired_pointers_detailed(10_100 + 60_000)
+            .unwrap();
+        assert_eq!(requeued, 0);
+        assert_eq!(stalled, 0);
+        let msgs = store.list_messages_for_run("loop_warn-run").unwrap();
+        assert_eq!(msgs[0].pointer_state, PointerState::Delivered);
+
+        // Wrong terminal acks nothing; the caller auto-cancels only warning messages.
+        assert_eq!(
+            store
+                .ack_loop_warnings("warn-run", Some("t9"), 20_000)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .ack_loop_warnings("warn-run", Some("t1"), 20_001)
+                .unwrap(),
+            1
+        );
+        let msgs = store.list_messages_for_run("loop_warn-run").unwrap();
+        assert_eq!(msgs[0].pointer_state, PointerState::Acknowledged);
+        assert_eq!(
+            store.get_loop("warn-run").unwrap().unwrap().notify_state,
+            "none"
+        );
+
+        // Another warning is auto-acked when the run finishes, and `runs` becomes completed;
+        // the final notice (`msg_loop_<run_id>`) is not touched by warning acking.
+        assert!(store
+            .record_loop_warning(
+                "warn-run",
+                "msg_loop_warn_warn-run_hb_2000",
+                "t1",
+                "heartbeat congelado",
+                20_002,
+            )
+            .unwrap());
+        let final_msg = store
+            .record_loop_final("warn-run", "PASS", 30_000)
+            .unwrap()
+            .expect("final notice");
+        assert_eq!(final_msg.id, "msg_loop_warn-run");
+        assert_eq!(final_msg.pointer_state, PointerState::Pending);
+        assert_eq!(
+            store.get_run("loop_warn-run").unwrap().unwrap().status,
+            RunStatus::Completed
+        );
+        let msgs = store.list_messages_for_run("loop_warn-run").unwrap();
+        let hb_warn = msgs
+            .iter()
+            .find(|m| m.id == "msg_loop_warn_warn-run_hb_2000")
+            .unwrap();
+        assert_eq!(hb_warn.pointer_state, PointerState::Acknowledged);
+        let final_stored = msgs.iter().find(|m| m.id == "msg_loop_warn-run").unwrap();
+        assert_eq!(final_stored.pointer_state, PointerState::Pending);
+    }
+
+    #[test]
+    fn mark_loop_undelivered_stalls_pending_warnings_too() {
+        let store = OrchStore::open_in_memory().unwrap();
+        let mut rec = sample_loop("warn-stall", "/tmp/warn-stall");
+        rec.caller_terminal = Some("t1".to_string());
+        rec.caller_created_ms = Some(1_000);
+        rec.notify_state = "pending".to_string();
+        store.register_loop(&rec).unwrap();
+        store
+            .record_loop_warning(
+                "warn-stall",
+                "msg_loop_warn_warn-stall_1000",
+                "t1",
+                "silencioso",
+                2_000,
+            )
+            .unwrap();
+        store
+            .record_loop_final("warn-stall", "PASS", 3_000)
+            .unwrap();
+        // Re-create a pending warning after final to exercise the undelivered path directly.
+        store
+            .record_loop_warning(
+                "warn-stall",
+                "msg_loop_warn_warn-stall_2000",
+                "t1",
+                "silencioso 2",
+                4_000,
+            )
+            .unwrap();
+        assert!(store.mark_loop_undelivered("warn-stall", 5_000).unwrap());
+        let msgs = store.list_messages_for_run("loop_warn-stall").unwrap();
+        let pending_warn = msgs
+            .iter()
+            .find(|m| m.id == "msg_loop_warn_warn-stall_2000")
+            .unwrap();
+        assert_eq!(pending_warn.pointer_state, PointerState::DeliveryStalled);
     }
 
     #[test]

@@ -6771,13 +6771,16 @@ fn ack_read_notice(
     terminal: &str,
     now_ms: i64,
 ) -> anyhow::Result<bool> {
-    if !status.is_final() {
-        return Ok(false);
-    }
     let Some(rec) = store.get_loop(run_id)? else {
         return Ok(false);
     };
     if rec.caller_terminal.as_deref() != Some(terminal) {
+        return Ok(false);
+    }
+    if status == RunStatus::Running {
+        return Ok(store.ack_loop_warnings(run_id, Some(terminal), now_ms)? > 0);
+    }
+    if !status.is_final() {
         return Ok(false);
     }
     store.record_loop_final(run_id, status.as_str(), now_ms)?;
@@ -7280,7 +7283,10 @@ fn cmd_watch(paths: &CockpitPaths, run_id: Option<&str>) -> Result<(), LoopError
         &options,
         &extra_refs,
         move || {
-            load_reconciled_state(paths, &run_dir_for_state).map_err(|e| anyhow::anyhow!("{e:#}"))
+            let state = load_reconciled_state(paths, &run_dir_for_state)
+                .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            ack_notice_on_read(paths, &state);
+            Ok(state)
         },
         read_log_tail,
         move |state| {
@@ -10010,6 +10016,40 @@ mod tests {
             msgs[0].pointer_state,
             crate::orch::PointerState::Acknowledged
         );
+    }
+
+    #[test]
+    fn ack_read_notice_and_cmd_watch_ack_warnings_while_loop_is_running() {
+        let tmp = TempDir::new().unwrap();
+        let store = OrchStore::open(&tmp.path().join("orch.db")).unwrap();
+        store
+            .register_loop(&sample_registered_loop("r-warn"))
+            .unwrap();
+        store
+            .record_loop_warning(
+                "r-warn",
+                "msg_loop_warn_r-warn_1000",
+                "t1",
+                "etapa silenciosa",
+                2_000,
+            )
+            .unwrap();
+
+        // While the loop is still RUNNING, reading from a different caller changes nothing.
+        assert!(!ack_read_notice(&store, "r-warn", RunStatus::Running, "t9", 3_000).unwrap());
+        let msgs = store.list_messages_for_run("loop_r-warn").unwrap();
+        assert_eq!(msgs[0].pointer_state, crate::orch::PointerState::Pending);
+
+        // The matching caller auto-cancels the warning while the run stays RUNNING.
+        assert!(ack_read_notice(&store, "r-warn", RunStatus::Running, "t1", 3_001).unwrap());
+        let msgs = store.list_messages_for_run("loop_r-warn").unwrap();
+        assert_eq!(
+            msgs[0].pointer_state,
+            crate::orch::PointerState::Acknowledged
+        );
+        assert_eq!(store.get_loop("r-warn").unwrap().unwrap().status, "RUNNING");
+        // A subsequent read has nothing left to acknowledge.
+        assert!(!ack_read_notice(&store, "r-warn", RunStatus::Running, "t1", 3_002).unwrap());
     }
 
     #[test]

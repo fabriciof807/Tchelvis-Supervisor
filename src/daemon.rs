@@ -441,6 +441,7 @@ pub async fn run_daemon_with_runtime(
     let mut orch_tick = tokio::time::interval(Duration::from_millis(tick_ms));
     let mut reconcile_tick = tokio::time::interval(Duration::from_secs(5));
     let mut delivery_scheduler = DeliveryScheduler::new(Arc::clone(&runtime));
+    let mut heartbeat_stall_tracker = crate::loops::watch::HeartbeatStallTracker::new();
     let mut last_active = Instant::now();
 
     loop {
@@ -462,11 +463,12 @@ pub async fn run_daemon_with_runtime(
                 last_active = Instant::now();
                 let ts_ms = chrono::Utc::now().timestamp_millis();
                 if herdr_connected {
-                    if let Err(err) = crate::loops::watch::watch_loops(
+                    if let Err(err) = crate::loops::watch::watch_loops_with_tracker(
                         &orch_store,
                         &tracker,
                         &crate::loops::watch::LinuxProcTable,
                         ts_ms,
+                        &mut heartbeat_stall_tracker,
                     ) {
                         tracing::warn!("loop watch failed (wake): {err:#}");
                     }
@@ -624,11 +626,12 @@ pub async fn run_daemon_with_runtime(
                     Ok(terms) => {
                         herdr_connected = true;
                         tracker.apply_snapshot(terms, ts_ms);
-                        if let Err(err) = crate::loops::watch::watch_loops(
+                        if let Err(err) = crate::loops::watch::watch_loops_with_tracker(
                             &orch_store,
                             &tracker,
                             &crate::loops::watch::LinuxProcTable,
                             ts_ms,
+                            &mut heartbeat_stall_tracker,
                         ) {
                             tracing::warn!("loop watch failed (reconcile): {err:#}");
                         }
