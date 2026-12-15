@@ -554,6 +554,7 @@ mod tests {
                 tool_silence: None,
                 gate_retry: None,
                 tool_extensions: None,
+                confidence: None,
             }],
             files: Vec::new(),
             summary: String::new(),

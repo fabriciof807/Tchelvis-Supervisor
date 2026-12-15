@@ -1,7 +1,7 @@
 use crate::loops::models::ModelSource;
 use crate::loops::preflight::ProbeRecord;
 use crate::loops::routing::RoutingNotice;
-use crate::loops::verdict::{Verdict, MAX_SUMMARY_CHARS};
+use crate::loops::verdict::{Confidence, Verdict, MAX_SUMMARY_CHARS};
 use crate::loops::workflow::Provider;
 use crate::model::{sanitize_terminal_text, LoopProgress};
 use anyhow::{bail, Context, Result};
@@ -361,6 +361,8 @@ pub struct Execution {
     /// Tool-timeout extensions granted while a child process kept making progress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_extensions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<Confidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_retry: Option<u32>,
 }
@@ -1153,6 +1155,7 @@ mod tests {
                 tool_silence: None,
                 gate_retry: None,
                 tool_extensions: None,
+                confidence: None,
             },
             Execution {
                 cycle: 1,
@@ -1182,6 +1185,7 @@ mod tests {
                 tool_silence: None,
                 gate_retry: None,
                 tool_extensions: None,
+                confidence: None,
             },
         ];
 
@@ -1258,6 +1262,7 @@ mod tests {
             tool_silence: None,
             gate_retry: None,
             tool_extensions: None,
+            confidence: None,
         };
         let mut rework = ReworkMetrics {
             cache_hits: 5,
@@ -1376,6 +1381,7 @@ mod tests {
             tool_silence: None,
             gate_retry: None,
             tool_extensions: None,
+            confidence: None,
         });
         let dir = tempfile::tempdir().unwrap();
         save_state(dir.path(), &modern).unwrap();
@@ -1504,6 +1510,7 @@ mod tests {
             tool_silence: None,
             gate_retry: None,
             tool_extensions: None,
+            confidence: None,
         });
 
         let json = serde_json::to_string(&state).unwrap();
@@ -1579,6 +1586,7 @@ mod tests {
             }),
             gate_retry: None,
             tool_extensions: None,
+            confidence: None,
         });
 
         let json = serde_json::to_string(&state).unwrap();
@@ -1769,6 +1777,7 @@ mod tests {
             tool_silence: None,
             gate_retry: Some(2),
             tool_extensions: None,
+            confidence: None,
         });
         let json = serde_json::to_string(&state).unwrap();
         assert!(json.contains("\"gate_retry\":2"), "{json}");
@@ -1777,6 +1786,33 @@ mod tests {
         state.executions[0].gate_retry = None;
         let json_none = serde_json::to_string(&state).unwrap();
         assert!(!json_none.contains("gate_retry"), "{json_none}");
+    }
+
+    #[test]
+    fn execution_confidence_round_trips_and_is_absent_when_none() {
+        let mut state = sample_state(RunStatus::Running);
+        state.executions.push(make_test_execution(
+            1,
+            "review",
+            None,
+            Some(Verdict::Pass),
+            "OK",
+        ));
+
+        let json_none = serde_json::to_string(&state).unwrap();
+        assert!(!json_none.contains("confidence"), "{json_none}");
+        assert_eq!(
+            parse_state(&json_none).unwrap().executions[0].confidence,
+            None
+        );
+
+        state.executions[0].confidence = Some(Confidence::Low);
+        let json_low = serde_json::to_string(&state).unwrap();
+        assert!(json_low.contains("\"confidence\":\"LOW\""), "{json_low}");
+        assert_eq!(
+            parse_state(&json_low).unwrap().executions[0].confidence,
+            Some(Confidence::Low)
+        );
     }
 
     fn make_test_execution(
@@ -1816,6 +1852,7 @@ mod tests {
             tool_silence: None,
             gate_retry: None,
             tool_extensions: None,
+            confidence: None,
         }
     }
 

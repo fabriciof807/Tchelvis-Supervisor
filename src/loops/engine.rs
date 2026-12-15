@@ -2828,6 +2828,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                     tool_silence: None,
                                     gate_retry,
                                     tool_extensions,
+                                    confidence: None,
                                 });
                             };
 
@@ -3123,6 +3124,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                     tool_silence: None,
                                     gate_retry: None,
                                     tool_extensions: None,
+                                    confidence: None,
                                 });
                             }
 
@@ -3673,6 +3675,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             tool_silence: result.tool_silence,
                             gate_retry: None,
                             tool_extensions,
+                            confidence: None,
                         });
                         drop(guard);
                         end_run(RunStatus::Error, Some(err), None);
@@ -3716,6 +3719,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                 tool_silence: result.tool_silence,
                                 gate_retry: None,
                                 tool_extensions,
+                                confidence: None,
                             });
                         }
 
@@ -3833,6 +3837,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         tool_silence: result.tool_silence,
                         gate_retry: None,
                         tool_extensions,
+                        confidence: None,
                     });
                 };
 

@@ -492,6 +492,7 @@ on_retry = "implement"
             stop: None,
             tool_silence: None,
             tool_extensions: None,
+            confidence: None,
             gate_retry: None,
         };
         assert_eq!(

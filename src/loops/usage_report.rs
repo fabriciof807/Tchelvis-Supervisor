@@ -2135,6 +2135,7 @@ mod tests {
                     tool_silence: None,
                     gate_retry: None,
                     tool_extensions: None,
+                    confidence: None,
                 },
                 Execution {
                     cycle: 1,
@@ -2158,6 +2159,7 @@ mod tests {
                     tool_silence: None,
                     gate_retry: Some(1),
                     tool_extensions: None,
+                    confidence: None,
                 },
                 Execution {
                     cycle: 2,
@@ -2187,6 +2189,7 @@ mod tests {
                     tool_silence: None,
                     gate_retry: None,
                     tool_extensions: None,
+                    confidence: None,
                 },
             ],
             files: Vec::new(),
@@ -2277,6 +2280,7 @@ mod tests {
             tool_silence: None,
             gate_retry: None,
             tool_extensions: None,
+            confidence: None,
         });
 
         let json = build_usage_json(&state, &[]);

@@ -1031,6 +1031,7 @@ mod tests {
                 tool_silence: None,
                 gate_retry: None,
                 tool_extensions: None,
+                confidence: None,
             }],
             files: vec![],
             summary: "ok".to_string(),
@@ -1176,6 +1177,7 @@ mod tests {
                     tool_silence: None,
                     gate_retry: None,
                     tool_extensions: None,
+                    confidence: None,
                 },
                 Execution {
                     cycle: 1,
@@ -1205,6 +1207,7 @@ mod tests {
                     tool_silence: None,
                     gate_retry: None,
                     tool_extensions: None,
+                    confidence: None,
                 },
                 Execution {
                     cycle: 2,
@@ -1234,6 +1237,7 @@ mod tests {
                     tool_silence: None,
                     gate_retry: None,
                     tool_extensions: None,
+                    confidence: None,
                 },
             ],
             files: vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
@@ -1361,6 +1365,7 @@ mod tests {
             tool_silence: None,
             gate_retry: None,
             tool_extensions: None,
+            confidence: None,
         });
 
         let md = render_report(&state, dir);
@@ -1425,6 +1430,7 @@ mod tests {
             tool_silence: None,
             gate_retry: Some(2),
             tool_extensions: None,
+            confidence: None,
         });
 
         let md = render_report(&state, dir);
