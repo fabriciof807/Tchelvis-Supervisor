@@ -91,7 +91,9 @@ const STAGE_KEYS: &[&str] = &[
     "verdict_gate",
     "on_pass",
     "on_retry",
+    "on_escalate",
     "on_fail",
+    "when",
     "fallback",
     "escalate",
     "heavy",
@@ -450,6 +452,26 @@ fn is_default_autofix(m: &AutofixMode) -> bool {
     *m == AutofixMode::Off
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StageCondition {
+    pub on_low_confidence: bool,
+    pub on_truncated_diff: bool,
+    pub paths: Vec<String>,
+    pub min_diff_lines: Option<usize>,
+    pub min_diff_files: Option<usize>,
+}
+
+impl StageCondition {
+    pub fn has_trigger(&self) -> bool {
+        self.on_low_confidence
+            || self.on_truncated_diff
+            || !self.paths.is_empty()
+            || self.min_diff_lines.is_some()
+            || self.min_diff_files.is_some()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stage {
     pub id: String,
@@ -479,7 +501,11 @@ pub struct Stage {
     pub on_pass: Option<String>,
     pub on_retry: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_escalate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_fail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<StageCondition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback: Vec<ModelChoice>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -687,7 +713,9 @@ pub struct UnresolvedStage {
     pub verdict_gate: bool,
     pub on_pass: Option<String>,
     pub on_retry: Option<String>,
+    pub on_escalate: Option<String>,
     pub on_fail: Option<String>,
+    pub when: Option<StageCondition>,
     pub fallback: Vec<ModelChoice>,
     pub escalate: Vec<CycleEscalation>,
     pub heavy: bool,
@@ -1077,7 +1105,9 @@ pub fn parse_workflow(raw: &str, defaults: &RoleDefaults) -> Result<Workflow, Ve
                 verdict_gate: s.verdict_gate,
                 on_pass: s.on_pass,
                 on_retry: s.on_retry,
+                on_escalate: s.on_escalate,
                 on_fail: s.on_fail,
+                when: s.when,
                 fallback: s.fallback,
                 escalate: s.escalate,
                 heavy: s.heavy,
@@ -1086,6 +1116,86 @@ pub fn parse_workflow(raw: &str, defaults: &RoleDefaults) -> Result<Workflow, Ve
             })
             .collect(),
     })
+}
+
+fn parse_stage_condition(
+    value: &toml::Value,
+    label: &str,
+    errors: &mut Vec<String>,
+) -> Option<StageCondition> {
+    let Some(table) = value.as_table() else {
+        errors.push(format!("etapa '{label}': campo 'when' deve ser uma tabela"));
+        return None;
+    };
+    for key in table.keys() {
+        if ![
+            "on_low_confidence",
+            "on_truncated_diff",
+            "paths",
+            "min_diff_lines",
+            "min_diff_files",
+        ]
+        .contains(&key.as_str())
+        {
+            errors.push(format!(
+                "etapa '{label}': chave desconhecida em 'when': '{key}'"
+            ));
+        }
+    }
+    let mut cond = StageCondition::default();
+    match table.get("on_low_confidence") {
+        None => {}
+        Some(toml::Value::Boolean(b)) => cond.on_low_confidence = *b,
+        Some(_) => errors.push(format!(
+            "etapa '{label}': 'when.on_low_confidence' deve ser booleano"
+        )),
+    }
+    match table.get("on_truncated_diff") {
+        None => {}
+        Some(toml::Value::Boolean(b)) => cond.on_truncated_diff = *b,
+        Some(_) => errors.push(format!(
+            "etapa '{label}': 'when.on_truncated_diff' deve ser booleano"
+        )),
+    }
+    match table.get("paths") {
+        None => {}
+        Some(toml::Value::Array(items)) => {
+            for (idx, item) in items.iter().enumerate() {
+                match item {
+                    toml::Value::String(s) => cond.paths.push(s.clone()),
+                    _ => errors.push(format!(
+                        "etapa '{label}': itens de 'when.paths' devem ser strings (índice {idx})"
+                    )),
+                }
+            }
+        }
+        Some(_) => errors.push(format!(
+            "etapa '{label}': campo 'when.paths' deve ser um array de strings"
+        )),
+    }
+    for (field, slot) in [
+        ("min_diff_lines", &mut cond.min_diff_lines),
+        ("min_diff_files", &mut cond.min_diff_files),
+    ] {
+        match table.get(field) {
+            None => {}
+            Some(toml::Value::Integer(v)) => match usize::try_from(*v) {
+                Ok(n) => *slot = Some(n),
+                Err(_) => errors.push(format!(
+                    "etapa '{label}': 'when.{field}' deve ser um inteiro não negativo"
+                )),
+            },
+            Some(_) => errors.push(format!(
+                "etapa '{label}': 'when.{field}' deve ser um número inteiro"
+            )),
+        }
+    }
+    if !cond.has_trigger() {
+        errors.push(format!(
+            "etapa '{label}': 'when' exige ao menos um gatilho configurado"
+        ));
+    }
+    Some(cond)
 }
 
 fn parse_workflow_inner(
@@ -1305,6 +1415,17 @@ fn parse_workflow_inner(
                 }
             }
         };
+
+        let on_escalate = read_opt_str("on_escalate", &mut errors);
+        let when = match st.get("when") {
+            Some(value) => parse_stage_condition(value, &label, &mut errors),
+            None => None,
+        };
+        if idx == 0 && st.contains_key("when") {
+            errors.push(format!(
+                "etapa '{label}': 'when' não é permitido no primeiro estágio do workflow"
+            ));
+        }
 
         let stage_model_timeout =
             read_opt_duration_secs(st, "model_timeout", LIMIT_SECS, Some(&label), &mut errors);
@@ -1984,6 +2105,19 @@ fn parse_workflow_inner(
             )
         };
 
+        if on_escalate.is_some() && !verdict_gate {
+            errors.push(format!(
+                "etapa '{label}': 'on_escalate' só é permitido em etapa com 'verdict_gate = true'"
+            ));
+        }
+        if let Some(target) = on_escalate.as_deref() {
+            if target == raw_id {
+                errors.push(format!(
+                    "etapa '{label}': 'on_escalate' não pode apontar para a própria etapa"
+                ));
+            }
+        }
+
         parsed_stages.push(ParsedStageMeta {
             stage: UnresolvedStage {
                 id: raw_id,
@@ -2004,7 +2138,9 @@ fn parse_workflow_inner(
                 verdict_gate,
                 on_pass,
                 on_retry,
+                on_escalate,
                 on_fail,
+                when,
                 fallback,
                 escalate,
                 heavy,
@@ -2045,6 +2181,7 @@ fn parse_workflow_inner(
             ("next", st.next.as_deref()),
             ("on_pass", st.on_pass.as_deref()),
             ("on_retry", st.on_retry.as_deref()),
+            ("on_escalate", st.on_escalate.as_deref()),
             ("on_fail", st.on_fail.as_deref()),
         ] {
             if let Some(t) = target {
@@ -2084,6 +2221,7 @@ fn parse_workflow_inner(
                         st.next.as_deref(),
                         st.on_pass.as_deref(),
                         st.on_retry.as_deref(),
+                        st.on_escalate.as_deref(),
                         st.on_fail.as_deref(),
                     ]
                     .into_iter()
@@ -2116,6 +2254,7 @@ fn parse_workflow_inner(
                 st.next.as_deref(),
                 st.on_pass.as_deref(),
                 st.on_retry.as_deref(),
+                st.on_escalate.as_deref(),
                 st.on_fail.as_deref(),
             ]
             .into_iter()
@@ -2157,48 +2296,58 @@ fn parse_workflow_inner(
             }
         }
 
-        // Only RETRY/FAIL counts as a cycle, so the graph without `on_retry`/`on_fail` edges must be acyclic.
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum Color {
-            Visiting,
-            Done,
+        // Only RETRY/FAIL counts as a cycle, so the graph over `{next, on_pass, on_escalate}`
+        // (edges that do not increment the cycle count) must be acyclic.
+        fn visit_cycle<'a>(
+            id: &'a str,
+            stage_by_id: &BTreeMap<&'a str, &'a UnresolvedStage>,
+            color: &mut BTreeMap<&'a str, u8>,
+            stack: &mut Vec<&'a str>,
+            errors: &mut Vec<String>,
+        ) {
+            color.insert(id, 1);
+            stack.push(id);
+            if let Some(st) = stage_by_id.get(id) {
+                for target in [
+                    st.next.as_deref(),
+                    st.on_pass.as_deref(),
+                    st.on_escalate.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if !stage_by_id.contains_key(target) {
+                        continue;
+                    }
+                    match color.get(target).copied().unwrap_or(0) {
+                        1 => {
+                            if let Some(pos) = stack.iter().position(|&node| node == target) {
+                                let mut cycle: Vec<&str> = stack[pos..].to_vec();
+                                cycle.push(target);
+                                errors.push(format!(
+                                    "ciclo sem incremento de ciclo (sem on_retry/on_fail), envolvendo: {}",
+                                    cycle.join(" -> ")
+                                ));
+                            }
+                        }
+                        0 => visit_cycle(target, stage_by_id, color, stack, errors),
+                        _ => {}
+                    }
+                }
+            }
+            stack.pop();
+            color.insert(id, 2);
         }
-        let mut color: BTreeMap<&str, Color> = BTreeMap::new();
+
+        let mut color: BTreeMap<&str, u8> = BTreeMap::new();
+        let mut stack: Vec<&str> = Vec::new();
         for meta in &parsed_stages {
-            if !meta.valid_id || color.contains_key(meta.stage.id.as_str()) {
+            if !meta.valid_id {
                 continue;
             }
-            let mut path: Vec<&str> = Vec::new();
-            let mut cur_opt = Some(meta.stage.id.as_str());
-            while let Some(cur) = cur_opt {
-                if let Some(c) = color.get(cur) {
-                    if *c == Color::Visiting {
-                        if let Some(pos) = path.iter().position(|&id| id == cur) {
-                            let mut cycle: Vec<&str> = path[pos..].to_vec();
-                            cycle.push(cur);
-                            errors.push(format!(
-                                "ciclo sem verdict_gate em que RETRY conte, envolvendo: {}",
-                                cycle.join(" -> ")
-                            ));
-                        }
-                    }
-                    break;
-                }
-                color.insert(cur, Color::Visiting);
-                path.push(cur);
-                cur_opt = stage_by_id
-                    .get(cur)
-                    .and_then(|st| {
-                        if st.is_command() || st.verdict_gate {
-                            st.on_pass.as_deref()
-                        } else {
-                            st.next.as_deref()
-                        }
-                    })
-                    .filter(|t| stage_by_id.contains_key(t));
-            }
-            for node in path {
-                color.insert(node, Color::Done);
+            let id = meta.stage.id.as_str();
+            if color.get(id).copied().unwrap_or(0) == 0 {
+                visit_cycle(id, &stage_by_id, &mut color, &mut stack, &mut errors);
             }
         }
     }
@@ -2299,6 +2448,7 @@ fn can_reach_stage(wf: &UnresolvedWorkflow, from_id: &str, target_id: &str) -> b
             stage.next.as_deref(),
             stage.on_pass.as_deref(),
             stage.on_retry.as_deref(),
+            stage.on_escalate.as_deref(),
             stage.on_fail.as_deref(),
         ];
         for edge in edges.into_iter().flatten() {
@@ -4463,5 +4613,151 @@ next = "done"
         assert_eq!(direct, AutofixMode::Command("ruff format".to_string()));
         assert!(serde_json::from_str::<AutofixMode>("\"\"").is_err());
         assert!(serde_json::from_str::<AutofixMode>("1").is_err());
+    }
+
+    #[test]
+    fn on_escalate_and_when_validation_rejects_cycles_done_target_and_first_stage_when() {
+        let base = |extra: &str| {
+            format!(
+                r#"
+name = "w"
+[[stages]]
+id = "implement"
+role = "worker"
+provider = "claude"
+edits = true
+next = "review"
+[[stages]]
+id = "review"
+role = "reviewer"
+provider = "claude"
+writes = "review.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
+{extra}
+[[stages]]
+id = "critic"
+role = "critic"
+provider = "claude"
+writes = "critic.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
+"#
+            )
+        };
+        let defaults = RoleDefaults::new();
+
+        let err = parse_workflow(&base("on_escalate = \"done\""), &defaults).unwrap_err();
+        assert!(err.join("\n").contains("on_escalate"), "{err:?}");
+
+        let err = parse_workflow(&base("on_escalate = \"review\""), &defaults).unwrap_err();
+        assert!(err.join("\n").contains("própria etapa"), "{err:?}");
+
+        let non_gate = r#"
+name = "w"
+[[stages]]
+id = "implement"
+role = "worker"
+provider = "claude"
+next = "done"
+on_escalate = "other"
+[[stages]]
+id = "other"
+role = "reviewer"
+provider = "claude"
+writes = "review.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
+"#;
+        let err = parse_workflow(non_gate, &defaults).unwrap_err();
+        assert!(err.join("\n").contains("on_escalate"), "{err:?}");
+
+        let cycle = r#"
+name = "w"
+[[stages]]
+id = "implement"
+role = "worker"
+provider = "claude"
+edits = true
+next = "review"
+[[stages]]
+id = "review"
+role = "reviewer"
+provider = "claude"
+writes = "review.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
+on_escalate = "critic"
+[[stages]]
+id = "critic"
+role = "critic"
+provider = "claude"
+writes = "critic.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
+on_escalate = "review"
+"#;
+        let err = parse_workflow(cycle, &defaults).unwrap_err();
+        assert!(err.join("\n").contains("ciclo"), "{err:?}");
+
+        let first_when = r#"
+name = "w"
+[[stages]]
+id = "implement"
+role = "worker"
+provider = "claude"
+next = "done"
+[stages.when]
+on_low_confidence = true
+"#;
+        let err = parse_workflow(first_when, &defaults).unwrap_err();
+        assert!(err.join("\n").contains("primeiro estágio"), "{err:?}");
+
+        let empty_when = r#"
+name = "w"
+[[stages]]
+id = "implement"
+role = "worker"
+provider = "claude"
+next = "review"
+[[stages]]
+id = "review"
+role = "reviewer"
+provider = "claude"
+writes = "review.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
+[stages.when]
+paths = []
+"#;
+        let err = parse_workflow(empty_when, &defaults).unwrap_err();
+        assert!(err.join("\n").contains("gatilho"), "{err:?}");
+
+        let raw = PRESET_WORKFLOWS
+            .iter()
+            .find(|(name, _)| *name == "worker-reviewer-critic")
+            .map(|(_, raw)| *raw)
+            .expect("preset");
+        let wf = parse_workflow(raw, &full_defaults()).expect("preset parses");
+        let review = wf.stages.iter().find(|s| s.id == "review").unwrap();
+        assert!(review.diff_only);
+        assert_eq!(review.on_escalate.as_deref(), Some("critic"));
+        let critic = wf.stages.iter().find(|s| s.id == "critic").unwrap();
+        assert_eq!(
+            critic.when,
+            Some(StageCondition {
+                on_low_confidence: true,
+                on_truncated_diff: true,
+                paths: Vec::new(),
+                min_diff_lines: Some(400),
+                min_diff_files: Some(10),
+            })
+        );
     }
 }

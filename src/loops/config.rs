@@ -174,6 +174,13 @@ pub struct ProjectBuildCacheConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ProjectCriticConfig {
+    #[serde(default)]
+    pub sensitive_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectCachesConfig {
     #[serde(default)]
     pub paths: Vec<String>,
@@ -627,6 +634,7 @@ pub struct ProjectLoopsConfig {
     pub timeouts: ProjectTimeoutsConfig,
     pub campaign: Option<ProjectCampaignConfig>,
     pub routing: Option<RoutingConfig>,
+    pub critic: Option<ProjectCriticConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -700,6 +708,8 @@ struct RawProjectLoopsConfig {
     campaign: Option<RawProjectCampaignConfig>,
     #[serde(default)]
     routing: Option<RoutingConfig>,
+    #[serde(default)]
+    critic: Option<ProjectCriticConfig>,
 }
 
 fn parse_stage_timeout_config(
@@ -853,6 +863,7 @@ pub fn parse_project_loops_config(raw: &str) -> Result<ProjectLoopsConfig> {
         timeouts: ProjectTimeoutsConfig { defaults, stages },
         campaign,
         routing: parsed.routing,
+        critic: parsed.critic,
     })
 }
 
@@ -2133,8 +2144,8 @@ escalate = [{ from_cycle = 2, use = "pi:bare" }]
 
     #[test]
     fn scope_ignore_parses_and_validates_global_and_project_configs() {
-        let global = parse_loops_config("scope_ignore = [\"**/*.gd.uid\", \"./**/*.tscn.uid\"]\n")
-            .unwrap();
+        let global =
+            parse_loops_config("scope_ignore = [\"**/*.gd.uid\", \"./**/*.tscn.uid\"]\n").unwrap();
         assert_eq!(global.scope_ignore, vec!["**/*.gd.uid", "**/*.tscn.uid"]);
 
         let proj = parse_project_loops_config("scope_ignore = [\"game/**/*.uid\"]\n").unwrap();
@@ -2583,5 +2594,19 @@ clean_on_merge = false
 
         assert!(parse_loops_config("[retention]\nmax_project_size = \"0\"\n").is_err());
         assert!(parse_project_loops_config("[retention]\nmax_project_size = \"bad\"\n").is_err());
+    }
+
+    #[test]
+    fn project_loops_config_parses_critic_sensitive_paths() {
+        let cfg = parse_project_loops_config(
+            "[critic]\nsensitive_paths = [\"**/auth/**\", \"Cargo.toml\"]\n",
+        )
+        .expect("critic config parses");
+        let critic = cfg.critic.expect("critic section");
+        assert_eq!(
+            critic.sensitive_paths,
+            vec!["**/auth/**".to_string(), "Cargo.toml".to_string()]
+        );
+        assert!(parse_project_loops_config("[critic]\nunknown_key = true\n").is_err());
     }
 }

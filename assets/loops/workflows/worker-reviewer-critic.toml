@@ -31,6 +31,7 @@ diff_only = true
 verdict_gate = true
 on_pass = "critic"
 on_retry = "implement"
+on_escalate = "critic"
 
 [[stages]]
 id = "critic"
@@ -40,3 +41,10 @@ writes = "critic.md"
 verdict_gate = true
 on_pass = "done"
 on_retry = "implement"
+
+[stages.when]
+on_low_confidence = true
+on_truncated_diff = true
+min_diff_lines = 400
+min_diff_files = 10
+paths = []

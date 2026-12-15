@@ -84,6 +84,8 @@ mod tests {
             on_pass: None,
             on_retry: None,
             on_fail: None,
+            on_escalate: None,
+            when: None,
             fallback: Vec::new(),
             escalate: Vec::new(),
             heavy: false,
