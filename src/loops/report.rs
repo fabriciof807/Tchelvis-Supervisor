@@ -209,17 +209,22 @@ pub fn timeline_entries(state: &RunState, extra_secrets: &[&str]) -> Vec<Timelin
         .executions
         .iter()
         .map(|exec| {
-            let provider_model = match (exec.provider, exec.model.as_deref()) {
-                (Some(p), Some(m)) if !m.trim().is_empty() => {
-                    format!("{p}:{}", sanitize_line(m, None, extra_secrets))
+            let skipped = exec.outcome == "SKIPPED";
+            let provider_model = if skipped {
+                "-".to_string()
+            } else {
+                match (exec.provider, exec.model.as_deref()) {
+                    (Some(p), Some(m)) if !m.trim().is_empty() => {
+                        format!("{p}:{}", sanitize_line(m, None, extra_secrets))
+                    }
+                    (Some(p), _) => p.as_str().to_string(),
+                    (None, _) => exec
+                        .command
+                        .as_deref()
+                        .map(|c| sanitize_line(c, Some(80), extra_secrets))
+                        .filter(|c| !c.is_empty())
+                        .unwrap_or_else(|| "command".to_string()),
                 }
-                (Some(p), _) => p.as_str().to_string(),
-                (None, _) => exec
-                    .command
-                    .as_deref()
-                    .map(|c| sanitize_line(c, Some(80), extra_secrets))
-                    .filter(|c| !c.is_empty())
-                    .unwrap_or_else(|| "command".to_string()),
             };
             TimelineEntry {
                 cycle: exec.cycle,
@@ -227,7 +232,11 @@ pub fn timeline_entries(state: &RunState, extra_secrets: &[&str]) -> Vec<Timelin
                 stage_id: sanitize_line(&exec.stage_id, None, extra_secrets),
                 role: sanitize_line(&exec.role, None, extra_secrets),
                 provider_model,
-                outcome: sanitize_line(&exec.outcome, None, extra_secrets),
+                outcome: if skipped {
+                    "SKIPPED (lazy: nenhum gatilho acionado)".to_string()
+                } else {
+                    sanitize_line(&exec.outcome, None, extra_secrets)
+                },
                 duration_ms: exec.duration_ms,
                 tool_extensions: exec.tool_extensions.unwrap_or(0),
                 fallback_from: exec
@@ -501,8 +510,18 @@ pub fn render_report_with_secrets(state: &RunState, dir: &Path, extra_secrets: &
         for exec in &state.executions {
             let stage_id = escape_table_cell(&sanitize_line(&exec.stage_id, None, extra_secrets));
             let role = escape_table_cell(&sanitize_line(&exec.role, None, extra_secrets));
-            let provider = exec.provider.map(|p| p.as_str()).unwrap_or("command");
-            let model = if exec.provider.is_none() {
+            let skipped = exec.outcome == "SKIPPED";
+            let provider = if skipped {
+                "-".to_string()
+            } else {
+                exec.provider
+                    .map(|p| p.as_str())
+                    .unwrap_or("command")
+                    .to_string()
+            };
+            let model = if skipped {
+                "-".to_string()
+            } else if exec.provider.is_none() {
                 exec.command
                     .as_deref()
                     .map(|c| escape_table_cell(&sanitize_line(c, Some(80), extra_secrets)))
@@ -546,7 +565,11 @@ pub fn render_report_with_secrets(state: &RunState, dir: &Path, extra_secrets: &
                 .map(|c| format!("${c:.4}"))
                 .unwrap_or_else(|| "N/A".to_string());
             let dur = format_duration_ms(exec.duration_ms);
-            let mut outcome = escape_table_cell(&sanitize_line(&exec.outcome, None, extra_secrets));
+            let mut outcome = if skipped {
+                "SKIPPED (lazy: nenhum gatilho acionado)".to_string()
+            } else {
+                escape_table_cell(&sanitize_line(&exec.outcome, None, extra_secrets))
+            };
             if let Some(v) = exec.verdict {
                 if !outcome.contains(v.as_str()) {
                     outcome = format!("{outcome} ({v})");

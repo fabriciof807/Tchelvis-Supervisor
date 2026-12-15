@@ -549,6 +549,12 @@ struct FrozenRunConfig {
     inherited_caches: bool,
     #[serde(default)]
     routing_notices: Vec<RoutingNotice>,
+    #[serde(default)]
+    sticky_stages: Vec<String>,
+    #[serde(default)]
+    force_start_stage: bool,
+    #[serde(default)]
+    critic_sensitive_paths: Vec<String>,
 }
 
 struct TempDirGuard(PathBuf);
@@ -4735,6 +4741,13 @@ async fn cmd_run(
         max_heavy: cfg.max_heavy,
         inherited_caches: false,
         routing_notices: routing_notices.clone(),
+        sticky_stages: Vec::new(),
+        force_start_stage: false,
+        critic_sensitive_paths: project_cfg
+            .as_ref()
+            .and_then(|p| p.critic.as_ref())
+            .map(|c| c.sensitive_paths.clone())
+            .unwrap_or_default(),
     };
     let frozen_bytes = serde_json::to_vec_pretty(&frozen)
         .map_err(|e| LoopError::err(format!("falha ao serializar frozen.json: {e:#}")))?;
@@ -4877,6 +4890,31 @@ fn compute_resume_point(
                     .unwrap_or(fallback_stage);
                 (target.to_string(), parent_cycle)
             }
+            "SKIPPED" => {
+                let fallback_stage = if stage_def.is_some() {
+                    exec.stage_id.as_str()
+                } else {
+                    first_stage
+                };
+                let target = stage_def
+                    .and_then(|s| {
+                        valid_stage_target(s.on_pass.as_deref())
+                            .or_else(|| valid_stage_target(s.next.as_deref()))
+                    })
+                    .unwrap_or(fallback_stage);
+                (target.to_string(), parent_cycle)
+            }
+            "ESCALATE" => {
+                let fallback_stage = if stage_def.is_some() {
+                    exec.stage_id.as_str()
+                } else {
+                    first_stage
+                };
+                let target = stage_def
+                    .and_then(|s| valid_stage_target(s.on_escalate.as_deref()))
+                    .unwrap_or(fallback_stage);
+                (target.to_string(), parent_cycle)
+            }
             _ => {
                 let target = if stage_def.is_some() {
                     exec.stage_id.as_str()
@@ -4935,6 +4973,43 @@ fn compute_resume_point(
         start_stage,
         max_cycles: new_max_cycles,
     })
+}
+
+/// Continuity carried from the parent run into a resumed child: conditional stages that already
+/// emitted `RETRY` stay sticky, and the resumed start stage is forced when it was reached via
+/// `ESCALATE`, low confidence, or a truncated diff-only review.
+fn resume_continuity(
+    wf: &Workflow,
+    parent_state: &RunState,
+    resume: &ResumePoint,
+) -> (Vec<String>, bool) {
+    let mut sticky = BTreeSet::new();
+    for exec in &parent_state.executions {
+        if exec.outcome == "RETRY"
+            && wf
+                .stages
+                .iter()
+                .any(|stage| stage.id == exec.stage_id && stage.when.is_some())
+        {
+            sticky.insert(exec.stage_id.clone());
+        }
+    }
+    let force_start_stage = parent_state.executions.last().is_some_and(|last| {
+        if last.outcome == "ESCALATE" {
+            return true;
+        }
+        if last.confidence == Some(crate::loops::verdict::Confidence::Low) {
+            return true;
+        }
+        let last_stage = wf.stages.iter().find(|s| s.id == last.stage_id);
+        matches!(last.outcome.as_str(), "PASS" | "OK")
+            && last_stage.is_some_and(|s| s.diff_only && s.verdict_gate)
+            && last_stage.and_then(|s| {
+                valid_stage_target(s.on_pass.as_deref())
+                    .or_else(|| valid_stage_target(s.next.as_deref()))
+            }) == Some(resume.start_stage.as_str())
+    });
+    (sticky.into_iter().collect(), force_start_stage)
 }
 
 fn render_resume_md(
@@ -5444,6 +5519,8 @@ async fn cmd_resume_one(
     )
     .map_err(LoopError::usage)?;
     workflow.max_cycles = resume_pt.max_cycles;
+    let (resume_sticky_stages, resume_force_start_stage) =
+        resume_continuity(&workflow, &parent_state, &resume_pt);
 
     let user_note = match (note, note_file.as_ref()) {
         (Some(n), None) => {
@@ -5791,6 +5868,14 @@ async fn cmd_resume_one(
         max_heavy: cfg.max_heavy,
         inherited_caches: inherited_report.any_inherited(),
         routing_notices: parent_frozen.routing_notices.clone(),
+        sticky_stages: resume_sticky_stages,
+        force_start_stage: resume_force_start_stage,
+        critic_sensitive_paths: project_cfg
+            .as_ref()
+            .and_then(|p| p.critic.as_ref())
+            .map(|c| c.sensitive_paths.clone())
+            .filter(|paths| !paths.is_empty())
+            .unwrap_or_else(|| parent_frozen.critic_sensitive_paths.clone()),
     };
     let frozen_bytes = serde_json::to_vec_pretty(&frozen)
         .map_err(|e| LoopError::err(format!("falha ao serializar frozen.json: {e:#}")))?;
@@ -6386,6 +6471,11 @@ async fn run_frozen_engine_with_cancel(
             frozen.start_stage,
             frozen.parent_branch,
         );
+        let resume_continuity_cfg = (
+            frozen.sticky_stages.clone(),
+            frozen.force_start_stage,
+        );
+        let critic_sensitive_paths = frozen.critic_sensitive_paths.clone();
         let cfg = EngineConfig {
             run_id: frozen.run_id,
             workflow: frozen.workflow,
@@ -6402,6 +6492,7 @@ async fn run_frozen_engine_with_cancel(
             allowed_files: frozen.allowed_files,
             scope_ignore: frozen.scope_ignore,
             domain_skills: frozen.domain_skills,
+            critic_sensitive_paths,
             routing_notices: frozen.routing_notices,
         };
         let recorder = StoreEvidenceRecorder {
@@ -6454,6 +6545,10 @@ async fn run_frozen_engine_with_cancel(
                 resumed_from,
                 parent_branch,
             );
+        }
+        let (sticky_stages, force_start_stage) = resume_continuity_cfg;
+        if !sticky_stages.is_empty() || force_start_stage {
+            engine = engine.with_resume_continuity(sticky_stages, force_start_stage);
         }
         let state = engine.run();
 
@@ -10140,6 +10235,9 @@ mod tests {
             max_heavy: DEFAULT_MAX_HEAVY,
             inherited_caches: false,
             routing_notices: Vec::new(),
+            sticky_stages: Vec::new(),
+            force_start_stage: false,
+            critic_sensitive_paths: Vec::new(),
         }
     }
 
@@ -11081,6 +11179,74 @@ mod tests {
                 .max_cycles,
             4
         );
+    }
+
+    #[test]
+    fn compute_resume_point_advances_on_skipped_and_routes_escalate_to_on_escalate() {
+        let mut wf = test_workflow_for_resume();
+        wf.stages[1].on_pass = Some("implement".to_string());
+        wf.stages[1].on_escalate = Some("implement".to_string());
+
+        let state_skipped = test_parent_state(1, 2, "review", "SKIPPED");
+        let pt = compute_resume_point(&wf, &state_skipped, None, None, None).unwrap();
+        assert_eq!(
+            pt,
+            ResumePoint {
+                start_cycle: 1,
+                start_stage: "implement".to_string(),
+                max_cycles: 2,
+            }
+        );
+
+        let state_escalated = test_parent_state(1, 2, "review", "ESCALATE");
+        let pt = compute_resume_point(&wf, &state_escalated, None, None, None).unwrap();
+        assert_eq!(
+            pt,
+            ResumePoint {
+                start_cycle: 1,
+                start_stage: "implement".to_string(),
+                max_cycles: 2,
+            }
+        );
+
+        // Without `on_escalate`, ESCALATE keeps the stage unchanged instead of becoming PASS.
+        wf.stages[1].on_escalate = None;
+        let pt = compute_resume_point(&wf, &state_escalated, None, None, None).unwrap();
+        assert_eq!(pt.start_stage, "review");
+        assert_eq!(pt.start_cycle, 1);
+    }
+
+    #[test]
+    fn resume_continuity_carries_sticky_and_force_start_stage() {
+        let mut wf = test_workflow_for_resume();
+        wf.stages[1].when = Some(crate::loops::workflow::StageCondition {
+            on_low_confidence: true,
+            ..Default::default()
+        });
+        let pt = ResumePoint {
+            start_cycle: 2,
+            start_stage: "review".to_string(),
+            max_cycles: 2,
+        };
+
+        let mut retry_state = test_parent_state(1, 2, "review", "RETRY");
+        let (sticky, force) = resume_continuity(&wf, &retry_state, &pt);
+        assert_eq!(sticky, vec!["review".to_string()]);
+        assert!(!force);
+
+        retry_state.executions[0].outcome = "PASS".to_string();
+        retry_state.executions[0].confidence = Some(crate::loops::verdict::Confidence::Low);
+        let (sticky, force) = resume_continuity(&wf, &retry_state, &pt);
+        assert!(sticky.is_empty());
+        assert!(
+            force,
+            "low confidence must force the conditional start stage"
+        );
+
+        retry_state.executions[0].outcome = "ESCALATE".to_string();
+        retry_state.executions[0].confidence = None;
+        let (_, force) = resume_continuity(&wf, &retry_state, &pt);
+        assert!(force, "ESCALATE must force the conditional start stage");
     }
 
     struct PreflightTestSandbox {

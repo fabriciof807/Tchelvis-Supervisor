@@ -38,7 +38,7 @@ use crate::loops::verdict::{
 };
 use crate::loops::workflow::{
     format_duration_secs, AutofixMode, EffectiveStageTimeouts, GateMode, ModelChoice, Provider,
-    Stage, Workflow, DEFAULT_COMMAND_ARTIFACT_BYTES,
+    Stage, StageCondition, Workflow, DEFAULT_COMMAND_ARTIFACT_BYTES,
 };
 use crate::loops::workspace::{DiffStats, Workspace};
 use regex::Regex;
@@ -1359,6 +1359,7 @@ pub struct EngineConfig {
     pub allowed_files: Vec<String>,
     pub scope_ignore: Vec<String>,
     pub domain_skills: BTreeMap<String, String>,
+    pub critic_sensitive_paths: Vec<String>,
     #[doc(hidden)]
     pub routing_notices: Vec<RoutingNotice>,
 }
@@ -1369,6 +1370,44 @@ fn normalize_rel_path(raw: &str) -> &str {
         s = rest;
     }
     s
+}
+
+fn stage_condition_triggered(
+    cond: &StageCondition,
+    critic_sensitive_paths: &[String],
+    last_review_confidence: Option<Confidence>,
+    last_diff_truncated: bool,
+    stats: Option<&DiffStats>,
+) -> bool {
+    if cond.on_low_confidence && last_review_confidence == Some(Confidence::Low) {
+        return true;
+    }
+    if cond.on_truncated_diff && last_diff_truncated {
+        return true;
+    }
+    let Some(stats) = stats else {
+        return false;
+    };
+    for pattern in cond.paths.iter().chain(critic_sensitive_paths.iter()) {
+        if stats
+            .touched_paths
+            .iter()
+            .any(|path| pattern_matches_path(path, pattern))
+        {
+            return true;
+        }
+    }
+    if let Some(min_lines) = cond.min_diff_lines {
+        if stats.added_lines.saturating_add(stats.deleted_lines) > min_lines {
+            return true;
+        }
+    }
+    if let Some(min_files) = cond.min_diff_files {
+        if stats.non_noisy_files > min_files {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2109,6 +2148,8 @@ pub struct Engine<W: Workspace, R: StageRunner, C: Clock> {
     rework: ReworkMetrics,
     expected_build_secs: Option<u64>,
     infra_pause_sink: Option<Box<dyn InfraPauseSink>>,
+    resume_sticky_stages: Vec<String>,
+    resume_force_start_stage: bool,
 }
 
 fn duration_ms(duration: Duration) -> u64 {
@@ -2556,6 +2597,8 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             rework: ReworkMetrics::default(),
             expected_build_secs: None,
             infra_pause_sink: None,
+            resume_sticky_stages: Vec::new(),
+            resume_force_start_stage: false,
         }
     }
 
@@ -2638,6 +2681,19 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
         self.resumed_from = Some(resumed_from);
         self.parent_branch = parent_branch;
         self.rework.resume_chain_depth = self.rework.resume_chain_depth.max(1);
+        self
+    }
+
+    /// Carries lazy-stage continuity across `loop resume`: stages that already emitted `RETRY`
+    /// in the parent run and whether the resumed start stage was forced by an escalation or
+    /// review confidence/truncation signal.
+    pub fn with_resume_continuity(
+        mut self,
+        sticky_stages: Vec<String>,
+        force_start_stage: bool,
+    ) -> Self {
+        self.resume_sticky_stages = sticky_stages;
+        self.resume_force_start_stage = force_start_stage;
         self
     }
 
@@ -2880,6 +2936,11 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             #[allow(unused_assignments)]
             let mut last_diff_truncated = false;
             let mut tool_fallback_used: BTreeSet<String> = BTreeSet::new();
+            let mut sticky_stages: BTreeSet<String> =
+                self.resume_sticky_stages.iter().cloned().collect();
+            let mut entered_via_escalate = false;
+            let mut force_start_stage = self.resume_force_start_stage;
+            let mut last_verdict_summary = String::new();
 
             loop {
                 if let Some(err) = write_error() {
@@ -2918,6 +2979,120 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     );
                     break;
                 };
+
+                let forced_by_continuity =
+                    entered_via_escalate || force_start_stage || sticky_stages.contains(&stage.id);
+                if let Some(cond) = stage.when.as_ref() {
+                    let needs_stats = !cond.paths.is_empty()
+                        || !self.config.critic_sensitive_paths.is_empty()
+                        || cond.min_diff_lines.is_some()
+                        || cond.min_diff_files.is_some();
+                    let stats = if needs_stats {
+                        let Some(tree) = current_tree.as_deref() else {
+                            end_run(
+                                RunStatus::Error,
+                                Some(format!(
+                                    "árvore atual ausente ao avaliar condição da etapa '{}'",
+                                    stage.id
+                                )),
+                                None,
+                            );
+                            break;
+                        };
+                        match current_tree_cache(&mut tree_cache, tree)
+                            .diff_numstat(&self.workspace)
+                        {
+                            Ok(stats) => Some(stats),
+                            Err(e) => {
+                                end_run(
+                                    RunStatus::Error,
+                                    Some(format!(
+                                        "falha ao calcular numstat do diff para a etapa '{}': {e:#}",
+                                        stage.id
+                                    )),
+                                    None,
+                                );
+                                break;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let triggered = forced_by_continuity
+                        || stage_condition_triggered(
+                            cond,
+                            &self.config.critic_sensitive_paths,
+                            last_review_confidence,
+                            last_diff_truncated,
+                            stats.as_ref(),
+                        );
+                    if !triggered {
+                        let now_ms = self.clock.now_ms();
+                        {
+                            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.state.executions.push(Execution {
+                                cycle: current_cycle,
+                                stage_id: stage.id.clone(),
+                                role: stage.role.clone(),
+                                provider: None,
+                                model: None,
+                                model_source: None,
+                                command: None,
+                                fallback_from: None,
+                                escalated_from_cycle: None,
+                                started_at_ms: now_ms,
+                                finished_at_ms: Some(now_ms),
+                                duration_ms: 0,
+                                usage: Usage::default(),
+                                verdict: None,
+                                outcome: "SKIPPED".to_string(),
+                                error: None,
+                                log_file: None,
+                                stop: None,
+                                tool_silence: None,
+                                tool_extensions: None,
+                                confidence: None,
+                                gate_retry: None,
+                            });
+                        }
+                        let target = stage
+                            .on_pass
+                            .as_deref()
+                            .or(stage.next.as_deref())
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty());
+                        match target {
+                            Some("done") => {
+                                let summary = (!last_verdict_summary.is_empty())
+                                    .then(|| last_verdict_summary.clone());
+                                end_run(RunStatus::Pass, None, summary);
+                                break;
+                            }
+                            Some(target) if target != "done" => {
+                                current_stage_id = target.to_string();
+                                malformed_retried = false;
+                                if let Err(err) = persist_now() {
+                                    end_run(RunStatus::Error, Some(err), None);
+                                    break;
+                                }
+                                continue;
+                            }
+                            _ => {
+                                end_run(
+                                    RunStatus::Error,
+                                    Some(format!(
+                                        "etapa condicional '{}' sem transição válida",
+                                        stage.id
+                                    )),
+                                    None,
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+                entered_via_escalate = false;
+                force_start_stage = false;
 
                 if let Some((min_bytes, ref check_path, ref probe)) = self.disk_guard {
                     if let Err(err) = check_min_free_disk(probe.as_ref(), check_path, min_bytes) {
@@ -5001,6 +5176,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             }
                             push_exec("PASS", Some(crate::loops::verdict::Verdict::Pass), None);
                             let sum = summary_line(output_text);
+                            if !sum.is_empty() {
+                                last_verdict_summary = sum.clone();
+                            }
                             if should_tool_fallback {
                                 tool_fallback_used.insert(fallback_key.clone());
                                 malformed_retried = false;
@@ -5032,6 +5210,10 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         Some(crate::loops::verdict::Verdict::Retry) => {
                             push_exec("RETRY", Some(crate::loops::verdict::Verdict::Retry), None);
                             let sum = summary_line(output_text);
+                            sticky_stages.insert(stage.id.clone());
+                            if !sum.is_empty() {
+                                last_verdict_summary = sum.clone();
+                            }
                             if current_cycle >= self.config.workflow.max_cycles {
                                 end_run_with_kind(
                                     RunStatus::Escalate,
@@ -5070,18 +5252,32 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                 None,
                             );
                             let sum = summary_line(output_text);
-                            let reason = if sum.is_empty() {
-                                format!("etapa '{}' solicitou ESCALATE", stage.id)
+                            if !sum.is_empty() {
+                                last_verdict_summary = sum.clone();
+                            }
+                            if let Some(target) = stage
+                                .on_escalate
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|t| !t.is_empty() && *t != "done")
+                            {
+                                entered_via_escalate = true;
+                                current_stage_id = target.to_string();
+                                malformed_retried = false;
                             } else {
-                                format!("etapa '{}' solicitou ESCALATE: {sum}", stage.id)
-                            };
-                            end_run_with_kind(
-                                RunStatus::Escalate,
-                                FailureKind::ReviewRejected,
-                                Some(reason),
-                                (!sum.is_empty()).then_some(sum),
-                            );
-                            break;
+                                let reason = if sum.is_empty() {
+                                    format!("etapa '{}' solicitou ESCALATE", stage.id)
+                                } else {
+                                    format!("etapa '{}' solicitou ESCALATE: {sum}", stage.id)
+                                };
+                                end_run_with_kind(
+                                    RunStatus::Escalate,
+                                    FailureKind::ReviewRejected,
+                                    Some(reason),
+                                    (!sum.is_empty()).then_some(sum),
+                                );
+                                break;
+                            }
                         }
                         None => {
                             let err_msg = "veredito ausente ou malformado".to_string();
@@ -5329,6 +5525,7 @@ mod tests {
         published: Vec<(String, String)>,
         restores: Vec<String>,
         snapshot_counter: usize,
+        diff_stats: Option<DiffStats>,
     }
 
     impl FakeWorkspace {
@@ -5341,7 +5538,13 @@ mod tests {
                 published: Vec::new(),
                 restores: Vec::new(),
                 snapshot_counter: 0,
+                diff_stats: None,
             }
+        }
+
+        fn with_diff_stats(mut self, stats: DiffStats) -> Self {
+            self.diff_stats = Some(stats);
+            self
         }
 
         fn compute_tree(&self) -> String {
@@ -5413,6 +5616,19 @@ mod tests {
 
         fn changed_files(&self, _tree: &str) -> Result<Vec<String>> {
             Ok(self.current_files.keys().cloned().collect())
+        }
+
+        fn diff_numstat(&self, tree: &str) -> Result<DiffStats> {
+            if let Some(stats) = &self.diff_stats {
+                return Ok(stats.clone());
+            }
+            let touched_paths = self.changed_files(tree)?;
+            Ok(DiffStats {
+                added_lines: 0,
+                deleted_lines: 0,
+                non_noisy_files: touched_paths.len(),
+                touched_paths,
+            })
         }
 
         fn diff_stat(&self, _tree: &str, paths: &[String]) -> Result<String> {
@@ -5619,6 +5835,7 @@ on_retry = "implement"
             allowed_files: Vec::new(),
             scope_ignore: Vec::new(),
             domain_skills: BTreeMap::new(),
+            critic_sensitive_paths: Vec::new(),
             routing_notices: Vec::new(),
         }
     }
@@ -10962,6 +11179,337 @@ on_fail = "implement"
                 "{gate_log}"
             );
             assert!(gate_log.contains("boom"), "{gate_log}");
+        }
+    }
+    fn lazy_critic_defaults() -> RoleDefaults {
+        let mut defaults: RoleDefaults = BTreeMap::new();
+        for role in ["worker", "reviewer", "critic"] {
+            defaults.insert(
+                role.to_string(),
+                RoleDefault {
+                    provider: Provider::Claude,
+                    model: None,
+                    fallback: Vec::new(),
+                    escalate: Vec::new(),
+                    ladder: Vec::new(),
+                },
+            );
+        }
+        defaults
+    }
+
+    fn lazy_critic_workflow(max_cycles: u32, when: &str) -> Workflow {
+        let raw = format!(
+            r#"
+name = "worker-reviewer-critic"
+description = "test"
+max_cycles = {max_cycles}
+stage_timeout_secs = 60
+stall_secs = 30
+max_duration_secs = 300
+
+[[stages]]
+id = "implement"
+role = "worker"
+reads = ["input.md", "review.md", "critic.md"]
+edits = true
+next = "review"
+
+[[stages]]
+id = "review"
+role = "reviewer"
+reads = ["input.md", "current.diff"]
+writes = "review.md"
+diff_only = true
+verdict_gate = true
+on_pass = "critic"
+on_retry = "implement"
+on_escalate = "critic"
+
+[[stages]]
+id = "critic"
+role = "critic"
+reads = ["input.md", "current.diff", "review.md"]
+writes = "critic.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
+
+[stages.when]
+{when}
+"#
+        );
+        parse_workflow(&raw, &lazy_critic_defaults()).unwrap()
+    }
+
+    fn review_response(text: &str) -> StageResult {
+        StageResult {
+            outcome: StageOutcome::Ok,
+            response_text: Some(text.to_string()),
+            ..StageResult::default()
+        }
+    }
+
+    #[test]
+    fn lazy_critic_skips_clean_small_diff_and_preserves_review_summary() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws")).with_diff_stats(DiffStats {
+            added_lines: 10,
+            deleted_lines: 2,
+            non_noisy_files: 1,
+            touched_paths: vec!["src/lib.rs".to_string()],
+        });
+        let mut runner = ScriptedRunner::new();
+        runner.push(|req| {
+            fs::write(req.workspace.join("lib.rs"), "pub fn a() {}\n").unwrap();
+            StageResult::default()
+        });
+        runner.push(|_| review_response("Resumo do reviewer\nCONFIDENCE: HIGH\nVERDICT: PASS\n"));
+        let wf = lazy_critic_workflow(
+            3,
+            "on_low_confidence = true\non_truncated_diff = true\nmin_diff_lines = 400\nmin_diff_files = 10\npaths = []",
+        );
+        let state = Engine::new(make_config(&tmp, wf), ws, runner, FakeClock::new()).run();
+        assert_eq!(state.status, RunStatus::Pass, "{:?}", state.reason);
+        assert_eq!(state.summary, "Resumo do reviewer");
+        assert_eq!(state.executions.len(), 3);
+        let skipped = &state.executions[2];
+        assert_eq!(skipped.stage_id, "critic");
+        assert_eq!(skipped.outcome, "SKIPPED");
+        assert_eq!(skipped.provider, None);
+        assert_eq!(skipped.model, None);
+        assert_eq!(skipped.verdict, None);
+        assert_eq!(skipped.error, None);
+        assert_eq!(skipped.usage, Usage::default());
+    }
+
+    #[test]
+    fn lazy_critic_triggers_on_low_confidence_sensitive_path_size_and_on_escalate() {
+        let small = DiffStats {
+            added_lines: 10,
+            deleted_lines: 0,
+            non_noisy_files: 1,
+            touched_paths: vec!["src/lib.rs".to_string()],
+        };
+        let cases = [
+            (
+                "low_confidence",
+                "on_low_confidence = true",
+                small.clone(),
+                "Review tardio\nCONFIDENCE: LOW\nVERDICT: PASS\n",
+                Vec::new(),
+            ),
+            (
+                "sensitive_path_rename",
+                "paths = [\"config/**\"]",
+                DiffStats {
+                    added_lines: 0,
+                    deleted_lines: 0,
+                    non_noisy_files: 2,
+                    touched_paths: vec!["sensitive/a.rs".to_string(), "other/b.rs".to_string()],
+                },
+                "Review normal\nCONFIDENCE: HIGH\nVERDICT: PASS\n",
+                vec!["sensitive/**".to_string()],
+            ),
+            (
+                "min_diff_lines",
+                "min_diff_lines = 5",
+                DiffStats {
+                    added_lines: 3,
+                    deleted_lines: 3,
+                    non_noisy_files: 1,
+                    touched_paths: vec!["src/lib.rs".to_string()],
+                },
+                "Review normal\nCONFIDENCE: HIGH\nVERDICT: PASS\n",
+                Vec::new(),
+            ),
+            (
+                "min_diff_files",
+                "min_diff_files = 2",
+                DiffStats {
+                    added_lines: 0,
+                    deleted_lines: 0,
+                    non_noisy_files: 3,
+                    touched_paths: vec![
+                        "src/a.rs".to_string(),
+                        "src/b.rs".to_string(),
+                        "src/c.rs".to_string(),
+                    ],
+                },
+                "Review normal\nCONFIDENCE: HIGH\nVERDICT: PASS\n",
+                Vec::new(),
+            ),
+        ];
+
+        for (name, when, stats, review_text, sensitive) in cases {
+            let tmp = TempDir::new().unwrap();
+            let ws = FakeWorkspace::new(tmp.path().join("ws")).with_diff_stats(stats);
+            let mut runner = ScriptedRunner::new();
+            runner.push(|req| {
+                fs::write(req.workspace.join("lib.rs"), "pub fn a() {}\n").unwrap();
+                StageResult::default()
+            });
+            runner.push(move |_| review_response(review_text));
+            runner.push(|req| {
+                assert_eq!(req.stage.id, "critic");
+                write_out(req.workspace, "critic.md", "Auditoria ok\nVERDICT: PASS\n");
+                StageResult::default()
+            });
+            let mut cfg = make_config(&tmp, lazy_critic_workflow(3, when));
+            cfg.critic_sensitive_paths = sensitive;
+            let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
+            assert_eq!(state.status, RunStatus::Pass, "{name}: {:?}", state.reason);
+            let critic = state
+                .executions
+                .iter()
+                .find(|exec| exec.stage_id == "critic")
+                .unwrap_or_else(|| panic!("{name}: critic did not run"));
+            assert_eq!(critic.outcome, "PASS", "{name}: {critic:?}");
+        }
+
+        // Truncated diff-only review triggers the conditional stage even with high confidence.
+        {
+            let tmp = TempDir::new().unwrap();
+            let big_diff = "diff body line\n".repeat(20_000);
+            let ws = DiffOnlyWorkspace::new(tmp.path().join("ws"), big_diff);
+            let mut runner = ScriptedRunner::new();
+            runner.push(|_| StageResult::default());
+            runner.push(|_| review_response("Review truncado\nCONFIDENCE: HIGH\nVERDICT: PASS\n"));
+            runner.push(|req| {
+                write_out(req.workspace, "critic.md", "Auditoria ok\nVERDICT: PASS\n");
+                StageResult::default()
+            });
+            let wf = lazy_critic_workflow(3, "on_truncated_diff = true");
+            let state = Engine::new(make_config(&tmp, wf), ws, runner, FakeClock::new()).run();
+            assert_eq!(state.status, RunStatus::Pass, "{:?}", state.reason);
+            let critic = state
+                .executions
+                .iter()
+                .find(|exec| exec.stage_id == "critic")
+                .expect("critic did not run on truncated diff");
+            assert_eq!(critic.outcome, "PASS");
+        }
+
+        // ESCALATE from review routes to critic and forces it even when `when` would not match.
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = FakeWorkspace::new(tmp.path().join("ws")).with_diff_stats(small);
+            let mut runner = ScriptedRunner::new();
+            runner.push(|req| {
+                fs::write(req.workspace.join("lib.rs"), "pub fn a() {}\n").unwrap();
+                StageResult::default()
+            });
+            runner.push(|_| review_response("Preciso de auditoria\nVERDICT: ESCALATE\n"));
+            runner.push(|req| {
+                write_out(req.workspace, "critic.md", "Auditoria ok\nVERDICT: PASS\n");
+                StageResult::default()
+            });
+            let wf = lazy_critic_workflow(3, "min_diff_lines = 400");
+            let state = Engine::new(make_config(&tmp, wf), ws, runner, FakeClock::new()).run();
+            assert_eq!(state.status, RunStatus::Pass, "{:?}", state.reason);
+            assert_eq!(state.executions.len(), 3);
+            assert_eq!(state.executions[1].outcome, "ESCALATE");
+            assert_eq!(
+                state.executions[1].verdict,
+                Some(crate::loops::verdict::Verdict::Escalate)
+            );
+            assert_eq!(state.executions[2].stage_id, "critic");
+            assert_eq!(state.executions[2].outcome, "PASS");
+        }
+    }
+
+    #[test]
+    fn lazy_critic_sticky_reruns_on_cycle2_after_critic_retry_and_across_resume() {
+        let small = DiffStats {
+            added_lines: 10,
+            deleted_lines: 0,
+            non_noisy_files: 1,
+            touched_paths: vec!["src/lib.rs".to_string()],
+        };
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws")).with_diff_stats(small.clone());
+        let mut runner = ScriptedRunner::new();
+        runner.push(|req| {
+            fs::write(req.workspace.join("lib.rs"), "v1\n").unwrap();
+            StageResult::default()
+        });
+        runner.push(|_| review_response("Review c1\nCONFIDENCE: LOW\nVERDICT: PASS\n"));
+        runner.push(|req| {
+            write_out(req.workspace, "critic.md", "Objeção\nVERDICT: RETRY\n");
+            StageResult::default()
+        });
+        runner.push(|req| {
+            fs::write(req.workspace.join("lib.rs"), "v2\n").unwrap();
+            StageResult::default()
+        });
+        runner.push(|_| review_response("Review c2\nCONFIDENCE: HIGH\nVERDICT: PASS\n"));
+        runner.push(|req| {
+            write_out(req.workspace, "critic.md", "Resolvido\nVERDICT: PASS\n");
+            StageResult::default()
+        });
+        let wf = lazy_critic_workflow(3, "on_low_confidence = true\nmin_diff_lines = 400");
+        let state = Engine::new(make_config(&tmp, wf), ws, runner, FakeClock::new()).run();
+        assert_eq!(state.status, RunStatus::Pass, "{:?}", state.reason);
+        assert_eq!(state.current_cycle, 2);
+        let critic_cycle2 = state
+            .executions
+            .iter()
+            .find(|exec| exec.stage_id == "critic" && exec.cycle == 2)
+            .expect("critic must rerun on cycle 2");
+        assert_eq!(critic_cycle2.outcome, "PASS");
+
+        // Resuming with sticky_stages keeps the conditional stage forced.
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = FakeWorkspace::new(tmp.path().join("ws")).with_diff_stats(small.clone());
+            let mut runner = ScriptedRunner::new();
+            runner.push(|req| {
+                write_out(
+                    req.workspace,
+                    "critic.md",
+                    "Resumo retomado\nVERDICT: PASS\n",
+                );
+                StageResult::default()
+            });
+            let wf = lazy_critic_workflow(3, "min_diff_lines = 400");
+            let state = Engine::new(make_config(&tmp, wf), ws, runner, FakeClock::new())
+                .with_resume(
+                    2,
+                    Some("critic".to_string()),
+                    "parent-run".to_string(),
+                    None,
+                )
+                .with_resume_continuity(vec!["critic".to_string()], false)
+                .run();
+            assert_eq!(state.status, RunStatus::Pass, "{:?}", state.reason);
+            assert_eq!(state.executions.len(), 1);
+            assert_eq!(state.executions[0].stage_id, "critic");
+            assert_eq!(state.executions[0].outcome, "PASS");
+        }
+
+        // `force_start_stage` forces a conditional start stage even without sticky/triggers.
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = FakeWorkspace::new(tmp.path().join("ws")).with_diff_stats(small);
+            let mut runner = ScriptedRunner::new();
+            runner.push(|req| {
+                write_out(req.workspace, "critic.md", "Forçado\nVERDICT: PASS\n");
+                StageResult::default()
+            });
+            let wf = lazy_critic_workflow(3, "min_diff_lines = 400");
+            let state = Engine::new(make_config(&tmp, wf), ws, runner, FakeClock::new())
+                .with_resume(
+                    2,
+                    Some("critic".to_string()),
+                    "parent-run".to_string(),
+                    None,
+                )
+                .with_resume_continuity(Vec::new(), true)
+                .run();
+            assert_eq!(state.status, RunStatus::Pass, "{:?}", state.reason);
+            assert_eq!(state.executions.len(), 1);
+            assert_eq!(state.executions[0].stage_id, "critic");
+            assert_eq!(state.executions[0].outcome, "PASS");
         }
     }
 }

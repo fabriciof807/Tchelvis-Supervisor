@@ -651,7 +651,7 @@ pub fn sanitize_single_line(raw: &str, max_chars: Option<usize>) -> String {
     }
 }
 
-fn sum_u64_field(executions: &[Execution], extract: impl Fn(&Usage) -> Option<u64>) -> Total {
+fn sum_u64_field_refs(executions: &[&Execution], extract: impl Fn(&Usage) -> Option<u64>) -> Total {
     let mut total = Total::default();
     for exec in executions {
         match extract(&exec.usage) {
@@ -663,15 +663,19 @@ fn sum_u64_field(executions: &[Execution], extract: impl Fn(&Usage) -> Option<u6
 }
 
 pub fn sum_usage(executions: &[Execution]) -> UsageTotals {
-    let turns = sum_u64_field(executions, |u| u.turns);
-    let input_tokens = sum_u64_field(executions, |u| u.input_tokens);
-    let output_tokens = sum_u64_field(executions, |u| u.output_tokens);
-    let cache_read_tokens = sum_u64_field(executions, |u| u.cache_read_tokens);
+    let executions: Vec<&Execution> = executions
+        .iter()
+        .filter(|exec| exec.outcome != "SKIPPED")
+        .collect();
+    let turns = sum_u64_field_refs(&executions, |u| u.turns);
+    let input_tokens = sum_u64_field_refs(&executions, |u| u.input_tokens);
+    let output_tokens = sum_u64_field_refs(&executions, |u| u.output_tokens);
+    let cache_read_tokens = sum_u64_field_refs(&executions, |u| u.cache_read_tokens);
 
     let mut cost_sum = 0.0_f64;
     let mut cost_any = false;
     let mut cost_partial = false;
-    for exec in executions {
+    for exec in &executions {
         match exec.usage.cost_usd {
             Some(c) if c.is_finite() => {
                 cost_any = true;
@@ -1212,6 +1216,86 @@ mod tests {
                 value: 5,
                 partial: false
             }
+        );
+    }
+
+    fn usage_exec(outcome: &str, usage: Usage) -> Execution {
+        Execution {
+            cycle: 1,
+            stage_id: "critic".into(),
+            role: "critic".into(),
+            provider: None,
+            model: None,
+            model_source: None,
+            command: None,
+            fallback_from: None,
+            escalated_from_cycle: None,
+            started_at_ms: 1,
+            finished_at_ms: Some(2),
+            duration_ms: 1,
+            usage,
+            verdict: None,
+            outcome: outcome.into(),
+            error: None,
+            log_file: None,
+            stop: None,
+            tool_silence: None,
+            gate_retry: None,
+            tool_extensions: None,
+            confidence: None,
+        }
+    }
+
+    #[test]
+    fn sum_usage_ignores_skipped_executions_without_marking_partial() {
+        let execs = vec![
+            usage_exec(
+                "PASS",
+                Usage {
+                    turns: Some(2),
+                    input_tokens: Some(100),
+                    output_tokens: Some(20),
+                    cache_read_tokens: Some(5),
+                    cost_usd: Some(0.25),
+                },
+            ),
+            usage_exec("SKIPPED", Usage::default()),
+        ];
+        let totals = sum_usage(&execs);
+        assert_eq!(
+            totals.turns,
+            Total {
+                value: 2,
+                partial: false
+            }
+        );
+        assert_eq!(
+            totals.input_tokens,
+            Total {
+                value: 100,
+                partial: false
+            }
+        );
+        assert_eq!(
+            totals.output_tokens,
+            Total {
+                value: 20,
+                partial: false
+            }
+        );
+        assert_eq!(
+            totals.cache_read_tokens,
+            Total {
+                value: 5,
+                partial: false
+            }
+        );
+        assert_eq!(
+            totals.cost_usd,
+            Some(CostTotal {
+                value: 0.25,
+                partial: false
+            })
         );
     }
 

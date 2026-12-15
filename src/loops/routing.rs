@@ -44,7 +44,10 @@ pub fn failure_kind_for_execution(
     exec: &Execution,
     run_failure_kind: Option<FailureKind>,
 ) -> Option<FailureKind> {
-    if matches!(exec.outcome.as_str(), "OK" | "PASS" | "RUNNING") {
+    if matches!(
+        exec.outcome.as_str(),
+        "OK" | "PASS" | "RUNNING" | "SKIPPED" | "ESCALATE"
+    ) {
         return None;
     }
     if exec.outcome == "CANCELLED" {
@@ -96,6 +99,9 @@ fn consecutive_non_infra_failures(records: &[&StageExecutionHistoryRecord], cuto
         let at = rec.finished_at_ms.unwrap_or(rec.started_at_ms);
         if at < cutoff_ms {
             break;
+        }
+        if matches!(rec.outcome.as_str(), "SKIPPED" | "ESCALATE") {
+            continue;
         }
         if is_success(rec) {
             break;
@@ -520,5 +526,138 @@ on_retry = "implement"
             .list_stage_executions_for_project(Some("/other"))
             .unwrap()
             .is_empty());
+    }
+    fn routing_exec(outcome: &str, verdict: Option<crate::loops::verdict::Verdict>) -> Execution {
+        Execution {
+            cycle: 1,
+            stage_id: "review".to_string(),
+            role: "reviewer".to_string(),
+            provider: Some(crate::loops::workflow::Provider::Claude),
+            model: Some("sonnet".to_string()),
+            model_source: None,
+            command: None,
+            fallback_from: None,
+            escalated_from_cycle: None,
+            started_at_ms: 1,
+            finished_at_ms: Some(2),
+            duration_ms: 1,
+            usage: Default::default(),
+            verdict,
+            outcome: outcome.to_string(),
+            error: Some("no space left on device".to_string()),
+            log_file: None,
+            stop: None,
+            tool_silence: None,
+            tool_extensions: None,
+            confidence: None,
+            gate_retry: None,
+        }
+    }
+
+    #[test]
+    fn routing_treats_skipped_and_escalate_as_neutral_without_auto_demoting() {
+        let skipped = routing_exec("SKIPPED", None);
+        let escalated = routing_exec("ESCALATE", Some(crate::loops::verdict::Verdict::Escalate));
+        assert_eq!(failure_kind_for_execution(&skipped, None), None);
+        assert_eq!(
+            failure_kind_for_execution(&escalated, Some(FailureKind::GateFailed)),
+            None
+        );
+
+        let records = [
+            StageExecutionHistoryRecord {
+                project_root: Some("/repo".to_string()),
+                stage_id: "review".to_string(),
+                provider: Some("claude".to_string()),
+                model: Some("sonnet".to_string()),
+                outcome: "ERROR".to_string(),
+                failure_kind: Some("review_rejected".to_string()),
+                finished_at_ms: Some(5_000),
+                started_at_ms: 4_900,
+            },
+            StageExecutionHistoryRecord {
+                project_root: Some("/repo".to_string()),
+                stage_id: "review".to_string(),
+                provider: Some("claude".to_string()),
+                model: Some("sonnet".to_string()),
+                outcome: "SKIPPED".to_string(),
+                failure_kind: None,
+                finished_at_ms: Some(4_000),
+                started_at_ms: 3_900,
+            },
+            StageExecutionHistoryRecord {
+                project_root: Some("/repo".to_string()),
+                stage_id: "review".to_string(),
+                provider: Some("claude".to_string()),
+                model: Some("sonnet".to_string()),
+                outcome: "ESCALATE".to_string(),
+                failure_kind: None,
+                finished_at_ms: Some(3_000),
+                started_at_ms: 2_900,
+            },
+            StageExecutionHistoryRecord {
+                project_root: Some("/repo".to_string()),
+                stage_id: "review".to_string(),
+                provider: Some("claude".to_string()),
+                model: Some("sonnet".to_string()),
+                outcome: "ERROR".to_string(),
+                failure_kind: Some("review_rejected".to_string()),
+                finished_at_ms: Some(2_000),
+                started_at_ms: 1_900,
+            },
+        ];
+        let refs: Vec<&StageExecutionHistoryRecord> = records.iter().collect();
+        assert_eq!(consecutive_non_infra_failures(&refs, 1_000), 2);
+
+        let now = 10_000_000;
+        let mut wf = workflow("fallback = [\"agy:gemini\"]");
+        let store = OrchStore::open_in_memory().unwrap();
+        let mut history = LoopRunHistoryRecord::empty("run-neutral");
+        history.project_root = Some("/repo".to_string());
+        history.workflow = "wf".to_string();
+        history.status = "ERROR".to_string();
+        history.duration_ms = 1_000;
+        history.current_cycle = 3;
+        store.record_loop_run_history(&history).unwrap();
+        let rows: Vec<LoopStageExecutionRecord> = [
+            (now - 1_000, "ERROR", Some("review_rejected")),
+            (now - 2_000, "SKIPPED", None),
+            (now - 3_000, "ESCALATE", None),
+            (now - 4_000, "ERROR", Some("review_rejected")),
+            (now - 5_000, "ERROR", Some("review_rejected")),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(seq, (at, outcome, kind))| LoopStageExecutionRecord {
+            run_id: "run-neutral".to_string(),
+            seq: seq as i64,
+            cycle: 1,
+            gate_retry: None,
+            stage_id: "implement".to_string(),
+            role: "worker".to_string(),
+            provider: Some("claude".to_string()),
+            model: Some("sonnet".to_string()),
+            outcome: (*outcome).to_string(),
+            verdict: None,
+            stop_kind: None,
+            failure_kind: kind.map(str::to_string),
+            fallback_from: None,
+            escalated_from_cycle: None,
+            turns: None,
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cost_usd: Some(0.01),
+            duration_ms: 100,
+            started_at_ms: at - 100,
+            finished_at_ms: Some(*at),
+        })
+        .collect();
+        store
+            .replace_loop_stage_executions("run-neutral", &rows)
+            .unwrap();
+        let notices = apply_auto_demote(&mut wf, &policy(), &store, "/repo", now).unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].consecutive_failures, 3);
     }
 }

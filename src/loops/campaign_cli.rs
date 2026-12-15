@@ -603,6 +603,27 @@ fn branch_tip(repo: &Path, branch: &str) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// Tracks the last meaningful verdict from `reviewer` or `critic`. `SKIPPED` stages are ignored,
+/// so a `review (ESCALATE) -> critic (PASS)` run still counts as approved while a final `RETRY`
+/// from either stage does not.
+fn review_verdict_approved(executions: &[crate::loops::state::Execution]) -> (bool, bool) {
+    let mut saw_verdict_stage = false;
+    let mut approved = false;
+    for execution in executions {
+        if execution.outcome == "SKIPPED" {
+            continue;
+        }
+        if execution.role.eq_ignore_ascii_case("reviewer")
+            || execution.role.eq_ignore_ascii_case("critic")
+        {
+            saw_verdict_stage = true;
+            approved = execution.outcome == "PASS"
+                && execution.verdict == Some(crate::loops::verdict::Verdict::Pass);
+        }
+    }
+    (saw_verdict_stage, approved)
+}
+
 /// Real backend: one `tchelvis loop run` subprocess per ready ticket, with the integration branch
 /// as its base ref and `--commit-on-pass` so the campaign can merge the resulting branch.
 pub struct SubprocessLoopDispatcher {
@@ -681,19 +702,13 @@ impl LoopDispatcher for SubprocessLoopDispatcher {
         // campaign configured to require them refuses to merge instead of guessing.
         let mut saw_gate = false;
         let mut gate_green = false;
-        let mut saw_reviewer = false;
-        let mut review_approved = false;
         for execution in &state.executions {
             if execution.command.is_some() {
                 saw_gate = true;
                 gate_green = execution.outcome == "PASS";
             }
-            if execution.role.eq_ignore_ascii_case("reviewer") {
-                saw_reviewer = true;
-                review_approved = execution.outcome == "PASS"
-                    && execution.verdict == Some(crate::loops::verdict::Verdict::Pass);
-            }
         }
+        let (saw_reviewer, review_approved) = review_verdict_approved(&state.executions);
         Ok(LoopOutcome {
             run_id,
             status: state.status,
@@ -1373,5 +1388,70 @@ mod tests {
         let count = stop_active_loops(&store, &record, &hooks).unwrap();
         assert_eq!(count, 1);
         assert_eq!(*stopped_ids.borrow(), vec!["run-live".to_string()]);
+    }
+    fn campaign_exec(
+        stage_id: &str,
+        role: &str,
+        outcome: &str,
+        verdict: Option<crate::loops::verdict::Verdict>,
+    ) -> crate::loops::state::Execution {
+        crate::loops::state::Execution {
+            cycle: 1,
+            stage_id: stage_id.to_string(),
+            role: role.to_string(),
+            provider: None,
+            model: None,
+            model_source: None,
+            command: None,
+            fallback_from: None,
+            escalated_from_cycle: None,
+            started_at_ms: 1,
+            finished_at_ms: Some(2),
+            duration_ms: 1,
+            usage: Default::default(),
+            verdict,
+            outcome: outcome.to_string(),
+            error: None,
+            log_file: None,
+            stop: None,
+            tool_silence: None,
+            tool_extensions: None,
+            confidence: None,
+            gate_retry: None,
+        }
+    }
+
+    #[test]
+    fn campaign_review_approved_accepts_critic_pass_after_reviewer_escalate() {
+        use crate::loops::verdict::Verdict;
+        let escalated_then_critic_pass = vec![
+            campaign_exec("review", "reviewer", "ESCALATE", Some(Verdict::Escalate)),
+            campaign_exec("critic", "critic", "PASS", Some(Verdict::Pass)),
+        ];
+        assert_eq!(
+            review_verdict_approved(&escalated_then_critic_pass),
+            (true, true)
+        );
+
+        let critic_skipped_after_review_pass = vec![
+            campaign_exec("review", "reviewer", "PASS", Some(Verdict::Pass)),
+            campaign_exec("critic", "critic", "SKIPPED", None),
+        ];
+        assert_eq!(
+            review_verdict_approved(&critic_skipped_after_review_pass),
+            (true, true)
+        );
+
+        let critic_retry_after_review_pass = vec![
+            campaign_exec("review", "reviewer", "PASS", Some(Verdict::Pass)),
+            campaign_exec("critic", "critic", "RETRY", Some(Verdict::Retry)),
+        ];
+        assert_eq!(
+            review_verdict_approved(&critic_retry_after_review_pass),
+            (true, false)
+        );
+
+        let only_skipped = vec![campaign_exec("critic", "critic", "SKIPPED", None)];
+        assert_eq!(review_verdict_approved(&only_skipped), (false, false));
     }
 }
