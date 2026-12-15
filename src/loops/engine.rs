@@ -46,6 +46,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 pub const HEARTBEAT_INTERVAL_MS: u64 = 10_000;
 pub const PROBE_SAMPLE_INTERVAL_MS: u64 = 10_000;
+pub const SILENT_SAMPLE_DELAY_MS: u64 = 30_000;
 /// How often the interactive driver samples the stage tree CPU from `/proc`.
 const INTERACTIVE_CPU_SAMPLE: Duration = Duration::from_millis(500);
 const MAX_PROBE_ENTRIES: usize = 100_000;
@@ -271,7 +272,8 @@ impl<'a> ProcessStageRunner<'a> {
         };
 
         let mut sampler = WorkspaceSampler::new(req.workspace, self.clock)
-            .with_extra_dirs(self.sandbox.extra_activity_dirs());
+            .with_extra_dirs(self.sandbox.extra_activity_dirs())
+            .with_skip_target(self.sandbox.build_cache_upper().is_some());
         let pulse = req.pulse;
         let limits = Limits {
             timeout: req.limits.timeout,
@@ -288,9 +290,9 @@ impl<'a> ProcessStageRunner<'a> {
             &mut |_| {
                 pulse(true);
             },
-            &mut || {
+            &mut |silent_for_ms| {
                 pulse(false);
-                if sampler.sample_throttled() {
+                if sampler.sample_if_silent(silent_for_ms) {
                     pulse(true);
                     true
                 } else {
@@ -485,7 +487,8 @@ impl<'a> ProcessStageRunner<'a> {
         };
         let mut last_cpu_sample = Instant::now();
         let mut sampler = WorkspaceSampler::new(req.workspace, self.clock)
-            .with_extra_dirs(self.sandbox.extra_activity_dirs());
+            .with_extra_dirs(self.sandbox.extra_activity_dirs())
+            .with_skip_target(self.sandbox.build_cache_upper().is_some());
         let pulse = req.pulse;
         let started = self.clock.monotonic_ms();
         let mut last_activity = started;
@@ -512,7 +515,8 @@ impl<'a> ProcessStageRunner<'a> {
             // Workspace writes and child CPU keep a silent but busy tool alive, exactly like
             // the one-shot monitor: silence alone must not fake a stall.
             pulse(false);
-            let mut progress = sampler.sample_throttled();
+            let probe_now = self.clock.monotonic_ms();
+            let mut progress = sampler.sample_if_silent(probe_now.saturating_sub(last_activity));
             if budget_params.is_some() && last_cpu_sample.elapsed() >= INTERACTIVE_CPU_SAMPLE {
                 let current = interactive_tree_cpu_ms(&*session, req.workspace);
                 if current.saturating_sub(cpu_previous) >= cpu_delta_threshold_ms {
@@ -523,7 +527,7 @@ impl<'a> ProcessStageRunner<'a> {
             }
             if progress {
                 pulse(true);
-                last_activity = self.clock.monotonic_ms();
+                last_activity = probe_now;
             }
 
             let now = self.clock.monotonic_ms();
@@ -800,7 +804,8 @@ impl<'a> ProcessStageRunner<'a> {
         // shared through a `RefCell` rather than moved into one closure.
         let parser = RefCell::new(EventParser::new(provider));
         let mut sampler = WorkspaceSampler::new(req.workspace, self.clock)
-            .with_extra_dirs(self.sandbox.extra_activity_dirs());
+            .with_extra_dirs(self.sandbox.extra_activity_dirs())
+            .with_skip_target(self.sandbox.build_cache_upper().is_some());
         let pulse = req.pulse;
         let mut tool_watch = ToolWatch {
             limit: req.tool_stall,
@@ -820,9 +825,9 @@ impl<'a> ProcessStageRunner<'a> {
                 parser.borrow_mut().line(line);
                 pulse(true);
             },
-            &mut || {
+            &mut |silent_for_ms| {
                 pulse(false);
-                if sampler.sample_throttled() {
+                if sampler.sample_if_silent(silent_for_ms) {
                     pulse(true);
                     true
                 } else {
@@ -970,7 +975,7 @@ fn fnv1a_mix(mut h: u64, bytes: &[u8]) -> u64 {
 }
 
 /// Samples the workspace without following symlinks and without running `git`.
-fn compute_workspace_fingerprint(root: &Path) -> WorkspaceFingerprint {
+fn compute_workspace_fingerprint(root: &Path, skip_target: bool) -> WorkspaceFingerprint {
     let mut stack = vec![root.to_path_buf()];
     let mut entries = 0usize;
     let mut total_bytes = 0u64;
@@ -984,7 +989,13 @@ fn compute_workspace_fingerprint(root: &Path) -> WorkspaceFingerprint {
             .flatten()
             .filter_map(|ent| {
                 let name = ent.file_name();
-                if name == std::ffi::OsStr::new(".git") {
+                let ignored = name == std::ffi::OsStr::new(".git")
+                    || name == std::ffi::OsStr::new("node_modules")
+                    || name == std::ffi::OsStr::new(".venv")
+                    || name == std::ffi::OsStr::new("dist")
+                    || name == std::ffi::OsStr::new(".next")
+                    || (skip_target && name == std::ffi::OsStr::new("target"));
+                if ignored {
                     None
                 } else {
                     Some(ent.path())
@@ -1046,21 +1057,24 @@ pub struct WorkspaceSampler<'a> {
     workspace: PathBuf,
     extra_dirs: Vec<PathBuf>,
     clock: &'a dyn Clock,
+    skip_target: bool,
     last_sample_mono_ms: u64,
-    last_fingerprint: WorkspaceFingerprint,
+    last_sample_silent_ms: u64,
+    last_fingerprint: Option<WorkspaceFingerprint>,
     last_extra_fingerprints: Vec<WorkspaceFingerprint>,
 }
 
 impl<'a> WorkspaceSampler<'a> {
     pub fn new(workspace: &Path, clock: &'a dyn Clock) -> Self {
         let now = clock.monotonic_ms();
-        let fp = compute_workspace_fingerprint(workspace);
         Self {
             workspace: workspace.to_path_buf(),
             extra_dirs: Vec::new(),
             clock,
+            skip_target: false,
             last_sample_mono_ms: now,
-            last_fingerprint: fp,
+            last_sample_silent_ms: 0,
+            last_fingerprint: None,
             last_extra_fingerprints: Vec::new(),
         }
     }
@@ -1070,32 +1084,72 @@ impl<'a> WorkspaceSampler<'a> {
     }
 
     pub fn with_extra_dirs(mut self, extra_dirs: Vec<PathBuf>) -> Self {
-        self.last_extra_fingerprints = extra_dirs
-            .iter()
-            .map(|d| compute_workspace_fingerprint(d))
-            .collect();
         self.extra_dirs = extra_dirs;
         self
     }
 
-    pub fn sample_throttled(&mut self) -> bool {
+    pub fn with_skip_target(mut self, skip_target: bool) -> Self {
+        self.skip_target = skip_target;
+        self
+    }
+
+    pub fn reset_silence(&mut self, now_mono_ms: u64) {
+        self.last_sample_mono_ms = now_mono_ms;
+        self.last_sample_silent_ms = 0;
+        self.last_fingerprint = None;
+        self.last_extra_fingerprints.clear();
+    }
+
+    fn fingerprint(&self, dir: &Path) -> WorkspaceFingerprint {
+        compute_workspace_fingerprint(dir, self.skip_target)
+    }
+
+    pub fn sample_if_silent(&mut self, silent_for_ms: u64) -> bool {
+        if silent_for_ms < SILENT_SAMPLE_DELAY_MS {
+            self.last_fingerprint = None;
+            self.last_extra_fingerprints.clear();
+            self.last_sample_silent_ms = 0;
+            return false;
+        }
         let now = self.clock.monotonic_ms();
-        if now.saturating_sub(self.last_sample_mono_ms) < PROBE_SAMPLE_INTERVAL_MS {
+        if self.last_fingerprint.is_none() {
+            self.last_fingerprint = Some(self.fingerprint(&self.workspace));
+            self.last_extra_fingerprints = self
+                .extra_dirs
+                .iter()
+                .map(|dir| self.fingerprint(dir))
+                .collect();
+            self.last_sample_mono_ms = now;
+            self.last_sample_silent_ms = silent_for_ms;
+            return false;
+        }
+        let clock_ready = now.saturating_sub(self.last_sample_mono_ms) >= PROBE_SAMPLE_INTERVAL_MS;
+        let silence_ready =
+            silent_for_ms.saturating_sub(self.last_sample_silent_ms) >= PROBE_SAMPLE_INTERVAL_MS;
+        if !clock_ready && !silence_ready {
             return false;
         }
         self.last_sample_mono_ms = now;
+        self.last_sample_silent_ms = silent_for_ms;
         let mut changed = false;
-        let fp = compute_workspace_fingerprint(&self.workspace);
-        if fp != self.last_fingerprint {
-            self.last_fingerprint = fp;
+        let fp = self.fingerprint(&self.workspace);
+        if self.last_fingerprint != Some(fp) {
+            self.last_fingerprint = Some(fp);
             changed = true;
+        }
+        if self.last_extra_fingerprints.len() != self.extra_dirs.len() {
+            self.last_extra_fingerprints = self
+                .extra_dirs
+                .iter()
+                .map(|dir| compute_workspace_fingerprint(dir, self.skip_target))
+                .collect();
         }
         for (dir, last_fp) in self
             .extra_dirs
             .iter()
             .zip(self.last_extra_fingerprints.iter_mut())
         {
-            let efp = compute_workspace_fingerprint(dir);
+            let efp = compute_workspace_fingerprint(dir, self.skip_target);
             if *last_fp != efp {
                 *last_fp = efp;
                 changed = true;
@@ -5633,19 +5687,57 @@ on_retry = "implement"
         let clock = FakeClock::new();
         let mut sampler = WorkspaceSampler::new(&ws, &clock);
 
-        // Modify file in workspace, but clock has not advanced 10s -> throttled (returns false)
+        // A new sampler is lazy: no fingerprint until 30s of continuous silence.
+        clock.advance(5_000);
+        assert!(!sampler.sample_if_silent(5_000));
+        clock.advance(25_000);
+        assert!(!sampler.sample_if_silent(30_000));
+
+        // Modify file in workspace, but fewer than 10s since baseline -> throttled.
         fs::write(ws.join("work.txt"), "step1").unwrap();
         clock.advance(5_000);
-        assert!(!sampler.sample_throttled());
+        assert!(!sampler.sample_if_silent(35_000));
 
-        // Advance past 10s -> detects work.txt
+        // Advance past 10s -> detects work.txt.
         clock.advance(5_000);
-        assert!(sampler.sample_throttled());
+        assert!(sampler.sample_if_silent(40_000));
 
-        // Modify file behind symlinked directory -> must NOT be followed or trigger activity
+        // Modify file behind symlinked directory -> must NOT be followed or trigger activity.
         fs::write(outside.join("secret.txt"), "v2-much-longer-content").unwrap();
         clock.advance(15_000);
-        assert!(!sampler.sample_throttled());
+        assert!(!sampler.sample_if_silent(55_000));
+    }
+
+    #[test]
+    fn workspace_sampler_does_not_walk() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(ws.join("node_modules")).unwrap();
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("node_modules/foo.js"), "v1").unwrap();
+        fs::write(ws.join("src/lib.rs"), "pub fn v1() {}\n").unwrap();
+
+        let clock = FakeClock::new();
+        let mut sampler = WorkspaceSampler::new(&ws, &clock);
+        assert!(sampler.last_fingerprint.is_none());
+        assert!(sampler.last_extra_fingerprints.is_empty());
+
+        assert!(!sampler.sample_if_silent(SILENT_SAMPLE_DELAY_MS - 1));
+        assert!(sampler.last_fingerprint.is_none());
+
+        assert!(!sampler.sample_if_silent(SILENT_SAMPLE_DELAY_MS));
+        assert!(sampler.last_fingerprint.is_some());
+
+        fs::write(ws.join("node_modules/bar.js"), "v2").unwrap();
+        clock.advance(PROBE_SAMPLE_INTERVAL_MS);
+        assert!(!sampler.sample_if_silent(SILENT_SAMPLE_DELAY_MS + PROBE_SAMPLE_INTERVAL_MS));
+
+        fs::write(ws.join("src/lib.rs"), "pub fn v2() {}\n").unwrap();
+        clock.advance(PROBE_SAMPLE_INTERVAL_MS);
+        assert!(sampler.sample_if_silent(SILENT_SAMPLE_DELAY_MS + PROBE_SAMPLE_INTERVAL_MS * 2));
+
+        sampler.reset_silence(clock.monotonic_ms());
+        assert!(sampler.last_fingerprint.is_none());
     }
 
     struct PassthroughSandbox {

@@ -1110,6 +1110,7 @@ pub fn run_process_diagnosed(
     tool: Option<&mut ToolWatch<'_>>,
     stop: &mut Option<StopSnapshot>,
 ) -> Result<Outcome> {
+    let mut probe_with_silence = |_silent_for_ms: u64| probe_activity();
     run_process_with_budget(
         cmd,
         stdin_data,
@@ -1118,7 +1119,7 @@ pub fn run_process_diagnosed(
         clock,
         cancel,
         on_line,
-        probe_activity,
+        &mut probe_with_silence,
         tool,
         None,
         stop,
@@ -1136,7 +1137,7 @@ pub fn run_process_with_budget(
     clock: &dyn Clock,
     cancel: &AtomicBool,
     on_line: &mut dyn FnMut(&str),
-    probe_activity: &mut dyn FnMut() -> bool,
+    probe_activity: &mut dyn FnMut(u64) -> bool,
     mut tool: Option<&mut ToolWatch<'_>>,
     budget: Option<&mut ToolTimeoutBudget>,
     stop: &mut Option<StopSnapshot>,
@@ -1259,6 +1260,7 @@ pub fn run_process_with_budget(
     let start_ms = clock.monotonic_ms();
     let tool_limit = tool.as_ref().map_or(limits.stall, |t| t.limit);
     let mut tracker = StallTracker::new(limits.stall, tool_limit, start_ms);
+    let mut last_io_mono_ms = start_ms;
 
     let budget_enabled = budget.is_some();
     let include_root_cpu = tool.is_none();
@@ -1492,7 +1494,12 @@ pub fn run_process_with_budget(
                 continue;
             }
 
-            let probed_activity = probe_activity();
+            let probe_now = clock.monotonic_ms();
+            if saw_io_bytes {
+                last_io_mono_ms = probe_now;
+            }
+            let probed_activity = probe_activity(probe_now.saturating_sub(last_io_mono_ms));
+            // Re-read after the probe: callbacks may advance a test clock.
             let now = clock.monotonic_ms();
             let elapsed_ms = now.saturating_sub(start_ms);
             if budget_enabled {
@@ -2171,6 +2178,56 @@ mod tests {
         assert!(
             wait_pid_gone(gpid),
             "setsid grandchild {gpid} survived cancel"
+        );
+    }
+
+    #[test]
+    fn stderr_output_resets_silence() {
+        let tmp = TempDir::new().unwrap();
+        let script = tmp.path().join("stderr_ticks.sh");
+        crate::test_support::write_executable(
+            &script,
+            "#!/usr/bin/env sh\n\
+             i=0\n\
+             while [ \"$i\" -lt 10 ]; do\n\
+               echo \"tick $i\" >&2\n\
+               sleep 0.04\n\
+               i=$((i + 1))\n\
+             done\n\
+             exit 0\n",
+        );
+
+        let clock = StepClock::new(50);
+        let cancel = AtomicBool::new(false);
+        let mut max_silent_for_ms = 0u64;
+        let mut budget = ToolTimeoutBudget::new(Duration::from_secs(60), Duration::from_secs(10));
+        let mut stop = None;
+        let mut probe = |silent_for_ms: u64| {
+            max_silent_for_ms = max_silent_for_ms.max(silent_for_ms);
+            false
+        };
+        let outcome = run_process_with_budget(
+            script_cmd(&script, &[], tmp.path()),
+            b"",
+            &tmp.path().join("stderr.log"),
+            Limits {
+                timeout: Duration::from_secs(60),
+                stall: Duration::from_millis(250),
+            },
+            &clock,
+            &cancel,
+            &mut |_| {},
+            &mut probe,
+            None,
+            Some(&mut budget),
+            &mut stop,
+        )
+        .unwrap();
+
+        assert_eq!(outcome, Outcome::Exited(0));
+        assert!(
+            max_silent_for_ms < 250,
+            "stderr bytes must reset the silence timer, saw {max_silent_for_ms}ms"
         );
     }
 
@@ -2911,7 +2968,7 @@ mod tests {
             clock,
             &cancel,
             &mut |_| {},
-            &mut || false,
+            &mut |_silent_for_ms| false,
             tool,
             Some(budget),
             &mut stop,
