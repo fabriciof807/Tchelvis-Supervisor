@@ -1,7 +1,8 @@
 use crate::loops::adapters::{
     build_diff_only_prompt, build_prompt, command as adapter_command, command_with_options,
     summarize_gate_output, AdapterResult, CommandOptions, DiffOnlyPromptInput, EventParser,
-    PassedGate, AGY_DIFF_ONLY_MAX_BYTES, DIFF_ONLY_SYSTEM_PROMPT, STDIN_DIFF_ONLY_MAX_BYTES,
+    PassedGate, UpcomingGate, AGY_DIFF_ONLY_MAX_BYTES, DIFF_ONLY_SYSTEM_PROMPT,
+    MAX_PASSED_GATE_CMD_CHARS, PRESET_POLYGLOT_GATE_SUMMARY, STDIN_DIFF_ONLY_MAX_BYTES,
 };
 use crate::loops::artifacts::{
     collect_output, prepare_exchange, CAMPAIGN_CONTEXT_ARTIFACT, EXCHANGE_DIR, MAX_ARTIFACT_BYTES,
@@ -4178,6 +4179,39 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                 }
 
                 let is_retry = current_cycle > 1 || gate_retries_used.values().any(|&v| v > 0);
+                let upcoming_gate: Option<UpcomingGate> = if stage.edits {
+                    stage
+                        .next
+                        .as_deref()
+                        .and_then(|next_id| stages_by_id.get(next_id).copied())
+                        .filter(|next_stage| next_stage.is_command())
+                        .map(|next_stage| {
+                            let checks = next_stage
+                                .effective_checks()
+                                .into_iter()
+                                .map(|cmd| {
+                                    if cmd.contains("if [ -f .loops/gate.sh ]")
+                                        && cmd.contains("elif [ -f Cargo.toml ]")
+                                    {
+                                        PRESET_POLYGLOT_GATE_SUMMARY.to_string()
+                                    } else {
+                                        let redacted = redact_loop_text(cmd, &[]);
+                                        sanitize_single_line(
+                                            &redacted,
+                                            Some(MAX_PASSED_GATE_CMD_CHARS),
+                                        )
+                                    }
+                                })
+                                .filter(|cmd| !cmd.is_empty())
+                                .collect();
+                            UpcomingGate {
+                                stage_id: next_stage.id.clone(),
+                                checks,
+                            }
+                        })
+                } else {
+                    None
+                };
                 let (candidates, escalated_from_cycle) =
                     select_stage_candidates(stage, current_cycle, &failed_models_in_run);
                 let base_model_source = self.model_sources.get(&stage.id).copied();
@@ -4322,6 +4356,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             &available_reads,
                             &passed_gates,
                             is_retry,
+                            upcoming_gate.as_ref(),
                         );
                         append_stage_budget_prompt(
                             &mut built,

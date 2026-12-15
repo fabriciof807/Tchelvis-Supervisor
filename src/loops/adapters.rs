@@ -958,6 +958,14 @@ pub struct PassedGate {
     pub output_summary: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpcomingGate {
+    pub stage_id: String,
+    pub checks: Vec<String>,
+}
+
+pub const PRESET_POLYGLOT_GATE_SUMMARY: &str =
+    "gate automático do projeto (autofix + build/lint/test)";
 pub const MAX_PASSED_GATE_CMD_CHARS: usize = 240;
 pub const MAX_PASSED_GATE_SUMMARY_CHARS: usize = 300;
 pub const MAX_PASSED_GATES_PROMPT_BYTES: usize = 4096;
@@ -1040,6 +1048,39 @@ fn format_passed_gate_entry(gate: &PassedGate, include_summary: bool) -> String 
     }
     entry.push('\n');
     entry
+}
+
+fn is_preset_polyglot_gate_command(command: &str) -> bool {
+    command.contains("if [ -f .loops/gate.sh ]") && command.contains("elif [ -f Cargo.toml ]")
+}
+
+fn render_upcoming_gate_section(upcoming_gate: &UpcomingGate) -> String {
+    let mut rendered_checks: Vec<String> = Vec::new();
+    for check in &upcoming_gate.checks {
+        let item = if is_preset_polyglot_gate_command(check) {
+            PRESET_POLYGLOT_GATE_SUMMARY.to_string()
+        } else {
+            let redacted = redact_loop_text(check, &[]);
+            sanitize_single_line(&redacted, Some(MAX_PASSED_GATE_CMD_CHARS))
+        };
+        if !item.is_empty() && !rendered_checks.contains(&item) {
+            rendered_checks.push(item);
+        }
+    }
+    if rendered_checks.is_empty() {
+        return String::new();
+    }
+    let stage_id = sanitize_single_line(
+        &redact_loop_text(&upcoming_gate.stage_id, &[]),
+        Some(MAX_PASSED_GATE_CMD_CHARS),
+    );
+    let mut section = format!(
+        "\n## Gate determinístico seguinte\nA etapa `{stage_id}` será executada após suas alterações com os checks listados abaixo. Rode apenas verificações focadas/unitárias do que alterou e deixe a suíte completa para o `gate` determinístico:\n"
+    );
+    for check in rendered_checks {
+        let _ = writeln!(section, "- `{check}`");
+    }
+    section
 }
 
 fn render_passed_gates_section(passed_gates: &[PassedGate]) -> String {
@@ -1284,6 +1325,7 @@ pub fn build_prompt(
     available_reads: &[String],
     passed_gates: &[PassedGate],
     is_retry: bool,
+    upcoming_gate: Option<&UpcomingGate>,
 ) -> String {
     let mut out = String::new();
     let trimmed_role = role.trim();
@@ -1335,6 +1377,15 @@ pub fn build_prompt(
 
     if !stage.edits && !passed_gates.is_empty() {
         out.push_str(&render_passed_gates_section(passed_gates));
+    }
+
+    if stage.edits {
+        if let Some(upcoming_gate) = upcoming_gate {
+            let section = render_upcoming_gate_section(upcoming_gate);
+            if !section.is_empty() {
+                out.push_str(&section);
+            }
+        }
     }
 
     if let Some(output_name) = &stage.writes {
@@ -1841,6 +1892,7 @@ mod tests {
             &["input.md".into(), "current.diff".into()],
             &[],
             false,
+            None,
         );
         assert!(prompt.contains("Voce e o critic."));
         assert!(prompt.contains(".tchelvis-loop/in/input.md"));
@@ -1909,7 +1961,14 @@ mod tests {
             },
         ];
 
-        let ro_prompt = build_prompt("Reviewer.", &stage, &["input.md".into()], &gates, true);
+        let ro_prompt = build_prompt(
+            "Reviewer.",
+            &stage,
+            &["input.md".into()],
+            &gates,
+            true,
+            None,
+        );
         assert!(!ro_prompt.contains("Protocolo de Retry"));
         assert!(ro_prompt.contains("## Verificações determinísticas já aprovadas"));
         assert!(ro_prompt.contains("- `gate-test`: `"));
@@ -1940,13 +1999,118 @@ mod tests {
 
         // edits = true must NOT include passed_gates; retry micro-block only when is_retry = true
         stage.edits = true;
-        let rw_prompt = build_prompt("Worker.", &stage, &["input.md".into()], &gates, false);
+        let rw_prompt = build_prompt("Worker.", &stage, &["input.md".into()], &gates, false, None);
         assert!(!rw_prompt.contains("Verificações determinísticas já aprovadas"));
         assert!(!rw_prompt.contains("Protocolo de Retry"));
 
-        let rw_retry_prompt = build_prompt("Worker.", &stage, &["input.md".into()], &gates, true);
+        let rw_retry_prompt =
+            build_prompt("Worker.", &stage, &["input.md".into()], &gates, true, None);
         assert!(!rw_retry_prompt.contains("Verificações determinísticas já aprovadas"));
         assert!(rw_retry_prompt.contains("Protocolo de Retry"));
+    }
+
+    #[test]
+    fn build_prompt_includes_upcoming_gate_summary_only_for_editing_stages() {
+        let mut stage = Stage {
+            id: "implement".into(),
+            role: "worker".into(),
+            provider: Some(Provider::Claude),
+            model: None,
+            command: None,
+            checks: Vec::new(),
+            gate_mode: crate::loops::workflow::GateMode::FailFast,
+            expect_fail: false,
+            timeout_secs: None,
+            max_output_bytes: None,
+            gate_retries: 0,
+            reads: vec!["input.md".into()],
+            writes: None,
+            edits: true,
+            next: Some("gate".into()),
+            verdict_gate: false,
+            on_pass: None,
+            on_retry: None,
+            on_fail: None,
+            fallback: Vec::new(),
+            escalate: Vec::new(),
+            heavy: false,
+            diff_only: false,
+            autofix: Default::default(),
+        };
+        let long_tail = "x".repeat(300);
+        let upcoming = UpcomingGate {
+            stage_id: "gate".into(),
+            checks: vec![
+                format!("\x1b[32mcargo test\x1b[0m\nTOKEN=ghp_1234567890abcdef1234 {long_tail}"),
+                "cargo clippy --all-targets".into(),
+                "cargo clippy --all-targets".into(),
+            ],
+        };
+        let prompt = build_prompt(
+            "Worker.",
+            &stage,
+            &["input.md".into()],
+            &[],
+            false,
+            Some(&upcoming),
+        );
+        assert!(prompt.contains("## Gate determinístico seguinte"));
+        assert!(prompt.contains("- `cargo clippy --all-targets`\n"));
+        assert!(prompt.contains("`gate`"));
+        assert!(!prompt.contains("\x1b[32m"));
+        assert!(!prompt.contains("ghp_1234567890abcdef1234"));
+        assert_eq!(
+            prompt.matches("- `cargo clippy --all-targets`").count(),
+            1,
+            "duplicate checks should be rendered once"
+        );
+        let test_line = prompt
+            .lines()
+            .find(|l| l.starts_with("- `") && l.contains("cargo test"))
+            .expect("upcoming custom check line");
+        let cmd = test_line.trim_start_matches("- `").trim_end_matches('`');
+        assert!(
+            cmd.chars().count() <= MAX_PASSED_GATE_CMD_CHARS,
+            "cmd len = {}",
+            cmd.chars().count()
+        );
+
+        let polyglot = format!(
+            "if [ -f .loops/gate.sh ]; then sh .loops/gate.sh; elif [ -f Cargo.toml ]; then cargo check --all-targets && cargo test; elif [ -f package.json ]; then {} fi",
+            "if grep -q build package.json; then echo build; fi; ".repeat(8)
+        );
+        assert!(polyglot.len() > 300);
+        let polyglot_gate = UpcomingGate {
+            stage_id: "gate".into(),
+            checks: vec![polyglot.into()],
+        };
+        let polyglot_prompt = build_prompt(
+            "Worker.",
+            &stage,
+            &["input.md".into()],
+            &[],
+            false,
+            Some(&polyglot_gate),
+        );
+        assert!(polyglot_prompt.contains(PRESET_POLYGLOT_GATE_SUMMARY));
+        assert!(!polyglot_prompt.contains("elif [ -f Cargo.toml ]"));
+
+        let without_gate = build_prompt("Worker.", &stage, &["input.md".into()], &[], false, None);
+        assert!(!without_gate.contains("## Gate determinístico seguinte"));
+
+        stage.edits = false;
+        let readonly_prompt = build_prompt(
+            "Reviewer.",
+            &stage,
+            &["input.md".into()],
+            &[],
+            false,
+            Some(&upcoming),
+        );
+        let readonly_without =
+            build_prompt("Reviewer.", &stage, &["input.md".into()], &[], false, None);
+        assert!(!readonly_prompt.contains("## Gate determinístico seguinte"));
+        assert_eq!(readonly_prompt, readonly_without);
     }
 
     #[test]
@@ -2007,7 +2171,14 @@ mod tests {
             "section bytes = {}",
             section.len()
         );
-        let prompt = build_prompt("Reviewer.", &stage, &["input.md".into()], &gates, false);
+        let prompt = build_prompt(
+            "Reviewer.",
+            &stage,
+            &["input.md".into()],
+            &gates,
+            false,
+            None,
+        );
         assert!(prompt.contains(&section));
         // Every exact command must still be preserved
         for i in 0..18 {

@@ -3136,6 +3136,61 @@ next = "done"
     }
 
     #[test]
+    fn preset_workflows_enable_autofix_gate_retries_1_and_lint_before_test_in_js() {
+        let defaults = full_defaults();
+        for wanted in [
+            "worker-reviewer",
+            "planner-worker-reviewer",
+            "worker-reviewer-critic",
+        ] {
+            let raw = PRESET_WORKFLOWS
+                .iter()
+                .find(|(name, _)| *name == wanted)
+                .map(|(_, raw)| *raw)
+                .unwrap_or_else(|| panic!("missing preset '{wanted}'"));
+            let wf = parse_workflow(raw, &defaults)
+                .unwrap_or_else(|e| panic!("preset '{wanted}' failed validation: {e:?}"));
+            let gate = wf
+                .stages
+                .iter()
+                .find(|st| st.id == "gate")
+                .unwrap_or_else(|| panic!("preset '{wanted}' missing gate stage"));
+            assert_eq!(
+                gate.autofix,
+                AutofixMode::Auto,
+                "preset '{wanted}' gate autofix"
+            );
+            assert_eq!(gate.gate_retries, 1, "preset '{wanted}' gate gate_retries");
+            let command = gate.command.as_deref().expect("gate command");
+            let js_start = command
+                .find("elif [ -f package.json ]")
+                .unwrap_or_else(|| panic!("preset '{wanted}' missing JS branch"));
+            let js_end = command[js_start..]
+                .find("elif [ -f go.mod ]")
+                .map(|offset| js_start + offset)
+                .unwrap_or(command.len());
+            let js_branch = &command[js_start..js_end];
+            let lint_idx = js_branch
+                .find("$pm run lint")
+                .unwrap_or_else(|| panic!("preset '{wanted}' missing JS lint step"));
+            let build_idx = js_branch
+                .find("$pm run build")
+                .unwrap_or_else(|| panic!("preset '{wanted}' missing JS build step"));
+            let test_idx = js_branch
+                .find("$pm test")
+                .unwrap_or_else(|| panic!("preset '{wanted}' missing JS test step"));
+            assert!(
+                lint_idx < test_idx,
+                "preset '{wanted}' must run lint before test in JS branch"
+            );
+            assert!(
+                build_idx < test_idx,
+                "preset '{wanted}' must run build before test in JS branch"
+            );
+        }
+    }
+
+    #[test]
     fn presets_without_defaults_name_the_missing_role() {
         let empty = RoleDefaults::new();
         for (name, raw) in PRESET_WORKFLOWS {
