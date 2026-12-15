@@ -32,7 +32,7 @@ use crate::loops::workflow::{
     format_duration_secs, EffectiveStageTimeouts, GateMode, ModelChoice, Provider, Stage, Workflow,
     DEFAULT_COMMAND_ARTIFACT_BYTES,
 };
-use crate::loops::workspace::Workspace;
+use crate::loops::workspace::{DiffStats, Workspace};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -1646,6 +1646,92 @@ fn scope_diff_excerpt(diff: &str, violations: &[String], max_chars: usize) -> St
 
 pub type FinalHook = Box<dyn FnOnce(&RunState) + Send>;
 
+#[allow(dead_code)]
+struct TreeDiffCache {
+    tree: String,
+    changed_files: Option<Vec<String>>,
+    diff_stat_all: Option<String>,
+    diff_numstat: Option<DiffStats>,
+    diffs: BTreeMap<u32, String>,
+}
+
+#[allow(dead_code)]
+impl TreeDiffCache {
+    fn new(tree: impl Into<String>) -> Self {
+        Self {
+            tree: tree.into(),
+            changed_files: None,
+            diff_stat_all: None,
+            diff_numstat: None,
+            diffs: BTreeMap::new(),
+        }
+    }
+
+    fn changed_files<W: Workspace>(&mut self, workspace: &W) -> anyhow::Result<Vec<String>> {
+        if let Some(files) = &self.changed_files {
+            return Ok(files.clone());
+        }
+        let files = workspace.changed_files(&self.tree)?;
+        self.changed_files = Some(files.clone());
+        Ok(files)
+    }
+
+    fn diff_stat_all<W: Workspace>(&mut self, workspace: &W) -> anyhow::Result<String> {
+        if let Some(stat) = &self.diff_stat_all {
+            return Ok(stat.clone());
+        }
+        let stat = workspace.diff_stat_all(&self.tree)?;
+        self.diff_stat_all = Some(stat.clone());
+        Ok(stat)
+    }
+
+    fn diff_numstat<W: Workspace>(&mut self, workspace: &W) -> anyhow::Result<DiffStats> {
+        if let Some(stats) = &self.diff_numstat {
+            return Ok(stats.clone());
+        }
+        let stats = workspace.diff_numstat(&self.tree)?;
+        self.diff_numstat = Some(stats.clone());
+        Ok(stats)
+    }
+
+    fn diff_with_context<W: Workspace>(
+        &mut self,
+        workspace: &W,
+        context_lines: u32,
+    ) -> anyhow::Result<String> {
+        if let Some(diff) = self.diffs.get(&context_lines) {
+            return Ok(diff.clone());
+        }
+        let diff = workspace.diff_with_context(&self.tree, context_lines)?;
+        self.diffs.insert(context_lines, diff.clone());
+        Ok(diff)
+    }
+}
+
+fn current_tree_cache<'a>(
+    cache: &'a mut Option<TreeDiffCache>,
+    tree: &str,
+) -> &'a mut TreeDiffCache {
+    if cache.as_ref().is_none_or(|cached| cached.tree != tree) {
+        *cache = Some(TreeDiffCache::new(tree));
+    }
+    cache.as_mut().expect("tree cache initialized")
+}
+
+fn update_current_tree(
+    current_tree: &mut Option<String>,
+    tree_cache: &mut Option<TreeDiffCache>,
+    tree: String,
+) {
+    if tree_cache
+        .as_ref()
+        .is_some_and(|cached| cached.tree != tree)
+    {
+        *tree_cache = None;
+    }
+    *current_tree = Some(tree);
+}
+
 pub struct Engine<W: Workspace, R: StageRunner, C: Clock> {
     config: EngineConfig,
     workspace: W,
@@ -2284,6 +2370,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
 
         let mut base_tree: Option<String> = None;
         let mut current_tree: Option<String> = None;
+        let mut tree_cache: Option<TreeDiffCache> = None;
 
         let hb_signal = HeartbeatSignal {
             stopped: Mutex::new(false),
@@ -2375,7 +2462,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             match self.workspace.snapshot() {
                 Ok(tree) => {
                     base_tree = Some(tree.clone());
-                    current_tree = Some(tree);
+                    update_current_tree(&mut current_tree, &mut tree_cache, tree);
                 }
                 Err(e) => {
                     end_run(
@@ -2729,7 +2816,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                 (current_tree.as_deref(), self.workspace.snapshot())
                             {
                                 if stage.edits {
-                                    current_tree = Some(tree);
+                                    update_current_tree(&mut current_tree, &mut tree_cache, tree);
                                 } else if tree != prev {
                                     let _ = self.workspace.restore(prev);
                                 }
@@ -3046,7 +3133,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             if stage.edits && new_tree != prev_tree {
                                 passed_gates.clear();
                             }
-                            current_tree = Some(new_tree);
+                            update_current_tree(&mut current_tree, &mut tree_cache, new_tree);
                         }
                         Err(e) => {
                             let msg =
@@ -3308,7 +3395,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                         );
                         break;
                     };
-                    match self.workspace.diff(tree) {
+                    match current_tree_cache(&mut tree_cache, tree)
+                        .diff_with_context(&self.workspace, 3)
+                    {
                         Ok(diff_text) => {
                             if let Err(e) = write_text_file(
                                 &self.config.run_dir.join("current.diff"),
@@ -3652,7 +3741,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                 if !finished {
                     if let Ok(tree) = self.workspace.snapshot() {
                         if stage.edits {
-                            current_tree = Some(tree);
+                            update_current_tree(&mut current_tree, &mut tree_cache, tree);
                         } else if let Some(prev) = current_tree.as_deref() {
                             if tree != prev {
                                 let _ = self.workspace.restore(prev);
@@ -3861,7 +3950,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             passed_gates.clear();
                         }
                         if stage.edits && !self.config.allowed_files.is_empty() {
-                            match self.workspace.changed_files(&new_tree) {
+                            let changed = current_tree_cache(&mut tree_cache, &new_tree)
+                                .changed_files(&self.workspace);
+                            match changed {
                                 Ok(changed) => {
                                     let violations = find_scope_violations_with_ignore(
                                         &changed,
@@ -3879,7 +3970,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                             "\n[tchelvis: stat truncado]\n",
                                         );
                                         let diff_excerpt = scope_diff_excerpt(
-                                            &self.workspace.diff(&new_tree).unwrap_or_default(),
+                                            &current_tree_cache(&mut tree_cache, &new_tree)
+                                                .diff_with_context(&self.workspace, 3)
+                                                .unwrap_or_default(),
                                             &violations,
                                             MAX_SCOPE_DIFF_CHARS,
                                         );
@@ -3929,7 +4022,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                 }
                             }
                         }
-                        current_tree = Some(new_tree);
+                        update_current_tree(&mut current_tree, &mut tree_cache, new_tree);
                     }
                     Err(e) => {
                         let msg = format!("falha ao capturar snapshot após '{}': {e:#}", stage.id);
@@ -4081,7 +4174,8 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
         }
 
         if let (Some(base), Some(cur)) = (base_tree.as_deref(), current_tree.as_deref()) {
-            match self.workspace.changed_files(cur) {
+            let cache = current_tree_cache(&mut tree_cache, cur);
+            match cache.changed_files(&self.workspace) {
                 Ok(files) => {
                     final_state.files = files
                         .into_iter()
@@ -4132,7 +4226,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                 }
             }
 
-            if let Ok(diff_text) = self.workspace.diff(cur) {
+            if let Ok(diff_text) = cache.diff_with_context(&self.workspace, 3) {
                 let _ = write_text_file(&self.config.run_dir.join("current.diff"), &diff_text);
             }
         }
@@ -4363,6 +4457,44 @@ mod tests {
         }
     }
 
+    struct CountingWorkspace {
+        inner: FakeWorkspace,
+        changed_calls: Arc<Mutex<Vec<String>>>,
+        diff_calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Workspace for CountingWorkspace {
+        fn snapshot(&mut self) -> Result<String> {
+            self.inner.snapshot()
+        }
+
+        fn restore(&mut self, tree: &str) -> Result<()> {
+            self.inner.restore(tree)
+        }
+
+        fn diff(&self, tree: &str) -> Result<String> {
+            self.diff_calls.lock().unwrap().push(tree.to_string());
+            self.inner.diff(tree)
+        }
+
+        fn changed_files(&self, tree: &str) -> Result<Vec<String>> {
+            self.changed_calls.lock().unwrap().push(tree.to_string());
+            self.inner.changed_files(tree)
+        }
+
+        fn diff_stat(&self, tree: &str, paths: &[String]) -> Result<String> {
+            self.inner.diff_stat(tree, paths)
+        }
+
+        fn publish(&mut self, tree: &str, message: &str) -> Result<()> {
+            self.inner.publish(tree, message)
+        }
+
+        fn path(&self) -> &Path {
+            self.inner.path()
+        }
+    }
+
     type StageAction = Box<dyn FnMut(&StageRequest<'_>) -> StageResult>;
 
     struct ScriptedRunner {
@@ -4521,6 +4653,59 @@ on_retry = "implement"
 
     fn write_out(ws: &Path, name: &str, content: &str) {
         fs::write(ws.join(EXCHANGE_DIR).join(OUT_DIR).join(name), content).unwrap();
+    }
+
+    #[test]
+    fn tree_diff_cache_reuses_changed_files_and_diff_for_same_tree_and_invalidates_on_edit() {
+        let tmp = TempDir::new().unwrap();
+        let changed_calls = Arc::new(Mutex::new(Vec::new()));
+        let diff_calls = Arc::new(Mutex::new(Vec::new()));
+        let ws = CountingWorkspace {
+            inner: FakeWorkspace::new(tmp.path().join("ws")),
+            changed_calls: changed_calls.clone(),
+            diff_calls: diff_calls.clone(),
+        };
+        let mut runner = ScriptedRunner::new();
+
+        runner.push(|req| {
+            fs::write(req.workspace.join("a.rs"), "v1\n").unwrap();
+            StageResult::default()
+        });
+        runner.push(|req| {
+            write_out(req.workspace, "review.md", "review 1\n");
+            StageResult::default()
+        });
+        runner.push(|req| {
+            write_out(req.workspace, "critic.md", "retry\nVERDICT: RETRY\n");
+            StageResult::default()
+        });
+        runner.push(|req| {
+            fs::write(req.workspace.join("a.rs"), "v2\n").unwrap();
+            StageResult::default()
+        });
+        runner.push(|req| {
+            write_out(req.workspace, "review.md", "review 2\n");
+            StageResult::default()
+        });
+        runner.push(|req| {
+            write_out(req.workspace, "critic.md", "ok\nVERDICT: PASS\n");
+            StageResult::default()
+        });
+
+        let mut cfg = make_config(&tmp, wrc_workflow(3));
+        cfg.allowed_files = vec!["a.rs".to_string()];
+        let state = Engine::new(cfg, ws, runner, FakeClock::new()).run();
+        assert_eq!(state.status, RunStatus::Pass);
+        assert_eq!(state.current_cycle, 2);
+
+        let changed = changed_calls.lock().unwrap().clone();
+        let diffs = diff_calls.lock().unwrap().clone();
+        assert_eq!(changed.len(), 2, "changed_files calls: {changed:?}");
+        assert_eq!(diffs.len(), 2, "diff calls: {diffs:?}");
+        assert_ne!(changed[0], changed[1]);
+        assert_ne!(diffs[0], diffs[1]);
+        assert_eq!(changed[0], diffs[0]);
+        assert_eq!(changed[1], diffs[1]);
     }
 
     #[test]
