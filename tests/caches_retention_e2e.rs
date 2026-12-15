@@ -623,6 +623,7 @@ impl StageRunner for TimedHeavyRunner {
                 outcome: StageOutcome::TimedOut,
                 usage: Usage::default(),
                 error: None,
+                response_text: None,
                 stop: None,
                 tool_silence: None,
             }
@@ -631,6 +632,7 @@ impl StageRunner for TimedHeavyRunner {
                 outcome: StageOutcome::Ok,
                 usage: Usage::default(),
                 error: None,
+                response_text: None,
                 stop: None,
                 tool_silence: None,
             }

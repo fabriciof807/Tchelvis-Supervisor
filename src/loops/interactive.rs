@@ -137,6 +137,7 @@ pub struct InteractiveSession {
     pending_prompts: VecDeque<String>,
     accumulated_usage: Usage,
     last_turn_error: Option<String>,
+    last_response_text: Option<String>,
     last_event: Option<String>,
     next_id: u64,
     in_turn: bool,
@@ -363,6 +364,7 @@ impl InteractiveSession {
             pending_prompts: VecDeque::new(),
             accumulated_usage: Usage::default(),
             last_turn_error: None,
+            last_response_text: None,
             last_event: None,
             next_id: 1,
             in_turn: false,
@@ -769,7 +771,11 @@ impl InteractiveSession {
         } else {
             self.exit_error()
         };
-        AdapterResult { usage, error }
+        AdapterResult {
+            usage,
+            error,
+            response_text: self.last_response_text.clone(),
+        }
     }
 
     pub fn finish_interrupted(&self) -> StreamState {
@@ -901,6 +907,7 @@ impl InteractiveSession {
         self.in_turn = false;
         self.settled_turns = self.settled_turns.saturating_add(1);
         self.last_turn_error = result.error.clone();
+        self.last_response_text = result.response_text;
         self.pending_events
             .push_back(InteractiveEvent::UsageUpdated(usage.clone()));
         self.pending_events

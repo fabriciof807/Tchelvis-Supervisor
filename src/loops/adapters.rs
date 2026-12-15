@@ -8,6 +8,7 @@ use std::ffi::OsString;
 use std::fmt::Write as _;
 
 pub const MAX_AGY_PROMPT_BYTES: usize = 100 * 1024;
+pub const MAX_SYSTEM_PROMPT_BYTES: usize = 128 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdapterCommand {
@@ -15,10 +16,17 @@ pub struct AdapterCommand {
     pub stdin: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CommandOptions<'a> {
+    pub no_tools: bool,
+    pub system_prompt: Option<&'a str>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AdapterResult {
     pub usage: Usage,
     pub error: Option<String>,
+    pub response_text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -30,6 +38,27 @@ pub struct StreamState {
 }
 
 pub fn command(p: Provider, model: Option<&str>, prompt: &str) -> Result<AdapterCommand> {
+    command_with_options(p, model, prompt, CommandOptions::default())
+}
+
+pub fn command_with_options(
+    p: Provider,
+    model: Option<&str>,
+    prompt: &str,
+    opts: CommandOptions<'_>,
+) -> Result<AdapterCommand> {
+    if let Some(sys) = opts.system_prompt {
+        if sys.len() > MAX_SYSTEM_PROMPT_BYTES {
+            bail!(
+                "system prompt excede o limite de {} bytes ({} bytes)",
+                MAX_SYSTEM_PROMPT_BYTES,
+                sys.len()
+            );
+        }
+        if sys.contains('\0') {
+            bail!("system prompt contém byte nulo");
+        }
+    }
     let model = model.map(str::trim).filter(|m| !m.is_empty());
     match p {
         Provider::Claude => {
@@ -52,6 +81,14 @@ pub fn command(p: Provider, model: Option<&str>, prompt: &str) -> Result<Adapter
             if let Some(m) = model {
                 argv.push(OsString::from("--model"));
                 argv.push(OsString::from(m));
+            }
+            if opts.no_tools {
+                argv.push(OsString::from("--tools"));
+                argv.push(OsString::from(""));
+            }
+            if let Some(sys) = opts.system_prompt {
+                argv.push(OsString::from("--system-prompt"));
+                argv.push(OsString::from(sys));
             }
             Ok(AdapterCommand {
                 argv,
@@ -113,7 +150,7 @@ pub fn command(p: Provider, model: Option<&str>, prompt: &str) -> Result<Adapter
             let Some(m) = model else {
                 bail!("'pi' exige modelo no formato provedor/id");
             };
-            let argv: Vec<OsString> = [
+            let mut argv: Vec<OsString> = [
                 "pi",
                 "-p",
                 "--mode",
@@ -132,6 +169,13 @@ pub fn command(p: Provider, model: Option<&str>, prompt: &str) -> Result<Adapter
             .into_iter()
             .map(OsString::from)
             .collect();
+            if opts.no_tools {
+                argv.push(OsString::from("--no-tools"));
+            }
+            if let Some(sys) = opts.system_prompt {
+                argv.push(OsString::from("--system-prompt"));
+                argv.push(OsString::from(sys));
+            }
             Ok(AdapterCommand {
                 argv,
                 stdin: prompt.as_bytes().to_vec(),
@@ -219,6 +263,10 @@ pub struct EventParser {
     pi_agent_ended: bool,
     last_event: Option<String>,
     open_tools: Vec<(String, String)>,
+    response_text: Option<String>,
+    claude_last_assistant_text: Option<String>,
+    agy_response_delta: String,
+    opencode_text_buffer: String,
 }
 
 impl EventParser {
@@ -258,6 +306,10 @@ impl EventParser {
             pi_agent_ended: false,
             last_event: None,
             open_tools: Vec::new(),
+            response_text: None,
+            claude_last_assistant_text: None,
+            agy_response_delta: String::new(),
+            opencode_text_buffer: String::new(),
         }
     }
 
@@ -318,7 +370,29 @@ impl EventParser {
     }
 
     fn handle_claude(&mut self, val: &serde_json::Value) {
-        if val.get("type").and_then(|v| v.as_str()) != Some("result") {
+        let kind = val.get("type").and_then(|v| v.as_str());
+        if kind == Some("assistant") {
+            if let Some(blocks) = val
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_array())
+            {
+                let mut text = String::new();
+                let mut saw_text = false;
+                for block in blocks {
+                    if block.get("type").and_then(|v| v.as_str()) != Some("text") {
+                        continue;
+                    }
+                    if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
+                        text.push_str(t);
+                        saw_text = true;
+                    }
+                }
+                self.claude_last_assistant_text = saw_text.then_some(text);
+            }
+            return;
+        }
+        if kind != Some("result") {
             return;
         }
         self.saw_result = true;
@@ -345,8 +419,14 @@ impl EventParser {
                 .or_else(|| val.get("error").and_then(|v| v.as_str()))
                 .unwrap_or("claude retornou is_error=true");
             self.error = Some(sanitize_error_text(msg));
+            self.response_text = None;
         } else {
             self.error = None;
+            self.response_text = val
+                .get("result")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| self.claude_last_assistant_text.clone());
         }
     }
 
@@ -357,6 +437,11 @@ impl EventParser {
                     let is_done = su.get("state").and_then(|v| v.as_str()) == Some("DONE");
                     let is_agent =
                         su.get("step_type").and_then(|v| v.as_str()) == Some("agent_response");
+                    if is_agent {
+                        if let Some(delta) = su.get("text_delta").and_then(|v| v.as_str()) {
+                            self.agy_response_delta.push_str(delta);
+                        }
+                    }
                     if is_done && is_agent {
                         self.agy_turns = self.agy_turns.saturating_add(1);
                     }
@@ -395,17 +480,45 @@ impl EventParser {
                         })
                         .unwrap_or(&fallback);
                     self.error = Some(sanitize_error_text(msg));
+                    self.response_text = None;
                 } else {
                     self.error = None;
+                    self.response_text = res
+                        .get("response")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            (!self.agy_response_delta.is_empty())
+                                .then(|| self.agy_response_delta.clone())
+                        });
                 }
             }
             _ => {}
         }
     }
 
+    fn commit_opencode_text(&mut self) {
+        if !self.opencode_text_buffer.is_empty() {
+            self.response_text = Some(std::mem::take(&mut self.opencode_text_buffer));
+        }
+    }
+
     fn handle_opencode(&mut self, val: &serde_json::Value) {
         match val.get("type").and_then(|v| v.as_str()) {
+            Some("step_start") => {
+                self.opencode_text_buffer.clear();
+            }
+            Some("text") => {
+                if let Some(text) = val
+                    .get("part")
+                    .and_then(|p| p.get("text"))
+                    .and_then(|v| v.as_str())
+                {
+                    self.opencode_text_buffer.push_str(text);
+                }
+            }
             Some("step_finish") => {
+                self.commit_opencode_text();
                 self.opencode_steps = self.opencode_steps.saturating_add(1);
                 if let Some(part) = val.get("part") {
                     if let Some(tokens) = part.get("tokens") {
@@ -490,6 +603,26 @@ impl EventParser {
                     .and_then(|m| m.get("errorMessage"))
                     .and_then(|v| v.as_str())
                     .map(ToString::to_string);
+                let stop = message
+                    .and_then(|m| m.get("stopReason"))
+                    .and_then(|v| v.as_str());
+                if matches!(stop, Some("error") | Some("aborted")) {
+                    self.response_text = None;
+                } else if let Some(blocks) = message
+                    .and_then(|m| m.get("content"))
+                    .and_then(|c| c.as_array())
+                {
+                    let mut text = String::new();
+                    for block in blocks {
+                        if block.get("type").and_then(|v| v.as_str()) != Some("text") {
+                            continue;
+                        }
+                        if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
+                            text.push_str(t);
+                        }
+                    }
+                    self.response_text = (!text.is_empty()).then_some(text);
+                }
             }
             Some("turn_end") if assistant => {
                 let stop = message
@@ -748,6 +881,9 @@ impl EventParser {
 
     pub fn finish(mut self) -> AdapterResult {
         self.apply_usage();
+        if self.provider == Provider::Opencode {
+            self.commit_opencode_text();
+        }
         let mut error = self.explicit_error();
         if error.is_none() {
             match self.provider {
@@ -780,6 +916,7 @@ impl EventParser {
         AdapterResult {
             usage: self.usage,
             error,
+            response_text: self.response_text,
         }
     }
 
@@ -1904,5 +2041,193 @@ mod tests {
         );
         let state = parser.finish_interrupted();
         assert_eq!(state.error, Some("x".to_string()));
+    }
+
+    #[test]
+    fn command_with_options_adds_no_tools_and_system_prompt_for_claude_and_pi() {
+        let base_claude = command(Provider::Claude, None, "prompt").unwrap();
+        assert_eq!(
+            command_with_options(
+                Provider::Claude,
+                None,
+                "prompt",
+                CommandOptions {
+                    no_tools: true,
+                    system_prompt: Some("seja direto"),
+                }
+            )
+            .unwrap(),
+            AdapterCommand {
+                argv: [
+                    base_claude.argv.clone(),
+                    os_vec(&["--tools", "", "--system-prompt", "seja direto"]),
+                ]
+                .concat(),
+                stdin: b"prompt".to_vec(),
+            }
+        );
+        assert_eq!(
+            command_with_options(
+                Provider::Claude,
+                Some("claude-haiku-5-5"),
+                "prompt",
+                CommandOptions::default()
+            )
+            .unwrap(),
+            command(Provider::Claude, Some("claude-haiku-5-5"), "prompt").unwrap()
+        );
+
+        let base_pi = command(Provider::Pi, Some("p/m"), "prompt").unwrap();
+        assert_eq!(
+            command_with_options(
+                Provider::Pi,
+                Some("p/m"),
+                "prompt",
+                CommandOptions {
+                    no_tools: true,
+                    system_prompt: Some("sys"),
+                }
+            )
+            .unwrap(),
+            AdapterCommand {
+                argv: [
+                    base_pi.argv.clone(),
+                    os_vec(&["--no-tools", "--system-prompt", "sys"]),
+                ]
+                .concat(),
+                stdin: b"prompt".to_vec(),
+            }
+        );
+
+        for provider in [Provider::Agy, Provider::Opencode] {
+            let model = (provider == Provider::Pi).then_some("p/m");
+            let base = command(provider, model, "prompt").unwrap();
+            let with_opts = command_with_options(
+                provider,
+                model,
+                "prompt",
+                CommandOptions {
+                    no_tools: true,
+                    system_prompt: Some("sys"),
+                },
+            )
+            .unwrap();
+            assert_eq!(with_opts, base);
+        }
+
+        let exact = "x".repeat(MAX_SYSTEM_PROMPT_BYTES);
+        assert!(command_with_options(
+            Provider::Claude,
+            None,
+            "prompt",
+            CommandOptions {
+                no_tools: false,
+                system_prompt: Some(&exact),
+            }
+        )
+        .is_ok());
+        let too_big = "x".repeat(MAX_SYSTEM_PROMPT_BYTES + 1);
+        assert!(command_with_options(
+            Provider::Claude,
+            None,
+            "prompt",
+            CommandOptions {
+                no_tools: false,
+                system_prompt: Some(&too_big),
+            }
+        )
+        .is_err());
+        assert!(command_with_options(
+            Provider::Pi,
+            Some("p/m"),
+            "prompt",
+            CommandOptions {
+                no_tools: false,
+                system_prompt: Some("bad\0sys"),
+            }
+        )
+        .is_err());
+        assert!(command_with_options(
+            Provider::Agy,
+            None,
+            "prompt",
+            CommandOptions {
+                no_tools: true,
+                system_prompt: Some("bad\0sys"),
+            }
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn event_parser_captures_response_text_for_all_four_providers() {
+        let claude = parse_fixture(Provider::Claude, "claude_ok.jsonl");
+        assert_eq!(claude.response_text.as_deref(), Some("hello from a file"));
+
+        let mut claude_error = EventParser::new(Provider::Claude);
+        claude_error.line(
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"parcial"}]}}"#,
+        );
+        claude_error.line(r#"{"type":"result","is_error":true,"result":"falhou","usage":{}}"#);
+        assert_eq!(claude_error.finish().response_text, None);
+
+        let mut claude_fallback = EventParser::new(Provider::Claude);
+        claude_fallback.line(
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}}"#,
+        );
+        claude_fallback.line(r#"{"type":"result","is_error":false,"usage":{}}"#);
+        assert_eq!(
+            claude_fallback.finish().response_text.as_deref(),
+            Some("ab")
+        );
+
+        let agy = parse_fixture(Provider::Agy, "agy_ok.jsonl");
+        assert_eq!(agy.response_text.as_deref(), Some("hello from a file\n"));
+
+        let mut agy_error = EventParser::new(Provider::Agy);
+        agy_error.line(r#"{"event":"result","result":{"status":"FAILED","response":"erro"}}"#);
+        assert_eq!(agy_error.finish().response_text, None);
+
+        let mut agy_fallback = EventParser::new(Provider::Agy);
+        agy_fallback.line(
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"par"}}"#,
+        );
+        agy_fallback.line(
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"cial"}}"#,
+        );
+        agy_fallback.line(r#"{"event":"result","result":{"status":"SUCCESS"}}"#);
+        assert_eq!(
+            agy_fallback.finish().response_text.as_deref(),
+            Some("parcial")
+        );
+
+        let pi = parse_fixture(Provider::Pi, "pi_ok.jsonl");
+        assert_eq!(pi.response_text.as_deref(), Some("ok"));
+
+        let mut pi_thinking = EventParser::new(Provider::Pi);
+        pi_thinking.line(
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"nao"},{"type":"text","text":"sim"}],"stopReason":"stop"}}"#,
+        );
+        pi_thinking.line(r#"{"type":"agent_settled","aborted":false}"#);
+        assert_eq!(pi_thinking.finish().response_text.as_deref(), Some("sim"));
+
+        let opencode = parse_fixture(Provider::Opencode, "opencode_ok.jsonl");
+        assert_eq!(opencode.response_text.as_deref(), Some("hello from a file"));
+
+        let mut multi = EventParser::new(Provider::Opencode);
+        for line in [
+            r#"{"type":"step_start","part":{}}"#,
+            r#"{"type":"text","part":{"text":"Checking..."}}"#,
+            r#"{"type":"step_finish","part":{}}"#,
+            r#"{"type":"step_start","part":{}}"#,
+            r#"{"type":"text","part":{"text":"Final\nVERDICT: PASS"}}"#,
+            r#"{"type":"step_finish","part":{}}"#,
+        ] {
+            multi.line(line);
+        }
+        assert_eq!(
+            multi.finish().response_text.as_deref(),
+            Some("Final\nVERDICT: PASS")
+        );
     }
 }

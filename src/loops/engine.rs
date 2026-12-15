@@ -95,6 +95,8 @@ pub struct StageResult {
     pub outcome: StageOutcome,
     pub usage: Usage,
     pub error: Option<String>,
+    /// Final assistant text captured from the provider stream, when available.
+    pub response_text: Option<String>,
     /// Filled only when the engine cut the stage short; see [`StopDiagnostic`].
     pub stop: Option<StopDiagnostic>,
     /// The longest silence past `stall_secs` that an open tool made acceptable.
@@ -107,6 +109,7 @@ impl Default for StageResult {
             outcome: StageOutcome::Ok,
             usage: Usage::default(),
             error: None,
+            response_text: None,
             stop: None,
             tool_silence: None,
         }
@@ -265,6 +268,7 @@ impl<'a> ProcessStageRunner<'a> {
                     outcome: StageOutcome::Error,
                     usage: Usage::default(),
                     error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                    response_text: None,
                     stop: None,
                     tool_silence: None,
                 };
@@ -330,6 +334,7 @@ impl<'a> ProcessStageRunner<'a> {
                 outcome: StageOutcome::Error,
                 usage: Usage::default(),
                 error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                response_text: None,
                 stop: None,
                 tool_silence: None,
             },
@@ -337,6 +342,7 @@ impl<'a> ProcessStageRunner<'a> {
                 outcome: StageOutcome::Ok,
                 usage: Usage::default(),
                 error: None,
+                response_text: None,
                 stop: None,
                 tool_silence: None,
             },
@@ -348,6 +354,7 @@ impl<'a> ProcessStageRunner<'a> {
                     error: prefer_infra_log_error(None, log_error, || {
                         format!("comando retornou código {code}")
                     }),
+                    response_text: None,
                     stop: None,
                     tool_silence: None,
                 }
@@ -360,6 +367,7 @@ impl<'a> ProcessStageRunner<'a> {
                     error: prefer_infra_log_error(None, log_error, || {
                         format!("processo encerrado pelo sinal {sig}")
                     }),
+                    response_text: None,
                     stop: None,
                     tool_silence: None,
                 }
@@ -368,6 +376,7 @@ impl<'a> ProcessStageRunner<'a> {
                 outcome: StageOutcome::TimedOut,
                 usage: Usage::default(),
                 error: None,
+                response_text: None,
                 stop,
                 tool_silence: None,
             },
@@ -375,6 +384,7 @@ impl<'a> ProcessStageRunner<'a> {
                 outcome: StageOutcome::Stalled,
                 usage: Usage::default(),
                 error: None,
+                response_text: None,
                 stop,
                 tool_silence: None,
             },
@@ -382,6 +392,7 @@ impl<'a> ProcessStageRunner<'a> {
                 outcome: StageOutcome::Cancelled,
                 usage: Usage::default(),
                 error: None,
+                response_text: None,
                 stop: None,
                 tool_silence: None,
             },
@@ -405,6 +416,7 @@ impl<'a> ProcessStageRunner<'a> {
                     outcome: StageOutcome::Error,
                     usage: Usage::default(),
                     error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                    response_text: None,
                     stop: None,
                     tool_silence: None,
                 };
@@ -425,6 +437,7 @@ impl<'a> ProcessStageRunner<'a> {
                     outcome: StageOutcome::Error,
                     usage: Usage::default(),
                     error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                    response_text: None,
                     stop: None,
                     tool_silence: None,
                 };
@@ -441,6 +454,7 @@ impl<'a> ProcessStageRunner<'a> {
                     outcome: StageOutcome::Error,
                     usage: Usage::default(),
                     error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                    response_text: None,
                     stop: None,
                     tool_silence: None,
                 };
@@ -462,6 +476,7 @@ impl<'a> ProcessStageRunner<'a> {
                 outcome: StageOutcome::Error,
                 usage: session.usage(),
                 error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                response_text: None,
                 stop: None,
                 tool_silence: None,
             };
@@ -607,6 +622,7 @@ impl<'a> ProcessStageRunner<'a> {
                         outcome: StageOutcome::Error,
                         usage: session.usage(),
                         error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                        response_text: None,
                         stop: None,
                         tool_silence: None,
                     };
@@ -644,6 +660,7 @@ impl<'a> ProcessStageRunner<'a> {
                         outcome: StageOutcome::Error,
                         usage: session.usage(),
                         error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                        response_text: None,
                         stop: None,
                         tool_silence: None,
                     };
@@ -701,6 +718,7 @@ impl<'a> ProcessStageRunner<'a> {
                 outcome,
                 usage: stream.usage,
                 error: stream.error.map(|e| sanitize_reason(&e, extra_refs)),
+                response_text: None,
                 stop: (!cancelled).then_some(stop),
                 tool_silence,
             };
@@ -714,6 +732,7 @@ impl<'a> ProcessStageRunner<'a> {
                 outcome: StageOutcome::Error,
                 usage: session.usage(),
                 error: Some(sanitize_reason(&format!("{e:#}"), extra_refs)),
+                response_text: None,
                 stop: None,
                 tool_silence: None,
             };
@@ -728,6 +747,7 @@ impl<'a> ProcessStageRunner<'a> {
             outcome,
             usage: parsed.usage,
             error: parsed.error.map(|e| sanitize_reason(&e, extra_refs)),
+            response_text: parsed.response_text,
             stop: None,
             tool_silence: None,
         }
@@ -773,6 +793,7 @@ impl<'a> ProcessStageRunner<'a> {
                     outcome: StageOutcome::Error,
                     usage: Usage::default(),
                     error: Some(sanitize_reason(&format!("{e:#}"), &extra_refs)),
+                    response_text: None,
                     stop: None,
                     tool_silence: None,
                 };
@@ -794,6 +815,7 @@ impl<'a> ProcessStageRunner<'a> {
                     outcome: StageOutcome::Error,
                     usage: Usage::default(),
                     error: Some(sanitize_reason(&format!("{e:#}"), &extra_refs)),
+                    response_text: None,
                     stop: None,
                     tool_silence: None,
                 };
@@ -866,6 +888,7 @@ impl<'a> ProcessStageRunner<'a> {
                 AdapterResult {
                     usage: stream.usage,
                     error: stream.error,
+                    response_text: None,
                 },
                 stop,
             )
@@ -874,12 +897,14 @@ impl<'a> ProcessStageRunner<'a> {
         };
 
         let parsed_error = parsed.error.map(|e| sanitize_reason(&e, &extra_refs));
+        let parsed_response_text = parsed.response_text;
         let log_error = infra_error_from_log(req.log_path, &extra_refs);
         match proc_res {
             Err(e) => StageResult {
                 outcome: StageOutcome::Error,
                 usage: parsed.usage,
                 error: Some(sanitize_reason(&format!("{e:#}"), &extra_refs)),
+                response_text: parsed_response_text,
                 stop: None,
                 tool_silence,
             },
@@ -889,6 +914,7 @@ impl<'a> ProcessStageRunner<'a> {
                         outcome: StageOutcome::Error,
                         usage: parsed.usage,
                         error: parsed_error,
+                        response_text: parsed_response_text,
                         stop: None,
                         tool_silence,
                     }
@@ -897,6 +923,7 @@ impl<'a> ProcessStageRunner<'a> {
                         outcome: StageOutcome::Ok,
                         usage: parsed.usage,
                         error: None,
+                        response_text: parsed_response_text,
                         stop: None,
                         tool_silence,
                     }
@@ -908,6 +935,7 @@ impl<'a> ProcessStageRunner<'a> {
                 error: prefer_infra_log_error(parsed_error, log_error, || {
                     format!("processo retornou código de saída {code}")
                 }),
+                response_text: parsed_response_text,
                 stop: None,
                 tool_silence,
             },
@@ -917,6 +945,7 @@ impl<'a> ProcessStageRunner<'a> {
                 error: prefer_infra_log_error(parsed_error, log_error, || {
                     format!("processo encerrado pelo sinal {sig}")
                 }),
+                response_text: parsed_response_text,
                 stop: None,
                 tool_silence,
             },
@@ -924,6 +953,7 @@ impl<'a> ProcessStageRunner<'a> {
                 outcome: StageOutcome::TimedOut,
                 usage: parsed.usage,
                 error: parsed_error,
+                response_text: parsed_response_text,
                 stop,
                 tool_silence,
             },
@@ -931,6 +961,7 @@ impl<'a> ProcessStageRunner<'a> {
                 outcome: StageOutcome::Stalled,
                 usage: parsed.usage,
                 error: parsed_error,
+                response_text: parsed_response_text,
                 stop,
                 tool_silence,
             },
@@ -938,6 +969,7 @@ impl<'a> ProcessStageRunner<'a> {
                 outcome: StageOutcome::Cancelled,
                 usage: parsed.usage,
                 error: parsed_error,
+                response_text: parsed_response_text,
                 stop: None,
                 tool_silence,
             },
@@ -4785,6 +4817,7 @@ on_retry = "implement"
                     cost_usd: Some(0.01),
                 },
                 error: None,
+                response_text: None,
                 stop: None,
                 tool_silence: None,
             }
@@ -4801,6 +4834,7 @@ on_retry = "implement"
                     cost_usd: Some(0.005),
                 },
                 error: None,
+                response_text: None,
                 stop: None,
                 tool_silence: None,
             }
@@ -4821,6 +4855,7 @@ on_retry = "implement"
                     cost_usd: Some(0.005),
                 },
                 error: None,
+                response_text: None,
                 stop: None,
                 tool_silence: None,
             }
@@ -4865,6 +4900,7 @@ on_retry = "implement"
                     cost_usd: Some(0.10),
                 },
                 error: None,
+                response_text: None,
                 stop: None,
                 tool_silence: None,
             }
@@ -4881,6 +4917,7 @@ on_retry = "implement"
                     cost_usd: None,
                 },
                 error: None,
+                response_text: None,
                 stop: None,
                 tool_silence: None,
             }
@@ -4901,6 +4938,7 @@ on_retry = "implement"
                     cost_usd: Some(0.05),
                 },
                 error: None,
+                response_text: None,
                 stop: None,
                 tool_silence: None,
             }
@@ -4919,6 +4957,7 @@ on_retry = "implement"
                     cost_usd: Some(0.08),
                 },
                 error: None,
+                response_text: None,
                 stop: None,
                 tool_silence: None,
             }
@@ -4935,6 +4974,7 @@ on_retry = "implement"
                     cost_usd: None,
                 },
                 error: None,
+                response_text: None,
                 stop: None,
                 tool_silence: None,
             }
@@ -4951,6 +4991,7 @@ on_retry = "implement"
                     cost_usd: Some(0.02),
                 },
                 error: None,
+                response_text: None,
                 stop: None,
                 tool_silence: None,
             }
@@ -6157,6 +6198,7 @@ on_fail = "gate"
             outcome: StageOutcome::NonZeroExit(1),
             usage: Usage::default(),
             error: Some("quota exhausted".into()),
+            response_text: None,
             stop: None,
             tool_silence: None,
         });
@@ -6183,6 +6225,7 @@ on_fail = "gate"
             outcome: StageOutcome::Cancelled,
             usage: Usage::default(),
             error: None,
+            response_text: None,
             stop: None,
             tool_silence: None,
         });
@@ -6550,6 +6593,7 @@ on_fail = "gate"
             outcome: StageOutcome::Stalled,
             usage: Usage::default(),
             error: None,
+            response_text: None,
             stop: Some(StopDiagnostic {
                 last_event: Some("tool_execution_update (bash)".into()),
                 last_output_at_ms: Some(1_000),
@@ -6783,6 +6827,7 @@ on_fail = "gate"
             AdapterResult {
                 usage: self.usage(),
                 error: None,
+                response_text: None,
             }
         }
 
