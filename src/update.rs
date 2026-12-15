@@ -394,6 +394,73 @@ fn truncate_changelog_line(s: &str, max_chars: usize) -> String {
     format!("{prefix}...")
 }
 
+fn is_noise_commit_subject(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    line.starts_with("Merge ")
+        || lower.starts_with("loop(")
+        || lower.starts_with("loop:")
+        || lower.starts_with("test(")
+        || lower.starts_with("test:")
+        || lower.starts_with("chore(")
+        || lower.starts_with("chore:")
+        || lower.starts_with("ci(")
+        || lower.starts_with("ci:")
+        || lower.starts_with("style(")
+        || lower.starts_with("style:")
+        || lower.starts_with("build(")
+        || lower.starts_with("build:")
+}
+
+pub fn format_compare_changelog_md(json: &Value, max_items: usize) -> Vec<String> {
+    let Some(files) = json.get("files").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let Some(patch) = files.iter().find_map(|f| {
+        let name = f.get("filename").and_then(Value::as_str)?;
+        if name.eq_ignore_ascii_case("CHANGELOG.md") {
+            f.get("patch").and_then(Value::as_str)
+        } else {
+            None
+        }
+    }) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for raw_line in patch.lines() {
+        if !raw_line.starts_with('+') || raw_line.starts_with("+++") {
+            continue;
+        }
+        let added = &raw_line[1..];
+        let trimmed = added.trim_start();
+        let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        else {
+            continue;
+        };
+        let clean = rest.replace("**", "");
+        let clean = clean.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        items.push(truncate_changelog_line(clean, CHANGELOG_MAX_LINE_CHARS));
+    }
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let cap = max_items.max(1);
+    let total = items.len();
+    let mut out: Vec<String> = items
+        .into_iter()
+        .take(cap)
+        .map(|line| format!("- {line}"))
+        .collect();
+    if total > cap {
+        out.push(format!("... (+{} more)", total - cap));
+    }
+    out
+}
+
 pub fn format_compare_commits(json: &Value, max_items: usize) -> Vec<String> {
     let Some(commits) = json.get("commits").and_then(Value::as_array) else {
         return Vec::new();
@@ -407,7 +474,7 @@ pub fn format_compare_commits(json: &Value, max_items: usize) -> Vec<String> {
                 .and_then(Value::as_str)
         })
         .map(|msg| msg.lines().next().unwrap_or("").trim())
-        .filter(|line| !line.is_empty() && !line.starts_with("Merge "))
+        .filter(|line| !line.is_empty() && !is_noise_commit_subject(line))
         .map(|line| truncate_changelog_line(line, CHANGELOG_MAX_LINE_CHARS))
         .collect();
 
@@ -476,20 +543,29 @@ fn fetch_short_changelog(
     cur_channel: Option<&str>,
     cur_commit: Option<&str>,
 ) -> Vec<String> {
+    let body_items = rel
+        .body
+        .as_deref()
+        .map(|b| format_release_body_changelog(b, CHANGELOG_MAX_ITEMS))
+        .unwrap_or_default();
+    if channel == Channel::Stable && !body_items.is_empty() {
+        return body_items;
+    }
     if let Some((base, head)) = compare_refs_for(channel, rel, cur_version, cur_channel, cur_commit)
     {
         let url = compare_url_for(&base, &head);
         if let Ok(json) = fetch_json(agent, &url, channel) {
+            let md_items = format_compare_changelog_md(&json, CHANGELOG_MAX_ITEMS);
+            if !md_items.is_empty() {
+                return md_items;
+            }
             let items = format_compare_commits(&json, CHANGELOG_MAX_ITEMS);
             if !items.is_empty() {
                 return items;
             }
         }
     }
-    rel.body
-        .as_deref()
-        .map(|b| format_release_body_changelog(b, CHANGELOG_MAX_ITEMS))
-        .unwrap_or_default()
+    body_items
 }
 
 pub fn host_arch() -> Result<&'static str> {
@@ -1168,20 +1244,44 @@ mod tests {
     }
 
     #[test]
-    fn format_compare_commits_skips_merges_and_caps() {
+    fn format_compare_commits_skips_merges_noise_and_caps() {
         let json = serde_json::json!({
             "commits": [
                 { "commit": { "message": "feat: first change\n\ndetails" } },
                 { "commit": { "message": "Merge pull request #1 from foo/bar" } },
+                { "commit": { "message": "loop(worker-reviewer): 20261215-230647-23cb [PASS]" } },
+                { "commit": { "message": "test(loops): fix fake cli" } },
                 { "commit": { "message": "fix: second change" } },
                 { "commit": { "message": "chore: third change" } },
+                { "commit": { "message": "perf: fourth change" } },
             ]
         });
         assert_eq!(
             format_compare_commits(&json, 2),
             vec![
-                "- chore: third change",
+                "- perf: fourth change",
                 "- fix: second change",
+                "... (+1 more)",
+            ]
+        );
+    }
+
+    #[test]
+    fn format_compare_changelog_md_extracts_added_bullets() {
+        let json = serde_json::json!({
+            "files": [
+                { "filename": "src/update.rs", "patch": "@@ -1 +1 @@\n+- not changelog" },
+                {
+                    "filename": "CHANGELOG.md",
+                    "patch": "@@ -8,3 +8,5 @@\n ## [Unreleased]\n ### Added\n+- **Diff-only reviewer.** Saves tokens.\n+- **Sandboxed autofix.** Formats safely.\n+- **Lazy critic.** Runs conditionally.\n"
+                }
+            ]
+        });
+        assert_eq!(
+            format_compare_changelog_md(&json, 2),
+            vec![
+                "- Diff-only reviewer. Saves tokens.",
+                "- Sandboxed autofix. Formats safely.",
                 "... (+1 more)",
             ]
         );
