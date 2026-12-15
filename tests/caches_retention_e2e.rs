@@ -570,6 +570,7 @@ on_fail = "gate"
         scope_ignore: Vec::new(),
         domain_skills: BTreeMap::new(),
         critic_sensitive_paths: Vec::new(),
+        warn_stall_secs: 0,
         routing_notices: Vec::new(),
     };
     let engine = Engine::new(
@@ -730,6 +731,7 @@ on_fail = "build"
         scope_ignore: Vec::new(),
         domain_skills: BTreeMap::new(),
         critic_sensitive_paths: Vec::new(),
+        warn_stall_secs: 0,
         routing_notices: Vec::new(),
     };
     let runner1 = TimedHeavyRunner {
@@ -761,6 +763,7 @@ on_fail = "build"
         scope_ignore: Vec::new(),
         domain_skills: BTreeMap::new(),
         critic_sensitive_paths: Vec::new(),
+        warn_stall_secs: 0,
         routing_notices: Vec::new(),
     };
     let runner2 = TimedHeavyRunner {

@@ -2,12 +2,13 @@
 //! last lines of the stage log. It only reads `state.json`, `frozen.json` and the stage log, so
 //! watching never alters the engine's state.
 
+use crate::loops::config::DEFAULT_WARN_STALL_SECS;
 use crate::loops::engine::ExecutionMode;
 use crate::loops::inspect::parse_log_filename;
 use crate::loops::process::{process_matches_start_ticks, snapshot_process_tree};
 use crate::loops::report::{format_duration_ms, sanitize_line};
 use crate::loops::state::{load_state, RunState, RunStatus};
-use crate::loops::workflow::Workflow;
+use crate::loops::workflow::{effective_warn_stall_secs, Workflow};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::fmt::Write as _;
@@ -25,6 +26,8 @@ const MAX_TOOL_NAMES: usize = 10;
 #[derive(Debug, Clone, Deserialize)]
 pub struct WatchRunConfig {
     pub workflow: Workflow,
+    #[serde(default)]
+    pub warn_stall_secs: Option<u64>,
     #[serde(default)]
     pub execution_mode: ExecutionMode,
     #[serde(default)]
@@ -70,6 +73,8 @@ pub struct LiveSnapshot {
     pub running_tools: Vec<String>,
     pub elapsed_ms: Option<u64>,
     pub heartbeat_age_ms: Option<u64>,
+    pub idle_ms: Option<u64>,
+    pub warn_stall_ms: Option<u64>,
     pub model_timeout_ms: Option<u64>,
     pub tool_timeout_cap_ms: Option<u64>,
     pub extensions_granted: u32,
@@ -225,6 +230,19 @@ pub fn snapshot(
     let elapsed_ms = active.map(|stage| now_ms.saturating_sub(stage.started_at_ms).max(0) as u64);
     let heartbeat_age_ms = (state.heartbeat_at_ms > 0)
         .then(|| now_ms.saturating_sub(state.heartbeat_at_ms).max(0) as u64);
+    let idle_ms = active
+        .filter(|_| state.last_activity_at_ms > 0)
+        .map(|_| now_ms.saturating_sub(state.last_activity_at_ms).max(0) as u64);
+    let warn_stall_ms = config
+        .map(|config| {
+            config
+                .warn_stall_secs
+                .unwrap_or_else(|| {
+                    effective_warn_stall_secs(&config.workflow, DEFAULT_WARN_STALL_SECS)
+                })
+                .saturating_mul(1000)
+        })
+        .filter(|&ms| ms > 0);
     let model_timeout_ms = timeouts.map(|budget| budget.model_timeout_secs.saturating_mul(1000));
     let tool_timeout_cap_ms =
         timeouts.map(|budget| budget.tool_timeout_cap_secs.saturating_mul(1000));
@@ -264,6 +282,8 @@ pub fn snapshot(
         running_tools: tools,
         elapsed_ms,
         heartbeat_age_ms,
+        idle_ms,
+        warn_stall_ms,
         model_timeout_ms,
         tool_timeout_cap_ms,
         extensions_granted,
@@ -324,6 +344,16 @@ pub fn render_snapshot(snapshot: &LiveSnapshot, extra_secrets: &[&str]) -> Strin
         .map(|age| format!("há {}", format_duration_ms(age)))
         .unwrap_or_else(|| "N/A".to_string());
     let _ = writeln!(out, "Último heartbeat: {heartbeat}");
+    if let (Some(idle), Some(warn_stall)) = (snapshot.idle_ms, snapshot.warn_stall_ms) {
+        if idle >= warn_stall {
+            let _ = writeln!(
+                out,
+                "[tchelvis] aviso: etapa '{}' sem atividade há {} — loop continua rodando",
+                sanitize_line(&stage, Some(240), extra_secrets),
+                format_duration_ms(idle),
+            );
+        }
+    }
     let elapsed = format_budget(snapshot.elapsed_ms);
     let _ = writeln!(
         out,
@@ -591,6 +621,7 @@ on_retry = "implement"
         let workflow = parse_workflow(raw, &RoleDefaults::new()).expect("test workflow");
         WatchRunConfig {
             workflow,
+            warn_stall_secs: None,
             execution_mode: ExecutionMode::Headless,
             expected_build_secs: None,
             workspace: WatchWorkspace {
@@ -805,5 +836,38 @@ on_retry = "implement"
         assert_eq!(rendered.len(), 2);
         assert!(rendered[0].contains("Status: RUNNING"));
         assert!(rendered[1].contains("STATUS FINAL: PASS"));
+    }
+    #[test]
+    fn live_watch_shows_silence_warning_when_idle_reaches_warn_stall_secs() {
+        let mut state = sample_state(RunStatus::Running);
+        state.active_stage = Some(ActiveStage {
+            stage_id: "implement".to_string(),
+            role: "worker".to_string(),
+            provider: Some(Provider::Claude),
+            started_at_ms: 1_000,
+        });
+        state.last_activity_at_ms = 34_000;
+        let mut config = watch_config();
+        config.warn_stall_secs = Some(5);
+
+        let quiet = snapshot(&state, Some(&config), 38_999, Vec::new(), Vec::new());
+        let quiet_rendered = render_snapshot(&quiet, &[]);
+        assert!(
+            !quiet_rendered.contains("sem atividade"),
+            "{quiet_rendered}"
+        );
+
+        let idle = snapshot(&state, Some(&config), 39_000, Vec::new(), Vec::new());
+        assert_eq!(idle.idle_ms, Some(5_000));
+        assert_eq!(idle.warn_stall_ms, Some(5_000));
+        let rendered = render_snapshot(&idle, &[]);
+        assert!(rendered.contains("sem atividade"), "{rendered}");
+        assert!(rendered.contains("implement"), "{rendered}");
+
+        // A final run must not keep showing a live silence warning.
+        state.status = RunStatus::Pass;
+        let done = snapshot(&state, Some(&config), 39_000, Vec::new(), Vec::new());
+        let done_rendered = render_snapshot(&done, &[]);
+        assert!(!done_rendered.contains("sem atividade"), "{done_rendered}");
     }
 }

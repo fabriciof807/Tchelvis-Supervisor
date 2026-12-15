@@ -62,6 +62,7 @@ const WORKFLOW_KEYS: &[&str] = &[
     "tool_extension_slice",
     "stall_secs",
     "tool_stall_secs",
+    "warn_stall_secs",
     "max_duration_secs",
     "commit_on_pass",
     "gate",
@@ -583,6 +584,8 @@ pub struct Workflow {
     pub stage_timeout_secs: u64,
     pub stall_secs: u64,
     pub tool_stall_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warn_stall_secs: Option<u64>,
     pub max_duration_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_timeout_cap_secs: Option<u64>,
@@ -693,6 +696,17 @@ impl Workflow {
     }
 }
 
+/// Resolves the effective silence-warning threshold for a workflow. An inherited default is
+/// silently disabled when it is not smaller than the workflow's own `stall_secs`, so legacy
+/// workflows with short stall limits never warn immediately.
+pub fn effective_warn_stall_secs(wf: &Workflow, config_default: u64) -> u64 {
+    match wf.warn_stall_secs {
+        Some(explicit) => explicit,
+        None if config_default >= wf.stall_secs => 0,
+        None => config_default,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnresolvedStage {
     pub id: String,
@@ -737,6 +751,7 @@ pub struct UnresolvedWorkflow {
     pub stage_timeout_secs: u64,
     pub stall_secs: u64,
     pub tool_stall_secs: u64,
+    pub warn_stall_secs: Option<u64>,
     pub max_duration_secs: u64,
     pub tool_timeout_cap_secs: Option<u64>,
     pub tool_extension_slice_secs: Option<u64>,
@@ -1076,6 +1091,7 @@ pub fn parse_workflow(raw: &str, defaults: &RoleDefaults) -> Result<Workflow, Ve
         stage_timeout_secs: unresolved.stage_timeout_secs,
         stall_secs: unresolved.stall_secs,
         tool_stall_secs: unresolved.tool_stall_secs,
+        warn_stall_secs: unresolved.warn_stall_secs,
         max_duration_secs: unresolved.max_duration_secs,
         tool_timeout_cap_secs: unresolved.tool_timeout_cap_secs,
         tool_extension_slice_secs: unresolved.tool_extension_slice_secs,
@@ -1307,6 +1323,27 @@ fn parse_workflow_inner(
         errors.push(format!(
             "limite 'tool_stall_secs' ({tool_stall_secs}) não pode ser menor que 'stall_secs' ({stall_secs})"
         ));
+    }
+    let warn_stall_secs = match table.get("warn_stall_secs") {
+        None => None,
+        Some(value) => {
+            match crate::loops::config::TomlDuration::from_toml("warn_stall_secs", value)
+                .and_then(|d| d.to_secs_allow_zero("warn_stall_secs"))
+            {
+                Ok(secs) => Some(secs),
+                Err(e) => {
+                    errors.push(format!("{e:#}"));
+                    None
+                }
+            }
+        }
+    };
+    if let Some(warn) = warn_stall_secs {
+        if warn > 0 && stall_secs > 0 && warn >= stall_secs {
+            errors.push(format!(
+                "limite 'warn_stall_secs' ({warn}) deve ser menor que 'stall_secs' ({stall_secs})"
+            ));
+        }
     }
     let max_duration_secs = read_positive_u64(
         table,
@@ -2360,6 +2397,7 @@ fn parse_workflow_inner(
             stage_timeout_secs,
             stall_secs,
             tool_stall_secs,
+            warn_stall_secs,
             max_duration_secs,
             tool_timeout_cap_secs,
             tool_extension_slice_secs,
@@ -4759,5 +4797,48 @@ paths = []
                 min_diff_files: Some(10),
             })
         );
+    }
+    #[test]
+    fn warn_stall_secs_rejects_explicit_ge_stall_but_disables_inherited_for_legacy_workflows() {
+        let base = |limits: &str| {
+            format!(
+                "name = \"w\"\n{limits}\n[[stages]]\nid = \"a\"\ncommand = \"true\"\non_pass = \"done\"\non_fail = \"a\"\n"
+            )
+        };
+        let explicit = parse_workflow(
+            &base("stall_secs = 60\nwarn_stall_secs = 60"),
+            &RoleDefaults::new(),
+        );
+        let errs = explicit.expect_err("explicit warn_stall_secs >= stall_secs must fail");
+        assert!(
+            errs.iter().any(|e| e.contains("warn_stall_secs")),
+            "{errs:?}"
+        );
+
+        let legacy =
+            parse_workflow(&base("stall_secs = 60"), &RoleDefaults::new()).expect("legacy parses");
+        assert_eq!(legacy.warn_stall_secs, None);
+        assert_eq!(effective_warn_stall_secs(&legacy, 300), 0);
+
+        let long =
+            parse_workflow(&base("stall_secs = 600"), &RoleDefaults::new()).expect("long parses");
+        assert_eq!(long.warn_stall_secs, None);
+        assert_eq!(effective_warn_stall_secs(&long, 300), 300);
+
+        let explicit_ok = parse_workflow(
+            &base("stall_secs = 600\nwarn_stall_secs = 300"),
+            &RoleDefaults::new(),
+        )
+        .expect("explicit below stall parses");
+        assert_eq!(explicit_ok.warn_stall_secs, Some(300));
+        assert_eq!(effective_warn_stall_secs(&explicit_ok, 300), 300);
+
+        let disabled = parse_workflow(
+            &base("stall_secs = 60\nwarn_stall_secs = 0"),
+            &RoleDefaults::new(),
+        )
+        .expect("explicit zero disables");
+        assert_eq!(disabled.warn_stall_secs, Some(0));
+        assert_eq!(effective_warn_stall_secs(&disabled, 300), 0);
     }
 }

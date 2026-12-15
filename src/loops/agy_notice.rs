@@ -102,6 +102,7 @@ mod tests {
             stage_timeout_secs: 1,
             stall_secs: 1,
             tool_stall_secs: 1,
+            warn_stall_secs: None,
             max_duration_secs: 1,
             commit_on_pass: false,
             smoke_gates: Vec::new(),

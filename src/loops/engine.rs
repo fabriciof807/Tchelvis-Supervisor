@@ -17,7 +17,7 @@ use crate::loops::interactive::{
 use crate::loops::models::ModelSource;
 use crate::loops::preflight::{ProbeRecord, ProbeTempDir};
 use crate::loops::process::{
-    run_process_with_budget, Clock, DeadlineAction, Limits, Outcome, StopSnapshot,
+    run_process_with_budget_and_activity, Clock, DeadlineAction, Limits, Outcome, StopSnapshot,
     ToolExtensionTracker, ToolTimeoutBudget, ToolWatch, DEFAULT_CPU_DELTA_THRESHOLD_MS,
 };
 use crate::loops::report::{parse_cycle_artifact, render_report_with_secrets, sanitize_multiline};
@@ -342,7 +342,7 @@ impl<'a> ProcessStageRunner<'a> {
             stall: req.limits.timeout,
         };
         let mut stop_snapshot: Option<StopSnapshot> = None;
-        let proc_res = run_process_with_budget(
+        let proc_res = run_process_with_budget_and_activity(
             sandboxed,
             b"",
             req.log_path,
@@ -361,6 +361,7 @@ impl<'a> ProcessStageRunner<'a> {
                     false
                 }
             },
+            &mut || pulse(true),
             None,
             budget,
             &mut stop_snapshot,
@@ -968,7 +969,7 @@ impl<'a> ProcessStageRunner<'a> {
         };
 
         let mut stop_snapshot: Option<StopSnapshot> = None;
-        let proc_res = run_process_with_budget(
+        let proc_res = run_process_with_budget_and_activity(
             sandboxed,
             &cmd.stdin,
             req.log_path,
@@ -989,6 +990,7 @@ impl<'a> ProcessStageRunner<'a> {
                 }
                 false
             },
+            &mut || pulse(true),
             Some(&mut tool_watch),
             budget,
             &mut stop_snapshot,
@@ -1360,6 +1362,8 @@ pub struct EngineConfig {
     pub scope_ignore: Vec<String>,
     pub domain_skills: BTreeMap<String, String>,
     pub critic_sensitive_paths: Vec<String>,
+    /// How long an active stage may stay silent before foreground warnings are emitted.
+    pub warn_stall_secs: u64,
     #[doc(hidden)]
     pub routing_notices: Vec<RoutingNotice>,
 }
@@ -2558,6 +2562,9 @@ struct SharedState {
     last_heartbeat_mono_ms: u64,
     state: RunState,
     write_error: Option<String>,
+    warned_stage_id: Option<String>,
+    warned_stage_started_ms: Option<i64>,
+    warned_activity_at_ms: Option<i64>,
 }
 
 struct HeartbeatSignal {
@@ -2740,12 +2747,56 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             last_heartbeat_mono_ms: start_mono_ms,
             state: initial_state,
             write_error: None,
+            warned_stage_id: None,
+            warned_stage_started_ms: None,
+            warned_activity_at_ms: None,
         });
 
+        let foreground = self.config.caller.is_none();
+        let warn_stall_secs = self.config.warn_stall_secs;
+        let warn_stall_ms = warn_stall_secs.saturating_mul(1000);
+        let run_id_for_warning = self.config.run_id.clone();
         let pulse = |had_activity: bool| {
             let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
             if had_activity {
-                guard.state.last_activity_at_ms = self.clock.now_ms();
+                let activity_now_ms = self.clock.now_ms();
+                if guard.state.last_activity_at_ms != activity_now_ms {
+                    guard.state.last_activity_at_ms = activity_now_ms;
+                    guard.warned_stage_started_ms = None;
+                    guard.warned_stage_id = None;
+                    guard.warned_activity_at_ms = None;
+                }
+            }
+            if foreground && warn_stall_secs > 0 && guard.state.status == RunStatus::Running {
+                let active = guard
+                    .state
+                    .active_stage
+                    .as_ref()
+                    .map(|stage| (stage.stage_id.clone(), stage.started_at_ms));
+                if let Some((stage_id, started_at_ms)) = active {
+                    let idle_ms = self
+                        .clock
+                        .now_ms()
+                        .saturating_sub(guard.state.last_activity_at_ms)
+                        .max(0);
+                    if idle_ms >= warn_stall_ms as i64 {
+                        let same_episode = guard.warned_stage_started_ms == Some(started_at_ms)
+                            && guard.warned_stage_id.as_deref() == Some(stage_id.as_str())
+                            && guard.warned_activity_at_ms == Some(guard.state.last_activity_at_ms);
+                        if !same_episode {
+                            eprintln!(
+                                "[tchelvis] aviso: etapa '{}' (c{}) sem atividade há {}s — loop continua rodando (use 'tchelvis loop watch {}' ou 'stop')",
+                                stage_id,
+                                guard.state.current_cycle,
+                                idle_ms / 1000,
+                                run_id_for_warning,
+                            );
+                            guard.warned_stage_id = Some(stage_id);
+                            guard.warned_stage_started_ms = Some(started_at_ms);
+                            guard.warned_activity_at_ms = Some(guard.state.last_activity_at_ms);
+                        }
+                    }
+                }
             }
             let now_mono = self.clock.monotonic_ms();
             if now_mono.saturating_sub(guard.last_heartbeat_mono_ms) >= HEARTBEAT_INTERVAL_MS {
@@ -5819,9 +5870,14 @@ on_retry = "implement"
     }
 
     fn make_config(tmp: &TempDir, wf: Workflow) -> EngineConfig {
+        let warn_stall_secs = crate::loops::workflow::effective_warn_stall_secs(
+            &wf,
+            crate::loops::config::DEFAULT_WARN_STALL_SECS,
+        );
         EngineConfig {
             run_id: "20261123-182500-a1b2".to_string(),
             workflow: wf,
+            warn_stall_secs,
             roles: default_roles(),
             run_dir: tmp.path().join("run"),
             usage_dir: None,

@@ -582,6 +582,7 @@ pub fn resolve_workflow(
             stage_timeout_secs: unresolved.stage_timeout_secs,
             stall_secs: unresolved.stall_secs,
             tool_stall_secs: unresolved.tool_stall_secs,
+            warn_stall_secs: unresolved.warn_stall_secs,
             max_duration_secs: unresolved.max_duration_secs,
             commit_on_pass: unresolved.commit_on_pass,
             smoke_gates: unresolved.smoke_gates,

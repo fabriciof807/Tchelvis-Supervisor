@@ -11,6 +11,8 @@ pub const DEFAULT_MAX_HEAVY: u32 = 1;
 pub const DEFAULT_KEEP_ESCALATED_SECS: u64 = 48 * 3600;
 /// How long before the effective stage limit the interactive mode warns the agent.
 pub const DEFAULT_WARN_BEFORE_TIMEOUT_SECS: u64 = 5 * 60;
+/// How long a stage may stay silent before a non-destructive warning is emitted.
+pub const DEFAULT_WARN_STALL_SECS: u64 = 300;
 pub const UNSANDBOXED_GATE_ERROR: &str = "sandbox 'none' exige allow_unsandboxed = true em ~/.config/tchelvis/loops.toml: o agente roda sem isolamento, com seu HOME, sua rede e seus terminais";
 
 /// Where tchelvis keeps its own configuration and state: never visible to a stage.
@@ -639,13 +641,13 @@ pub struct ProjectLoopsConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
-enum TomlDuration {
+pub(crate) enum TomlDuration {
     Int(i64),
     Str(String),
 }
 
 impl TomlDuration {
-    fn from_toml(key: &str, value: &toml::Value) -> Result<Self> {
+    pub(crate) fn from_toml(key: &str, value: &toml::Value) -> Result<Self> {
         match value {
             toml::Value::Integer(v) => Ok(Self::Int(*v)),
             toml::Value::String(s) => Ok(Self::Str(s.clone())),
@@ -666,7 +668,7 @@ impl TomlDuration {
     }
 
     /// Like [`TomlDuration::to_secs`], but `0` is accepted so a setting can be disabled.
-    fn to_secs_allow_zero(&self, key: &str) -> Result<u64> {
+    pub(crate) fn to_secs_allow_zero(&self, key: &str) -> Result<u64> {
         let secs = match self {
             Self::Int(v) => u64::try_from(*v)
                 .map_err(|_| anyhow::anyhow!("duração inválida em '{key}': {v}"))?,
@@ -951,6 +953,8 @@ pub struct LoopsConfig {
     pub agy_warning: bool,
     #[serde(default = "default_warn_before_timeout_secs")]
     pub warn_before_timeout_secs: u64,
+    #[serde(default = "default_warn_stall_secs")]
+    pub warn_stall_secs: u64,
     #[serde(default)]
     pub dirty_tree_policy: DirtyTreePolicy,
     #[serde(default = "default_dirty_tree_ignore")]
@@ -970,6 +974,10 @@ fn default_agy_warning() -> bool {
 
 fn default_warn_before_timeout_secs() -> u64 {
     DEFAULT_WARN_BEFORE_TIMEOUT_SECS
+}
+
+fn default_warn_stall_secs() -> u64 {
+    DEFAULT_WARN_STALL_SECS
 }
 
 fn default_dirty_tree_ignore() -> Vec<String> {
@@ -1004,6 +1012,8 @@ struct RawLoopsConfig {
     agy_warning: bool,
     #[serde(default)]
     warn_before_timeout: Option<TomlDuration>,
+    #[serde(default, alias = "warn_stall")]
+    warn_stall_secs: Option<TomlDuration>,
     #[serde(default)]
     dirty_tree_policy: DirtyTreePolicy,
     #[serde(default = "default_dirty_tree_ignore")]
@@ -1423,6 +1433,12 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
             .map(|d| d.to_secs_allow_zero("warn_before_timeout"))
             .transpose()?
             .unwrap_or(DEFAULT_WARN_BEFORE_TIMEOUT_SECS),
+        warn_stall_secs: parsed
+            .warn_stall_secs
+            .as_ref()
+            .map(|d| d.to_secs_allow_zero("warn_stall_secs"))
+            .transpose()?
+            .unwrap_or(DEFAULT_WARN_STALL_SECS),
         dirty_tree_policy: parsed.dirty_tree_policy,
         dirty_tree_ignore,
         scope_ignore,
@@ -2608,5 +2624,22 @@ clean_on_merge = false
             vec!["**/auth/**".to_string(), "Cargo.toml".to_string()]
         );
         assert!(parse_project_loops_config("[critic]\nunknown_key = true\n").is_err());
+    }
+    #[test]
+    fn warn_stall_secs_defaults_to_300_and_accepts_zero_and_durations() {
+        assert_eq!(parse_loops_config("").unwrap().warn_stall_secs, 300);
+        assert_eq!(
+            parse_loops_config("warn_stall_secs = 0\n")
+                .unwrap()
+                .warn_stall_secs,
+            0
+        );
+        assert_eq!(
+            parse_loops_config("warn_stall_secs = \"2m\"\n")
+                .unwrap()
+                .warn_stall_secs,
+            120
+        );
+        assert!(parse_loops_config("warn_stall_secs = -1\n").is_err());
     }
 }

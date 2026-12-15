@@ -22,6 +22,7 @@ use crate::loops::config::{
     BuildCacheConfig, BuildCachePromote, DirtyTreeCheck, LoopsConfig, PreflightConfig,
     PreflightMode, ProjectCachesConfig, RetentionConfig, RoutingConfig, SandboxConfig,
     DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_HEAVY, DEFAULT_WARN_BEFORE_TIMEOUT_SECS,
+    DEFAULT_WARN_STALL_SECS,
 };
 use crate::loops::disk::{
     apply_on_finish_retention, check_min_free_disk, format_bytes_human, free_disk_bytes,
@@ -78,10 +79,10 @@ use crate::loops::watch::{
     current_process_identity, reconcile_run_state, LinuxProcTable, ProcTable, ENGINE_START_GRACE_MS,
 };
 use crate::loops::workflow::{
-    is_valid_role_name, is_valid_slug, is_valid_stage_id, parse_workflow_unresolved, Provider,
-    RoleDefaults, UnresolvedWorkflow, Workflow, DEFAULT_MAX_CYCLES, DEFAULT_MAX_DURATION_SECS,
-    DEFAULT_ROLES, DEFAULT_STAGE_TIMEOUT_SECS, DEFAULT_STALL_SECS, DEFAULT_TOOL_STALL_SECS,
-    PRESET_WORKFLOWS,
+    effective_warn_stall_secs, is_valid_role_name, is_valid_slug, is_valid_stage_id,
+    parse_workflow_unresolved, Provider, RoleDefaults, UnresolvedWorkflow, Workflow,
+    DEFAULT_MAX_CYCLES, DEFAULT_MAX_DURATION_SECS, DEFAULT_ROLES, DEFAULT_STAGE_TIMEOUT_SECS,
+    DEFAULT_STALL_SECS, DEFAULT_TOOL_STALL_SECS, PRESET_WORKFLOWS,
 };
 use crate::loops::workspace::{FrozenWorkspaceMeta, GitWorkspace, Workspace};
 use crate::model::{IpcOp, IpcRequest};
@@ -517,6 +518,8 @@ struct FrozenRunConfig {
     execution_mode: ExecutionMode,
     #[serde(default = "default_warn_before_timeout_secs")]
     warn_before_timeout_secs: u64,
+    #[serde(default)]
+    warn_stall_secs: u64,
     #[serde(default)]
     expected_build_secs: Option<u64>,
     #[serde(default)]
@@ -2912,6 +2915,7 @@ fn auth_loops_config(paths: &CockpitPaths) -> Result<LoopsConfig, LoopError> {
             preflight: PreflightConfig::default(),
             agy_warning: true,
             warn_before_timeout_secs: DEFAULT_WARN_BEFORE_TIMEOUT_SECS,
+            warn_stall_secs: DEFAULT_WARN_STALL_SECS,
             dirty_tree_policy: crate::loops::config::DirtyTreePolicy::default(),
             dirty_tree_ignore: crate::loops::config::DEFAULT_DIRTY_TREE_IGNORE
                 .iter()
@@ -4705,6 +4709,7 @@ async fn cmd_run(
             (None, None)
         };
 
+    let warn_stall_secs = effective_warn_stall_secs(&resolution.workflow, cfg.warn_stall_secs);
     let frozen = FrozenRunConfig {
         run_id: run_id.clone(),
         workflow: resolution.workflow.clone(),
@@ -4725,6 +4730,7 @@ async fn cmd_run(
         path: std::env::var("PATH").ok(),
         execution_mode,
         warn_before_timeout_secs: cfg.warn_before_timeout_secs,
+        warn_stall_secs,
         expected_build_secs,
         start_cycle: None,
         start_stage: None,
@@ -5832,6 +5838,7 @@ async fn cmd_resume_one(
             (None, None)
         };
 
+    let warn_stall_secs = effective_warn_stall_secs(&workflow, cfg.warn_stall_secs);
     let frozen = FrozenRunConfig {
         run_id: new_run_id.clone(),
         workflow,
@@ -5852,6 +5859,7 @@ async fn cmd_resume_one(
         path: std::env::var("PATH").ok(),
         execution_mode,
         warn_before_timeout_secs: cfg.warn_before_timeout_secs,
+        warn_stall_secs,
         expected_build_secs: parent_frozen.expected_build_secs,
         start_cycle: Some(resume_pt.start_cycle),
         start_stage: Some(resume_pt.start_stage),
@@ -6493,6 +6501,7 @@ async fn run_frozen_engine_with_cancel(
             scope_ignore: frozen.scope_ignore,
             domain_skills: frozen.domain_skills,
             critic_sensitive_paths,
+            warn_stall_secs: frozen.warn_stall_secs,
             routing_notices: frozen.routing_notices,
         };
         let recorder = StoreEvidenceRecorder {
@@ -9136,6 +9145,7 @@ mod tests {
             stage_timeout_secs: 60,
             stall_secs: 60,
             tool_stall_secs: 1200,
+            warn_stall_secs: None,
             max_duration_secs: 600,
             commit_on_pass: false,
             smoke_gates: Vec::new(),
@@ -9273,6 +9283,7 @@ mod tests {
             stage_timeout_secs: 60,
             stall_secs: 60,
             tool_stall_secs: 1200,
+            warn_stall_secs: None,
             max_duration_secs: 600,
             commit_on_pass: false,
             smoke_gates: Vec::new(),
@@ -9344,6 +9355,7 @@ mod tests {
             stage_timeout_secs: 60,
             stall_secs: 60,
             tool_stall_secs: 1200,
+            warn_stall_secs: None,
             max_duration_secs: 600,
             commit_on_pass: false,
             smoke_gates: Vec::new(),
@@ -10019,6 +10031,7 @@ mod tests {
             stage_timeout_secs: 60,
             stall_secs: 60,
             tool_stall_secs: 1200,
+            warn_stall_secs: None,
             max_duration_secs: 300,
             commit_on_pass: false,
             smoke_gates: Vec::new(),
@@ -10102,6 +10115,7 @@ mod tests {
             stage_timeout_secs: 60,
             stall_secs: 60,
             tool_stall_secs: 1200,
+            warn_stall_secs: None,
             max_duration_secs: 300,
             commit_on_pass: false,
             smoke_gates: Vec::new(),
@@ -10219,6 +10233,7 @@ mod tests {
             path: None,
             execution_mode: ExecutionMode::Interactive,
             warn_before_timeout_secs: 120,
+            warn_stall_secs: 0,
             expected_build_secs,
             start_cycle: None,
             start_stage: None,
@@ -10325,6 +10340,7 @@ mod tests {
             stage_timeout_secs: 60,
             stall_secs: 60,
             tool_stall_secs: 1200,
+            warn_stall_secs: None,
             max_duration_secs: 300,
             commit_on_pass: false,
             smoke_gates: Vec::new(),
@@ -10996,6 +11012,7 @@ mod tests {
             stage_timeout_secs: DEFAULT_STAGE_TIMEOUT_SECS,
             stall_secs: DEFAULT_STALL_SECS,
             tool_stall_secs: DEFAULT_TOOL_STALL_SECS,
+            warn_stall_secs: None,
             max_duration_secs: DEFAULT_MAX_DURATION_SECS,
             commit_on_pass: false,
             smoke_gates: Vec::new(),
@@ -11299,6 +11316,7 @@ mod tests {
             preflight: PreflightConfig::default(),
             agy_warning: false,
             warn_before_timeout_secs: DEFAULT_WARN_BEFORE_TIMEOUT_SECS,
+            warn_stall_secs: DEFAULT_WARN_STALL_SECS,
             dirty_tree_policy: crate::loops::config::DirtyTreePolicy::default(),
             dirty_tree_ignore: Vec::new(),
             scope_ignore: Vec::new(),
@@ -11316,6 +11334,7 @@ mod tests {
             stage_timeout_secs: DEFAULT_STAGE_TIMEOUT_SECS,
             stall_secs: DEFAULT_STALL_SECS,
             tool_stall_secs: DEFAULT_TOOL_STALL_SECS,
+            warn_stall_secs: None,
             max_duration_secs: DEFAULT_MAX_DURATION_SECS,
             commit_on_pass: false,
             smoke_gates: Vec::new(),

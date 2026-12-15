@@ -1138,6 +1138,39 @@ pub fn run_process_with_budget(
     cancel: &AtomicBool,
     on_line: &mut dyn FnMut(&str),
     probe_activity: &mut dyn FnMut(u64) -> bool,
+    tool: Option<&mut ToolWatch<'_>>,
+    budget: Option<&mut ToolTimeoutBudget>,
+    stop: &mut Option<StopSnapshot>,
+) -> Result<Outcome> {
+    run_process_with_budget_and_activity(
+        cmd,
+        stdin_data,
+        log,
+        limits,
+        clock,
+        cancel,
+        on_line,
+        probe_activity,
+        &mut || {},
+        tool,
+        budget,
+        stop,
+    )
+}
+
+/// Same as [`run_process_with_budget`], and calls `on_activity` whenever the process produces
+/// bytes on stdout/stderr or burns enough child CPU to count as real progress.
+#[allow(clippy::too_many_arguments)]
+pub fn run_process_with_budget_and_activity(
+    cmd: SandboxedCommand,
+    stdin_data: &[u8],
+    log: &Path,
+    limits: Limits,
+    clock: &dyn Clock,
+    cancel: &AtomicBool,
+    on_line: &mut dyn FnMut(&str),
+    probe_activity: &mut dyn FnMut(u64) -> bool,
+    on_activity: &mut dyn FnMut(),
     mut tool: Option<&mut ToolWatch<'_>>,
     budget: Option<&mut ToolTimeoutBudget>,
     stop: &mut Option<StopSnapshot>,
@@ -1517,6 +1550,9 @@ pub fn run_process_with_budget(
                         cpu_progress = true;
                     }
                 }
+            }
+            if saw_io_bytes || cpu_progress {
+                on_activity();
             }
             if saw_io_bytes || probed_activity {
                 tracker.activity(now);
@@ -2228,6 +2264,85 @@ mod tests {
         assert!(
             max_silent_for_ms < 250,
             "stderr bytes must reset the silence timer, saw {max_silent_for_ms}ms"
+        );
+    }
+
+    #[test]
+    fn process_cpu_progress_and_stderr_invoke_activity_pulse() {
+        let tmp = TempDir::new().unwrap();
+        let stderr_script = tmp.path().join("stderr_only.sh");
+        crate::test_support::write_executable(
+            &stderr_script,
+            "#!/usr/bin/env sh\n\
+             i=0\n\
+             while [ \"$i\" -lt 5 ]; do\n\
+               echo \"tick $i\" >&2\n\
+               sleep 0.02\n\
+               i=$((i + 1))\n\
+             done\n\
+             exit 0\n",
+        );
+        let clock = StepClock::new(50);
+        let cancel = AtomicBool::new(false);
+        let mut activity_calls = 0u32;
+        let mut on_activity = || activity_calls += 1;
+        let outcome = run_process_with_budget_and_activity(
+            script_cmd(&stderr_script, &[], tmp.path()),
+            b"",
+            &tmp.path().join("stderr_activity.log"),
+            Limits {
+                timeout: Duration::from_secs(10),
+                stall: Duration::from_secs(10),
+            },
+            &clock,
+            &cancel,
+            &mut |_| {},
+            &mut |_| false,
+            &mut on_activity,
+            None,
+            None,
+            &mut None,
+        )
+        .unwrap();
+        assert_eq!(outcome, Outcome::Exited(0));
+        assert!(
+            activity_calls > 0,
+            "stderr-only output must invoke the activity callback"
+        );
+
+        let cpu_script = tmp.path().join("cpu_only.sh");
+        crate::test_support::write_executable(
+            &cpu_script,
+            "#!/usr/bin/env sh\nsh -c 'while :; do :; done' &\npid=$!\nsleep 0.8\nkill $pid 2>/dev/null\nwait $pid 2>/dev/null\nexit 0\n",
+        );
+        let clock = StepClock::new(50);
+        let mut activity_calls = 0u32;
+        let mut on_activity = || activity_calls += 1;
+        let mut budget =
+            ToolTimeoutBudget::new(Duration::from_secs(10), Duration::from_millis(500));
+        let mut stop = None;
+        let outcome = run_process_with_budget_and_activity(
+            script_cmd(&cpu_script, &[], tmp.path()),
+            b"",
+            &tmp.path().join("cpu_activity.log"),
+            Limits {
+                timeout: Duration::from_secs(10),
+                stall: Duration::from_secs(10),
+            },
+            &clock,
+            &cancel,
+            &mut |_| {},
+            &mut |_| false,
+            &mut on_activity,
+            None,
+            Some(&mut budget),
+            &mut stop,
+        )
+        .unwrap();
+        assert_eq!(outcome, Outcome::Exited(0));
+        assert!(
+            activity_calls > 0,
+            "silent child burning CPU must invoke the activity callback"
         );
     }
 
