@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-16
+
 ### Added
 - **Diff-only L1 reviewer (`diff_only = true`).** Review stages can run without tools (`--tools ""` / `--no-tools` in an empty read-only temp dir for `claude`/`pi`, inline prompt budgets of `80 KiB` for `agy` and `200 KiB` for `stdin` providers) using `-U8` diffs and `CONFIDENCE: HIGH | LOW` verdicts, with a single automatic tool-enabled fallback in workflows without a `critic`. Preflight defers Level-3 probes for cycle 2+ `escalate` models while keeping Level-1 auth checks blocking.
 - **Transactional sandboxed `autofix` in `gate` stages.** Command stages accept `autofix = true | false | "<cmd>"` (enabled by default with `gate_retries = 1` in presets) to run offline formatters or `.loops/autofix.sh` inside `bwrap` before checks, rolling back cleanly if out-of-scope files are touched. Editing workers also receive a concise summary of the upcoming deterministic `gate` to avoid duplicating full-suite runs.
@@ -265,6 +267,7 @@ Initial import (`1d2563c`).
   - State persisted in `~/.local/state/cockpit/supervisor_state.json`.
 - CLI commands `status`, `watch`, `inspect`, `label`, `daemon`, `supervisor …`, `setup`, `doctor`, and `uninstall [--purge]`.
 
-[Unreleased]: https://github.com/fabriciof807/Tchelvis-Supervisor/compare/v0.2.0...main
+[Unreleased]: https://github.com/fabriciof807/Tchelvis-Supervisor/compare/v0.5.0...main
+[0.5.0]: https://github.com/fabriciof807/Tchelvis-Supervisor/compare/v0.2.0...v0.5.0
 [0.2.0]: https://github.com/fabriciof807/Tchelvis-Supervisor/compare/1d2563c...v0.2.0
 [0.1.0]: https://github.com/fabriciof807/Tchelvis-Supervisor/tree/1d2563c
