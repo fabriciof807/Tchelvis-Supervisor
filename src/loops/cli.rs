@@ -18,16 +18,17 @@ use crate::loops::caches::{
 };
 use crate::loops::config::{
     allow_unsandboxed_warning, build_cache_warning, check_home_ro_does_not_reach,
-    effective_max_project_size_bytes, load_project_loops_config, parse_loops_config,
-    BuildCacheConfig, BuildCachePromote, DirtyTreeCheck, LoopsConfig, PreflightConfig,
-    PreflightMode, ProjectCachesConfig, RetentionConfig, RoutingConfig, SandboxConfig,
-    DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_HEAVY, DEFAULT_WARN_BEFORE_TIMEOUT_SECS,
+    effective_max_project_size_bytes, load_project_loops_config, parse_duration_secs,
+    parse_loops_config, BuildCacheConfig, BuildCachePromote, DirtyTreeCheck, LoopsConfig,
+    PreflightConfig, PreflightMode, ProjectCachesConfig, RetentionConfig, RoutingConfig,
+    SandboxConfig, DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_HEAVY, DEFAULT_WARN_BEFORE_TIMEOUT_SECS,
     DEFAULT_WARN_STALL_SECS,
 };
 use crate::loops::disk::{
-    apply_on_finish_retention, check_min_free_disk, format_bytes_human, free_disk_bytes,
-    measure_path_disk_usage, render_du_table, run_gc, GcActionKind, GcRunCandidate, LoopDuReport,
-    RunDuEntry, SystemDiskSpaceProbe,
+    apply_on_finish_retention, check_loops_dir_warnings, check_min_free_disk,
+    discover_orphan_run_dirs, format_bytes_human, free_disk_bytes, measure_path_disk_usage,
+    prune_runs, render_du_table, run_gc, GcActionKind, GcRunCandidate, LoopDuReport, RunDuEntry,
+    SystemDiskSpaceProbe,
 };
 use crate::loops::engine::{
     Engine, EngineConfig, EvidenceRecorder, ExecutionMode, ProcessStageRunner,
@@ -390,6 +391,21 @@ pub enum LoopCommands {
     },
     /// Apply retention policy and reclaim caches from old runs
     Gc {
+        /// Show what would be removed without deleting anything
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove old finished loop state directories (keeps logs/metadata in orch.db and .loops/runs)
+    Prune {
+        /// Keep at most the N most recent finished runs
+        #[arg(long)]
+        keep_last: Option<usize>,
+        /// Remove finished runs older than this duration (e.g. 7d, 48h, 2w)
+        #[arg(long)]
+        older_than: Option<String>,
+        /// Also include orphan directories in <state_dir>/loops/ missing from orch.db
+        #[arg(long)]
+        include_orphans: bool,
         /// Show what would be removed without deleting anything
         #[arg(long)]
         dry_run: bool,
@@ -6695,7 +6711,11 @@ async fn run_frozen_engine_with_cancel(
             .and_then(|root| load_project_loops_config(root).ok().flatten());
         let has_effective_project_quota =
             effective_max_project_size_bytes(&retention_cfg, project_cfg_for_gc.as_ref()).is_some();
-        if retention_cfg.max_total_size_bytes.is_some() || has_effective_project_quota {
+        if retention_cfg.max_total_size_bytes.is_some()
+            || retention_cfg.keep_last.is_some()
+            || retention_cfg.max_age_secs.is_some()
+            || has_effective_project_quota
+        {
             if let Ok(store) = OrchStore::open(&orch_db_for_gc) {
                 if let Ok(records) = store.list_loops() {
                     let cands =
@@ -7646,6 +7666,18 @@ fn check_project_size_quota(
     repo: &Path,
     project_cfg: Option<&crate::loops::config::ProjectLoopsConfig>,
 ) -> Result<(), LoopError> {
+    // Cheap statvfs warning (microseconds) + optional loops-dir size warning when configured.
+    let free = free_disk_bytes(&paths.state_dir).ok();
+    let loops_dir_bytes =
+        if retention.warn_total_size_bytes.is_some() || retention.max_total_size_bytes.is_some() {
+            measure_path_disk_usage(&paths.state_dir.join("loops")).disk_bytes
+        } else {
+            0
+        };
+    for msg in check_loops_dir_warnings(loops_dir_bytes, free, retention) {
+        eprintln!("{msg}");
+    }
+
     let Some(limit) = effective_max_project_size_bytes(retention, project_cfg) else {
         return Ok(());
     };
@@ -8212,11 +8244,21 @@ fn cmd_gc(paths: &CockpitPaths, dry_run: bool) -> Result<(), LoopError> {
         .list_loops()
         .map_err(|e| LoopError::err(format!("{e:#}")))?;
     let cands = build_gc_candidates(&records, &paths.state_dir, &cfg.retention);
+    let known_ids: std::collections::HashSet<String> =
+        records.iter().map(|r| r.run_id.clone()).collect();
+    let orphans = discover_orphan_run_dirs(&paths.state_dir, &known_ids);
     let report = run_gc(&cands, &cfg.retention, unix_now_ms(), dry_run)
         .map_err(|e| LoopError::err(format!("falha ao executar gc: {e:#}")))?;
 
     if report.actions.is_empty() {
         println!("Nada a limpar segundo a política de retenção atual.");
+        if !orphans.is_empty() {
+            eprintln!(
+                "aviso: {} diretório(s) órfão(s) encontrado(s) em {}/loops (use 'tchelvis loop prune --include-orphans --keep-last 5 --dry-run').",
+                orphans.len(),
+                paths.state_dir.display()
+            );
+        }
         return Ok(());
     }
     let header = if dry_run {
@@ -8232,6 +8274,75 @@ fn cmd_gc(paths: &CockpitPaths, dry_run: bool) -> Result<(), LoopError> {
         };
         println!(
             "  [{}] {kind} ({}) — ~{}",
+            act.run_id,
+            act.reason,
+            format_bytes_human(act.estimated_freed_bytes)
+        );
+    }
+    println!(
+        "Total {}: {}",
+        if dry_run { "a liberar" } else { "liberado" },
+        format_bytes_human(report.total_freed_bytes)
+    );
+    if !orphans.is_empty() {
+        eprintln!(
+            "aviso: {} diretório(s) órfão(s) encontrado(s) em {}/loops (use 'tchelvis loop prune --include-orphans --keep-last 5 --dry-run').",
+            orphans.len(),
+            paths.state_dir.display()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_prune(
+    paths: &CockpitPaths,
+    keep_last: Option<usize>,
+    older_than: Option<&str>,
+    include_orphans: bool,
+    dry_run: bool,
+) -> Result<(), LoopError> {
+    if keep_last.is_none() && older_than.is_none() {
+        return Err(LoopError::usage(
+            "informe --keep-last <N> e/ou --older-than <dur> (ex.: 'tchelvis loop prune --keep-last 5 --dry-run' ou '--older-than 7d --dry-run')",
+        ));
+    }
+    let older_than_secs = match older_than {
+        None => None,
+        Some(raw) => Some(
+            parse_duration_secs(raw)
+                .map_err(|e| LoopError::usage(format!("valor inválido em --older-than: {e:#}")))?,
+        ),
+    };
+
+    let cfg = auth_loops_config(paths).map(|c| c.retention).unwrap_or_default();
+    let store =
+        OrchStore::open(&paths.orch_db_file()).map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let records = store
+        .list_loops()
+        .map_err(|e| LoopError::err(format!("{e:#}")))?;
+    let mut cands = build_gc_candidates(&records, &paths.state_dir, &cfg);
+    if include_orphans {
+        let known_ids: std::collections::HashSet<String> =
+            records.iter().map(|r| r.run_id.clone()).collect();
+        cands.extend(discover_orphan_run_dirs(&paths.state_dir, &known_ids));
+    }
+
+    let report = prune_runs(&cands, keep_last, older_than_secs, unix_now_ms(), dry_run)
+        .map_err(|e| LoopError::err(format!("falha ao executar prune: {e:#}")))?;
+
+    if report.actions.is_empty() {
+        println!("Nenhum diretório de execução elegível para remoção.");
+        return Ok(());
+    }
+    let header = if dry_run {
+        "Simulação de prune (--dry-run) — diretórios que seriam removidos:"
+    } else {
+        "Prune executado:"
+    };
+    println!("{header}");
+    for act in &report.actions {
+        println!(
+            "  [{}] remover estado/workspace ({}) — ~{}",
             act.run_id,
             act.reason,
             format_bytes_human(act.estimated_freed_bytes)
@@ -8297,6 +8408,11 @@ fn cmd_du(paths: &CockpitPaths, json: bool) -> Result<(), LoopError> {
         .disk_bytes
         .saturating_add(measure_path_disk_usage(&paths.state_dir.join("build-cache")).disk_bytes);
     let free = free_disk_bytes(&paths.state_dir).ok();
+    let loops_dir_bytes = measure_path_disk_usage(&paths.state_dir.join("loops")).disk_bytes;
+    let warn_cfg = auth_loops_config(paths).map(|c| c.retention).unwrap_or_default();
+    for msg in check_loops_dir_warnings(loops_dir_bytes, free, &warn_cfg) {
+        eprintln!("{msg}");
+    }
 
     let report = LoopDuReport {
         runs,
@@ -8583,6 +8699,19 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
             }
         },
         LoopCommands::Gc { dry_run } => cmd_gc(paths, dry_run).map(|()| EXIT_PASS),
+        LoopCommands::Prune {
+            keep_last,
+            older_than,
+            include_orphans,
+            dry_run,
+        } => cmd_prune(
+            paths,
+            keep_last,
+            older_than.as_deref(),
+            include_orphans,
+            dry_run,
+        )
+        .map(|()| EXIT_PASS),
         LoopCommands::Du { json } => cmd_du(paths, json).map(|()| EXIT_PASS),
         LoopCommands::Engine { run_id } => cmd_engine(paths, run_id).await,
     };
@@ -12433,5 +12562,26 @@ fi
 
         let parsed_du = TestLoopCli::try_parse_from(["loop", "du", "--json"]).unwrap();
         assert!(matches!(parsed_du.cmd, LoopCommands::Du { json: true }));
+
+        let parsed_prune = TestLoopCli::try_parse_from([
+            "loop",
+            "prune",
+            "--keep-last",
+            "5",
+            "--older-than",
+            "7d",
+            "--include-orphans",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed_prune.cmd,
+            LoopCommands::Prune {
+                keep_last: Some(5),
+                older_than: Some(ref d),
+                include_orphans: true,
+                dry_run: true,
+            } if d == "7d"
+        ));
     }
 }

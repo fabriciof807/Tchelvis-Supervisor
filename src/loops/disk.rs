@@ -653,6 +653,7 @@ pub fn run_gc(
     }
 
     // Pass 2: enforce `max_total_size_bytes` (oldest runs first; non-protected before protected escalated).
+    // Remove regenerable caches first across candidates; if still over limit, remove full run state dirs.
     let mut current_total: u64 = tracked.iter().map(|t| t.current_disk_bytes).sum();
     if let Some(limit) = retention.max_total_size_bytes {
         if current_total > limit {
@@ -666,12 +667,12 @@ pub fn run_gc(
                 )
             });
 
-            for idx in order {
+            for &idx in &order {
                 if current_total <= limit {
                     break;
                 }
                 let item = &mut tracked[idx];
-                if !item.caches_removed {
+                if !item.all_removed && !item.caches_removed {
                     let freed = if dry_run {
                         item.cache_reclaim_bytes
                     } else {
@@ -689,6 +690,33 @@ pub fn run_gc(
                         estimated_freed_bytes: freed,
                     });
                 }
+            }
+
+            for &idx in &order {
+                if current_total <= limit {
+                    break;
+                }
+                let item = &mut tracked[idx];
+                if item.all_removed {
+                    continue;
+                }
+                let freed = if dry_run {
+                    item.all_reclaim_bytes
+                } else {
+                    remove_run_state_all(&item.cand.run_state_dir)?
+                };
+                item.all_removed = true;
+                item.caches_removed = true;
+                item.current_disk_bytes = 0;
+                item.all_reclaim_bytes = 0;
+                current_total = current_total.saturating_sub(freed);
+                total_freed = total_freed.saturating_add(freed);
+                actions.push(GcAction {
+                    run_id: item.cand.run_id.clone(),
+                    action: GcActionKind::RemoveAllState,
+                    reason: format!("max_total_size ({})", format_bytes_human(limit)),
+                    estimated_freed_bytes: freed,
+                });
             }
         }
     }
@@ -796,8 +824,73 @@ pub fn run_gc(
                 });
             }
         }
-        current_total = tracked.iter().map(|t| t.current_disk_bytes).sum();
     }
+
+    // Pass 4: enforce `max_age_secs` and `keep_last` on finished, non-protected runs.
+    if let Some(max_age_secs) = retention.max_age_secs {
+        for item in &mut tracked {
+            if item.all_removed
+                || item.cand.is_active
+                || item.paused_protected
+                || item.escalated_protected
+            {
+                continue;
+            }
+            let age_secs = now_ms.saturating_sub(item.cand.created_at_ms).max(0) as u64 / 1000;
+            if age_secs > max_age_secs {
+                let freed = if dry_run {
+                    item.all_reclaim_bytes
+                } else {
+                    remove_run_state_all(&item.cand.run_state_dir)?
+                };
+                item.all_removed = true;
+                item.caches_removed = true;
+                item.current_disk_bytes = 0;
+                item.all_reclaim_bytes = 0;
+                total_freed = total_freed.saturating_add(freed);
+                actions.push(GcAction {
+                    run_id: item.cand.run_id.clone(),
+                    action: GcActionKind::RemoveAllState,
+                    reason: format!("max_age ({})", format_age_human(max_age_secs)),
+                    estimated_freed_bytes: freed,
+                });
+            }
+        }
+    }
+
+    if let Some(keep_last) = retention.keep_last {
+        let mut finished: Vec<usize> = (0..tracked.len())
+            .filter(|&i| {
+                !tracked[i].all_removed
+                    && !tracked[i].cand.is_active
+                    && !tracked[i].paused_protected
+                    && !tracked[i].escalated_protected
+            })
+            .collect();
+        // Sort newest first; anything past `keep_last` is removed.
+        finished.sort_by_key(|&i| std::cmp::Reverse(tracked[i].cand.created_at_ms));
+        for &idx in finished.iter().skip(keep_last) {
+            let item = &mut tracked[idx];
+            let freed = if dry_run {
+                item.all_reclaim_bytes
+            } else {
+                remove_run_state_all(&item.cand.run_state_dir)?
+            };
+            item.all_removed = true;
+            item.caches_removed = true;
+            item.current_disk_bytes = 0;
+            item.all_reclaim_bytes = 0;
+            total_freed = total_freed.saturating_add(freed);
+            actions.push(GcAction {
+                run_id: item.cand.run_id.clone(),
+                action: GcActionKind::RemoveAllState,
+                reason: format!("keep_last ({keep_last})"),
+                estimated_freed_bytes: freed,
+            });
+        }
+    }
+
+    current_total = tracked.iter().map(|t| t.current_disk_bytes).sum();
 
     Ok(GcReport {
         dry_run,
@@ -805,6 +898,195 @@ pub fn run_gc(
         total_freed_bytes: total_freed,
         remaining_total_bytes: current_total,
     })
+}
+
+/// Default soft warning threshold for free disk space when `min_free_disk` is unset (10 GiB).
+pub const DEFAULT_WARN_FREE_DISK_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// Discovers subdirectories under `<state_dir>/loops/` that are not tracked in `known_run_ids`.
+/// Uses directory mtime as `created_at_ms`. Never includes symlinks or non-directory entries.
+pub fn discover_orphan_run_dirs(
+    state_dir: &Path,
+    known_run_ids: &HashSet<String>,
+) -> Vec<GcRunCandidate> {
+    let loops_root = state_dir.join("loops");
+    let Ok(entries) = fs::read_dir(&loops_root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if known_run_ids.contains(name) {
+            continue;
+        }
+        let created_at_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let is_locked = is_run_dir_locked(&path);
+        out.push(GcRunCandidate {
+            run_id: name.to_string(),
+            status: "ORPHAN".to_string(),
+            is_active: is_locked,
+            created_at_ms,
+            run_state_dir: path,
+            cache_paths: Vec::new(),
+            project_root: None,
+            max_project_size_bytes: None,
+        });
+    }
+    out.sort_by_key(|c| std::cmp::Reverse(c.created_at_ms));
+    out
+}
+
+fn is_run_dir_locked(run_state_dir: &Path) -> bool {
+    let lock_path = run_state_dir.join("engine.lock");
+    let Ok(file) = File::open(lock_path) else {
+        return false;
+    };
+    use std::os::fd::AsRawFd;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        false
+    } else {
+        std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
+    }
+}
+
+/// Manually prunes old finished run state directories (`<state_dir>/loops/<run_id>`).
+/// Always protects active (`is_active`) and `PAUSED` runs.
+/// When both `keep_last` and `older_than_secs` are provided, any finished run exceeding
+/// either constraint is selected for removal.
+pub fn prune_runs(
+    candidates: &[GcRunCandidate],
+    keep_last: Option<usize>,
+    older_than_secs: Option<u64>,
+    now_ms: i64,
+    dry_run: bool,
+) -> Result<GcReport> {
+    if keep_last.is_none() && older_than_secs.is_none() {
+        return Ok(GcReport {
+            dry_run,
+            ..GcReport::default()
+        });
+    }
+
+    let mut existing: Vec<&GcRunCandidate> = candidates
+        .iter()
+        .filter(|c| c.run_state_dir.exists())
+        .collect();
+    // Sort newest first so `keep_last` keeps the most recent runs.
+    existing.sort_by_key(|c| std::cmp::Reverse(c.created_at_ms));
+
+    let mut finished_rank = 0usize;
+    let mut actions = Vec::new();
+    let mut total_freed = 0u64;
+    let mut remaining_total = 0u64;
+
+    for cand in existing {
+        let usage = measure_path_disk_usage(&cand.run_state_dir);
+        if cand.is_active || cand.status == "PAUSED" {
+            remaining_total = remaining_total.saturating_add(usage.disk_bytes);
+            continue;
+        }
+        let rank = finished_rank;
+        finished_rank += 1;
+
+        let age_secs = now_ms.saturating_sub(cand.created_at_ms).max(0) as u64 / 1000;
+        let over_age = older_than_secs.is_some_and(|max_age| age_secs > max_age);
+        let over_keep = keep_last.is_some_and(|keep| rank >= keep);
+
+        let reason = match (over_age, over_keep) {
+            (true, _) => format!(
+                "idade {} > {}",
+                format_age_human(age_secs),
+                format_age_human(older_than_secs.unwrap_or(0))
+            ),
+            (false, true) => format!("além de --keep-last {}", keep_last.unwrap_or(0)),
+            (false, false) => {
+                remaining_total = remaining_total.saturating_add(usage.disk_bytes);
+                continue;
+            }
+        };
+
+        let freed = if dry_run {
+            usage.reclaimable_bytes
+        } else {
+            remove_run_state_all(&cand.run_state_dir)?
+        };
+        total_freed = total_freed.saturating_add(freed);
+        actions.push(GcAction {
+            run_id: cand.run_id.clone(),
+            action: GcActionKind::RemoveAllState,
+            reason,
+            estimated_freed_bytes: freed,
+        });
+    }
+
+    Ok(GcReport {
+        dry_run,
+        actions,
+        total_freed_bytes: total_freed,
+        remaining_total_bytes: remaining_total,
+    })
+}
+
+/// Evaluates non-blocking disk warnings for `<state_dir>/loops/` usage and free disk space.
+pub fn check_loops_dir_warnings(
+    loops_dir_bytes: u64,
+    free_bytes: Option<u64>,
+    retention: &RetentionConfig,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(warn_limit) = retention.warn_total_size_bytes {
+        if loops_dir_bytes > warn_limit {
+            warnings.push(format!(
+                "aviso: diretório de loops ocupa {} (acima de warn_total_size: {}); considere rodar 'tchelvis loop prune --keep-last 5 --dry-run'",
+                format_bytes_human(loops_dir_bytes),
+                format_bytes_human(warn_limit)
+            ));
+        }
+    } else if let Some(max_limit) = retention.max_total_size_bytes {
+        if loops_dir_bytes.saturating_mul(10) >= max_limit.saturating_mul(8) {
+            let pct = if max_limit > 0 {
+                format!("{:.0}%", (loops_dir_bytes as f64 / max_limit as f64) * 100.0)
+            } else {
+                "100%".to_string()
+            };
+            warnings.push(format!(
+                "aviso: diretório de loops em {pct} de max_total_size ({} de {}); considere rodar 'tchelvis loop gc' ou 'tchelvis loop prune --keep-last 5 --dry-run'",
+                format_bytes_human(loops_dir_bytes),
+                format_bytes_human(max_limit)
+            ));
+        }
+    }
+
+    if let Some(free) = free_bytes {
+        let warn_free = retention
+            .min_free_disk_bytes
+            .unwrap_or(DEFAULT_WARN_FREE_DISK_BYTES);
+        if free < warn_free {
+            warnings.push(format!(
+                "aviso: espaço livre em disco baixo ({} disponíveis, limite de aviso: {}); rode 'tchelvis loop du' ou 'tchelvis loop prune --keep-last 5 --dry-run'",
+                format_bytes_human(free),
+                format_bytes_human(warn_free)
+            ));
+        }
+    }
+
+    warnings
 }
 
 // ============================================================================
@@ -920,10 +1202,7 @@ mod tests {
         let ret = RetentionConfig {
             on_finish: RetentionOnFinish::Caches,
             keep_escalated_for_secs: 48 * 3600,
-            max_total_size_bytes: None,
-            max_project_size_bytes: None,
-            min_free_disk_bytes: None,
-            clean_on_merge: false,
+            ..RetentionConfig::default()
         };
 
         // Escalated run keeps caches while TTL > 0
@@ -956,9 +1235,7 @@ mod tests {
             on_finish: RetentionOnFinish::All,
             keep_escalated_for_secs: 0,
             max_total_size_bytes: Some(0),
-            max_project_size_bytes: None,
-            min_free_disk_bytes: None,
-            clean_on_merge: false,
+            ..RetentionConfig::default()
         };
 
         // `on_finish` must not touch a paused run.
@@ -1049,10 +1326,7 @@ mod tests {
         let ret = RetentionConfig {
             on_finish: RetentionOnFinish::Caches,
             keep_escalated_for_secs: 48 * 3600,
-            max_total_size_bytes: None,
-            max_project_size_bytes: None,
-            min_free_disk_bytes: None,
-            clean_on_merge: false,
+            ..RetentionConfig::default()
         };
 
         // Dry run removes nothing
@@ -1202,5 +1476,181 @@ zstd        28%    17169383424    61192798208 75151441920
             parse_compsize_total_line(sample),
             Some((17_179_869_184, 61_203_283_968))
         );
+    }
+
+    #[test]
+    fn gc_enforces_max_age_keep_last_and_max_total_size_full_state() {
+        let tmp = TempDir::new().unwrap();
+        let now_ms = 1_000_000_000_000i64;
+        let day_ms = 86_400_000i64;
+
+        let make_run = |id: &str, created_ms: i64, status: &str, is_active: bool| {
+            let dir = tmp.path().join(id);
+            fs::create_dir_all(dir.join("workspace/src")).unwrap();
+            fs::write(dir.join("workspace/src/main.rs"), vec![1u8; 64 * 1024]).unwrap();
+            GcRunCandidate {
+                run_id: id.into(),
+                status: status.into(),
+                is_active,
+                created_at_ms: created_ms,
+                run_state_dir: dir,
+                cache_paths: Vec::new(),
+                project_root: None,
+                max_project_size_bytes: None,
+            }
+        };
+
+        let c_oldest = make_run("oldest", now_ms - 10 * day_ms, "PASS", false);
+        let c_mid = make_run("mid", now_ms - 3 * day_ms, "FAIL", false);
+        let c_newest = make_run("newest", now_ms - day_ms, "PASS", false);
+        let c_paused = make_run("paused", now_ms - 20 * day_ms, "PAUSED", false);
+        let c_active = make_run("active", now_ms - 20 * day_ms, "RUNNING", true);
+
+        let ret = RetentionConfig {
+            keep_last: Some(1),
+            max_age_secs: Some(7 * 86_400),
+            ..RetentionConfig::default()
+        };
+        let dry = run_gc(
+            &[
+                c_oldest.clone(),
+                c_mid.clone(),
+                c_newest.clone(),
+                c_paused.clone(),
+                c_active.clone(),
+            ],
+            &ret,
+            now_ms,
+            true,
+        )
+        .unwrap();
+        assert_eq!(dry.actions.len(), 2, "{dry:?}");
+        assert!(c_oldest.run_state_dir.exists());
+        assert!(c_mid.run_state_dir.exists());
+
+        let real = run_gc(
+            &[
+                c_oldest.clone(),
+                c_mid.clone(),
+                c_newest.clone(),
+                c_paused.clone(),
+                c_active.clone(),
+            ],
+            &ret,
+            now_ms,
+            false,
+        )
+        .unwrap();
+        assert_eq!(real.actions.len(), 2, "{real:?}");
+        assert!(!c_oldest.run_state_dir.exists());
+        assert!(!c_mid.run_state_dir.exists());
+        assert!(c_newest.run_state_dir.exists());
+        assert!(c_paused.run_state_dir.exists());
+        assert!(c_active.run_state_dir.exists());
+
+        // max_total_size also removes full state dir when caches alone aren't enough
+        let ret_cap = RetentionConfig {
+            max_total_size_bytes: Some(1),
+            ..RetentionConfig::default()
+        };
+        let cap_report = run_gc(&[c_newest.clone()], &ret_cap, now_ms, false).unwrap();
+        assert!(cap_report
+            .actions
+            .iter()
+            .any(|a| a.action == GcActionKind::RemoveAllState && a.run_id == "newest"));
+        assert!(!c_newest.run_state_dir.exists());
+    }
+
+    #[test]
+    fn prune_runs_respects_keep_last_older_than_dry_run_and_protects_active_paused() {
+        let tmp = TempDir::new().unwrap();
+        let now_ms = 1_000_000_000_000i64;
+        let day_ms = 86_400_000i64;
+
+        let make_run = |id: &str, age_days: i64, status: &str, is_active: bool| {
+            let dir = tmp.path().join(id);
+            fs::create_dir_all(dir.join("workspace")).unwrap();
+            fs::write(dir.join("workspace/a.bin"), vec![0u8; 4096]).unwrap();
+            GcRunCandidate {
+                run_id: id.into(),
+                status: status.into(),
+                is_active,
+                created_at_ms: now_ms - age_days * day_ms,
+                run_state_dir: dir,
+                cache_paths: Vec::new(),
+                project_root: None,
+                max_project_size_bytes: None,
+            }
+        };
+
+        let r1 = make_run("r1", 1, "PASS", false);
+        let r2 = make_run("r2", 2, "PASS", false);
+        let r3 = make_run("r3", 4, "FAIL", false);
+        let r4 = make_run("r4", 10, "PASS", false);
+        let r_paused = make_run("r-paused", 30, "PAUSED", false);
+        let r_active = make_run("r-active", 30, "RUNNING", true);
+        let cands = vec![
+            r1.clone(),
+            r2.clone(),
+            r3.clone(),
+            r4.clone(),
+            r_paused.clone(),
+            r_active.clone(),
+        ];
+
+        // Dry run with keep_last=2 removes nothing
+        let dry = prune_runs(&cands, Some(2), None, now_ms, true).unwrap();
+        assert_eq!(dry.actions.len(), 2, "{dry:?}");
+        assert!(r3.run_state_dir.exists());
+        assert!(r4.run_state_dir.exists());
+
+        // Real run with keep_last=3 and older_than=7d removes r4 (age) only
+        let rep = prune_runs(&cands, Some(3), Some(7 * 86_400), now_ms, false).unwrap();
+        assert_eq!(rep.actions.len(), 1, "{rep:?}");
+        assert_eq!(rep.actions[0].run_id, "r4");
+        assert!(!r4.run_state_dir.exists());
+        assert!(r1.run_state_dir.exists());
+        assert!(r2.run_state_dir.exists());
+        assert!(r3.run_state_dir.exists());
+        assert!(r_paused.run_state_dir.exists());
+        assert!(r_active.run_state_dir.exists());
+    }
+
+    #[test]
+    fn discover_orphan_run_dirs_finds_only_untracked_directories() {
+        let tmp = TempDir::new().unwrap();
+        let loops = tmp.path().join("loops");
+        fs::create_dir_all(loops.join("known-run")).unwrap();
+        fs::create_dir_all(loops.join("orphan-run")).unwrap();
+        fs::write(loops.join("stray-file.txt"), b"x").unwrap();
+
+        let known: HashSet<String> = ["known-run".to_string()].into_iter().collect();
+        let orphans = discover_orphan_run_dirs(tmp.path(), &known);
+        assert_eq!(orphans.len(), 1);
+        assert_eq!(orphans[0].run_id, "orphan-run");
+        assert_eq!(orphans[0].status, "ORPHAN");
+        assert!(!orphans[0].is_active);
+    }
+
+    #[test]
+    fn check_loops_dir_warnings_triggers_for_size_and_free_disk() {
+        let gib = 1024 * 1024 * 1024;
+        let ret = RetentionConfig {
+            warn_total_size_bytes: Some(20 * gib),
+            min_free_disk_bytes: Some(15 * gib),
+            ..RetentionConfig::default()
+        };
+        let warnings = check_loops_dir_warnings(25 * gib, Some(10 * gib), &ret);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("warn_total_size"));
+        assert!(warnings[1].contains("espaço livre em disco baixo"));
+
+        let ret_pct = RetentionConfig {
+            max_total_size_bytes: Some(50 * gib),
+            ..RetentionConfig::default()
+        };
+        let pct_warnings = check_loops_dir_warnings(41 * gib, Some(50 * gib), &ret_pct);
+        assert_eq!(pct_warnings.len(), 1, "{pct_warnings:?}");
+        assert!(pct_warnings[0].contains("max_total_size"));
     }
 }

@@ -349,25 +349,48 @@ run directories but keeps this history; `loop clean --purge` removes the
 records too.
 
 Retention under `[retention]` in `~/.config/tchelvis/loops.toml` accepts
-`on_finish`, `keep_escalated_for`, `max_total_size`, `max_project_size`
-(`max_project_size_bytes` alias), `min_free_disk` and `clean_on_merge`.
-`<repo>/.loops/config.toml` may override only `max_project_size` and
-`clean_on_merge`:
+`on_finish`, `keep_escalated_for`, `keep_last`, `max_age`, `max_total_size`,
+`max_project_size` (`max_project_size_bytes` alias), `warn_total_size`,
+`min_free_disk` and `clean_on_merge`. All new fields are optional and
+backwards-compatible. `<repo>/.loops/config.toml` may override only
+`max_project_size` and `clean_on_merge`:
 
 ```toml
 [retention]
+keep_last = 5
+max_age = "7d"
 max_project_size = "60G"
+warn_total_size = "20G"
 clean_on_merge = true
 ```
 
-`loop gc` enforces the quotas (caches first, then the oldest finished
-workspace), `loop du` reports real usage, reclaimable bytes and age, and
-`clean_on_merge` reclaims a `PASS` workspace as soon as its ticket becomes
-`merged`/`done`. Orphan runs from a deleted worktree stay visible in
-`loop list --runs` as `[órfã: worktree ausente]` and remain measurable and
-cleanable. `loop report` and `loop inspect` also include the chronological
-timeline and the "Trabalho refeito" counters (command reruns, cache hit/miss,
-cold builds, cycle retries, resume-chain depth).
+`loop gc` enforces the quotas and retention limits: for `max_total_size` and
+`max_project_size` it removes regenerable caches first and, if still over the
+limit, removes full run state directories (oldest finished runs first); it also
+enforces `max_age` and `keep_last` on finished runs while protecting active,
+`PAUSED`, and `ESCALATE` runs within `keep_escalated_for`. Automatic post-run
+GC runs whenever `max_total_size`, `max_project_size`, `keep_last`, or `max_age`
+is configured, and `loop gc` alerts when orphan directories exist in
+`<state_dir>/loops/` missing from `orch.db`.
+
+`loop prune [--keep-last <N>] [--older-than <dur>] [--include-orphans] [--dry-run]`
+removes old finished run state directories under `<state_dir>/loops/` (keeping
+logs/metadata in `orch.db` and `.loops/runs/`), always protecting active and
+`PAUSED` runs. `--include-orphans` also scans `<state_dir>/loops/` for
+directories missing from `orch.db`, using mtime as age and skipping directories
+with an active `engine.lock`.
+
+`loop du` reports real usage, reclaimable bytes and age, and both `loop du` and
+pre-dispatch quota checks (`check_project_size_quota`) emit non-blocking
+warnings when `<state_dir>/loops/` exceeds `warn_total_size` (or 80% of
+`max_total_size` when unset) or when free disk drops below `min_free_disk` (or
+the 10 GiB default warning threshold). `clean_on_merge` reclaims a `PASS`
+workspace as soon as its ticket becomes `merged`/`done`. Orphan runs from a
+deleted worktree stay visible in `loop list --runs` as
+`[órfã: worktree ausente]` and remain measurable and cleanable. `loop report`
+and `loop inspect` also include the chronological timeline and the "Trabalho
+refeito" counters (command reruns, cache hit/miss, cold builds, cycle retries,
+resume-chain depth).
 
 ### Evidence-based routing
 

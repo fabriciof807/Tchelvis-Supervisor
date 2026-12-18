@@ -446,10 +446,7 @@ fn on_finish_caches_preserves_logs_report_and_branch_and_git_workspace_excludes_
     let retention = RetentionConfig {
         on_finish: RetentionOnFinish::Caches,
         keep_escalated_for_secs: 48 * 3600,
-        max_total_size_bytes: None,
-        max_project_size_bytes: None,
-        min_free_disk_bytes: None,
-        clean_on_merge: false,
+        ..RetentionConfig::default()
     };
     let freed = apply_on_finish_retention(
         &run_state,
@@ -932,9 +929,7 @@ cache_key_cmd = "sha256sum Cargo.lock"
         on_finish: RetentionOnFinish::None,
         keep_escalated_for_secs: 48 * 3600,
         max_total_size_bytes: Some(80 * 1024),
-        max_project_size_bytes: None,
-        min_free_disk_bytes: None,
-        clean_on_merge: false,
+        ..RetentionConfig::default()
     };
     let rep = run_gc(
         &[

@@ -223,10 +223,19 @@ pub struct RetentionConfig {
     pub on_finish: RetentionOnFinish,
     #[serde(default = "default_keep_escalated_secs")]
     pub keep_escalated_for_secs: u64,
+    /// Maximum number of most recent finished runs to retain in `<state_dir>/loops/`.
+    #[serde(default)]
+    pub keep_last: Option<usize>,
+    /// Maximum age (seconds) for finished runs in `<state_dir>/loops/`.
+    #[serde(default)]
+    pub max_age_secs: Option<u64>,
     #[serde(default)]
     pub max_total_size_bytes: Option<u64>,
     #[serde(default)]
     pub max_project_size_bytes: Option<u64>,
+    /// Emit a non-blocking warning when `<state_dir>/loops/` exceeds this size.
+    #[serde(default)]
+    pub warn_total_size_bytes: Option<u64>,
     #[serde(default)]
     pub min_free_disk_bytes: Option<u64>,
     /// Remove the run's workspace/overlays when a linked ticket is marked `merged`.
@@ -239,8 +248,11 @@ impl Default for RetentionConfig {
         Self {
             on_finish: RetentionOnFinish::None,
             keep_escalated_for_secs: DEFAULT_KEEP_ESCALATED_SECS,
+            keep_last: None,
+            max_age_secs: None,
             max_total_size_bytes: None,
             max_project_size_bytes: None,
+            warn_total_size_bytes: None,
             min_free_disk_bytes: None,
             clean_on_merge: false,
         }
@@ -1034,9 +1046,15 @@ struct RawRetentionConfig {
     #[serde(default)]
     keep_escalated_for: Option<String>,
     #[serde(default)]
+    keep_last: Option<usize>,
+    #[serde(default)]
+    max_age: Option<String>,
+    #[serde(default)]
     max_total_size: Option<String>,
     #[serde(default, alias = "max_project_size_bytes")]
     max_project_size: Option<String>,
+    #[serde(default)]
+    warn_total_size: Option<String>,
     #[serde(default)]
     min_free_disk: Option<String>,
     #[serde(default)]
@@ -1362,6 +1380,14 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
                 format!("valor inválido em [retention].keep_escalated_for: '{s}'")
             })?,
         };
+        let keep_last = raw_ret.keep_last;
+        let max_age_secs = match raw_ret.max_age.as_deref() {
+            None => None,
+            Some(s) => Some(
+                parse_duration_secs(s)
+                    .with_context(|| format!("valor inválido em [retention].max_age: '{s}'"))?,
+            ),
+        };
         let max_total_size_bytes =
             match raw_ret.max_total_size.as_deref() {
                 None => None,
@@ -1375,6 +1401,12 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
                 format!("valor inválido em [retention].max_project_size: '{s}'")
             })?),
         };
+        let warn_total_size_bytes = match raw_ret.warn_total_size.as_deref() {
+            None => None,
+            Some(s) => Some(parse_size_bytes(s).with_context(|| {
+                format!("valor inválido em [retention].warn_total_size: '{s}'")
+            })?),
+        };
         let min_free_disk_bytes =
             match raw_ret.min_free_disk.as_deref() {
                 None => None,
@@ -1385,8 +1417,11 @@ pub fn parse_loops_config(raw: &str) -> Result<LoopsConfig> {
         RetentionConfig {
             on_finish,
             keep_escalated_for_secs,
+            keep_last,
+            max_age_secs,
             max_total_size_bytes,
             max_project_size_bytes,
+            warn_total_size_bytes,
             min_free_disk_bytes,
             clean_on_merge: raw_ret.clean_on_merge,
         }
@@ -2641,5 +2676,26 @@ clean_on_merge = false
             120
         );
         assert!(parse_loops_config("warn_stall_secs = -1\n").is_err());
+    }
+
+    #[test]
+    fn retention_parses_keep_last_max_age_and_warn_total_size() {
+        let cfg = parse_loops_config(
+            r#"
+[retention]
+keep_last = 5
+max_age = "7d"
+warn_total_size = "30G"
+"#,
+        )
+        .expect("retention config parses");
+        assert_eq!(cfg.retention.keep_last, Some(5));
+        assert_eq!(cfg.retention.max_age_secs, Some(7 * 86_400));
+        assert_eq!(
+            cfg.retention.warn_total_size_bytes,
+            Some(30 * 1024 * 1024 * 1024)
+        );
+        assert!(parse_loops_config("[retention]\nmax_age = \"invalid\"\n").is_err());
+        assert!(parse_loops_config("[retention]\nwarn_total_size = \"nope\"\n").is_err());
     }
 }

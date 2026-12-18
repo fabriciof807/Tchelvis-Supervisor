@@ -275,13 +275,16 @@ Retention is configured under `[retention]` in `~/.config/tchelvis/loops.toml`; 
 [retention]
 max_total_size = "200G"
 max_project_size = "60G"   # per-project quota
+keep_last = 5              # optional: max recent finished runs to retain in <state_dir>/loops/
+max_age = "7d"             # optional: max age for finished runs in <state_dir>/loops/
+warn_total_size = "160G"   # optional: non-blocking warning threshold (defaults to 80% of max_total_size)
 min_free_disk = "10G"
 clean_on_merge = true      # marking a ticket merged/done reclaims its PASS workspace
 ```
 
 A project's `.loops/config.toml` accepts `[retention] max_project_size = "20G"` and `clean_on_merge = false`.
 
-`tchelvis loop gc` enforces the quotas (caches first, then the oldest finished workspace), and `tchelvis loop du` shows real disk usage, reclaimable bytes and age. Orphan runs whose origin worktree disappeared are marked `[órfã: worktree ausente]` in `loop list --runs` and remain measurable, cleanable and visible to `loop du`.
+`tchelvis loop gc` enforces the quotas and retention limits (caches first, then the oldest finished run state directory for `max_total_size` and `max_project_size`, plus `max_age` and `keep_last` while protecting active, `PAUSED`, and `ESCALATE` runs within `keep_escalated_for`), runs automatically after loops when `max_total_size`, `max_project_size`, `keep_last`, or `max_age` is set, and warns if orphan directories exist in `<state_dir>/loops/` missing from `orch.db`. `tchelvis loop prune [--keep-last <N>] [--older-than <dur>] [--include-orphans] [--dry-run]` removes old finished run state directories while keeping logs/metadata in `orch.db` and `.loops/runs/`, protecting active and `PAUSED` runs (and with `--include-orphans`, scanning `<state_dir>/loops/` by mtime while skipping locked `engine.lock` directories). `tchelvis loop du` shows real disk usage, reclaimable bytes and age; both `loop du` and pre-dispatch checks emit non-blocking warnings when `<state_dir>/loops/` exceeds `warn_total_size` (or 80% of `max_total_size`) or free disk drops below `min_free_disk` (defaulting to a 10 GiB warning threshold). Orphan runs whose origin worktree disappeared are marked `[órfã: worktree ausente]` in `loop list --runs` and remain measurable, cleanable and visible to `loop du`.
 
 #### Evidence-based routing
 
