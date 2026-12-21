@@ -122,7 +122,7 @@ pub struct StageResolution {
     pub escalate_from_repo: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WorkflowResolution {
     pub workflow: Workflow,
     pub stages: Vec<StageResolution>,
@@ -408,6 +408,9 @@ pub fn resolve_workflow(
                 expect_fail: st.expect_fail,
                 timeout_secs: st.timeout_secs,
                 max_output_bytes: st.max_output_bytes,
+                max_turns: None,
+                max_tokens: None,
+                max_cost_usd: None,
                 gate_retries: st.gate_retries,
                 reads: st.reads,
                 writes: st.writes,
@@ -551,6 +554,9 @@ pub fn resolve_workflow(
             expect_fail: false,
             timeout_secs: st.timeout_secs,
             max_output_bytes: None,
+            max_turns: st.max_turns,
+            max_tokens: st.max_tokens,
+            max_cost_usd: st.max_cost_usd,
             gate_retries: 0,
             reads: st.reads,
             writes: st.writes,
@@ -579,6 +585,9 @@ pub fn resolve_workflow(
             name: unresolved.name,
             description: unresolved.description,
             max_cycles: unresolved.max_cycles,
+            max_turns: unresolved.max_turns,
+            max_tokens: unresolved.max_tokens,
+            max_cost_usd: unresolved.max_cost_usd,
             stage_timeout_secs: unresolved.stage_timeout_secs,
             stall_secs: unresolved.stall_secs,
             tool_stall_secs: unresolved.tool_stall_secs,
@@ -1988,5 +1997,51 @@ on_fail = "implement"
         fs::write(&script, "#!/bin/sh\necho v3\n").unwrap();
         let d_preset_v3 = repo_choices_digest_with_repo(&res_repo_preset, Some(&repo)).unwrap();
         assert_ne!(d_preset_v2, d_preset_v3);
+    }
+
+    #[test]
+    fn resolve_workflow_preserves_workflow_and_stage_budgets() {
+        let raw = r#"
+name = "budget-resolve"
+max_cycles = 2
+max_turns = 30
+max_tokens = 250000
+max_cost_usd = 2.5
+
+[[stages]]
+id = "implement"
+role = "worker"
+provider = "claude"
+model = "sonnet"
+edits = true
+max_turns = 10
+max_tokens = 80000
+max_cost_usd = 0.8
+next = "gate"
+
+[[stages]]
+id = "gate"
+command = "true"
+on_pass = "done"
+on_fail = "implement"
+"#;
+        let unresolved = parse_workflow_unresolved(raw).unwrap();
+        let resolved = resolve_workflow(
+            unresolved,
+            WorkflowOrigin::Preset,
+            &[],
+            None,
+            &RoleDefaults::new(),
+        )
+        .unwrap();
+        assert_eq!(resolved.workflow.max_turns, Some(30));
+        assert_eq!(resolved.workflow.max_tokens, Some(250_000));
+        assert_eq!(resolved.workflow.max_cost_usd, Some(2.5));
+        assert_eq!(resolved.workflow.stages[0].max_turns, Some(10));
+        assert_eq!(resolved.workflow.stages[0].max_tokens, Some(80_000));
+        assert_eq!(resolved.workflow.stages[0].max_cost_usd, Some(0.8));
+        assert_eq!(resolved.workflow.stages[1].max_turns, None);
+        assert_eq!(resolved.workflow.stages[1].max_tokens, None);
+        assert_eq!(resolved.workflow.stages[1].max_cost_usd, None);
     }
 }

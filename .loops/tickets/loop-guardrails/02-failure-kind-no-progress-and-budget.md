@@ -1,7 +1,7 @@
 ---
 id: "02"
 title: "FailureKind::{NoProgress, BudgetExceeded} em state, routing, stats e report"
-status: ready
+status: done
 blocked_by: []
 files: ["src/loops/state.rs", "src/loops/routing.rs", "src/loops/report.rs", "src/loops/usage_report.rs"]
 loop: worker-reviewer

@@ -1,7 +1,7 @@
 ---
 id: "01"
 title: "Schema TOML de budgets (max_turns/max_tokens/max_cost_usd) e aviso em check"
-status: ready
+status: done
 blocked_by: []
 files: ["src/loops/workflow.rs", "src/loops/models.rs", "src/loops/preflight.rs", "src/loops/agy_notice.rs", "src/loops/adapters.rs", "src/loops/cli.rs"]
 loop: worker-reviewer

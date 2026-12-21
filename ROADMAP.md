@@ -135,10 +135,12 @@ through symlink-safe `.tchelvis-loop/{in,out}` directories. Design:
     non-fatal divergence warnings in `loop check`, canonical `loop:` ticket frontmatter key and
     `--loop` CLI flag (keeping `--workflow` alias), and `[l]` in the TUI Board defaulting to
     `"worker-reviewer"` with non-blocking `stderr` failure reporting.
+  - **Loop guardrails ([design](docs/superpowers/specs/2026-12-19-loop-guardrails-design.md)):**
+    `FailureKind::{NoProgress, BudgetExceeded}`, anti-stagnation `NO_PROGRESS` short-circuit with
+    `rejected_trees` continuity across `loop resume`, per-stage/per-workflow/CLI consumption budgets
+    (`max_turns`, `max_tokens`, `max_cost_usd` with mid-turn `--interactive` cutoff and `agy` check
+    warnings), and opt-in `cycle.diff` for tool-enabled stages.
 - **Active next items:**
-  - **`loop-guardrails` campaign** ([design](docs/superpowers/specs/2026-12-19-loop-guardrails-design.md)):
-    `NO_PROGRESS` stagnation short-circuit, per-stage/per-run consumption budgets (`max_turns`,
-    `max_tokens`, `max_cost_usd`, including mid-turn `--interactive`), and opt-in `cycle.diff`.
   - **Optional / on-demand:** `Provider::Codex` adapter, `loop run --continue <run-id>`, and
     `incus` sandbox.
 - **Frozen / low-ROI items (not planned unless concrete need arises):**

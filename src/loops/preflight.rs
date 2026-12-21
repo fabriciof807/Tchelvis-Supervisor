@@ -130,6 +130,34 @@ pub fn probe_targets_split(workflow: &Workflow) -> SplitProbeTargets {
     probe_targets_split_for_start(workflow, 1, None)
 }
 
+/// Returns non-blocking warnings when `max_cost_usd` (at workflow or stage level) covers a stage
+/// that may execute on a provider without USD cost telemetry (`Provider::Agy`).
+pub fn cost_budget_warnings(workflow: &Workflow) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for stage in &workflow.stages {
+        if stage.is_command() {
+            continue;
+        }
+        let has_cost_budget = workflow.max_cost_usd.is_some() || stage.max_cost_usd.is_some();
+        if !has_cost_budget {
+            continue;
+        }
+        let uses_agy = stage.provider == Some(Provider::Agy)
+            || stage.fallback.iter().any(|c| c.provider == Provider::Agy)
+            || stage
+                .escalate
+                .iter()
+                .any(|e| e.choice.provider == Provider::Agy);
+        if uses_agy {
+            warnings.push(format!(
+                "etapa '{}': 'max_cost_usd' definido, mas o provider 'agy' não reporta telemetria cost_usd (o limite de custo não será aplicado em execuções do agy)",
+                stage.id
+            ));
+        }
+    }
+    warnings
+}
+
 pub fn probe_targets_split_for_start(
     workflow: &Workflow,
     start_cycle: u32,
@@ -576,6 +604,9 @@ mod tests {
             expect_fail: false,
             timeout_secs: None,
             max_output_bytes: None,
+            max_turns: None,
+            max_tokens: None,
+            max_cost_usd: None,
             gate_retries: 0,
             reads: Vec::new(),
             writes: None,
@@ -614,6 +645,9 @@ mod tests {
             name: "secret-repo-workflow".to_string(),
             description: "desc".to_string(),
             max_cycles: 3,
+            max_turns: None,
+            max_tokens: None,
+            max_cost_usd: None,
             stage_timeout_secs: 60,
             stall_secs: 60,
             tool_stall_secs: 1200,
@@ -1260,6 +1294,9 @@ echo $$ > "{}"
             expect_fail: false,
             timeout_secs: Some(300),
             max_output_bytes: None,
+            max_turns: None,
+            max_tokens: None,
+            max_cost_usd: None,
             gate_retries: 0,
             provider: None,
             model: None,
@@ -1287,6 +1324,9 @@ echo $$ > "{}"
             name: "cmd-wf".to_string(),
             description: "desc".to_string(),
             max_cycles: 3,
+            max_turns: None,
+            max_tokens: None,
+            max_cost_usd: None,
             stage_timeout_secs: 60,
             stall_secs: 60,
             tool_stall_secs: 1200,
@@ -1372,6 +1412,9 @@ echo $$ > "{}"
             name: "esc-fb-wf".to_string(),
             description: "desc".to_string(),
             max_cycles: 4,
+            max_turns: None,
+            max_tokens: None,
+            max_cost_usd: None,
             stage_timeout_secs: 60,
             stall_secs: 60,
             tool_stall_secs: 1200,
@@ -1457,6 +1500,9 @@ echo $$ > "{}"
             name: "deferred-wf".to_string(),
             description: "desc".to_string(),
             max_cycles: 4,
+            max_turns: None,
+            max_tokens: None,
+            max_cost_usd: None,
             stage_timeout_secs: 60,
             stall_secs: 60,
             tool_stall_secs: 1200,
@@ -1538,6 +1584,9 @@ echo $$ > "{}"
             name: "lazy-critic-wf".to_string(),
             description: "desc".to_string(),
             max_cycles: 3,
+            max_turns: None,
+            max_tokens: None,
+            max_cost_usd: None,
             stage_timeout_secs: 60,
             stall_secs: 60,
             tool_stall_secs: 1200,
@@ -1589,5 +1638,64 @@ echo $$ > "{}"
             .iter()
             .any(|target| target.stage_ids.contains(&"critic".to_string())));
         assert!(with_start.deferred.is_empty());
+    }
+
+    #[test]
+    fn cost_budget_warnings_flags_agy_primary_fallback_and_escalate() {
+        use crate::loops::models::CycleEscalation;
+
+        let mut s_primary = make_stage("implement", Provider::Agy, Some("gemini-test"));
+        s_primary.next = Some("review".to_string());
+        let mut s_fallback = make_stage("review", Provider::Claude, Some("sonnet"));
+        s_fallback.fallback = vec![ModelChoice {
+            provider: Provider::Agy,
+            model: Some("gemini-test".to_string()),
+        }];
+        s_fallback.next = Some("critic".to_string());
+        let mut s_escalate = make_stage("critic", Provider::Claude, Some("haiku"));
+        s_escalate.escalate = vec![CycleEscalation {
+            from_cycle: 2,
+            choice: ModelChoice {
+                provider: Provider::Agy,
+                model: Some("gemini-test".to_string()),
+            },
+        }];
+        s_escalate.max_cost_usd = Some(0.5);
+
+        let mut wf = Workflow {
+            name: "budget-agy".to_string(),
+            description: String::new(),
+            max_cycles: 3,
+            max_turns: None,
+            max_tokens: None,
+            max_cost_usd: None,
+            stage_timeout_secs: 60,
+            stall_secs: 60,
+            tool_stall_secs: 1200,
+            warn_stall_secs: None,
+            max_duration_secs: 300,
+            commit_on_pass: false,
+            smoke_gates: Vec::new(),
+            run_smoke: false,
+            tool_timeout_cap_secs: None,
+            tool_extension_slice_secs: None,
+            stage_timeouts: BTreeMap::new(),
+            stages: vec![s_primary, s_fallback, s_escalate],
+        };
+
+        // Only critic has stage-level max_cost_usd.
+        let stage_only = cost_budget_warnings(&wf);
+        assert_eq!(stage_only.len(), 1, "{stage_only:?}");
+        assert!(stage_only[0].contains("critic"), "{stage_only:?}");
+        assert!(stage_only[0].contains("agy"), "{stage_only:?}");
+
+        // Workflow-level max_cost_usd covers all 3 agy stages.
+        wf.max_cost_usd = Some(2.0);
+        let all = cost_budget_warnings(&wf);
+        assert_eq!(all.len(), 3, "{all:?}");
+
+        // Non-agy stages produce no warning.
+        wf.stages = vec![make_stage("only-claude", Provider::Claude, Some("sonnet"))];
+        assert!(cost_budget_warnings(&wf).is_empty());
     }
 }

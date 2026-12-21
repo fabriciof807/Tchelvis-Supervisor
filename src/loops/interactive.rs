@@ -10,7 +10,7 @@ use crate::loops::adapters::{
     sanitize_error_text, AdapterResult, EventParser, StreamState, ToolView,
 };
 use crate::loops::state::Usage;
-use crate::loops::workflow::Provider;
+use crate::loops::workflow::{Provider, Stage, Workflow};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -25,6 +25,137 @@ const ACP_CLIENT_NAME: &str = "tchelvis";
 const ACP_CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Bounded window to drain the CLI's remaining output and reap it after a turn.
 const SESSION_DRAIN_GRACE: Duration = Duration::from_secs(2);
+const COST_EPSILON: f64 = 1e-9;
+
+/// Effective consumption limits applied to one LLM stage execution (mid-turn in `--interactive`
+/// and post-stage in one-shot).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StageBudgetLimits {
+    pub max_turns: Option<u64>,
+    pub max_tokens: Option<u64>,
+    pub max_cost_usd: Option<f64>,
+}
+
+/// Counts billable tokens (`input_tokens + output_tokens`), intentionally excluding raw
+/// `cache_read_tokens`.
+pub fn usage_tokens(usage: &Usage) -> u64 {
+    usage
+        .input_tokens
+        .unwrap_or(0)
+        .saturating_add(usage.output_tokens.unwrap_or(0))
+}
+
+impl StageBudgetLimits {
+    pub fn is_empty(&self) -> bool {
+        self.max_turns.is_none() && self.max_tokens.is_none() && self.max_cost_usd.is_none()
+    }
+
+    pub fn from_workflow(workflow: &Workflow) -> Self {
+        Self {
+            max_turns: workflow.max_turns,
+            max_tokens: workflow.max_tokens,
+            max_cost_usd: workflow.max_cost_usd,
+        }
+    }
+
+    pub fn from_stage(stage: &Stage) -> Self {
+        Self {
+            max_turns: stage.max_turns,
+            max_tokens: stage.max_tokens,
+            max_cost_usd: stage.max_cost_usd,
+        }
+    }
+
+    /// Computes the tighter ceiling for one stage: `min(stage.max_*, remaining workflow budget)`.
+    pub fn remaining_for_stage(workflow: &Workflow, stage: &Stage, accumulated: &Usage) -> Self {
+        let wf_rem_turns = workflow
+            .max_turns
+            .map(|w| w.saturating_sub(accumulated.turns.unwrap_or(0)));
+        let wf_rem_tokens = workflow
+            .max_tokens
+            .map(|w| w.saturating_sub(usage_tokens(accumulated)));
+        let wf_rem_cost = workflow
+            .max_cost_usd
+            .map(|w| (w - accumulated.cost_usd.unwrap_or(0.0)).max(0.0));
+
+        let min_u64 = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        };
+        let min_f64 = |a: Option<f64>, b: Option<f64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        };
+
+        Self {
+            max_turns: min_u64(stage.max_turns, wf_rem_turns),
+            max_tokens: min_u64(stage.max_tokens, wf_rem_tokens),
+            max_cost_usd: min_f64(stage.max_cost_usd, wf_rem_cost),
+        }
+    }
+
+    /// Pre-stage workflow check: returns a reason when accumulated usage already reached (`>=`)
+    /// any workflow-level ceiling.
+    pub fn exhausted_pre_stage_reason(&self, accumulated: &Usage) -> Option<String> {
+        if let Some(max_turns) = self.max_turns {
+            let turns = accumulated.turns.unwrap_or(0);
+            if turns >= max_turns {
+                return Some(format!(
+                    "limite de turnos do workflow atingido ({turns}/{max_turns})"
+                ));
+            }
+        }
+        if let Some(max_tokens) = self.max_tokens {
+            let tokens = usage_tokens(accumulated);
+            if tokens >= max_tokens {
+                return Some(format!(
+                    "limite de tokens do workflow atingido ({tokens}/{max_tokens})"
+                ));
+            }
+        }
+        if let Some(max_cost) = self.max_cost_usd {
+            if let Some(cost) = accumulated.cost_usd {
+                if cost + COST_EPSILON >= max_cost {
+                    return Some(format!(
+                        "limite de custo do workflow atingido (${cost:.4}/${max_cost:.4})"
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// Mid-turn / post-stage check: returns a reason when `usage` strictly exceeds (`>`) any
+    /// configured limit.
+    pub fn exceeded_reason(&self, usage: &Usage) -> Option<String> {
+        if let Some(max_turns) = self.max_turns {
+            let turns = usage.turns.unwrap_or(0);
+            if turns > max_turns {
+                return Some(format!("limite de turnos excedido ({turns} > {max_turns})"));
+            }
+        }
+        if let Some(max_tokens) = self.max_tokens {
+            let tokens = usage_tokens(usage);
+            if tokens > max_tokens {
+                return Some(format!(
+                    "limite de tokens excedido ({tokens} > {max_tokens})"
+                ));
+            }
+        }
+        if let Some(max_cost) = self.max_cost_usd {
+            if let Some(cost) = usage.cost_usd {
+                if cost > max_cost + COST_EPSILON {
+                    return Some(format!(
+                        "limite de custo excedido (${cost:.4} > ${max_cost:.4})"
+                    ));
+                }
+            }
+        }
+        None
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InteractiveProtocol {
@@ -2329,5 +2460,62 @@ mod tests {
         // Child must be reaped (no live process and no zombie left behind).
         let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
         assert!(!alive, "child pid {pid} leaked after cancel");
+    }
+
+    #[test]
+    fn stage_budget_limits_checks_turns_tokens_excluding_cache_and_cost_usd() {
+        let limits = StageBudgetLimits {
+            max_turns: Some(3),
+            max_tokens: Some(1_000),
+            max_cost_usd: Some(0.50),
+        };
+        // Cache read tokens must NOT count toward max_tokens.
+        let ok = Usage {
+            turns: Some(3),
+            input_tokens: Some(600),
+            output_tokens: Some(400),
+            cache_read_tokens: Some(50_000),
+            cost_usd: Some(0.50),
+        };
+        assert_eq!(limits.exceeded_reason(&ok), None);
+        assert!(limits.exhausted_pre_stage_reason(&ok).is_some());
+
+        let over_turns = Usage {
+            turns: Some(4),
+            ..ok.clone()
+        };
+        assert!(limits
+            .exceeded_reason(&over_turns)
+            .unwrap()
+            .contains("turnos"));
+
+        let over_tokens = Usage {
+            input_tokens: Some(601),
+            ..ok.clone()
+        };
+        assert!(limits
+            .exceeded_reason(&over_tokens)
+            .unwrap()
+            .contains("tokens"));
+
+        let over_cost = Usage {
+            cost_usd: Some(0.51),
+            ..ok.clone()
+        };
+        assert!(limits
+            .exceeded_reason(&over_cost)
+            .unwrap()
+            .contains("custo"));
+
+        // Missing cost_usd (e.g. agy) does not trigger max_cost_usd.
+        let no_cost = Usage {
+            turns: Some(1),
+            input_tokens: Some(10),
+            output_tokens: Some(10),
+            cache_read_tokens: None,
+            cost_usd: None,
+        };
+        assert_eq!(limits.exceeded_reason(&no_cost), None);
+        assert_eq!(limits.exhausted_pre_stage_reason(&no_cost), None);
     }
 }

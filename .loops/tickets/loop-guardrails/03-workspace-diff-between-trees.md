@@ -1,7 +1,7 @@
 ---
 id: "03"
 title: "Workspace::diff_between_trees com filtro de ruído para cycle.diff"
-status: ready
+status: done
 blocked_by: []
 files: ["src/loops/workspace.rs"]
 loop: worker-reviewer

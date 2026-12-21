@@ -553,6 +553,7 @@ mod tests {
             routing_notices: Vec::new(),
             rework: Default::default(),
             scope_violation: None,
+            rejected_trees: Vec::new(),
         }
     }
 

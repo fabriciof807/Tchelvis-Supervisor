@@ -312,8 +312,14 @@ if is_diff_only:
     result_text = f"Notes\n\n{summary}\nCONFIDENCE: HIGH\nVERDICT: {verdict}\n"
 elif writes_name is None:
     if os.environ.get("LOOP_TEST_EDIT_WORKSPACE", "1") == "1":
-        (cwd / "agent_work.txt").write_text("implemented by fake worker\n")
+        work_file = cwd / "agent_work.txt"
+        prev = work_file.read_text() if work_file.is_file() else ""
+        work_file.write_text(prev + "implemented by fake worker\n")
 else:
+    if os.environ.get("LOOP_TEST_EDIT_WORKSPACE", "1") == "1" and "pode editar os arquivos do workspace" in prompt:
+        work_file = cwd / "agent_work.txt"
+        prev = work_file.read_text() if work_file.is_file() else ""
+        work_file.write_text(prev + "implemented by fake worker\n")
     verdict = os.environ.get("LOOP_TEST_GATE_VERDICT", "PASS")
     summary = "Everything verified cleanly"
     if os.environ.get("LOOP_TEST_ESCAPE_ANSI") == "1":

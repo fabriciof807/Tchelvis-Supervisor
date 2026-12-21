@@ -63,6 +63,8 @@ pub fn failure_kind_for_execution(
         "STALLED" => return Some(FailureKind::Stalled),
         "TIMEOUT" | "MAX_DURATION" => return Some(FailureKind::ModelTimeout),
         "RETRY" | "MALFORMED_VERDICT" => return Some(FailureKind::ReviewRejected),
+        "NO_PROGRESS" => return Some(FailureKind::NoProgress),
+        "BUDGET_EXCEEDED" => return Some(FailureKind::BudgetExceeded),
         _ => {}
     }
     if let Some(kind) = run_failure_kind {
@@ -72,18 +74,7 @@ pub fn failure_kind_for_execution(
 }
 
 fn failure_kind_from_db(raw: Option<&str>) -> Option<FailureKind> {
-    let raw = raw?;
-    Some(match raw {
-        "tool_timeout" => FailureKind::ToolTimeout,
-        "model_timeout" => FailureKind::ModelTimeout,
-        "stalled" => FailureKind::Stalled,
-        "scope_violation" => FailureKind::ScopeViolation,
-        "gate_failed" => FailureKind::GateFailed,
-        "review_rejected" => FailureKind::ReviewRejected,
-        "infra" => FailureKind::Infra,
-        "cancelled" => FailureKind::Cancelled,
-        _ => return None,
-    })
+    raw.and_then(FailureKind::from_db_str)
 }
 
 fn is_success(record: &StageExecutionHistoryRecord) -> bool {
@@ -92,7 +83,7 @@ fn is_success(record: &StageExecutionHistoryRecord) -> bool {
 
 /// Counts consecutive non-infra/non-cancelled failures for one `(stage, provider, model)`.
 /// Rows are expected newest first; a success resets the streak and rows older than the window
-/// stop the walk. Infra/cancelled rows are ignored entirely.
+/// stop the walk. Infra/cancelled/budget rows are ignored entirely.
 fn consecutive_non_infra_failures(records: &[&StageExecutionHistoryRecord], cutoff_ms: i64) -> u32 {
     let mut count = 0u32;
     for rec in records {
@@ -107,11 +98,13 @@ fn consecutive_non_infra_failures(records: &[&StageExecutionHistoryRecord], cuto
             break;
         }
         match failure_kind_from_db(rec.failure_kind.as_deref()) {
-            Some(FailureKind::Infra | FailureKind::Cancelled) => continue,
+            Some(FailureKind::Infra | FailureKind::Cancelled | FailureKind::BudgetExceeded) => {
+                continue
+            }
             Some(_) => count = count.saturating_add(1),
             None => {
                 // Legacy rows have no `failure_kind`; only outcomes clearly outside infra count.
-                if rec.outcome == "CANCELLED" {
+                if matches!(rec.outcome.as_str(), "CANCELLED" | "BUDGET_EXCEEDED") {
                     continue;
                 }
                 count = count.saturating_add(1);
@@ -659,5 +652,135 @@ on_retry = "implement"
         let notices = apply_auto_demote(&mut wf, &policy(), &store, "/repo", now).unwrap();
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].consecutive_failures, 3);
+    }
+
+    #[test]
+    fn no_progress_counts_for_auto_demote_while_budget_exceeded_is_ignored() {
+        let mut no_prog = Execution {
+            cycle: 1,
+            stage_id: "implement".to_string(),
+            role: "worker".to_string(),
+            provider: Some(crate::loops::workflow::Provider::Claude),
+            model: Some("sonnet".to_string()),
+            model_source: None,
+            command: None,
+            fallback_from: None,
+            escalated_from_cycle: None,
+            started_at_ms: 1,
+            finished_at_ms: Some(2),
+            duration_ms: 1,
+            usage: Default::default(),
+            verdict: None,
+            outcome: "NO_PROGRESS".to_string(),
+            error: None,
+            log_file: None,
+            stop: None,
+            tool_silence: None,
+            tool_extensions: None,
+            confidence: None,
+            gate_retry: None,
+        };
+        assert_eq!(
+            failure_kind_for_execution(&no_prog, None),
+            Some(FailureKind::NoProgress)
+        );
+        no_prog.outcome = "BUDGET_EXCEEDED".to_string();
+        assert_eq!(
+            failure_kind_for_execution(&no_prog, None),
+            Some(FailureKind::BudgetExceeded)
+        );
+
+        let store = OrchStore::open_in_memory().unwrap();
+        let now = 50_000_000i64;
+        let mut history = LoopRunHistoryRecord::empty("run-guardrails");
+        history.project_root = Some("/repo".to_string());
+        history.workflow = "wf".to_string();
+        history.status = "ESCALATE".to_string();
+        history.duration_ms = 1_000;
+        history.current_cycle = 3;
+        store.record_loop_run_history(&history).unwrap();
+        let mut wf = workflow(r#"fallback = ["claude:opus"]"#);
+        let rows: Vec<LoopStageExecutionRecord> = [
+            (now - 1_000, "NO_PROGRESS", Some("no_progress")),
+            (now - 2_000, "BUDGET_EXCEEDED", Some("budget_exceeded")),
+            (now - 3_000, "BUDGET_EXCEEDED", None), // legacy row without failure_kind
+            (now - 4_000, "NO_PROGRESS", Some("no_progress")),
+            (now - 5_000, "NO_PROGRESS", Some("no_progress")),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(seq, (at, outcome, kind))| LoopStageExecutionRecord {
+            run_id: "run-guardrails".to_string(),
+            seq: seq as i64,
+            cycle: 1,
+            gate_retry: None,
+            stage_id: "implement".to_string(),
+            role: "worker".to_string(),
+            provider: Some("claude".to_string()),
+            model: Some("sonnet".to_string()),
+            outcome: (*outcome).to_string(),
+            verdict: None,
+            stop_kind: None,
+            failure_kind: kind.map(str::to_string),
+            fallback_from: None,
+            escalated_from_cycle: None,
+            turns: None,
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cost_usd: Some(0.01),
+            duration_ms: 100,
+            started_at_ms: at - 100,
+            finished_at_ms: Some(*at),
+        })
+        .collect();
+        store
+            .replace_loop_stage_executions("run-guardrails", &rows)
+            .unwrap();
+        let notices = apply_auto_demote(&mut wf, &policy(), &store, "/repo", now).unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].consecutive_failures, 3);
+
+        // Only BUDGET_EXCEEDED rows must never trigger auto_demote.
+        let mut wf2 = workflow(r#"fallback = ["claude:opus"]"#);
+        let budget_only: Vec<LoopStageExecutionRecord> = (0..4)
+            .map(|seq| LoopStageExecutionRecord {
+                run_id: "run-budget-only".to_string(),
+                seq,
+                cycle: 1,
+                gate_retry: None,
+                stage_id: "implement".to_string(),
+                role: "worker".to_string(),
+                provider: Some("claude".to_string()),
+                model: Some("sonnet".to_string()),
+                outcome: "BUDGET_EXCEEDED".to_string(),
+                verdict: None,
+                stop_kind: None,
+                failure_kind: Some("budget_exceeded".to_string()),
+                fallback_from: None,
+                escalated_from_cycle: None,
+                turns: None,
+                input_tokens: None,
+                output_tokens: None,
+                cache_read_tokens: None,
+                cost_usd: Some(0.50),
+                duration_ms: 100,
+                started_at_ms: now - (seq + 1) * 1_000,
+                finished_at_ms: Some(now - seq * 1_000),
+            })
+            .collect();
+        let store2 = OrchStore::open_in_memory().unwrap();
+        let mut history2 = LoopRunHistoryRecord::empty("run-budget-only");
+        history2.project_root = Some("/repo".to_string());
+        history2.workflow = "wf".to_string();
+        history2.status = "ESCALATE".to_string();
+        history2.duration_ms = 1_000;
+        history2.current_cycle = 1;
+        store2.record_loop_run_history(&history2).unwrap();
+        store2
+            .replace_loop_stage_executions("run-budget-only", &budget_only)
+            .unwrap();
+        let notices2 = apply_auto_demote(&mut wf2, &policy(), &store2, "/repo", now).unwrap();
+        assert!(notices2.is_empty(), "{notices2:?}");
     }
 }

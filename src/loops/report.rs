@@ -1063,6 +1063,7 @@ mod tests {
             routing_notices: Vec::new(),
             rework: Default::default(),
             scope_violation: None,
+            rejected_trees: Vec::new(),
         };
 
         let md = render_report(&state, tmp.path());
@@ -1137,6 +1138,7 @@ mod tests {
             routing_notices: Vec::new(),
             rework: Default::default(),
             scope_violation: None,
+            rejected_trees: Vec::new(),
         };
         let md = render_report_with_secrets(&state, tmp.path(), &[secret]);
         assert!(!md.contains(secret), "secret leaked in report:\n{md}");
@@ -1270,6 +1272,7 @@ mod tests {
             routing_notices: Vec::new(),
             rework: Default::default(),
             scope_violation: None,
+            rejected_trees: Vec::new(),
         }
     }
 
@@ -1555,6 +1558,20 @@ mod tests {
         assert!(
             md.contains("- **Tipo de falha (`failure_kind`):** `review_rejected`"),
             "{md}"
+        );
+
+        state.failure_kind = Some(FailureKind::NoProgress);
+        let md_no_prog = render_report(&state, tmp.path());
+        assert!(
+            md_no_prog.contains("- **Tipo de falha (`failure_kind`):** `no_progress`"),
+            "{md_no_prog}"
+        );
+
+        state.failure_kind = Some(FailureKind::BudgetExceeded);
+        let md_budget = render_report(&state, tmp.path());
+        assert!(
+            md_budget.contains("- **Tipo de falha (`failure_kind`):** `budget_exceeded`"),
+            "{md_budget}"
         );
     }
 

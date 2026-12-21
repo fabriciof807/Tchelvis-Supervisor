@@ -72,6 +72,8 @@ pub enum FailureKind {
     ScopeViolation,
     GateFailed,
     ReviewRejected,
+    NoProgress,
+    BudgetExceeded,
     Infra,
     Cancelled,
 }
@@ -85,8 +87,26 @@ impl FailureKind {
             Self::ScopeViolation => "scope_violation",
             Self::GateFailed => "gate_failed",
             Self::ReviewRejected => "review_rejected",
+            Self::NoProgress => "no_progress",
+            Self::BudgetExceeded => "budget_exceeded",
             Self::Infra => "infra",
             Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Option<Self> {
+        match raw {
+            "tool_timeout" => Some(Self::ToolTimeout),
+            "model_timeout" => Some(Self::ModelTimeout),
+            "stalled" => Some(Self::Stalled),
+            "scope_violation" => Some(Self::ScopeViolation),
+            "gate_failed" => Some(Self::GateFailed),
+            "review_rejected" => Some(Self::ReviewRejected),
+            "no_progress" => Some(Self::NoProgress),
+            "budget_exceeded" => Some(Self::BudgetExceeded),
+            "infra" => Some(Self::Infra),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
         }
     }
 
@@ -513,6 +533,9 @@ pub struct RunState {
     /// Actionable detail for a `scope_violation`; absent for every other failure kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_violation: Option<ScopeViolationDetail>,
+    /// Deduplicated git tree hashes rejected by a failed gate or `VERDICT: RETRY`, carried across `loop resume`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_trees: Vec<String>,
 }
 
 /// Deserialization mirror of [`RunState`], so a legacy `DISK_LOW` status can normalize
@@ -565,6 +588,8 @@ struct RunStateRaw {
     rework: ReworkMetrics,
     #[serde(default)]
     scope_violation: Option<ScopeViolationDetail>,
+    #[serde(default)]
+    rejected_trees: Vec<String>,
 }
 
 impl From<RunStateRaw> for RunState {
@@ -598,6 +623,7 @@ impl From<RunStateRaw> for RunState {
             routing_notices: raw.routing_notices,
             rework: raw.rework,
             scope_violation: raw.scope_violation,
+            rejected_trees: raw.rejected_trees,
         };
         if state.status == RunStatus::Paused && state.failure_kind.is_none() {
             state.failure_kind = Some(FailureKind::Infra);
@@ -1076,6 +1102,7 @@ mod tests {
             routing_notices: Vec::new(),
             rework: ReworkMetrics::default(),
             scope_violation: None,
+            rejected_trees: Vec::new(),
         }
     }
 
@@ -2158,5 +2185,29 @@ mod tests {
             after_last_output: true,
         });
         assert!(stop.has_open_tool(), "a late process hints at a tool");
+    }
+
+    #[test]
+    fn failure_kind_no_progress_and_budget_exceeded_roundtrip_and_from_db_str() {
+        for (kind, expected) in [
+            (FailureKind::NoProgress, "no_progress"),
+            (FailureKind::BudgetExceeded, "budget_exceeded"),
+            (FailureKind::ToolTimeout, "tool_timeout"),
+            (FailureKind::ModelTimeout, "model_timeout"),
+            (FailureKind::Stalled, "stalled"),
+            (FailureKind::ScopeViolation, "scope_violation"),
+            (FailureKind::GateFailed, "gate_failed"),
+            (FailureKind::ReviewRejected, "review_rejected"),
+            (FailureKind::Infra, "infra"),
+            (FailureKind::Cancelled, "cancelled"),
+        ] {
+            assert_eq!(kind.as_str(), expected);
+            assert_eq!(FailureKind::from_db_str(expected), Some(kind));
+            let json = serde_json::to_string(&kind).unwrap();
+            assert_eq!(json, format!("\"{expected}\""));
+            let back: FailureKind = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, kind);
+        }
+        assert_eq!(FailureKind::from_db_str("unknown"), None);
     }
 }

@@ -1,7 +1,7 @@
 ---
 id: "06"
 title: "Integração E2E, docs (README/ROADMAP/DECISIONS) e suíte completa"
-status: ready
+status: done
 kind: integration
 blocked_by: ["05"]
 files: ["src/loops/**/*.rs", "tests/**/*.rs", "README.md", "ROADMAP.md", "CHANGELOG.md", "docs/DECISIONS.md"]

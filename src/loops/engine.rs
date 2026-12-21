@@ -12,7 +12,7 @@ use crate::loops::disk::{check_min_free_disk, DiskSpaceProbe};
 use crate::loops::heavy_queue::{AcquireOutcome, HeavyQueue};
 use crate::loops::infra::{self, InfraPauseSink};
 use crate::loops::interactive::{
-    InteractiveEvent, InteractiveIo, InteractivePoll, InteractiveSession,
+    InteractiveEvent, InteractiveIo, InteractivePoll, InteractiveSession, StageBudgetLimits,
 };
 use crate::loops::models::ModelSource;
 use crate::loops::preflight::{ProbeRecord, ProbeTempDir};
@@ -94,6 +94,7 @@ pub enum StageOutcome {
     Signaled(i32),
     TimedOut,
     Stalled,
+    BudgetExceeded,
     Cancelled,
     Error,
 }
@@ -193,6 +194,7 @@ pub struct StageRequest<'a> {
     pub log_path: &'a Path,
     pub limits: Limits,
     pub tool_stall: Duration,
+    pub budget: StageBudgetLimits,
     pub cancel: &'a AtomicBool,
     pub pulse: &'a dyn Fn(bool),
 }
@@ -705,6 +707,30 @@ impl<'a> ProcessStageRunner<'a> {
                         tracker.record_progress(event_now.saturating_sub(started));
                     }
                     log_interactive_event(&mut log, &event);
+                    if !req.budget.is_empty()
+                        && matches!(
+                            event,
+                            InteractiveEvent::UsageUpdated(_)
+                                | InteractiveEvent::TurnComplete { .. }
+                        )
+                    {
+                        let current_usage = session.usage();
+                        if let Some(reason) = req.budget.exceeded_reason(&current_usage) {
+                            write_interactive_log(
+                                &mut log,
+                                &format!("[interactive] orçamento excedido: {reason}"),
+                            );
+                            let _ = session.cancel();
+                            return StageResult {
+                                outcome: StageOutcome::BudgetExceeded,
+                                usage: current_usage,
+                                error: Some(sanitize_reason(&reason, extra_refs)),
+                                response_text: None,
+                                stop: None,
+                                tool_silence: None,
+                            };
+                        }
+                    }
                     if matches!(event, InteractiveEvent::TurnComplete { .. })
                         && !session.has_active_turn()
                     {
@@ -2154,10 +2180,48 @@ pub struct Engine<W: Workspace, R: StageRunner, C: Clock> {
     infra_pause_sink: Option<Box<dyn InfraPauseSink>>,
     resume_sticky_stages: Vec<String>,
     resume_force_start_stage: bool,
+    resume_rejected_trees: Vec<String>,
+    resume_had_prior_retry: bool,
 }
 
 fn duration_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn add_usage(a: &Usage, b: &Usage) -> Usage {
+    Usage {
+        turns: match (a.turns, b.turns) {
+            (Some(x), Some(y)) => Some(x.saturating_add(y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        },
+        input_tokens: match (a.input_tokens, b.input_tokens) {
+            (Some(x), Some(y)) => Some(x.saturating_add(y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        },
+        output_tokens: match (a.output_tokens, b.output_tokens) {
+            (Some(x), Some(y)) => Some(x.saturating_add(y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        },
+        cache_read_tokens: match (a.cache_read_tokens, b.cache_read_tokens) {
+            (Some(x), Some(y)) => Some(x.saturating_add(y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        },
+        cost_usd: match (a.cost_usd, b.cost_usd) {
+            (Some(x), Some(y)) => Some(x + y),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        },
+    }
+}
+
+fn accumulated_usage(executions: &[Execution]) -> Usage {
+    executions
+        .iter()
+        .fold(Usage::default(), |acc, exec| add_usage(&acc, &exec.usage))
 }
 
 /// Provider behind the last failing stage attempt, used to scope an auth/quota pause latch.
@@ -2606,6 +2670,8 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             infra_pause_sink: None,
             resume_sticky_stages: Vec::new(),
             resume_force_start_stage: false,
+            resume_rejected_trees: Vec::new(),
+            resume_had_prior_retry: false,
         }
     }
 
@@ -2704,6 +2770,18 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
         self
     }
 
+    /// Carries anti-stagnation guardrail state (`rejected_trees` and whether a retry/gate failure
+    /// already occurred) across `loop resume`.
+    pub fn with_resume_guardrails(
+        mut self,
+        rejected_trees: Vec<String>,
+        had_prior_retry: bool,
+    ) -> Self {
+        self.resume_rejected_trees = rejected_trees;
+        self.resume_had_prior_retry = had_prior_retry;
+        self
+    }
+
     pub fn run(mut self) -> RunState {
         let extra_refs: Vec<&str> = self.extra_secrets.iter().map(|s| s.as_str()).collect();
         let extra_secrets = extra_refs.as_slice();
@@ -2740,6 +2818,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             routing_notices: self.config.routing_notices.clone(),
             rework: self.rework,
             scope_violation: None,
+            rejected_trees: self.resume_rejected_trees.clone(),
         };
 
         let shared = Mutex::new(SharedState {
@@ -2966,6 +3045,10 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
             let mut passed_gates: Vec<PassedGate> = Vec::new();
             let mut gate_retries_used: BTreeMap<String, u32> = BTreeMap::new();
             let mut last_gate_failure: BTreeMap<String, String> = BTreeMap::new();
+            let mut rejected_trees: BTreeSet<String> =
+                self.resume_rejected_trees.iter().cloned().collect();
+            let mut had_prior_retry: bool = self.resume_had_prior_retry || self.start_cycle > 1;
+            let mut cycle_start_tree: Option<String> = base_tree.clone();
             let max_dur_ms = self
                 .config
                 .workflow
@@ -3386,6 +3469,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                         stall: Duration::from_millis(autofix_timeout_ms),
                                     },
                                     tool_stall: Duration::from_millis(autofix_timeout_ms),
+                                    budget: StageBudgetLimits::default(),
                                     cancel: &self.config.cancel,
                                     pulse: &pulse,
                                 },
@@ -3665,6 +3749,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                     stall: Duration::from_millis(chk_timeout_ms),
                                 },
                                 tool_stall: Duration::from_millis(chk_timeout_ms),
+                                budget: StageBudgetLimits::default(),
                                 cancel: &self.config.cancel,
                                 pulse: &pulse,
                             },
@@ -3824,7 +3909,9 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                 aborted_gate = true;
                                 break;
                             }
-                            StageOutcome::Ok | StageOutcome::NonZeroExit(_) => {}
+                            StageOutcome::Ok
+                            | StageOutcome::NonZeroExit(_)
+                            | StageOutcome::BudgetExceeded => {}
                         }
 
                         let exit_code = match result.outcome {
@@ -4215,6 +4302,14 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             }
                         }
                     } else {
+                        if let Some(tree) = current_tree.as_deref() {
+                            if rejected_trees.insert(tree.to_string()) {
+                                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.state.rejected_trees =
+                                    rejected_trees.iter().cloned().collect();
+                            }
+                        }
+                        had_prior_retry = true;
                         let failure_sig = check_records
                             .iter()
                             .filter(|r| !r.passed)
@@ -4295,6 +4390,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                 Some(target) if target != "done" => {
                                     gate_retries_used.remove(&stage.id);
                                     current_cycle += 1;
+                                    cycle_start_tree = current_tree.clone();
                                     current_stage_id = target.to_string();
                                     malformed_retried = false;
                                 }
@@ -4328,6 +4424,29 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                     );
                     break;
                 };
+
+                let wf_budget = StageBudgetLimits::from_workflow(&self.config.workflow);
+                let pre_stage_usage = {
+                    let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    accumulated_usage(&guard.state.executions)
+                };
+                if let Some(reason) = wf_budget.exhausted_pre_stage_reason(&pre_stage_usage) {
+                    end_run_with_kind(
+                        RunStatus::Escalate,
+                        FailureKind::BudgetExceeded,
+                        Some(format!(
+                            "orçamento esgotado antes da etapa '{}': {reason}",
+                            stage.id
+                        )),
+                        None,
+                    );
+                    break;
+                }
+                let stage_budget = StageBudgetLimits::remaining_for_stage(
+                    &self.config.workflow,
+                    stage,
+                    &pre_stage_usage,
+                );
 
                 let fallback_key = format!("{}:{}", current_cycle, stage.id);
                 let diff_only_active =
@@ -4363,6 +4482,43 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             end_run(
                                 RunStatus::Error,
                                 Some(format!("falha ao gerar current.diff: {e:#}")),
+                                None,
+                            );
+                            break;
+                        }
+                    }
+                }
+
+                if !stage.diff_only && stage.reads.iter().any(|r| r == "cycle.diff") {
+                    let Some(to_tree) = current_tree.as_deref() else {
+                        end_run(
+                            RunStatus::Error,
+                            Some("árvore atual ausente ao gerar cycle.diff".to_string()),
+                            None,
+                        );
+                        break;
+                    };
+                    let from_tree = cycle_start_tree
+                        .as_deref()
+                        .or(base_tree.as_deref())
+                        .unwrap_or(to_tree);
+                    match self.workspace.diff_between_trees(from_tree, to_tree) {
+                        Ok(diff_text) => {
+                            if let Err(e) =
+                                write_text_file(&self.config.run_dir.join("cycle.diff"), &diff_text)
+                            {
+                                end_run(
+                                    RunStatus::Error,
+                                    Some(format!("falha ao gravar cycle.diff: {e:#}")),
+                                    None,
+                                );
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            end_run(
+                                RunStatus::Error,
+                                Some(format!("falha ao gerar cycle.diff: {e:#}")),
                                 None,
                             );
                             break;
@@ -4669,6 +4825,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             tool_stall: Duration::from_millis(
                                 self.config.workflow.tool_stall_secs.saturating_mul(1000),
                             ),
+                            budget: stage_budget,
                             cancel: &self.config.cancel,
                             pulse: &pulse,
                         },
@@ -4691,7 +4848,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                     stage_finished_now,
                                 );
                             }
-                            StageOutcome::Cancelled => {}
+                            StageOutcome::Cancelled | StageOutcome::BudgetExceeded => {}
                             _ => {
                                 rec.discard(choice.provider, choice.model.as_deref());
                             }
@@ -4909,6 +5066,19 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                 };
 
                 match result.outcome {
+                    StageOutcome::BudgetExceeded => {
+                        let reason = result.error.clone().unwrap_or_else(|| {
+                            format!("orçamento excedido na etapa '{}'", stage.id)
+                        });
+                        push_exec("BUDGET_EXCEEDED", None, Some(reason.clone()));
+                        end_run_with_kind(
+                            RunStatus::Escalate,
+                            FailureKind::BudgetExceeded,
+                            Some(reason),
+                            None,
+                        );
+                        break;
+                    }
                     StageOutcome::Cancelled => {
                         push_exec("CANCELLED", None, result.error);
                         end_run(
@@ -5186,6 +5356,37 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                                     }
                                 }
                             }
+                            if stage.edits {
+                                let no_change_after_retry =
+                                    had_prior_retry && new_tree == prev_tree;
+                                let reverted_to_rejected = rejected_trees.contains(&new_tree);
+                                if no_change_after_retry || reverted_to_rejected {
+                                    update_current_tree(
+                                        &mut current_tree,
+                                        &mut tree_cache,
+                                        new_tree,
+                                    );
+                                    let msg = if reverted_to_rejected && !no_change_after_retry {
+                                        format!(
+                                            "etapa '{}' retornou a uma árvore já rejeitada anteriormente (oscilação sem progresso)",
+                                            stage.id
+                                        )
+                                    } else {
+                                        format!(
+                                            "etapa '{}' (edits=true) não produziu alterações na árvore após RETRY/falha anterior",
+                                            stage.id
+                                        )
+                                    };
+                                    push_exec("NO_PROGRESS", None, Some(msg.clone()));
+                                    end_run_with_kind(
+                                        RunStatus::Escalate,
+                                        FailureKind::NoProgress,
+                                        Some(msg),
+                                        None,
+                                    );
+                                    break;
+                                }
+                            }
                             update_current_tree(&mut current_tree, &mut tree_cache, new_tree);
                         }
                         Err(e) => {
@@ -5196,6 +5397,28 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             break;
                         }
                     }
+                }
+
+                // Post-stage budget check (covers one-shot runners and cumulative workflow limits).
+                let stage_own_budget = StageBudgetLimits::from_stage(stage);
+                let post_stage_total = add_usage(&pre_stage_usage, &result.usage);
+                let budget_violation = stage_own_budget
+                    .exceeded_reason(&result.usage)
+                    .map(|r| format!("etapa '{}': {r}", stage.id))
+                    .or_else(|| {
+                        wf_budget
+                            .exceeded_reason(&post_stage_total)
+                            .map(|r| format!("workflow após etapa '{}': {r}", stage.id))
+                    });
+                if let Some(reason) = budget_violation {
+                    push_exec("BUDGET_EXCEEDED", None, Some(reason.clone()));
+                    end_run_with_kind(
+                        RunStatus::Escalate,
+                        FailureKind::BudgetExceeded,
+                        Some(reason),
+                        None,
+                    );
+                    break;
                 }
 
                 if stage.verdict_gate {
@@ -5259,6 +5482,15 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             }
                         }
                         Some(crate::loops::verdict::Verdict::Retry) => {
+                            if let Some(tree) = current_tree.as_deref() {
+                                if rejected_trees.insert(tree.to_string()) {
+                                    let mut guard =
+                                        shared.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard.state.rejected_trees =
+                                        rejected_trees.iter().cloned().collect();
+                                }
+                            }
+                            had_prior_retry = true;
                             push_exec("RETRY", Some(crate::loops::verdict::Verdict::Retry), None);
                             let sum = summary_line(output_text);
                             sticky_stages.insert(stage.id.clone());
@@ -5280,6 +5512,7 @@ impl<W: Workspace, R: StageRunner, C: Clock> Engine<W, R, C> {
                             match stage.on_retry.as_deref() {
                                 Some(target) if target != "done" => {
                                     current_cycle += 1;
+                                    cycle_start_tree = current_tree.clone();
                                     current_stage_id = target.to_string();
                                     malformed_retried = false;
                                 }
@@ -5663,6 +5896,10 @@ mod tests {
 
         fn diff(&self, tree: &str) -> Result<String> {
             Ok(format!("diff against {tree}"))
+        }
+
+        fn diff_between_trees(&self, from_tree: &str, to_tree: &str) -> Result<String> {
+            Ok(format!("diff {from_tree}..{to_tree}"))
         }
 
         fn changed_files(&self, _tree: &str) -> Result<Vec<String>> {
@@ -6630,6 +6867,7 @@ on_retry = "implement"
                 "Critic ciclo 1\nVERDICT: RETRY\n"
             );
             assert!(req.prompt.contains("review.md"));
+            fs::write(req.workspace.join("work.txt"), "cycle 2").unwrap();
             StageResult::default()
         });
         runner.push(|req| {
@@ -7500,6 +7738,7 @@ on_fail = "gate"
             tool_stall: Duration::from_secs(1200),
             cancel: &cancel,
             pulse: &pulse,
+            budget: StageBudgetLimits::default(),
         });
         result
     }
@@ -7896,6 +8135,7 @@ on_fail = "gate"
             tool_stall: Duration::from_millis(800),
             cancel: &cancel,
             pulse: &pulse,
+            budget: StageBudgetLimits::default(),
         });
 
         assert_eq!(result.outcome, StageOutcome::Stalled);
@@ -8125,6 +8365,7 @@ on_fail = "gate"
                 tool_stall: Duration::from_secs(3_600),
                 cancel: &cancel,
                 pulse: &pulse,
+                budget: StageBudgetLimits::default(),
             });
 
         assert_eq!(result.outcome, StageOutcome::Ok);
@@ -8212,6 +8453,7 @@ on_fail = "gate"
                 tool_stall: Duration::from_secs(200),
                 cancel: &cancel,
                 pulse: &pulse,
+                budget: StageBudgetLimits::default(),
             });
 
         assert_eq!(result.outcome, StageOutcome::Stalled);
@@ -8280,6 +8522,7 @@ on_fail = "gate"
                 tool_stall: Duration::from_secs(200),
                 cancel: &cancel,
                 pulse: &pulse,
+                budget: StageBudgetLimits::default(),
             });
 
         assert_eq!(result.outcome, StageOutcome::Stalled);
@@ -8373,6 +8616,7 @@ on_fail = "gate"
                     tool_stall: Duration::from_secs(3_600),
                     cancel: &cancel,
                     pulse: &pulse,
+                    budget: StageBudgetLimits::default(),
                 },
                 Some(&mut budget),
             );
@@ -8642,7 +8886,10 @@ on_fail = "implement"
         .unwrap();
 
         let mut runner = ScriptedRunner::new();
-        runner.push(|_| ok_result());
+        runner.push(|req| {
+            fs::write(req.workspace.join("work.txt"), "attempt 1").unwrap();
+            ok_result()
+        });
         runner.push(|req| {
             fs::write(req.log_path, "fail 1\n").unwrap();
             StageResult {
@@ -8650,7 +8897,10 @@ on_fail = "implement"
                 ..StageResult::default()
             }
         });
-        runner.push(|_| ok_result());
+        runner.push(|req| {
+            fs::write(req.workspace.join("work.txt"), "attempt 2").unwrap();
+            ok_result()
+        });
         runner.push(|req| {
             fs::write(
                 req.log_path,
@@ -9251,6 +9501,7 @@ on_retry = "implement"
         // Cycle 2 implement: skips claude, calls agy directly!
         runner.push(|req| {
             assert_eq!(req.choice.as_ref().unwrap().provider, Provider::Agy);
+            fs::write(req.workspace.join("work.txt"), "cycle 2").unwrap();
             ok_result()
         });
         // Cycle 2 review: PASS
@@ -9335,6 +9586,7 @@ on_retry = "implement"
                 req.choice.as_ref().unwrap().display(),
                 "pi:openrouter/x".to_string()
             );
+            fs::write(req.workspace.join("work.txt"), "cycle 2").unwrap();
             ok_result()
         });
         runner.push(|req| {
@@ -9347,6 +9599,7 @@ on_retry = "implement"
                 req.choice.as_ref().unwrap().display(),
                 "claude:claude-sonnet-5-5".to_string()
             );
+            fs::write(req.workspace.join("work.txt"), "cycle 3").unwrap();
             ok_result()
         });
         runner.push(|req| {
@@ -9401,13 +9654,17 @@ on_retry = "implement"
         .unwrap();
 
         let mut runner = ScriptedRunner::new();
-        for (expected, verdict) in [
+        for (idx, (expected, verdict)) in [
             ("claude:haiku", "RETRY"),
             ("agy:gemini-4-hydrogen-medium", "RETRY"),
             ("claude:claude-sonnet-5-5", "PASS"),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             runner.push(move |req| {
                 assert_eq!(req.choice.as_ref().unwrap().display(), expected);
+                fs::write(req.workspace.join("work.txt"), format!("cycle {idx}")).unwrap();
                 ok_result()
             });
             runner.push(move |req| {
@@ -9668,6 +9925,7 @@ on_fail = "implement"
         runner.push(|req| {
             assert_eq!(req.cycle, 1);
             assert_eq!(req.choice.as_ref().unwrap().display(), "claude:haiku");
+            fs::write(req.workspace.join("work.txt"), "retry 1").unwrap();
             ok_result()
         });
         // Gate fail #2 -> gate_retry = Some(2), cycle stays 1
@@ -9682,6 +9940,7 @@ on_fail = "implement"
         runner.push(|req| {
             assert_eq!(req.cycle, 1);
             assert_eq!(req.choice.as_ref().unwrap().display(), "claude:haiku");
+            fs::write(req.workspace.join("work.txt"), "retry 2").unwrap();
             ok_result()
         });
         // Gate fail #3 -> retries exhausted -> increments cycle to 2, gate_retry = None
@@ -9696,6 +9955,7 @@ on_fail = "implement"
         runner.push(|req| {
             assert_eq!(req.cycle, 2);
             assert_eq!(req.choice.as_ref().unwrap().display(), "claude:sonnet");
+            fs::write(req.workspace.join("work.txt"), "cycle 2").unwrap();
             ok_result()
         });
         // Gate passes -> resets counter and finishes
@@ -11567,5 +11827,461 @@ on_retry = "implement"
             assert_eq!(state.executions[0].stage_id, "critic");
             assert_eq!(state.executions[0].outcome, "PASS");
         }
+    }
+
+    #[test]
+    fn no_progress_triggers_after_retry_when_worker_makes_no_edits() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let mut runner = ScriptedRunner::new();
+
+        // Cycle 1: worker edits file, reviewer rejects with RETRY.
+        runner.push(|req| {
+            fs::write(req.workspace.join("a.rs"), "v1").unwrap();
+            StageResult::default()
+        });
+        runner.push(|req| {
+            write_out(req.workspace, "review.md", "ok");
+            StageResult::default()
+        });
+        runner.push(|req| {
+            write_out(req.workspace, "critic.md", "fix it\nVERDICT: RETRY\n");
+            StageResult::default()
+        });
+        // Cycle 2: worker makes NO edits -> must escalate with FailureKind::NoProgress.
+        runner.push(|_| StageResult::default());
+
+        let state = Engine::new(
+            make_config(&tmp, wrc_workflow(3)),
+            ws,
+            runner,
+            FakeClock::new(),
+        )
+        .run();
+        assert_eq!(state.status, RunStatus::Escalate);
+        assert_eq!(state.failure_kind, Some(FailureKind::NoProgress));
+        assert_eq!(state.executions.last().unwrap().outcome, "NO_PROGRESS");
+        assert!(!state.rejected_trees.is_empty());
+    }
+
+    #[test]
+    fn no_progress_triggers_on_tree_oscillation_and_across_resume() {
+        // Case A: A -> B -> A oscillation within a single run.
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = FakeWorkspace::new(tmp.path().join("ws"));
+            let mut runner = ScriptedRunner::new();
+
+            // Cycle 1: state A -> RETRY
+            runner.push(|req| {
+                fs::write(req.workspace.join("a.rs"), "state-A").unwrap();
+                StageResult::default()
+            });
+            runner.push(|req| {
+                write_out(req.workspace, "review.md", "r1");
+                StageResult::default()
+            });
+            runner.push(|req| {
+                write_out(req.workspace, "critic.md", "bad A\nVERDICT: RETRY\n");
+                StageResult::default()
+            });
+            // Cycle 2: state B -> RETRY
+            runner.push(|req| {
+                fs::write(req.workspace.join("a.rs"), "state-B").unwrap();
+                StageResult::default()
+            });
+            runner.push(|req| {
+                write_out(req.workspace, "review.md", "r2");
+                StageResult::default()
+            });
+            runner.push(|req| {
+                write_out(req.workspace, "critic.md", "bad B\nVERDICT: RETRY\n");
+                StageResult::default()
+            });
+            // Cycle 3: reverts to state A -> oscillation NO_PROGRESS!
+            runner.push(|req| {
+                fs::write(req.workspace.join("a.rs"), "state-A").unwrap();
+                StageResult::default()
+            });
+
+            let state = Engine::new(
+                make_config(&tmp, wrc_workflow(4)),
+                ws,
+                runner,
+                FakeClock::new(),
+            )
+            .run();
+            assert_eq!(state.status, RunStatus::Escalate);
+            assert_eq!(state.failure_kind, Some(FailureKind::NoProgress));
+            assert_eq!(state.executions.last().unwrap().outcome, "NO_PROGRESS");
+            assert!(
+                state.reason.as_deref().unwrap_or("").contains("rejeitada"),
+                "{:?}",
+                state.reason
+            );
+            assert_eq!(state.rejected_trees.len(), 2);
+
+            // Case B: resumed run inherits rejected_trees and catches revert to state A.
+            let tmp2 = TempDir::new().unwrap();
+            let ws2_dir = tmp2.path().join("ws");
+            fs::create_dir_all(&ws2_dir).unwrap();
+            fs::write(ws2_dir.join("a.rs"), "state-B").unwrap();
+            let ws2 = FakeWorkspace::new(ws2_dir);
+            let mut runner2 = ScriptedRunner::new();
+            runner2.push(|req| {
+                fs::write(req.workspace.join("a.rs"), "state-A").unwrap();
+                StageResult::default()
+            });
+
+            let resumed = Engine::new(
+                make_config(&tmp2, wrc_workflow(5)),
+                ws2,
+                runner2,
+                FakeClock::new(),
+            )
+            .with_resume(
+                3,
+                Some("implement".to_string()),
+                "parent-run".to_string(),
+                None,
+            )
+            .with_resume_guardrails(state.rejected_trees.clone(), true)
+            .run();
+            assert_eq!(resumed.status, RunStatus::Escalate);
+            assert_eq!(resumed.failure_kind, Some(FailureKind::NoProgress));
+            assert_eq!(resumed.executions.last().unwrap().outcome, "NO_PROGRESS");
+        }
+    }
+
+    #[test]
+    fn cycle_diff_delivers_only_current_cycle_changes_to_tools_stage() {
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let wf = parse_workflow(
+            r#"
+name = "cycle-diff-test"
+max_cycles = 2
+stage_timeout_secs = 60
+stall_secs = 15
+max_duration_secs = 300
+
+[[stages]]
+id = "implement"
+role = "worker"
+edits = true
+reads = ["input.md"]
+next = "review"
+
+[[stages]]
+id = "review"
+role = "reviewer"
+reads = ["input.md", "current.diff", "cycle.diff"]
+writes = "review.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
+"#,
+            &base_defaults(),
+        )
+        .unwrap();
+
+        let captured_cycle_diffs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut runner = ScriptedRunner::new();
+
+        // Cycle 1: worker writes v1 -> review reads cycle.diff (base..v1) and returns RETRY.
+        runner.push(|req| {
+            fs::write(req.workspace.join("f.rs"), "v1").unwrap();
+            StageResult::default()
+        });
+        let c1 = Arc::clone(&captured_cycle_diffs);
+        runner.push(move |req| {
+            let content = fs::read_to_string(
+                req.workspace
+                    .join(EXCHANGE_DIR)
+                    .join(IN_DIR)
+                    .join("cycle.diff"),
+            )
+            .expect("cycle.diff should be present in cycle 1");
+            c1.lock().unwrap().push(content);
+            write_out(req.workspace, "review.md", "try again\nVERDICT: RETRY\n");
+            StageResult::default()
+        });
+
+        // Cycle 2: worker writes v2 -> review reads cycle.diff (v1..v2) and returns PASS.
+        runner.push(|req| {
+            fs::write(req.workspace.join("f.rs"), "v2").unwrap();
+            StageResult::default()
+        });
+        let c2 = Arc::clone(&captured_cycle_diffs);
+        runner.push(move |req| {
+            let content = fs::read_to_string(
+                req.workspace
+                    .join(EXCHANGE_DIR)
+                    .join(IN_DIR)
+                    .join("cycle.diff"),
+            )
+            .expect("cycle.diff should be present in cycle 2");
+            c2.lock().unwrap().push(content);
+            write_out(req.workspace, "review.md", "looks good\nVERDICT: PASS\n");
+            StageResult::default()
+        });
+
+        let state = Engine::new(make_config(&tmp, wf), ws, runner, FakeClock::new()).run();
+        assert_eq!(state.status, RunStatus::Pass, "{:?}", state.reason);
+        let diffs = captured_cycle_diffs.lock().unwrap();
+        assert_eq!(diffs.len(), 2);
+        // Cycle 1 diff starts from base (empty tree) to v1.
+        assert!(diffs[0].contains("f.rs=v1"), "cycle 1 diff: {}", diffs[0]);
+        // Cycle 2 diff starts from v1 to v2 (not base).
+        assert!(
+            diffs[1].contains("f.rs=v1;..") && diffs[1].contains("f.rs=v2"),
+            "cycle 2 diff should be v1..v2, got: {}",
+            diffs[1]
+        );
+    }
+
+    #[test]
+    fn budget_pre_stage_and_post_stage_oneshot_escalate_with_budget_exceeded() {
+        // Case A: stage-level max_tokens exceeded post-stage in one-shot mode.
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = FakeWorkspace::new(tmp.path().join("ws"));
+            let wf = parse_workflow(
+                r#"
+name = "stage-budget"
+max_cycles = 2
+stage_timeout_secs = 60
+stall_secs = 15
+max_duration_secs = 300
+
+[[stages]]
+id = "implement"
+role = "worker"
+edits = true
+max_tokens = 100
+next = "gate"
+
+[[stages]]
+id = "gate"
+command = "true"
+on_pass = "done"
+on_fail = "implement"
+"#,
+                &base_defaults(),
+            )
+            .unwrap();
+            let mut runner = ScriptedRunner::new();
+            runner.push(|req| {
+                fs::write(req.workspace.join("a.rs"), "v1").unwrap();
+                StageResult {
+                    outcome: StageOutcome::Ok,
+                    usage: Usage {
+                        turns: Some(1),
+                        input_tokens: Some(80),
+                        output_tokens: Some(30),
+                        cache_read_tokens: Some(10_000),
+                        cost_usd: Some(0.01),
+                    },
+                    ..StageResult::default()
+                }
+            });
+            let state = Engine::new(make_config(&tmp, wf), ws, runner, FakeClock::new()).run();
+            assert_eq!(state.status, RunStatus::Escalate);
+            assert_eq!(state.failure_kind, Some(FailureKind::BudgetExceeded));
+            assert_eq!(state.executions.last().unwrap().outcome, "BUDGET_EXCEEDED");
+        }
+
+        // Case B: workflow-level max_turns exhausted pre-stage before second stage dispatches.
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = FakeWorkspace::new(tmp.path().join("ws"));
+            let wf = parse_workflow(
+                r#"
+name = "wf-pre-stage-budget"
+max_cycles = 2
+max_turns = 2
+stage_timeout_secs = 60
+stall_secs = 15
+max_duration_secs = 300
+
+[[stages]]
+id = "implement"
+role = "worker"
+edits = true
+next = "review"
+
+[[stages]]
+id = "review"
+role = "reviewer"
+writes = "review.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
+"#,
+                &base_defaults(),
+            )
+            .unwrap();
+            let mut runner = ScriptedRunner::new();
+            // Stage 1 uses exactly 2 turns (equals workflow max_turns=2 -> passes post-stage,
+            // then pre-stage before stage 2 cuts without dispatching review!).
+            runner.push(|req| {
+                fs::write(req.workspace.join("a.rs"), "v1").unwrap();
+                StageResult {
+                    outcome: StageOutcome::Ok,
+                    usage: Usage {
+                        turns: Some(2),
+                        input_tokens: Some(50),
+                        output_tokens: Some(20),
+                        cache_read_tokens: None,
+                        cost_usd: Some(0.05),
+                    },
+                    ..StageResult::default()
+                }
+            });
+            let state = Engine::new(make_config(&tmp, wf), ws, runner, FakeClock::new()).run();
+            assert_eq!(state.status, RunStatus::Escalate);
+            assert_eq!(state.failure_kind, Some(FailureKind::BudgetExceeded));
+            assert_eq!(
+                state.executions.len(),
+                1,
+                "review stage must not have been dispatched"
+            );
+        }
+    }
+
+    #[test]
+    fn budget_interactive_mid_turn_cuts_session_and_escalates() {
+        struct BudgetExceedingSession {
+            cancelled: Arc<AtomicBool>,
+            events: std::collections::VecDeque<InteractiveEvent>,
+            usage: Usage,
+        }
+
+        impl InteractiveIo for BudgetExceedingSession {
+            fn send_message(&mut self, _message: &str) -> Result<()> {
+                Ok(())
+            }
+            fn poll_event(&mut self, _timeout: Duration) -> Result<InteractivePoll> {
+                match self.events.pop_front() {
+                    Some(ev) => {
+                        if let InteractiveEvent::UsageUpdated(ref u) = ev {
+                            self.usage = u.clone();
+                        }
+                        Ok(InteractivePoll::Event(ev))
+                    }
+                    None => Ok(InteractivePoll::Timeout),
+                }
+            }
+            fn child_pid(&self) -> Option<i32> {
+                None
+            }
+            fn has_active_turn(&self) -> bool {
+                true
+            }
+            fn shutdown(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn cancel(&mut self) -> Result<()> {
+                self.cancelled.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn stream_state(&self) -> crate::loops::adapters::StreamState {
+                Default::default()
+            }
+            fn tool_view(&self) -> crate::loops::adapters::ToolView {
+                crate::loops::adapters::ToolView::NoneOpen
+            }
+            fn usage(&self) -> Usage {
+                self.usage.clone()
+            }
+            fn finish(&self) -> crate::loops::adapters::AdapterResult {
+                Default::default()
+            }
+            fn finish_interrupted(&self) -> crate::loops::adapters::StreamState {
+                Default::default()
+            }
+        }
+
+        struct FakeBudgetLauncher {
+            cancelled: Arc<AtomicBool>,
+        }
+
+        impl InteractiveLauncher for FakeBudgetLauncher {
+            fn launch(
+                &mut self,
+                _provider: Provider,
+                _model: Option<&str>,
+                _sandboxed: &SandboxedCommand,
+            ) -> Result<Box<dyn InteractiveIo>> {
+                let mut events = std::collections::VecDeque::new();
+                events.push_back(InteractiveEvent::UsageUpdated(Usage {
+                    turns: Some(1),
+                    input_tokens: Some(10),
+                    output_tokens: Some(5),
+                    cache_read_tokens: None,
+                    cost_usd: Some(0.10),
+                }));
+                events.push_back(InteractiveEvent::UsageUpdated(Usage {
+                    turns: Some(2),
+                    input_tokens: Some(200),
+                    output_tokens: Some(100),
+                    cache_read_tokens: None,
+                    cost_usd: Some(0.60),
+                }));
+                Ok(Box::new(BudgetExceedingSession {
+                    cancelled: Arc::clone(&self.cancelled),
+                    events,
+                    usage: Usage::default(),
+                }))
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let ws = FakeWorkspace::new(tmp.path().join("ws"));
+        let wf = parse_workflow(
+            r#"
+name = "interactive-budget"
+max_cycles = 1
+max_cost_usd = 0.50
+stage_timeout_secs = 60
+stall_secs = 15
+max_duration_secs = 300
+
+[[stages]]
+id = "implement"
+role = "worker"
+provider = "claude"
+edits = true
+next = "gate"
+
+[[stages]]
+id = "gate"
+command = "true"
+on_pass = "done"
+on_fail = "implement"
+"#,
+            &base_defaults(),
+        )
+        .unwrap();
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let sb = PassthroughSandbox {
+            bin_dir: tmp.path().to_path_buf(),
+        };
+        let clock = FakeClock::new();
+        let runner = ProcessStageRunner::new(&sb, &clock)
+            .with_execution_mode(ExecutionMode::Interactive)
+            .with_interactive_launcher(Box::new(FakeBudgetLauncher {
+                cancelled: Arc::clone(&cancelled),
+            }));
+
+        let state = Engine::new(make_config(&tmp, wf), ws, runner, FakeClock::new()).run();
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "session.cancel() must be called mid-turn"
+        );
+        assert_eq!(state.status, RunStatus::Escalate);
+        assert_eq!(state.failure_kind, Some(FailureKind::BudgetExceeded));
+        assert_eq!(state.executions.last().unwrap().outcome, "BUDGET_EXCEEDED");
     }
 }

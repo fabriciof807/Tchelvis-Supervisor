@@ -2198,6 +2198,7 @@ mod tests {
             routing_notices: Vec::new(),
             rework: Default::default(),
             scope_violation: None,
+            rejected_trees: Vec::new(),
         }
     }
 
@@ -3248,5 +3249,60 @@ mod tests {
         let json = serde_json::to_value(&report).unwrap();
         assert!(json.get("avg_cost_per_pass_usd").is_some());
         assert_eq!(json["rows"].as_array().unwrap().len(), report.rows.len());
+    }
+
+    #[test]
+    fn stats_group_by_and_filter_support_no_progress_and_budget_exceeded() {
+        let r1 = stats_run(
+            "run-np",
+            "ESCALATE",
+            Some("no_progress"),
+            1_000,
+            2,
+            vec![exec(
+                "claude",
+                "sonnet",
+                0.1,
+                "NO_PROGRESS",
+                Some("no_progress"),
+            )],
+        );
+        let r2 = stats_run(
+            "run-be",
+            "ESCALATE",
+            Some("budget_exceeded"),
+            2_000,
+            1,
+            vec![exec(
+                "claude",
+                "sonnet",
+                0.5,
+                "BUDGET_EXCEEDED",
+                Some("budget_exceeded"),
+            )],
+        );
+
+        let runs = vec![r1, r2];
+        let grouped = compute_loop_stats_with_filter(
+            &runs,
+            &StatsFilter::default(),
+            None,
+            StatsGroupBy::FailureKind,
+        );
+        let keys: Vec<&str> = grouped.rows.iter().map(|r| r.key.as_str()).collect();
+        assert!(keys.contains(&"no_progress"), "{keys:?}");
+        assert!(keys.contains(&"budget_exceeded"), "{keys:?}");
+
+        let only_budget = compute_loop_stats_with_filter(
+            &runs,
+            &StatsFilter {
+                failure_kind: Some("budget_exceeded".to_string()),
+                ..StatsFilter::default()
+            },
+            None,
+            StatsGroupBy::FailureKind,
+        );
+        assert_eq!(only_budget.total_runs, 1);
+        assert_eq!(only_budget.rows[0].key, "budget_exceeded");
     }
 }

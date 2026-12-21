@@ -56,6 +56,9 @@ const WORKFLOW_KEYS: &[&str] = &[
     "name",
     "description",
     "max_cycles",
+    "max_turns",
+    "max_tokens",
+    "max_cost_usd",
     "model_timeout",
     "stage_timeout_secs",
     "tool_timeout_cap",
@@ -84,6 +87,9 @@ const STAGE_KEYS: &[&str] = &[
     "tool_timeout_cap",
     "tool_extension_slice",
     "max_output_bytes",
+    "max_turns",
+    "max_tokens",
+    "max_cost_usd",
     "gate_retries",
     "reads",
     "writes",
@@ -103,7 +109,7 @@ const STAGE_KEYS: &[&str] = &[
 ];
 
 const RESERVED_READ_AND_WRITE: &[&str] = &["state.json", "report.md", "report.html", "logs"];
-const BUILTIN_READS: &[&str] = &["input.md", "current.diff"];
+const BUILTIN_READS: &[&str] = &["input.md", "current.diff", "cycle.diff"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -473,7 +479,7 @@ impl StageCondition {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Stage {
     pub id: String,
     pub role: String,
@@ -492,6 +498,12 @@ pub struct Stage {
     pub timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub gate_retries: u32,
     pub reads: Vec<String>,
@@ -576,11 +588,17 @@ pub struct EffectiveStageTimeouts {
     pub max_duration_secs: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Workflow {
     pub name: String,
     pub description: String,
     pub max_cycles: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_usd: Option<f64>,
     pub stage_timeout_secs: u64,
     pub stall_secs: u64,
     pub tool_stall_secs: u64,
@@ -707,7 +725,7 @@ pub fn effective_warn_stall_secs(wf: &Workflow, config_default: u64) -> u64 {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct UnresolvedStage {
     pub id: String,
     pub role: String,
@@ -719,6 +737,9 @@ pub struct UnresolvedStage {
     pub expect_fail: bool,
     pub timeout_secs: Option<u64>,
     pub max_output_bytes: Option<usize>,
+    pub max_turns: Option<u64>,
+    pub max_tokens: Option<u64>,
+    pub max_cost_usd: Option<f64>,
     pub gate_retries: u32,
     pub reads: Vec<String>,
     pub writes: Option<String>,
@@ -743,11 +764,14 @@ impl UnresolvedStage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct UnresolvedWorkflow {
     pub name: String,
     pub description: String,
     pub max_cycles: u32,
+    pub max_turns: Option<u64>,
+    pub max_tokens: Option<u64>,
+    pub max_cost_usd: Option<f64>,
     pub stage_timeout_secs: u64,
     pub stall_secs: u64,
     pub tool_stall_secs: u64,
@@ -922,6 +946,61 @@ fn check_artifact_name(
     true
 }
 
+fn read_opt_positive_u64(
+    table: &toml::map::Map<String, toml::Value>,
+    key: &str,
+    label: Option<&str>,
+    errors: &mut Vec<String>,
+) -> Option<u64> {
+    let prefix = label.map(|l| format!("etapa '{l}': ")).unwrap_or_default();
+    match table.get(key) {
+        None => None,
+        Some(toml::Value::Integer(v)) if *v > 0 => Some(*v as u64),
+        Some(toml::Value::Integer(v)) => {
+            errors.push(format!(
+                "{prefix}limite '{key}' deve ser maior que zero (recebido {v})"
+            ));
+            None
+        }
+        Some(_) => {
+            errors.push(format!(
+                "{prefix}campo '{key}' deve ser um número inteiro positivo"
+            ));
+            None
+        }
+    }
+}
+
+fn read_opt_positive_f64(
+    table: &toml::map::Map<String, toml::Value>,
+    key: &str,
+    label: Option<&str>,
+    errors: &mut Vec<String>,
+) -> Option<f64> {
+    let prefix = label.map(|l| format!("etapa '{l}': ")).unwrap_or_default();
+    match table.get(key) {
+        None => None,
+        Some(toml::Value::Float(v)) if v.is_finite() && *v > 0.0 => Some(*v),
+        Some(toml::Value::Integer(v)) if *v > 0 => Some(*v as f64),
+        Some(toml::Value::Float(v)) => {
+            errors.push(format!(
+                "{prefix}limite '{key}' deve ser finito e maior que zero (recebido {v})"
+            ));
+            None
+        }
+        Some(toml::Value::Integer(v)) => {
+            errors.push(format!(
+                "{prefix}limite '{key}' deve ser maior que zero (recebido {v})"
+            ));
+            None
+        }
+        Some(_) => {
+            errors.push(format!("{prefix}campo '{key}' deve ser um número positivo"));
+            None
+        }
+    }
+}
+
 fn read_positive_u64(
     table: &toml::map::Map<String, toml::Value>,
     key: &str,
@@ -1088,6 +1167,9 @@ pub fn parse_workflow(raw: &str, defaults: &RoleDefaults) -> Result<Workflow, Ve
         name: unresolved.name,
         description: unresolved.description,
         max_cycles: unresolved.max_cycles,
+        max_turns: unresolved.max_turns,
+        max_tokens: unresolved.max_tokens,
+        max_cost_usd: unresolved.max_cost_usd,
         stage_timeout_secs: unresolved.stage_timeout_secs,
         stall_secs: unresolved.stall_secs,
         tool_stall_secs: unresolved.tool_stall_secs,
@@ -1113,6 +1195,9 @@ pub fn parse_workflow(raw: &str, defaults: &RoleDefaults) -> Result<Workflow, Ve
                 expect_fail: s.expect_fail,
                 timeout_secs: s.timeout_secs,
                 max_output_bytes: s.max_output_bytes,
+                max_turns: s.max_turns,
+                max_tokens: s.max_tokens,
+                max_cost_usd: s.max_cost_usd,
                 gate_retries: s.gate_retries,
                 reads: s.reads,
                 writes: s.writes,
@@ -1275,6 +1360,9 @@ fn parse_workflow_inner(
         &mut errors,
     );
     let max_cycles = u32::try_from(max_cycles_u64).expect("bounded by LIMIT_MAX_CYCLES");
+    let max_turns = read_opt_positive_u64(table, "max_turns", None, &mut errors);
+    let max_tokens = read_opt_positive_u64(table, "max_tokens", None, &mut errors);
+    let max_cost_usd = read_opt_positive_f64(table, "max_cost_usd", None, &mut errors);
     let stage_timeout_secs = {
         let model_timeout =
             read_opt_duration_secs(table, "model_timeout", LIMIT_SECS, None, &mut errors);
@@ -1823,6 +1911,9 @@ fn parse_workflow_inner(
                 "fallback",
                 "escalate",
                 "ladder",
+                "max_turns",
+                "max_tokens",
+                "max_cost_usd",
             ] {
                 if st.contains_key(forbidden) {
                     errors.push(format!(
@@ -2155,6 +2246,22 @@ fn parse_workflow_inner(
             }
         }
 
+        let (stage_max_turns, stage_max_tokens, stage_max_cost_usd) = if is_gate {
+            (None, None, None)
+        } else {
+            (
+                read_opt_positive_u64(st, "max_turns", Some(&label), &mut errors),
+                read_opt_positive_u64(st, "max_tokens", Some(&label), &mut errors),
+                read_opt_positive_f64(st, "max_cost_usd", Some(&label), &mut errors),
+            )
+        };
+
+        if diff_only && reads.iter().any(|r| r == "cycle.diff") {
+            errors.push(format!(
+                "etapa '{label}': 'diff_only' não pode ler 'cycle.diff' (use 'current.diff')"
+            ));
+        }
+
         parsed_stages.push(ParsedStageMeta {
             stage: UnresolvedStage {
                 id: raw_id,
@@ -2167,6 +2274,9 @@ fn parse_workflow_inner(
                 expect_fail,
                 timeout_secs,
                 max_output_bytes,
+                max_turns: stage_max_turns,
+                max_tokens: stage_max_tokens,
+                max_cost_usd: stage_max_cost_usd,
                 gate_retries,
                 reads,
                 writes,
@@ -2394,6 +2504,9 @@ fn parse_workflow_inner(
             name,
             description,
             max_cycles,
+            max_turns,
+            max_tokens,
+            max_cost_usd,
             stage_timeout_secs,
             stall_secs,
             tool_stall_secs,
@@ -4840,5 +4953,111 @@ paths = []
         .expect("explicit zero disables");
         assert_eq!(disabled.warn_stall_secs, Some(0));
         assert_eq!(effective_warn_stall_secs(&disabled, 300), 0);
+    }
+
+    #[test]
+    fn budget_fields_and_cycle_diff_validation() {
+        let defaults = RoleDefaults::new();
+        let valid = r#"
+name = "budget-wf"
+max_cycles = 3
+max_turns = 20
+max_tokens = 100000
+max_cost_usd = 1.5
+
+[[stages]]
+id = "implement"
+role = "worker"
+provider = "claude"
+edits = true
+max_turns = 8
+max_tokens = 50000
+max_cost_usd = 0.75
+reads = ["input.md"]
+next = "review"
+
+[[stages]]
+id = "review"
+role = "reviewer"
+provider = "claude"
+reads = ["input.md", "current.diff", "cycle.diff"]
+writes = "review.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "implement"
+"#;
+        let wf = parse_workflow(valid, &defaults).expect("valid budget + cycle.diff parses");
+        assert_eq!(wf.max_turns, Some(20));
+        assert_eq!(wf.max_tokens, Some(100_000));
+        assert_eq!(wf.max_cost_usd, Some(1.5));
+        assert_eq!(wf.stages[0].max_turns, Some(8));
+        assert_eq!(wf.stages[0].max_tokens, Some(50_000));
+        assert_eq!(wf.stages[0].max_cost_usd, Some(0.75));
+        assert!(wf.stages[1].reads.contains(&"cycle.diff".to_string()));
+
+        // Zero / negative / NaN budgets rejected.
+        for bad in [
+            "max_turns = 0",
+            "max_tokens = 0",
+            "max_cost_usd = 0.0",
+            "max_cost_usd = -1.0",
+            "max_cost_usd = nan",
+            "max_cost_usd = inf",
+        ] {
+            let toml = format!(
+                "name = \"bad\"\n{bad}\n[[stages]]\nid = \"w\"\nrole = \"worker\"\nprovider = \"claude\"\nnext = \"done\"\n"
+            );
+            assert!(
+                parse_workflow(&toml, &defaults).is_err(),
+                "expected err for {bad}"
+            );
+        }
+
+        // Budgets on command stages rejected.
+        for bad_stage in ["max_turns = 1", "max_tokens = 10", "max_cost_usd = 0.5"] {
+            let toml = format!(
+                "name = \"cmd-budget\"\n[[stages]]\nid = \"gate\"\ncommand = \"true\"\n{bad_stage}\non_pass = \"done\"\non_fail = \"gate\"\n"
+            );
+            let errs = parse_workflow(&toml, &defaults).unwrap_err();
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains("gate") || e.contains("max_")),
+                "for {bad_stage}: {errs:?}"
+            );
+        }
+
+        // cycle.diff forbidden in writes.
+        let write_cycle = r#"
+name = "w-cycle"
+[[stages]]
+id = "w"
+role = "worker"
+provider = "claude"
+writes = "cycle.diff"
+next = "done"
+"#;
+        let errs = parse_workflow(write_cycle, &defaults).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("reservado")), "{errs:?}");
+
+        // cycle.diff forbidden in diff_only = true stages.
+        let diff_only_cycle = r#"
+name = "d-cycle"
+[[stages]]
+id = "r"
+role = "reviewer"
+provider = "claude"
+diff_only = true
+reads = ["input.md", "cycle.diff"]
+writes = "review.md"
+verdict_gate = true
+on_pass = "done"
+on_retry = "r"
+"#;
+        let errs = parse_workflow(diff_only_cycle, &defaults).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("diff_only") && e.contains("cycle.diff")),
+            "{errs:?}"
+        );
     }
 }

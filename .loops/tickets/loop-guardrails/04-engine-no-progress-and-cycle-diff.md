@@ -1,7 +1,7 @@
 ---
 id: "04"
 title: "Curto-circuito NO_PROGRESS (rejected_trees + resume) e cycle.diff no Engine"
-status: ready
+status: done
 blocked_by: ["01", "02", "03"]
 files: ["src/loops/engine.rs"]
 loop: worker-reviewer

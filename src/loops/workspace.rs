@@ -19,6 +19,9 @@ pub trait Workspace {
     fn snapshot(&mut self) -> Result<String>;
     fn restore(&mut self, tree: &str) -> Result<()>;
     fn diff(&self, tree: &str) -> Result<String>;
+    fn diff_between_trees(&self, _from_tree: &str, to_tree: &str) -> Result<String> {
+        self.diff(to_tree)
+    }
     fn diff_with_context(&self, tree: &str, _context_lines: u32) -> Result<String> {
         self.diff(tree)
     }
@@ -1178,13 +1181,23 @@ impl GitWorkspace {
         None
     }
 
-    fn diff_inner(&self, tree: &str, context_lines: Option<u32>) -> Result<String> {
-        validate_object_id(tree, "diff tree")?;
+    fn diff_inner(
+        &self,
+        from_tree: &str,
+        to_tree: &str,
+        context_lines: Option<u32>,
+    ) -> Result<String> {
+        validate_object_id(from_tree, "diff from tree")?;
+        validate_object_id(to_tree, "diff tree")?;
+        if from_tree == to_tree {
+            return Ok(String::new());
+        }
         let context_arg = context_lines.map(|n| format!("-U{n}"));
-        let (noisy, normal): (Vec<String>, Vec<String>) = self
-            .changed_files(tree)?
-            .into_iter()
-            .partition(|p| is_noisy_diff_path(p));
+        let changed = self
+            .changed_files_between(from_tree, to_tree)?
+            .unwrap_or_default();
+        let (noisy, normal): (Vec<String>, Vec<String>) =
+            changed.into_iter().partition(|p| is_noisy_diff_path(p));
 
         if noisy.is_empty() {
             let mut cmd = main_git_dir_cmd(&self.main_git_dir);
@@ -1196,8 +1209,8 @@ impl GitWorkspace {
                 "--no-ext-diff",
                 "--no-textconv",
                 "--submodule=short",
-                &self.base_tree,
-                tree,
+                from_tree,
+                to_tree,
             ]);
             let (text, _) = run_bounded_git_diff(cmd, MAX_DIFF_BYTES)?;
             return Ok(text);
@@ -1210,8 +1223,8 @@ impl GitWorkspace {
             "--no-ext-diff",
             "--no-textconv",
             "--submodule=short",
-            &self.base_tree,
-            tree,
+            from_tree,
+            to_tree,
             "--",
         ]);
         for path in &noisy {
@@ -1247,8 +1260,8 @@ impl GitWorkspace {
             "--no-ext-diff",
             "--no-textconv",
             "--submodule=short",
-            &self.base_tree,
-            tree,
+            from_tree,
+            to_tree,
             "--",
             ".",
         ]);
@@ -1341,11 +1354,15 @@ impl Workspace for GitWorkspace {
     }
 
     fn diff(&self, tree: &str) -> Result<String> {
-        self.diff_inner(tree, None)
+        self.diff_inner(&self.base_tree, tree, None)
+    }
+
+    fn diff_between_trees(&self, from_tree: &str, to_tree: &str) -> Result<String> {
+        self.diff_inner(from_tree, to_tree, None)
     }
 
     fn diff_with_context(&self, tree: &str, context_lines: u32) -> Result<String> {
-        self.diff_inner(tree, Some(context_lines))
+        self.diff_inner(&self.base_tree, tree, Some(context_lines))
     }
 
     fn diff_stat_all(&self, tree: &str) -> Result<String> {
@@ -3138,5 +3155,43 @@ mod tests {
                 .contains("não encontrada ou não é um commit válido"),
             "{err_missing}"
         );
+    }
+
+    #[test]
+    fn diff_between_trees_returns_empty_for_equal_trees_and_filters_noisy_paths() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo_with_commit(&repo);
+
+        let mut ws = GitWorkspace::create(&repo, &work, "loop/diff-between-test", false).unwrap();
+        let t0 = ws.snapshot().unwrap();
+        assert_eq!(ws.diff_between_trees(&t0, &t0).unwrap(), "");
+
+        // Cycle 1 change: src/a.rs
+        fs::create_dir_all(ws.path().join("src")).unwrap();
+        fs::write(ws.path().join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        let t1 = ws.snapshot().unwrap();
+
+        // Cycle 2 change: src/b.rs + noisy Cargo.lock
+        fs::write(ws.path().join("src/b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+        fs::write(
+            ws.path().join("Cargo.lock"),
+            "version = 3\n# lockfile noise\n",
+        )
+        .unwrap();
+        let t2 = ws.snapshot().unwrap();
+
+        let inc = ws.diff_between_trees(&t1, &t2).unwrap();
+        assert!(inc.contains("src/b.rs"), "{inc}");
+        assert!(inc.contains("pub fn b()"), "{inc}");
+        assert!(!inc.contains("src/a.rs"), "must only include t1..t2: {inc}");
+        assert!(
+            inc.contains("arquivos gerados/lockfiles resumidos com --stat"),
+            "{inc}"
+        );
+        assert!(inc.contains("Cargo.lock"), "{inc}");
+        assert!(!inc.contains("# lockfile noise"), "{inc}");
     }
 }

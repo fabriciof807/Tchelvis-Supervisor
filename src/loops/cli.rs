@@ -210,6 +210,15 @@ pub enum LoopCommands {
         /// Maximum number of cycles (1..=20)
         #[arg(long)]
         max_cycles: Option<u32>,
+        /// Maximum total turns across LLM stages in this run (>= 1)
+        #[arg(long)]
+        max_turns: Option<u64>,
+        /// Maximum total tokens (input + output) across LLM stages in this run (>= 1)
+        #[arg(long)]
+        max_tokens: Option<u64>,
+        /// Maximum total USD cost across LLM stages in this run (> 0)
+        #[arg(long)]
+        max_cost_usd: Option<f64>,
         /// Override CLI/model for a stage (stage=cli[:model])
         #[arg(long = "use")]
         use_overrides: Vec<String>,
@@ -577,6 +586,10 @@ struct FrozenRunConfig {
     sticky_stages: Vec<String>,
     #[serde(default)]
     force_start_stage: bool,
+    #[serde(default)]
+    rejected_trees: Vec<String>,
+    #[serde(default)]
+    had_prior_retry: bool,
     #[serde(default)]
     critic_sensitive_paths: Vec<String>,
 }
@@ -3618,11 +3631,19 @@ fn cmd_check(
         );
     }
 
+    for warn in crate::loops::preflight::cost_budget_warnings(&resolution.workflow) {
+        println!("Aviso: {warn}");
+    }
+
     if !cfg.auto_approve_in_sandbox {
         println!("Aviso: auto_approve_in_sandbox está false em ~/.config/tchelvis/loops.toml (obrigatório true para rodar).");
     }
 
     if live {
+        for warn in crate::loops::preflight::cost_budget_warnings(&resolution.workflow) {
+            println!("Aviso: {warn}");
+        }
+
         if !cfg.auto_approve_in_sandbox {
             return Err(LoopError::usage(
                 "auto_approve_in_sandbox = true em ~/.config/tchelvis/loops.toml é obrigatório para --live",
@@ -4174,6 +4195,9 @@ async fn cmd_run(
     from_ref: Option<String>,
     strict: bool,
     max_cycles: Option<u32>,
+    max_turns: Option<u64>,
+    max_tokens: Option<u64>,
+    max_cost_usd: Option<f64>,
     use_overrides_raw: Vec<String>,
     interactive: bool,
     detach: bool,
@@ -4191,6 +4215,23 @@ async fn cmd_run(
     if let Some(mc) = max_cycles {
         if !(1..=20).contains(&mc) {
             return Err(LoopError::usage("--max-cycles deve ficar entre 1 e 20"));
+        }
+    }
+    if let Some(mt) = max_turns {
+        if mt == 0 {
+            return Err(LoopError::usage("--max-turns deve ser maior que zero"));
+        }
+    }
+    if let Some(mtok) = max_tokens {
+        if mtok == 0 {
+            return Err(LoopError::usage("--max-tokens deve ser maior que zero"));
+        }
+    }
+    if let Some(mcost) = max_cost_usd {
+        if !mcost.is_finite() || mcost <= 0.0 {
+            return Err(LoopError::usage(
+                "--max-cost-usd deve ser finito e maior que zero",
+            ));
         }
     }
 
@@ -4355,9 +4396,18 @@ async fn cmd_run(
     let repo = find_git_repo_root().map_err(|e| LoopError::usage(format!("{e:#}")))?;
     let domain_skills = load_domain_skills(&effective_domains, &repo, &paths.home_dir)
         .map_err(|e| LoopError::usage(format!("{e:#}")))?;
-    let (unresolved, origin) =
+    let (mut unresolved, origin) =
         load_workflow_unresolved(&workflow_name, Some(&repo), paths, max_cycles)
             .map_err(|e| LoopError::usage(format!("{e:#}")))?;
+    if let Some(mt) = max_turns {
+        unresolved.max_turns = Some(mt);
+    }
+    if let Some(mtok) = max_tokens {
+        unresolved.max_tokens = Some(mtok);
+    }
+    if let Some(mcost) = max_cost_usd {
+        unresolved.max_cost_usd = Some(mcost);
+    }
     let project_models =
         load_project_models_with_fallback(&repo).map_err(|e| LoopError::usage(format!("{e:#}")))?;
     let without_use = resolve_workflow(
@@ -4707,6 +4757,8 @@ async fn cmd_run(
         routing_notices: routing_notices.clone(),
         sticky_stages: Vec::new(),
         force_start_stage: false,
+        rejected_trees: Vec::new(),
+        had_prior_retry: false,
         critic_sensitive_paths: project_cfg
             .as_ref()
             .and_then(|p| p.critic.as_ref())
@@ -5836,6 +5888,12 @@ async fn cmd_resume_one(
         routing_notices: parent_frozen.routing_notices.clone(),
         sticky_stages: resume_sticky_stages,
         force_start_stage: resume_force_start_stage,
+        rejected_trees: parent_state.rejected_trees.clone(),
+        had_prior_retry: !parent_state.rejected_trees.is_empty()
+            || parent_state
+                .executions
+                .iter()
+                .any(|e| e.outcome == "RETRY" || (e.provider.is_none() && e.outcome != "PASS")),
         critic_sensitive_paths: project_cfg
             .as_ref()
             .and_then(|p| p.critic.as_ref())
@@ -6441,6 +6499,10 @@ async fn run_frozen_engine_with_cancel(
             frozen.sticky_stages.clone(),
             frozen.force_start_stage,
         );
+        let resume_guardrails_cfg = (
+            frozen.rejected_trees.clone(),
+            frozen.had_prior_retry,
+        );
         let critic_sensitive_paths = frozen.critic_sensitive_paths.clone();
         let cfg = EngineConfig {
             run_id: frozen.run_id,
@@ -6516,6 +6578,10 @@ async fn run_frozen_engine_with_cancel(
         let (sticky_stages, force_start_stage) = resume_continuity_cfg;
         if !sticky_stages.is_empty() || force_start_stage {
             engine = engine.with_resume_continuity(sticky_stages, force_start_stage);
+        }
+        let (rejected_trees, had_prior_retry) = resume_guardrails_cfg;
+        if !rejected_trees.is_empty() || had_prior_retry {
+            engine = engine.with_resume_guardrails(rejected_trees, had_prior_retry);
         }
         let state = engine.run();
 
@@ -6865,17 +6931,7 @@ fn cmd_status(paths: &CockpitPaths, run_id: Option<&str>, json: bool) -> Result<
 }
 
 fn failure_kind_from_db(raw: Option<&str>) -> Option<FailureKind> {
-    match raw? {
-        "tool_timeout" => Some(FailureKind::ToolTimeout),
-        "model_timeout" => Some(FailureKind::ModelTimeout),
-        "stalled" => Some(FailureKind::Stalled),
-        "scope_violation" => Some(FailureKind::ScopeViolation),
-        "gate_failed" => Some(FailureKind::GateFailed),
-        "review_rejected" => Some(FailureKind::ReviewRejected),
-        "infra" => Some(FailureKind::Infra),
-        "cancelled" => Some(FailureKind::Cancelled),
-        _ => None,
-    }
+    raw.and_then(FailureKind::from_db_str)
 }
 
 fn result_from_history(history: &LoopRunHistoryRecord, missing_dir: bool) -> ResultReceipt {
@@ -8519,6 +8575,9 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
             from_ref,
             strict,
             max_cycles,
+            max_turns,
+            max_tokens,
+            max_cost_usd,
             use_overrides,
             interactive,
             detach,
@@ -8539,6 +8598,9 @@ pub async fn execute_loop_command(cmd: LoopCommands, paths: &CockpitPaths) -> i3
                 from_ref,
                 strict,
                 max_cycles,
+                max_turns,
+                max_tokens,
+                max_cost_usd,
                 use_overrides,
                 interactive,
                 detach,
@@ -9199,6 +9261,9 @@ mod tests {
             command: None,
             timeout_secs: None,
             max_output_bytes: None,
+            max_turns: None,
+            max_tokens: None,
+            max_cost_usd: None,
             gate_retries: 0,
             checks: Vec::new(),
             gate_mode: crate::loops::workflow::GateMode::FailFast,
@@ -9223,6 +9288,9 @@ mod tests {
             name: "wf".to_string(),
             description: String::new(),
             max_cycles: 1,
+            max_turns: None,
+            max_tokens: None,
+            max_cost_usd: None,
             stage_timeout_secs: 60,
             stall_secs: 60,
             tool_stall_secs: 1200,
@@ -9337,6 +9405,9 @@ mod tests {
             command: None,
             timeout_secs: None,
             max_output_bytes: None,
+            max_turns: None,
+            max_tokens: None,
+            max_cost_usd: None,
             gate_retries: 0,
             checks: Vec::new(),
             gate_mode: crate::loops::workflow::GateMode::FailFast,
@@ -9361,6 +9432,9 @@ mod tests {
             name: "wf".to_string(),
             description: String::new(),
             max_cycles: 1,
+            max_turns: None,
+            max_tokens: None,
+            max_cost_usd: None,
             stage_timeout_secs: 60,
             stall_secs: 60,
             tool_stall_secs: 1200,
@@ -9409,6 +9483,9 @@ mod tests {
             command: None,
             timeout_secs: None,
             max_output_bytes: None,
+            max_turns: None,
+            max_tokens: None,
+            max_cost_usd: None,
             gate_retries: 0,
             checks: Vec::new(),
             gate_mode: crate::loops::workflow::GateMode::FailFast,
@@ -9433,6 +9510,9 @@ mod tests {
             name: "wf".to_string(),
             description: String::new(),
             max_cycles: 1,
+            max_turns: None,
+            max_tokens: None,
+            max_cost_usd: None,
             stage_timeout_secs: 60,
             stall_secs: 60,
             tool_stall_secs: 1200,
@@ -9619,6 +9699,7 @@ mod tests {
             routing_notices: Vec::new(),
             rework: Default::default(),
             scope_violation: None,
+            rejected_trees: Vec::new(),
         }
     }
 
@@ -10143,6 +10224,9 @@ mod tests {
             name: "cmd-wf".to_string(),
             description: "desc".to_string(),
             max_cycles: 3,
+            max_turns: None,
+            max_tokens: None,
+            max_cost_usd: None,
             stage_timeout_secs: 60,
             stall_secs: 60,
             tool_stall_secs: 1200,
@@ -10161,6 +10245,9 @@ mod tests {
                     command: None,
                     timeout_secs: None,
                     max_output_bytes: None,
+                    max_turns: None,
+                    max_tokens: None,
+                    max_cost_usd: None,
                     gate_retries: 0,
                     checks: Vec::new(),
                     gate_mode: crate::loops::workflow::GateMode::FailFast,
@@ -10189,6 +10276,9 @@ mod tests {
                     command: Some("cargo test".to_string()),
                     timeout_secs: Some(300),
                     max_output_bytes: None,
+                    max_turns: None,
+                    max_tokens: None,
+                    max_cost_usd: None,
                     gate_retries: 0,
                     checks: Vec::new(),
                     gate_mode: crate::loops::workflow::GateMode::FailFast,
@@ -10227,6 +10317,9 @@ mod tests {
             name: "fb-esc-wf".to_string(),
             description: "desc".to_string(),
             max_cycles: 3,
+            max_turns: None,
+            max_tokens: None,
+            max_cost_usd: None,
             stage_timeout_secs: 60,
             stall_secs: 60,
             tool_stall_secs: 1200,
@@ -10245,6 +10338,9 @@ mod tests {
                     command: None,
                     timeout_secs: None,
                     max_output_bytes: None,
+                    max_turns: None,
+                    max_tokens: None,
+                    max_cost_usd: None,
                     gate_retries: 0,
                     checks: Vec::new(),
                     gate_mode: crate::loops::workflow::GateMode::FailFast,
@@ -10282,6 +10378,9 @@ mod tests {
                     command: Some("cargo test".to_string()),
                     timeout_secs: Some(300),
                     max_output_bytes: None,
+                    max_turns: None,
+                    max_tokens: None,
+                    max_cost_usd: None,
                     gate_retries: 0,
                     checks: Vec::new(),
                     gate_mode: crate::loops::workflow::GateMode::FailFast,
@@ -10367,6 +10466,8 @@ mod tests {
             routing_notices: Vec::new(),
             sticky_stages: Vec::new(),
             force_start_stage: false,
+            rejected_trees: Vec::new(),
+            had_prior_retry: false,
             critic_sensitive_paths: Vec::new(),
         }
     }
@@ -10452,6 +10553,9 @@ mod tests {
             name: "full-wf".to_string(),
             description: "desc".to_string(),
             max_cycles: 3,
+            max_turns: None,
+            max_tokens: None,
+            max_cost_usd: None,
             stage_timeout_secs: 60,
             stall_secs: 60,
             tool_stall_secs: 1200,
@@ -10470,6 +10574,9 @@ mod tests {
                     command: None,
                     timeout_secs: Some(900),
                     max_output_bytes: None,
+                    max_turns: None,
+                    max_tokens: None,
+                    max_cost_usd: None,
                     gate_retries: 0,
                     checks: Vec::new(),
                     gate_mode: crate::loops::workflow::GateMode::FailFast,
@@ -10507,6 +10614,9 @@ mod tests {
                     command: Some("cargo test".to_string()),
                     timeout_secs: Some(1500),
                     max_output_bytes: None,
+                    max_turns: None,
+                    max_tokens: None,
+                    max_cost_usd: None,
                     gate_retries: 0,
                     checks: Vec::new(),
                     gate_mode: crate::loops::workflow::GateMode::FailFast,
@@ -10898,6 +11008,7 @@ mod tests {
             routing_notices: Vec::new(),
             rework: Default::default(),
             scope_violation: None,
+            rejected_trees: Vec::new(),
         };
         let output = format_result(&state);
         let lines: Vec<&str> = output.lines().collect();
@@ -11124,6 +11235,9 @@ mod tests {
             name: "wf".to_string(),
             description: String::new(),
             max_cycles: 2,
+            max_turns: None,
+            max_tokens: None,
+            max_cost_usd: None,
             stage_timeout_secs: DEFAULT_STAGE_TIMEOUT_SECS,
             stall_secs: DEFAULT_STALL_SECS,
             tool_stall_secs: DEFAULT_TOOL_STALL_SECS,
@@ -11147,6 +11261,9 @@ mod tests {
                     expect_fail: false,
                     timeout_secs: None,
                     max_output_bytes: None,
+                    max_turns: None,
+                    max_tokens: None,
+                    max_cost_usd: None,
                     gate_retries: 0,
                     reads: Vec::new(),
                     writes: None,
@@ -11175,6 +11292,9 @@ mod tests {
                     expect_fail: false,
                     timeout_secs: None,
                     max_output_bytes: None,
+                    max_turns: None,
+                    max_tokens: None,
+                    max_cost_usd: None,
                     gate_retries: 0,
                     reads: Vec::new(),
                     writes: None,
@@ -11249,6 +11369,7 @@ mod tests {
             routing_notices: Vec::new(),
             rework: Default::default(),
             scope_violation: None,
+            rejected_trees: Vec::new(),
         }
     }
 
@@ -11446,6 +11567,9 @@ mod tests {
             name: "deferred-preflight".to_string(),
             description: String::new(),
             max_cycles: 3,
+            max_turns: None,
+            max_tokens: None,
+            max_cost_usd: None,
             stage_timeout_secs: DEFAULT_STAGE_TIMEOUT_SECS,
             stall_secs: DEFAULT_STALL_SECS,
             tool_stall_secs: DEFAULT_TOOL_STALL_SECS,
@@ -11468,6 +11592,9 @@ mod tests {
                 expect_fail: false,
                 timeout_secs: None,
                 max_output_bytes: None,
+                max_turns: None,
+                max_tokens: None,
+                max_cost_usd: None,
                 gate_retries: 0,
                 reads: Vec::new(),
                 writes: None,
@@ -11608,6 +11735,47 @@ fi
             default.cmd,
             LoopCommands::Run { smoke: false, .. }
         ));
+    }
+
+    #[test]
+    fn loop_run_parses_budget_flags_and_failure_kind_from_db_handles_guardrails() {
+        use clap::Parser;
+
+        let parsed = TestLoopCli::try_parse_from([
+            "loop",
+            "run",
+            "wf",
+            "task",
+            "--max-turns",
+            "12",
+            "--max-tokens",
+            "50000",
+            "--max-cost-usd",
+            "1.25",
+        ])
+        .unwrap();
+        match parsed.cmd {
+            LoopCommands::Run {
+                max_turns,
+                max_tokens,
+                max_cost_usd,
+                ..
+            } => {
+                assert_eq!(max_turns, Some(12));
+                assert_eq!(max_tokens, Some(50_000));
+                assert_eq!(max_cost_usd, Some(1.25));
+            }
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+
+        assert_eq!(
+            failure_kind_from_db(Some("no_progress")),
+            Some(FailureKind::NoProgress)
+        );
+        assert_eq!(
+            failure_kind_from_db(Some("budget_exceeded")),
+            Some(FailureKind::BudgetExceeded)
+        );
     }
 
     #[test]

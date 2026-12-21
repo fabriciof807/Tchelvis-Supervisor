@@ -1,7 +1,7 @@
 ---
 id: "05"
 title: "Enforcement de budgets (one-shot, mid-turn --interactive e flags CLI)"
-status: ready
+status: done
 blocked_by: ["04"]
 files: ["src/loops/engine.rs", "src/loops/interactive.rs", "src/loops/cli.rs"]
 loop: worker-reviewer
