@@ -1,7 +1,7 @@
 ---
 id: t-273224
 title: s abre um seletor de status do ticket
-status: backlog
+status: done
 blocked_by: []
 files: ["src/tui/board.rs", "README.md", "CHANGELOG.md", "docs/DECISIONS.md"]
 workflow: planner-worker-reviewer

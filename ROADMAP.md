@@ -3,7 +3,7 @@
 Direction, milestone order, and dependencies. Behavior details and acceptance criteria for each
 milestone belong in its own spec/plan when the milestone starts.
 
-_Last updated: 2026-12-12_
+_Last updated: 2026-12-21_
 
 ## Dependency graph
 
@@ -28,14 +28,14 @@ and an on-demand relay daemon (`tchelvis daemon`): **Orchestrator & Loops** (`M6
 | # | Milestone | Depends on | Status |
 | :-- | :-- | :-- | :-- |
 | M5a | Rename to `tchelvis` + release pipeline | — | **Done** — `v0.2.0` published 2026-11-16 |
-| M5b | Distribution: AUR, Homebrew (Linux) | M5a | Planned |
+| M5b | Distribution: AUR, Homebrew (Linux) | M5a | On demand (external user demand) |
 | M6 | Delegator mode: multi-agent orchestration (`tchelvis orch`, [design](docs/designs/m6-orchestration.md)) | — | **Implemented** |
-| M11 | Declarative multi-agent loops (`tchelvis loop`, [design](docs/superpowers/specs/2026-11-23-loop-engine-design.md)) | M12 | **Phase A & B core implemented + reliability campaign (waves 1–4) delivered**; remaining Phase B & Incus planned |
+| M11 | Declarative multi-agent loops (`tchelvis loop`, [design](docs/superpowers/specs/2026-11-23-loop-engine-design.md)) | M12 | **Delivered through `v0.5.0` + dogfood-worktrees**; `loop-guardrails` next; `codex` / `--continue` / `incus` optional |
 | M12 | v2 Pruning & Slim Daemon (TUI-first architecture) | M6 | **Done** |
-| M13 | Unified Tickets + DAG (`tchelvis ticket` in `orch.db`) | M12 | **Done** — reliability additions (`ticket lint`, glob scope, shared context, monotonic status) delivered |
+| M13 | Unified Tickets + DAG (`tchelvis ticket` in `orch.db`) | M12 | **Done** — reliability additions + canonical `loop:` key delivered |
 | M14 | Interactive Ratatui TUI (`tchelvis tui`) | M13, M11 | **Done** |
-| M15 | On-Demand LLM Assistant (`tchelvis assistant` + `[3] Assistant` tab) | M13, M14 | **Phase A Done**; Phase B durable history done (single 1000-message SQLite history); sessions/compaction planned |
-| M16 | Multiplexer-agnostic terminal runtime ([design](docs/superpowers/specs/2026-12-07-multiplexer-agnostic-runtime-design.md)) | M6, M12 | **Phases 1–4 Implemented**; experimental profile verification & optional native `tmux` planned |
+| M15 | On-Demand LLM Assistant (`tchelvis assistant` + `[3] Assistant` tab) | M13, M14 | **Phase A & B Done** (single 1000-message SQLite history); sessions deferred (`t-250541`); compaction/multi-client frozen |
+| M16 | Multiplexer-agnostic terminal runtime ([design](docs/superpowers/specs/2026-12-07-multiplexer-agnostic-runtime-design.md)) | M6, M12 | **Phases 1–4 Implemented**; experimental profiles planned; native `tmux` Rust backend frozen |
 
 ---
 
@@ -124,22 +124,26 @@ through symlink-safe `.tchelvis-loop/{in,out}` directories. Design:
     `fail_on_stderr`, owned `Xvfb` and `scope`; report timeline and "Trabalho refeito" counters.
   - **Tickets.** Full globs in `files:`, `tchelvis ticket lint`, `_common.md` / `kind: context`
     shared context injection and the monotonic status guard.
-- **Remaining planned items (Phase B / C):**
-  - `loop run --continue <run-id> [--note <file>] [--max-cycles <n>]` (chained run via
-    `parent_run_id`).
-  - Early startup stall detection (`startup_stall_secs` with 1 safe retry/fallback).
-  - Shared `.loops/` across git worktrees via `--git-common-dir` fallback with divergence warning in
-    `loop check`.
-  - Per-stage / per-run consumption budgets (`max_turns`, `max_tokens`, `max_cost_usd`).
-  - Built-in `cycle.diff` (incremental diff since previous cycle) and stagnation short-circuit
-    (`NO_PROGRESS` when `edits = true` after `RETRY` produces no tree change).
-  - Opt-in persistent caches (intra-run `XDG_CACHE_HOME` in `bwrap`; inter-run CoW seed in
-    `~/.config/tchelvis/loops.toml`).
-  - Proposal: rename the ticket frontmatter field `workflow:` to `loop:` (keep reading `workflow:` as a
-    compatibility alias) once the terminology in `docs/superpowers/specs/2026-12-05-pipeline-workflow-loop-terminology-design.md`
-    is in place.
-  - Self-contained `report.html`, `codex` adapter, and `incus` sandbox.
-  - _Explicitly deferred:_ `VERDICT: PASS_WITH_NOTES` and `--attach`.
+- **Delivered in `v0.5.0` & post-`v0.5.0` dogfooding:**
+  - **Loop Efficiency (`v0.5.0`):** `diff_only` L1 reviewers, transactional sandboxed `autofix`,
+    lazy conditional `critic` (`on_escalate` / `[stages.when]` / `[critic].sensitive_paths`), and
+    non-destructive `warn_stall_secs` warnings.
+  - **Persistent caches & retention (`v0.5.0` + post-`v0.5.0`):** `BuildCacheConfig` /
+    `[sandbox.bwrap] home_overlay` + `command_network = false`, `keep_last`/`max_age` retention,
+    `tchelvis loop prune`, orphan detection, and disk warnings.
+  - **Worktree & dogfooding polish:** layered `.loops/` fallback via `--git-common-dir` with
+    non-fatal divergence warnings in `loop check`, canonical `loop:` ticket frontmatter key and
+    `--loop` CLI flag (keeping `--workflow` alias), and `[l]` in the TUI Board defaulting to
+    `"worker-reviewer"` with non-blocking `stderr` failure reporting.
+- **Active next items:**
+  - **`loop-guardrails` campaign** ([design](docs/superpowers/specs/2026-12-19-loop-guardrails-design.md)):
+    `NO_PROGRESS` stagnation short-circuit, per-stage/per-run consumption budgets (`max_turns`,
+    `max_tokens`, `max_cost_usd`, including mid-turn `--interactive`), and opt-in `cycle.diff`.
+  - **Optional / on-demand:** `Provider::Codex` adapter, `loop run --continue <run-id>`, and
+    `incus` sandbox.
+- **Frozen / low-ROI items (not planned unless concrete need arises):**
+  - Self-contained `report.html`, dedicated `startup_stall_secs` (superseded by `warn_stall_secs`
+    and stop diagnostics), `VERDICT: PASS_WITH_NOTES`, and `--attach`.
 
 ### M12 — v2 Pruning & Slim Daemon (Done)
 Removed v1 subsystems that added runtime weight and tight coupling to Herdr Desktop:
@@ -174,7 +178,7 @@ Removed v1 subsystems that added runtime weight and tight coupling to Herdr Desk
 - Built-in theme system (`Default`, `Kanagawa`, `Gruvbox`, `custom` via `theme.toml`), mouse
   `HitMap` toggle, and clipboard copy (`OSC 52` + `wl-copy`/`xclip`).
 
-### M15 — On-Demand LLM Assistant (Phase A and B Done; sessions/compaction Planned)
+### M15 — On-Demand LLM Assistant (Phase A and B Done; sessions deferred; compaction/multi-client frozen)
 Evolves the old supervisor chat into a lightweight, on-demand assistant (`tchelvis assistant`)
 configured under `[assistant]` in `~/.config/tchelvis/config.toml` (`open_ai_compat`, `anthropic`,
 `headless_cli`):
@@ -184,15 +188,15 @@ configured under `[assistant]` in `~/.config/tchelvis/config.toml` (`open_ai_com
 - **Phase B (Done):** native SQLite durable history in `orch.db`: one general history capped at
   1000 messages (FIFO), resumed when the TUI opens; the model prompt stays windowed (40 messages /
   24,000 characters). Sessions, a session picker, age-based retention and a 0600 permission check
-  are deferred (t-250541); background context compaction and multi-client use stay planned.
+  are deferred (`t-250541`); background context compaction and multi-client use are frozen.
 
-### M16 — Multiplexer-agnostic terminal runtime (Phases 1–4 Implemented)
+### M16 — Multiplexer-agnostic terminal runtime (Phases 1–4 Implemented; native `tmux` frozen)
 Decouples `orch`, `loops`, `daemon`, `tui`, and `doctor` from Herdr (`hc`) so alternative multiplexers (`tmux`, `zellij`, `Rex`, `Tern`) can be used without regressions ([design](docs/superpowers/specs/2026-12-07-multiplexer-agnostic-runtime-design.md)):
 - **Phase 1 — Decouple:** neutral `Pane` + `ProgramStatus` (OSC 7501 shape) and `Multiplexer` trait; remove direct `&HerdrClient` and `hc_bin()` usage across CLI/daemon.
 - **Phase 2 — Core services:** `PaneStore` in `orch.db` (labels, parent, lifecycle) and `PollingEventSource` feeding `PaneEvent` into `FleetTracker`.
 - **Phase 3 — Generic `command` backend + `tmux` profile:** TOML-driven CLI backend with `tmux` as the stable acceptance profile and unified contract test suite.
 - **Phase 4 — `tchelvis exec` shim:** PTY wrapper parsing OSC 7501 status sequences for multiplexers without native status reporting.
-- **Phase 5–6 — Experimental profiles & optional native `tmux`:** experimental TOML profiles (`zellij`, `rex`, `tern`, etc.); native `tmux` only if metrics justify it.
+- **Phase 5 — Experimental profiles:** experimental TOML profiles (`zellij`, `rex`, `tern`, etc.). A native `tmux` Rust backend (formerly Phase 6) is frozen while the TOML `command` profile meets latency and reliability needs.
 
 ---
 

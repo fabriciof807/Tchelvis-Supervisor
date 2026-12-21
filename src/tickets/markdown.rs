@@ -619,7 +619,7 @@ pub fn patch_ticket_file(path: &Path, patch: &TicketFilePatch) -> Result<()> {
             .map(|v| (&["files", "owns"][..], list(v))),
         patch.workflow.as_ref().map(|v| {
             (
-                &["workflow", "loop", "loop_profile"][..],
+                &["loop", "workflow", "loop_profile"][..],
                 v.as_deref().map(format_yaml_scalar).unwrap_or_default(),
             )
         }),
@@ -775,10 +775,8 @@ pub fn render_loop_ticket_markdown(ticket: &TicketRecord) -> String {
         format_yaml_inline_list(&ticket.files)
     ));
     match &ticket.workflow {
-        Some(wf) if !wf.is_empty() => {
-            out.push_str(&format!("workflow: {}\n", format_yaml_scalar(wf)))
-        }
-        _ => out.push_str("workflow:\n"),
+        Some(wf) if !wf.is_empty() => out.push_str(&format!("loop: {}\n", format_yaml_scalar(wf))),
+        _ => out.push_str("loop:\n"),
     }
     out.push_str(&format!(
         "gate_cmds: {}\n",
@@ -1136,5 +1134,83 @@ Build it.
             );
             assert!(parse_ticket_markdown(&raw).is_err(), "should reject {bad}");
         }
+    }
+
+    #[test]
+    fn render_loop_ticket_markdown_emits_loop_key() {
+        let mut t = TicketRecord {
+            id: "feat/01".to_string(),
+            repo_root: "/tmp/repo".to_string(),
+            feature: "feat".to_string(),
+            title: "Use loop key".to_string(),
+            status: TicketStatus::Ready,
+            blocked_by: vec![],
+            files: vec!["src/lib.rs".to_string()],
+            workflow: Some("worker-reviewer".to_string()),
+            gate_cmds: vec![],
+            domain: vec![],
+            priority: "normal".to_string(),
+            source_path: None,
+            content_hash: None,
+            briefing_md: "## Goal\nTest\n".to_string(),
+            active_loop_run_id: None,
+            last_cycle: None,
+            last_stage: None,
+            last_verdict: None,
+            summary_md: None,
+            worktree_path: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let rendered = render_loop_ticket_markdown(&t);
+        assert!(rendered.contains("\nloop: worker-reviewer\n"), "{rendered}");
+        assert!(!rendered.contains("\nworkflow:"), "{rendered}");
+
+        t.workflow = None;
+        let rendered_empty = render_loop_ticket_markdown(&t);
+        assert!(rendered_empty.contains("\nloop:\n"), "{rendered_empty}");
+        assert!(!rendered_empty.contains("\nworkflow:"), "{rendered_empty}");
+    }
+
+    #[test]
+    fn patch_ticket_file_preserves_legacy_workflow_and_inserts_loop_when_missing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // Legacy file with `workflow:` preserves the key name in-place.
+        let legacy = tmp.path().join("legacy.md");
+        std::fs::write(
+            &legacy,
+            "---\nid: \"01\"\ntitle: Legacy\nstatus: ready\nworkflow: worker\n---\nBody\n",
+        )
+        .unwrap();
+        let patch = TicketFilePatch {
+            workflow: Some(Some("worker-reviewer".to_string())),
+            ..Default::default()
+        };
+        patch_ticket_file(&legacy, &patch).unwrap();
+        let updated_legacy = std::fs::read_to_string(&legacy).unwrap();
+        assert!(
+            updated_legacy.contains("\nworkflow: worker-reviewer\n"),
+            "{updated_legacy}"
+        );
+        assert!(
+            !updated_legacy.contains("\nloop:"),
+            "legacy file must keep workflow: key: {updated_legacy}"
+        );
+
+        // File without either key gets `loop:` inserted.
+        let bare = tmp.path().join("bare.md");
+        std::fs::write(
+            &bare,
+            "---\nid: \"02\"\ntitle: Bare\nstatus: ready\n---\nBody\n",
+        )
+        .unwrap();
+        patch_ticket_file(&bare, &patch).unwrap();
+        let updated_bare = std::fs::read_to_string(&bare).unwrap();
+        assert!(
+            updated_bare.contains("\nloop: worker-reviewer\n"),
+            "{updated_bare}"
+        );
+        assert!(!updated_bare.contains("\nworkflow:"), "{updated_bare}");
     }
 }

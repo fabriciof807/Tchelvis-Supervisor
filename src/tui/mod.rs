@@ -585,6 +585,7 @@ fn run_tui_loop<B: Backend + io::Write>(
 ) -> Result<()> {
     let mut last_refresh = Instant::now();
     loop {
+        app.board_tui.poll_spawn_failures();
         app.assistant_tui.poll_response();
         app.assistant_tui.tick();
         if app.active_tab == TopTab::Assistant {

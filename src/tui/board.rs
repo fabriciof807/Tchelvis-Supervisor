@@ -12,6 +12,7 @@ use crate::tickets::{
     TicketStatus,
 };
 use crate::tui::keys::{KeyContext, KeyEntry, KeySection};
+use crate::tui::launch::{run_ticket_args, ProcessSpawner, Spawner};
 use crate::tui::markdown::render_markdown;
 use crate::tui::mouse::{ActionId, HitMap, HitTarget};
 use crate::tui::projects::{
@@ -31,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
@@ -193,6 +195,7 @@ pub struct BoardTuiState {
     pub input_mode: BoardInputMode,
     pub pending_editor: Option<PathBuf>,
     pub status_message: Option<String>,
+    pub spawner: Arc<dyn Spawner>,
 }
 
 fn unix_now_ms() -> i64 {
@@ -232,6 +235,7 @@ impl BoardTuiState {
             input_mode: BoardInputMode::Normal,
             pending_editor: None,
             status_message: None,
+            spawner: Arc::new(ProcessSpawner::default()),
         };
         let _ = state.refresh(false);
         state
@@ -239,6 +243,13 @@ impl BoardTuiState {
 
     pub fn is_normal_mode(&self) -> bool {
         matches!(self.input_mode, BoardInputMode::Normal)
+    }
+
+    /// Drains asynchronous spawn failures reported by `self.spawner` into `status_message`.
+    pub fn poll_spawn_failures(&mut self) {
+        if let Some(last) = self.spawner.drain_failures().into_iter().last() {
+            self.status_message = Some(format!("Loop launch failed: {last}"));
+        }
     }
 
     /// Keybindings for the current mode; also the source of the footer hint line.
@@ -1082,7 +1093,7 @@ impl BoardTuiState {
                 draft
                     .workflow
                     .clone()
-                    .unwrap_or_else(|| "implement-gate-review".to_string()),
+                    .unwrap_or_else(|| "worker-reviewer".to_string()),
             ),
             gate_cmds: draft.gate_cmds.clone(),
             domain: Vec::new(),
@@ -1287,19 +1298,10 @@ impl BoardTuiState {
             .workflow
             .clone()
             .filter(|w| !w.trim().is_empty())
-            .unwrap_or_else(|| "implement-gate-review".to_string());
-        let exe = std::env::current_exe()?;
-        let mut cmd = Command::new(exe);
-        cmd.current_dir(&self.repo_root)
-            .args(["loop", "run", &workflow, "--ticket", &ticket.id]);
-        if std::env::var_os("HC_TERMINAL_ID").is_some() {
-            cmd.arg("--detach");
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        match cmd.spawn() {
-            Ok(_) => {
+            .unwrap_or_else(|| "worker-reviewer".to_string());
+        let args = run_ticket_args(&workflow, &ticket.id);
+        match self.spawner.spawn(&self.repo_root, &args) {
+            Ok(()) => {
                 self.status_message = Some(format!("Loop '{workflow}' launched for {}", ticket.id));
             }
             Err(e) => {
@@ -3206,7 +3208,7 @@ mod tests {
         assert_eq!(t.workflow.as_deref(), Some("fast"));
         assert!(t.briefing_md.contains("Do the thing"));
         let raw = fs::read_to_string(t.source_path.as_ref().unwrap()).unwrap();
-        assert!(raw.contains("workflow: fast"));
+        assert!(raw.contains("loop: fast"));
         assert!(raw.contains("Do the thing"));
         assert!(repo.join(".loops/tickets/auth").is_dir());
     }
@@ -4303,5 +4305,74 @@ mod tests {
             board.input_mode,
             BoardInputMode::ConfirmDelete { .. }
         ));
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingSpawner {
+        calls: std::sync::Mutex<Vec<(PathBuf, Vec<String>)>>,
+        failures: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Spawner for RecordingSpawner {
+        fn spawn(&self, cwd: &Path, args: &[String]) -> Result<()> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((cwd.to_path_buf(), args.to_vec()));
+            Ok(())
+        }
+
+        fn drain_failures(&self) -> Vec<String> {
+            std::mem::take(&mut *self.failures.lock().unwrap())
+        }
+    }
+
+    #[test]
+    fn launch_key_uses_worker_reviewer_default_and_surfaces_spawn_failures() {
+        let (_t, mut board, _f, _o) = delete_setup();
+        // Clear ticket workflow so [l] must fall back to "worker-reviewer".
+        let store = OrchStore::open(&board.db_path).unwrap();
+        store
+            .update_ticket(
+                "f/d1",
+                &TicketPatch {
+                    workflow: Some(None),
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        board.refresh(false).unwrap();
+        select_ticket(&mut board, "f/d1");
+
+        let spawner = Arc::new(RecordingSpawner::default());
+        board.spawner = spawner.clone();
+
+        board
+            .handle_key(KeyEvent::from(KeyCode::Char('l')))
+            .unwrap();
+        let calls = spawner.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, board.repo_root);
+        assert_eq!(
+            calls[0].1,
+            vec!["loop", "run", "worker-reviewer", "--ticket", "f/d1"]
+        );
+        assert_eq!(
+            board.status_message.as_deref(),
+            Some("Loop 'worker-reviewer' launched for f/d1")
+        );
+
+        // Simulated asynchronous child failure surfaces on poll_spawn_failures().
+        spawner
+            .failures
+            .lock()
+            .unwrap()
+            .push("dirty tree detected".to_string());
+        board.poll_spawn_failures();
+        assert_eq!(
+            board.status_message.as_deref(),
+            Some("Loop launch failed: dirty tree detected")
+        );
     }
 }

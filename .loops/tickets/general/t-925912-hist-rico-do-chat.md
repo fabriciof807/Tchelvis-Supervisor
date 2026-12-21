@@ -1,7 +1,7 @@
 ---
 id: t-925912
 title: histórico durável do chat do assistente
-status: backlog
+status: done
 blocked_by: [t-122161]
 files: ["src/orch/store.rs", "src/assistant/history.rs", "src/assistant/mod.rs", "src/assistant/context.rs", "src/tui/assistant.rs", "src/tui/mod.rs", "README.md", "ROADMAP.md", "CHANGELOG.md", "docs/DECISIONS.md"]
 workflow: planner-worker-reviewer

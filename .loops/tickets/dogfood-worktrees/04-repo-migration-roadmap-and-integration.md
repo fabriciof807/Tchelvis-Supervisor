@@ -1,7 +1,7 @@
 ---
 id: "04"
 title: "Migrar .loops/loops/, limpar tickets/ROADMAP e integrar"
-status: ready
+status: done
 kind: integration
 blocked_by: ["01", "02", "03"]
 files: [".loops/workflows/**", ".loops/loops/**", ".loops/tickets/general/**", "ROADMAP.md", "CHANGELOG.md", "docs/DECISIONS.md", "src/loops/**/*.rs", "src/tickets/**/*.rs", "src/tui/**/*.rs"]

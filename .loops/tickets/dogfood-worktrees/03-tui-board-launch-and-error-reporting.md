@@ -1,7 +1,7 @@
 ---
 id: "03"
 title: "Preset worker-reviewer e erro visível no [l] do Board TUI"
-status: ready
+status: done
 blocked_by: []
 files: ["src/tui/board.rs", "src/tui/launch.rs", "src/tui/mod.rs"]
 loop: worker-reviewer

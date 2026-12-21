@@ -1,7 +1,7 @@
 ---
 id: t-426383
 title: Loop lançado pelo [l] falha em silêncio e usa workflow padrão inexistente
-status: backlog
+status: done
 blocked_by: []
 files: [src/tui/board.rs]
 workflow: planner-worker-reviewer

@@ -1,7 +1,7 @@
 ---
 id: t-122161
 title: abas de projetos no board e fim dos Runs Avulsos
-status: backlog
+status: done
 blocked_by: [t-67239]
 files: ["src/tui/board.rs", "src/tui/projects.rs", "src/tui/mod.rs", "src/tui/mouse.rs", "src/config.rs", "README.md", "ROADMAP.md", "CHANGELOG.md", "docs/DECISIONS.md"]
 workflow: planner-worker-reviewer

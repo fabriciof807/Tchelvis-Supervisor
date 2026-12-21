@@ -58,7 +58,7 @@ impl WebAppState {
             paths,
             config,
             allowed_host,
-            spawner: Arc::new(ProcessSpawner),
+            spawner: Arc::new(ProcessSpawner::default()),
             llm_factory: Arc::new(|cfg, api_key| {
                 Box::new(HttpLlmClient::new(
                     cfg.clone(),

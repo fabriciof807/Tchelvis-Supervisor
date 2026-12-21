@@ -1,7 +1,7 @@
 ---
 id: "02"
 title: "Chave canônica loop: em novos tickets e flag --loop na CLI"
-status: ready
+status: done
 blocked_by: []
 files: ["src/tickets/markdown.rs", "src/tickets/cli.rs"]
 loop: worker-reviewer

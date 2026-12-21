@@ -1,7 +1,7 @@
 ---
 id: "01"
 title: "Fallback de .loops/ via --git-common-dir e aviso em loop check"
-status: ready
+status: done
 blocked_by: []
 files: ["src/loops/mod.rs", "src/loops/layout.rs", "src/loops/cli.rs", "src/loops/config.rs", "src/tui/workflows.rs", "src/tickets/lint.rs"]
 loop: worker-reviewer

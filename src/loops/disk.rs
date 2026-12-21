@@ -1061,7 +1061,10 @@ pub fn check_loops_dir_warnings(
     } else if let Some(max_limit) = retention.max_total_size_bytes {
         if loops_dir_bytes.saturating_mul(10) >= max_limit.saturating_mul(8) {
             let pct = if max_limit > 0 {
-                format!("{:.0}%", (loops_dir_bytes as f64 / max_limit as f64) * 100.0)
+                format!(
+                    "{:.0}%",
+                    (loops_dir_bytes as f64 / max_limit as f64) * 100.0
+                )
             } else {
                 "100%".to_string()
             };
@@ -1553,7 +1556,7 @@ zstd        28%    17169383424    61192798208 75151441920
             max_total_size_bytes: Some(1),
             ..RetentionConfig::default()
         };
-        let cap_report = run_gc(&[c_newest.clone()], &ret_cap, now_ms, false).unwrap();
+        let cap_report = run_gc(std::slice::from_ref(&c_newest), &ret_cap, now_ms, false).unwrap();
         assert!(cap_report
             .actions
             .iter()

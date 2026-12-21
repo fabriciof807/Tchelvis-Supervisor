@@ -1,7 +1,7 @@
 ---
 id: t-67239
 title: distinguir pipeline, workflow e loop
-status: backlog
+status: done
 blocked_by: [t-165358]
 files: ["src/tui/mod.rs", "src/tui/workflows.rs", "src/loops/pipeline.rs", "src/loops/cli.rs", "src/tickets/cli.rs", "GLOSSARY.md", "README.md", "ROADMAP.md", "CHANGELOG.md", "docs/DECISIONS.md", "docs/TCHELVIS-ORCH.md"]
 workflow: planner-worker-reviewer

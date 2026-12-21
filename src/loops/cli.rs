@@ -46,13 +46,18 @@ use crate::loops::heavy_queue::FlockHeavyQueue;
 use crate::loops::home_promote::{promote_home_downloads, prune_regenerable_home_overlay_dirs};
 use crate::loops::infra::{self, InfraPause, InfraPauseSink, PauseLatch};
 use crate::loops::inspect::{build_logs_json, build_run_inspect, render_run_inspect_human};
+use crate::loops::layout::{
+    detect_worktree_divergences, format_worktree_divergence_warnings,
+    load_project_models_with_fallback, open_dir_nofollow_from_root, read_regular_file_at,
+    LoopsRoots,
+};
 use crate::loops::live_watch::{
     detect_running_tools, load_watch_config, read_log_tail, watch_loop, WatchOptions,
 };
 use crate::loops::models::{
-    check_project_models_references, is_confirmed, load_project_models_from_repo, parse_use_flag,
-    record_confirmation, resolve_workflow, write_default_in_toml_file, ModelChoice, ModelSource,
-    ProjectModels, StageResolution, WorkflowOrigin,
+    check_project_models_references, is_confirmed, parse_use_flag, record_confirmation,
+    resolve_workflow, write_default_in_toml_file, ModelChoice, ModelSource, ProjectModels,
+    StageResolution, WorkflowOrigin,
 };
 use crate::loops::preflight::{
     probe_targets_split, probe_targets_split_for_start, run_preflight_with_options, ProbeFailure,
@@ -100,7 +105,7 @@ use std::ffi::CString;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{IsTerminal, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -763,97 +768,6 @@ fn find_in_path(bin: &str) -> Option<PathBuf> {
     None
 }
 
-fn open_dir_nofollow_from_root(root: &Path, segments: &[&str]) -> Result<Option<OwnedFd>> {
-    let root_c = CString::new(root.to_str().context("caminho inválido")?)?;
-    let root_fd = unsafe {
-        libc::open(
-            root_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if root_fd < 0 {
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::NotFound {
-            return Ok(None);
-        }
-        return Err(err).with_context(|| format!("falha ao abrir {}", root.display()));
-    }
-    let mut cur = unsafe { OwnedFd::from_raw_fd(root_fd) };
-    for seg in segments {
-        let c_seg = CString::new(*seg)?;
-        let fd = unsafe {
-            libc::openat(
-                cur.as_raw_fd(),
-                c_seg.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::NotFound {
-                return Ok(None);
-            }
-            if err.raw_os_error() == Some(libc::ELOOP) {
-                bail!("'{seg}' é um link simbólico e foi recusado");
-            }
-            if err.raw_os_error() == Some(libc::ENOTDIR) {
-                bail!("'{seg}' não é um diretório");
-            }
-            return Err(err).with_context(|| format!("falha ao abrir '{seg}'"));
-        }
-        cur = unsafe { OwnedFd::from_raw_fd(fd) };
-    }
-    Ok(Some(cur))
-}
-
-fn read_regular_file_at(
-    dir: BorrowedFd<'_>,
-    name: &str,
-    max_bytes: usize,
-) -> Result<Option<String>> {
-    let c_name = CString::new(name)?;
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            c_name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::NotFound {
-            return Ok(None);
-        }
-        if err.raw_os_error() == Some(libc::ELOOP) {
-            bail!("'{name}' é um link simbólico e foi recusado");
-        }
-        return Err(err).with_context(|| format!("falha ao abrir '{name}'"));
-    }
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } < 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("falha ao inspecionar '{name}'"));
-    }
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-        bail!("'{name}' não é um arquivo regular");
-    }
-    if st.st_size < 0 || st.st_size as usize > max_bytes {
-        bail!("'{name}' excede o tamanho máximo permitido ({max_bytes} bytes)");
-    }
-    let file = File::from(owned);
-    let mut buf = Vec::with_capacity(st.st_size as usize);
-    file.take((max_bytes + 1) as u64)
-        .read_to_end(&mut buf)
-        .with_context(|| format!("falha ao ler '{name}'"))?;
-    if buf.len() > max_bytes {
-        bail!("'{name}' excede o tamanho máximo permitido ({max_bytes} bytes)");
-    }
-    let text = String::from_utf8(buf)
-        .with_context(|| format!("'{name}' não está codificado em UTF-8 válido"))?;
-    Ok(Some(text))
-}
-
 fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Result<String> {
     String::from_utf8(read_regular_bytes_nofollow(path, max_bytes)?)
         .with_context(|| format!("'{}' não é UTF-8 válido", path.display()))
@@ -1116,11 +1030,15 @@ fn load_workflow_unresolved(
 
     let mut found: Option<(String, WorkflowOrigin)> = None;
     if let Some(repo) = repo_root {
-        if let Some(wf_dir) = open_dir_nofollow_from_root(repo, &[".loops", "loops"])? {
-            if let Some(raw) =
-                read_regular_file_at(wf_dir.as_fd(), &filename, MAX_WORKFLOW_TOML_BYTES)?
-            {
-                found = Some((raw, WorkflowOrigin::Repo));
+        let roots = LoopsRoots::for_repo(repo);
+        for root in roots.lookup_roots() {
+            if let Some(wf_dir) = open_dir_nofollow_from_root(root, &[".loops", "loops"])? {
+                if let Some(raw) =
+                    read_regular_file_at(wf_dir.as_fd(), &filename, MAX_WORKFLOW_TOML_BYTES)?
+                {
+                    found = Some((raw, WorkflowOrigin::Repo));
+                    break;
+                }
             }
         }
     }
@@ -1176,10 +1094,15 @@ fn load_roles_for_workflow(
         let mut content: Option<String> = None;
 
         if let Some(repo) = repo_root {
-            if let Some(dir) = open_dir_nofollow_from_root(repo, &[".loops", "roles"])? {
-                if let Some(raw) = read_regular_file_at(dir.as_fd(), &filename, MAX_ROLE_MD_BYTES)?
-                {
-                    content = Some(raw);
+            let roots = LoopsRoots::for_repo(repo);
+            for root in roots.lookup_roots() {
+                if let Some(dir) = open_dir_nofollow_from_root(root, &[".loops", "roles"])? {
+                    if let Some(raw) =
+                        read_regular_file_at(dir.as_fd(), &filename, MAX_ROLE_MD_BYTES)?
+                    {
+                        content = Some(raw);
+                        break;
+                    }
                 }
             }
         }
@@ -2548,18 +2471,24 @@ fn collect_workflow_catalog(
         }
     }
     if let Some(repo) = repo_root {
-        if let Some(dir) = open_dir_nofollow_from_root(repo, &[".loops", "loops"])? {
-            let repo_wf_path = repo.join(".loops/loops");
-            if let Ok(entries) = fs::read_dir(&repo_wf_path) {
-                for entry in entries.flatten() {
-                    let fname = entry.file_name().to_string_lossy().into_owned();
-                    if let Some(slug) = fname.strip_suffix(".toml") {
-                        if is_valid_slug(slug, 48) {
-                            if let Ok(Some(raw)) =
-                                read_regular_file_at(dir.as_fd(), &fname, MAX_WORKFLOW_TOML_BYTES)
-                            {
-                                if let Ok(wf) = parse_workflow_unresolved(&raw) {
-                                    catalog.insert(slug.to_string(), (WorkflowOrigin::Repo, wf));
+        let roots = LoopsRoots::for_repo(repo);
+        for root in roots.catalog_roots() {
+            if let Some(dir) = open_dir_nofollow_from_root(root, &[".loops", "loops"])? {
+                let repo_wf_path = root.join(".loops/loops");
+                if let Ok(entries) = fs::read_dir(&repo_wf_path) {
+                    for entry in entries.flatten() {
+                        let fname = entry.file_name().to_string_lossy().into_owned();
+                        if let Some(slug) = fname.strip_suffix(".toml") {
+                            if is_valid_slug(slug, 48) {
+                                if let Ok(Some(raw)) = read_regular_file_at(
+                                    dir.as_fd(),
+                                    &fname,
+                                    MAX_WORKFLOW_TOML_BYTES,
+                                ) {
+                                    if let Ok(wf) = parse_workflow_unresolved(&raw) {
+                                        catalog
+                                            .insert(slug.to_string(), (WorkflowOrigin::Repo, wf));
+                                    }
                                 }
                             }
                         }
@@ -2833,7 +2762,7 @@ fn cmd_models(
             let (unresolved, origin) =
                 load_workflow_unresolved(&workflow, Some(&repo), paths, None)
                     .map_err(|e| LoopError::usage(format!("{e:#}")))?;
-            let project_models = load_project_models_from_repo(&repo)
+            let project_models = load_project_models_with_fallback(&repo)
                 .map_err(|e| LoopError::usage(format!("{e:#}")))?;
             let resolution =
                 resolve_workflow(unresolved, origin, &[], project_models.as_ref(), &defaults)
@@ -2879,7 +2808,7 @@ fn cmd_models(
                 load_workflow_unresolved(&wf_name, repo.as_deref(), paths, None)
                     .map_err(|e| LoopError::usage(format!("{e:#}")))?;
             let project_models = match &repo {
-                Some(r) => load_project_models_from_repo(r)
+                Some(r) => load_project_models_with_fallback(r)
                     .map_err(|e| LoopError::usage(format!("{e:#}")))?,
                 None => None,
             };
@@ -3440,7 +3369,7 @@ fn cmd_check(
 
     let project_models = match &repo {
         Some(r) => {
-            load_project_models_from_repo(r).map_err(|e| LoopError::usage(format!("{e:#}")))?
+            load_project_models_with_fallback(r).map_err(|e| LoopError::usage(format!("{e:#}")))?
         }
         None => None,
     };
@@ -3494,6 +3423,19 @@ fn cmd_check(
         }
         for warn in check_project_models_warnings(r, paths, project_models.as_ref()) {
             eprintln!("aviso: {warn}");
+        }
+        let roots = LoopsRoots::for_repo(r);
+        let role_names: Vec<&str> = resolution
+            .workflow
+            .stages
+            .iter()
+            .filter(|st| !st.is_command())
+            .map(|st| st.role.as_str())
+            .collect();
+        let divergences =
+            detect_worktree_divergences(&roots, &resolution.workflow.name, &role_names);
+        for warn in format_worktree_divergence_warnings(&divergences) {
+            eprintln!("{warn}");
         }
     } else {
         let _roles = load_roles_for_workflow(&resolution.workflow, None, paths)
@@ -4417,7 +4359,7 @@ async fn cmd_run(
         load_workflow_unresolved(&workflow_name, Some(&repo), paths, max_cycles)
             .map_err(|e| LoopError::usage(format!("{e:#}")))?;
     let project_models =
-        load_project_models_from_repo(&repo).map_err(|e| LoopError::usage(format!("{e:#}")))?;
+        load_project_models_with_fallback(&repo).map_err(|e| LoopError::usage(format!("{e:#}")))?;
     let without_use = resolve_workflow(
         unresolved.clone(),
         origin,
@@ -8314,7 +8256,9 @@ fn cmd_prune(
         ),
     };
 
-    let cfg = auth_loops_config(paths).map(|c| c.retention).unwrap_or_default();
+    let cfg = auth_loops_config(paths)
+        .map(|c| c.retention)
+        .unwrap_or_default();
     let store =
         OrchStore::open(&paths.orch_db_file()).map_err(|e| LoopError::err(format!("{e:#}")))?;
     let records = store
@@ -8409,7 +8353,9 @@ fn cmd_du(paths: &CockpitPaths, json: bool) -> Result<(), LoopError> {
         .saturating_add(measure_path_disk_usage(&paths.state_dir.join("build-cache")).disk_bytes);
     let free = free_disk_bytes(&paths.state_dir).ok();
     let loops_dir_bytes = measure_path_disk_usage(&paths.state_dir.join("loops")).disk_bytes;
-    let warn_cfg = auth_loops_config(paths).map(|c| c.retention).unwrap_or_default();
+    let warn_cfg = auth_loops_config(paths)
+        .map(|c| c.retention)
+        .unwrap_or_default();
     for msg in check_loops_dir_warnings(loops_dir_bytes, free, &warn_cfg) {
         eprintln!("{msg}");
     }
@@ -12583,5 +12529,97 @@ fi
                 dry_run: true,
             } if d == "7d"
         ));
+    }
+
+    #[test]
+    fn linked_worktree_falls_back_to_main_repo_and_primary_wins() {
+        let tmp = TempDir::new().unwrap();
+        let main = tmp.path().join("main");
+        let wt = tmp.path().join("wt");
+        let cfg_home = tmp.path().join("home");
+        fs::create_dir_all(&main).unwrap();
+        fs::create_dir_all(&cfg_home).unwrap();
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let mut cmd = std::process::Command::new("git");
+            for (k, _) in std::env::vars_os() {
+                if k.to_str().is_some_and(|s| s.starts_with("GIT_")) {
+                    cmd.env_remove(&k);
+                }
+            }
+            let st = cmd
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&main, &["init", "-b", "main"]);
+        fs::write(main.join("README.md"), "hi\n").unwrap();
+        run_git(&main, &["add", "README.md"]);
+        run_git(&main, &["commit", "-m", "init"]);
+        run_git(
+            &main,
+            &["worktree", "add", "-b", "wt", wt.to_str().unwrap()],
+        );
+
+        let wf_toml = |name: &str, max_cycles: u32| {
+            format!(
+                "name = \"{name}\"\nmax_cycles = {max_cycles}\n\n[[stages]]\nid = \"work\"\nrole = \"custom-role\"\nreads = [\"input.md\"]\nedits = true\nnext = \"gate\"\n\n[[stages]]\nid = \"gate\"\ncommand = \"true\"\non_pass = \"done\"\non_fail = \"work\"\n"
+            )
+        };
+        fs::create_dir_all(main.join(".loops/loops")).unwrap();
+        fs::create_dir_all(main.join(".loops/roles")).unwrap();
+        fs::write(main.join(".loops/loops/shared.toml"), wf_toml("shared", 3)).unwrap();
+        fs::write(
+            main.join(".loops/roles/custom-role.md"),
+            "MAIN ROLE\nVERDICT: PASS\n",
+        )
+        .unwrap();
+        fs::write(
+            main.join(".loops/config.toml"),
+            "dirty_tree_policy = \"from_head\"\n",
+        )
+        .unwrap();
+        fs::write(
+            main.join(".loops/models.toml"),
+            "[defaults.worker]\nprovider = \"claude\"\nmodel = \"sonnet\"\n",
+        )
+        .unwrap();
+
+        let paths = CockpitPaths::resolve_from_env(&cfg_home).unwrap();
+
+        // Worktree has no .loops/ at all -> inherits catalog, workflow, role, config, models
+        let catalog = collect_workflow_catalog(Some(&wt), &paths).unwrap();
+        assert_eq!(catalog.get("shared").unwrap().1.max_cycles, 3);
+        let (unresolved, origin) =
+            load_workflow_unresolved("shared", Some(&wt), &paths, None).unwrap();
+        assert_eq!(origin, WorkflowOrigin::Repo);
+        assert_eq!(unresolved.max_cycles, 3);
+        let proj_cfg = load_project_loops_config(&wt).unwrap().unwrap();
+        assert_eq!(
+            proj_cfg.dirty_tree_policy,
+            Some(crate::loops::config::DirtyTreePolicy::FromHead)
+        );
+        let proj_models = load_project_models_with_fallback(&wt).unwrap().unwrap();
+        assert!(proj_models.defaults.contains_key("worker"));
+
+        // Override in worktree -> primary wins and divergence is detected
+        fs::create_dir_all(wt.join(".loops/loops")).unwrap();
+        fs::write(wt.join(".loops/loops/shared.toml"), wf_toml("shared", 7)).unwrap();
+        let catalog2 = collect_workflow_catalog(Some(&wt), &paths).unwrap();
+        assert_eq!(catalog2.get("shared").unwrap().1.max_cycles, 7);
+        let (unresolved2, _) = load_workflow_unresolved("shared", Some(&wt), &paths, None).unwrap();
+        assert_eq!(unresolved2.max_cycles, 7);
+
+        let roots = LoopsRoots::for_repo(&wt);
+        let divs = detect_worktree_divergences(&roots, "shared", &["custom-role"]);
+        assert_eq!(divs.len(), 1);
+        assert_eq!(divs[0].rel_path, ".loops/loops/shared.toml");
     }
 }

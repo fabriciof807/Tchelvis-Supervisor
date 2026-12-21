@@ -62,7 +62,7 @@ pub enum TicketCommands {
         #[arg(long = "file")]
         files: Vec<String>,
         /// Loop (definition in .loops/loops/) to run
-        #[arg(long)]
+        #[arg(long = "loop", visible_alias = "workflow")]
         workflow: Option<String>,
         /// Targeted gate commands to inject into loop gate stage (repeatable)
         #[arg(long = "gate-cmd")]
@@ -94,7 +94,7 @@ pub enum TicketCommands {
         #[arg(long = "blocked-by")]
         blocked_by: Option<Vec<String>>,
         /// Loop (definition in .loops/loops/) to run
-        #[arg(long)]
+        #[arg(long = "loop", visible_alias = "workflow")]
         workflow: Option<String>,
         /// Set summary_md
         #[arg(long)]
@@ -714,5 +714,71 @@ mod tests {
         .unwrap();
         clean_run_state_on_merge(&store, &paths, &ticket_for_run(&repo, "run-default"), 2);
         assert!(default_state.exists());
+    }
+
+    #[test]
+    fn ticket_cli_accepts_loop_and_workflow_flags() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(subcommand)]
+            cmd: TicketCommands,
+        }
+
+        let created_loop = Wrapper::try_parse_from([
+            "ticket",
+            "create",
+            "--title",
+            "T1",
+            "--loop",
+            "worker-reviewer",
+        ])
+        .unwrap();
+        assert!(matches!(
+            created_loop.cmd,
+            TicketCommands::Create {
+                workflow: Some(ref wf),
+                ..
+            } if wf == "worker-reviewer"
+        ));
+
+        let created_wf =
+            Wrapper::try_parse_from(["ticket", "create", "--title", "T2", "--workflow", "worker"])
+                .unwrap();
+        assert!(matches!(
+            created_wf.cmd,
+            TicketCommands::Create {
+                workflow: Some(ref wf),
+                ..
+            } if wf == "worker"
+        ));
+
+        let updated_loop = Wrapper::try_parse_from([
+            "ticket",
+            "update",
+            "t-1",
+            "--loop",
+            "planner-worker-reviewer",
+        ])
+        .unwrap();
+        assert!(matches!(
+            updated_loop.cmd,
+            TicketCommands::Update {
+                workflow: Some(ref wf),
+                ..
+            } if wf == "planner-worker-reviewer"
+        ));
+
+        let updated_wf =
+            Wrapper::try_parse_from(["ticket", "update", "t-1", "--workflow", "worker-reviewer"])
+                .unwrap();
+        assert!(matches!(
+            updated_wf.cmd,
+            TicketCommands::Update {
+                workflow: Some(ref wf),
+                ..
+            } if wf == "worker-reviewer"
+        ));
     }
 }

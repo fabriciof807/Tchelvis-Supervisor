@@ -1,4 +1,5 @@
-use crate::loops::models::{load_project_models_from_repo, write_default_in_toml_file};
+use crate::loops::layout::{load_project_models_with_fallback, read_loops_dir_ext, LoopsRoots};
+use crate::loops::models::write_default_in_toml_file;
 use crate::loops::pipeline::{
     is_run_interrupted, load_pipeline_state, parse_pipeline_toml, process_alive, FailurePolicy,
     PipelineDefinition, StepInput, StepOutcomeStatus, WorkflowRunState, WorkflowRunStatus,
@@ -842,7 +843,7 @@ impl WorkflowTuiState {
             pid_alive: process_alive,
             toml_modal_title: " TOML Preview (read-only) [Esc/v] ".to_string(),
             run_modal: None,
-            spawner: Arc::new(ProcessSpawner),
+            spawner: Arc::new(ProcessSpawner::default()),
         };
         state.reload_all();
         state
@@ -864,7 +865,8 @@ impl WorkflowTuiState {
     }
 
     pub fn load_roles(&mut self) {
-        let model_defaults = load_project_models_from_repo(&self.repo_root)
+        const MAX_ROLE_BYTES: usize = 256 * 1024;
+        let model_defaults = load_project_models_with_fallback(&self.repo_root)
             .ok()
             .flatten()
             .map(|pm| pm.defaults)
@@ -903,19 +905,21 @@ impl WorkflowTuiState {
             }
         }
 
-        let repo_roles_dir = self.repo_root.join(".loops").join("roles");
-        for (name, path, content) in read_dir_ext(&repo_roles_dir, "md") {
-            by_name.insert(
-                name.clone(),
-                RoleItem {
-                    name: name.clone(),
-                    has_verdict_marker: content.contains("VERDICT:"),
-                    content,
-                    origin: ItemOrigin::Repo,
-                    path: Some(path),
-                    default_provider_model: model_defaults.get(&name).map(format_role_default),
-                },
-            );
+        let roots = LoopsRoots::for_repo(&self.repo_root);
+        for root in roots.catalog_roots() {
+            for (name, path, content) in read_loops_dir_ext(root, "roles", "md", MAX_ROLE_BYTES) {
+                by_name.insert(
+                    name.clone(),
+                    RoleItem {
+                        name: name.clone(),
+                        has_verdict_marker: content.contains("VERDICT:"),
+                        content,
+                        origin: ItemOrigin::Repo,
+                        path: Some(path),
+                        default_provider_model: model_defaults.get(&name).map(format_role_default),
+                    },
+                );
+            }
         }
 
         self.roles = by_name.into_values().collect();
@@ -923,6 +927,7 @@ impl WorkflowTuiState {
     }
 
     pub fn load_gate_templates(&mut self) {
+        const MAX_GATE_BYTES: usize = 256 * 1024;
         let mut by_name: BTreeMap<String, GateTemplateItem> = BTreeMap::new();
 
         if let Some(gdir) = &self.global_loops_dir {
@@ -942,18 +947,20 @@ impl WorkflowTuiState {
             }
         }
 
-        let repo_gates_dir = self.repo_root.join(".loops").join("gates");
-        for (name, path, content) in read_dir_ext(&repo_gates_dir, "toml") {
-            if let Ok(tpl) = parse_gate_template(&content) {
-                by_name.insert(
-                    name,
-                    GateTemplateItem {
-                        template: tpl,
-                        origin: ItemOrigin::Repo,
-                        path,
-                        dirty: false,
-                    },
-                );
+        let roots = LoopsRoots::for_repo(&self.repo_root);
+        for root in roots.catalog_roots() {
+            for (name, path, content) in read_loops_dir_ext(root, "gates", "toml", MAX_GATE_BYTES) {
+                if let Ok(tpl) = parse_gate_template(&content) {
+                    by_name.insert(
+                        name,
+                        GateTemplateItem {
+                            template: tpl,
+                            origin: ItemOrigin::Repo,
+                            path,
+                            dirty: false,
+                        },
+                    );
+                }
             }
         }
 
@@ -962,15 +969,22 @@ impl WorkflowTuiState {
     }
 
     pub fn load_loops(&mut self) {
+        const MAX_LOOP_BYTES: usize = 256 * 1024;
         let roles_map = self.roles_map();
         let mut items: Vec<LoopFileDraft> = Vec::new();
         let mut seen = BTreeMap::<String, usize>::new();
 
-        let repo_wf_dir = self.repo_root.join(".loops").join("loops");
-        for (_, path, raw) in read_dir_ext(&repo_wf_dir, "toml") {
-            if let Some(draft) = build_loop_draft(&raw, ItemOrigin::Repo, Some(path), &roles_map) {
-                seen.insert(draft.name.clone(), items.len());
-                items.push(draft);
+        let roots = LoopsRoots::for_repo(&self.repo_root);
+        for root in roots.lookup_roots() {
+            for (_, path, raw) in read_loops_dir_ext(root, "loops", "toml", MAX_LOOP_BYTES) {
+                if let Some(draft) =
+                    build_loop_draft(&raw, ItemOrigin::Repo, Some(path), &roles_map)
+                {
+                    if !seen.contains_key(&draft.name) {
+                        seen.insert(draft.name.clone(), items.len());
+                        items.push(draft);
+                    }
+                }
             }
         }
 
@@ -1005,62 +1019,75 @@ impl WorkflowTuiState {
     }
 
     pub fn load_workflows(&mut self) {
-        let pipelines_dir = self.repo_root.join(".loops").join("workflows");
+        const MAX_WORKFLOW_BYTES: usize = 256 * 1024;
         let runs_dir = self.repo_root.join(".loops").join("workflow-runs");
         let latest_runs = load_latest_runs_by_workflow(&runs_dir);
 
-        let mut items = Vec::new();
-        for (_, path, raw) in read_dir_ext(&pipelines_dir, "toml") {
-            if let Ok(def) = parse_pipeline_toml(&raw) {
-                let run_state = latest_runs.get(&def.name).cloned();
-                let steps = def
-                    .steps
-                    .into_iter()
-                    .map(|s| {
-                        let (input_kind, prompt, input_file) = match s.input {
-                            StepInput::Prompt(p) => (StepInputKind::Prompt, p, String::new()),
-                            StepInput::InputFile(f) => (
-                                StepInputKind::InputFile,
-                                String::new(),
-                                f.to_string_lossy().to_string(),
-                            ),
-                        };
-                        WorkflowStepDraft {
-                            id: s.id,
-                            loop_name: s.loop_name,
-                            input_kind,
-                            prompt,
-                            input_file,
-                            on_escalate: s.on_escalate,
-                            on_error: s.on_error,
-                        }
-                    })
-                    .collect();
-                items.push(WorkflowFileDraft {
-                    name: def.name,
-                    description: def.description.unwrap_or_default(),
-                    path,
-                    steps,
-                    dirty: false,
-                    run_state,
-                    legacy: false,
-                });
-            } else if is_legacy_loop_toml(&raw) {
-                let name = path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                items.push(WorkflowFileDraft {
-                    name,
-                    description: String::new(),
-                    path,
-                    steps: Vec::new(),
-                    dirty: false,
-                    run_state: None,
-                    legacy: true,
-                });
+        let mut by_name: BTreeMap<String, WorkflowFileDraft> = BTreeMap::new();
+        let roots = LoopsRoots::for_repo(&self.repo_root);
+        for root in roots.catalog_roots() {
+            for (_, path, raw) in read_loops_dir_ext(root, "workflows", "toml", MAX_WORKFLOW_BYTES)
+            {
+                if let Ok(def) = parse_pipeline_toml(&raw) {
+                    let run_state = latest_runs.get(&def.name).cloned();
+                    let steps = def
+                        .steps
+                        .into_iter()
+                        .map(|s| {
+                            let (input_kind, prompt, input_file) = match s.input {
+                                StepInput::Prompt(p) => (StepInputKind::Prompt, p, String::new()),
+                                StepInput::InputFile(f) => (
+                                    StepInputKind::InputFile,
+                                    String::new(),
+                                    f.to_string_lossy().to_string(),
+                                ),
+                            };
+                            WorkflowStepDraft {
+                                id: s.id,
+                                loop_name: s.loop_name,
+                                input_kind,
+                                prompt,
+                                input_file,
+                                on_escalate: s.on_escalate,
+                                on_error: s.on_error,
+                            }
+                        })
+                        .collect();
+                    let key = def.name.clone();
+                    by_name.insert(
+                        key,
+                        WorkflowFileDraft {
+                            name: def.name,
+                            description: def.description.unwrap_or_default(),
+                            path,
+                            steps,
+                            dirty: false,
+                            run_state,
+                            legacy: false,
+                        },
+                    );
+                } else if is_legacy_loop_toml(&raw) {
+                    let name = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let key = name.clone();
+                    by_name.insert(
+                        key,
+                        WorkflowFileDraft {
+                            name,
+                            description: String::new(),
+                            path,
+                            steps: Vec::new(),
+                            dirty: false,
+                            run_state: None,
+                            legacy: true,
+                        },
+                    );
+                }
             }
         }
+        let items: Vec<WorkflowFileDraft> = by_name.into_values().collect();
         if old_layout_detected(&self.repo_root) {
             self.status_message = Some(OLD_LAYOUT_MESSAGE.to_string());
         }

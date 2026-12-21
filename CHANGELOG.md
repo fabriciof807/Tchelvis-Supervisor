@@ -7,6 +7,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Layered `.loops/` fallback across git worktrees (`--git-common-dir`).** Linked worktrees now resolve loop definitions, workflows, roles, gate templates, `models.toml`, and `config.toml` from `<worktree>/.loops/` first and fall back to `<main_repo>/.loops/` (strictly symlink-safe, keeping `runs/`, `workflow-runs/`, `loop-usage/`, and all writes local to the active worktree). `tchelvis loop check` prints non-fatal SHA-256 divergence warnings when an overlapping file differs between the worktree and the main repository, and `tchelvis ticket lint` accepts loops from the main repository.
+- **Canonical `loop:` ticket frontmatter key and `--loop` CLI flag.** New tickets rendered via `render_loop_ticket_markdown` emit `loop:` instead of `workflow:`, `patch_ticket_file` preserves `workflow:` in legacy tickets while inserting `loop:` when absent, and `tchelvis ticket create|update` expose `--loop` with `--workflow` kept as a visible alias.
+- **Retention & disk hygiene (`keep_last`/`max_age`, `tchelvis loop prune`, orphan detection, disk warnings).** Automatic post-run retention and explicit `tchelvis loop prune` reclaim old or orphaned run directories while keeping durable history in `orch.db`.
+
+### Fixed
+- **TUI Board `[l]` launch default and error visibility.** `[l]` on the Board tab now defaults to `"worker-reviewer"` (replacing the non-existent `"implement-gate-review"` fallback), delegates launching to `Spawner`, and captures `stderr` asynchronously (capped at 4 KiB) so early child failures surface in the TUI status bar as `Loop launch failed: <reason>` without blocking rendering.
+
 ## [0.5.0] - 2026-12-16
 
 ### Added

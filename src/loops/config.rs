@@ -1598,18 +1598,25 @@ pub fn validate_dirty_tree_ignore_path(raw: &str) -> Result<String> {
 }
 
 pub fn load_project_loops_config(repo_root: &Path) -> Result<Option<ProjectLoopsConfig>> {
-    let cfg_path = repo_root.join(".loops").join("config.toml");
-    let raw = match std::fs::read_to_string(&cfg_path) {
-        Ok(content) => content,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(err).with_context(|| {
-                format!(
-                    "falha ao ler configuração do projeto em {}",
-                    cfg_path.display()
-                )
-            });
+    use crate::loops::layout::{open_dir_nofollow_from_root, read_regular_file_at, LoopsRoots};
+    use std::os::fd::AsFd;
+
+    const MAX_PROJECT_CONFIG_BYTES: usize = 256 * 1024;
+    let roots = LoopsRoots::for_repo(repo_root);
+    let mut found: Option<(PathBuf, String)> = None;
+    for root in roots.lookup_roots() {
+        let Some(dir) = open_dir_nofollow_from_root(root, &[".loops"])? else {
+            continue;
+        };
+        if let Some(content) =
+            read_regular_file_at(dir.as_fd(), "config.toml", MAX_PROJECT_CONFIG_BYTES)?
+        {
+            found = Some((root.join(".loops").join("config.toml"), content));
+            break;
         }
+    }
+    let Some((cfg_path, raw)) = found else {
+        return Ok(None);
     };
     let mut parsed = parse_project_loops_config(&raw)
         .with_context(|| format!("configuração inválida em {}", cfg_path.display()))?;

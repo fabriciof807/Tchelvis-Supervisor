@@ -2088,7 +2088,7 @@ mod tests {
         assert!(polyglot.len() > 300);
         let polyglot_gate = UpcomingGate {
             stage_id: "gate".into(),
-            checks: vec![polyglot.into()],
+            checks: vec![polyglot],
         };
         let polyglot_prompt = build_prompt(
             "Worker.",

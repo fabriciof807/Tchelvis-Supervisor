@@ -1,7 +1,7 @@
 ---
 id: t-171361
 title: Limpar dívida de cargo fmt e clippy
-status: backlog
+status: done
 blocked_by: []
 files: []
 workflow: planner-worker-reviewer

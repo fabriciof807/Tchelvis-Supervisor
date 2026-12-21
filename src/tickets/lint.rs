@@ -109,15 +109,20 @@ impl<'a> LintOptions<'a> {
 }
 
 fn workflow_exists(name: &str, repo_root: &Path, global_workflows_dir: Option<&Path>) -> bool {
+    use crate::loops::layout::{regular_file_exists_nofollow, LoopsRoots};
+
     if !is_valid_slug(name, 48) {
         return false;
     }
     let file = format!("{name}.toml");
-    // `.loops/workflows` is the legacy layout still found in existing repositories.
-    if repo_root.join(".loops/loops").join(&file).is_file()
-        || repo_root.join(".loops/workflows").join(&file).is_file()
-    {
-        return true;
+    let roots = LoopsRoots::for_repo(repo_root);
+    for root in roots.lookup_roots() {
+        // `.loops/workflows` is the legacy layout still found in existing repositories.
+        if regular_file_exists_nofollow(root, &[".loops", "loops"], &file)
+            || regular_file_exists_nofollow(root, &[".loops", "workflows"], &file)
+        {
+            return true;
+        }
     }
     if global_workflows_dir.is_some_and(|dir| dir.join(&file).is_file()) {
         return true;
@@ -395,6 +400,60 @@ mod tests {
         let t = ticket("f/01", &[], &[], Some("custom"));
         let slice = std::slice::from_ref(&t);
         let report = lint_tickets(slice, slice, &LintOptions::new(tmp.path())).unwrap();
+        assert!(!report.has_errors(), "{:?}", report.errors);
+    }
+
+    #[test]
+    fn linked_worktree_inherits_workflows_from_main_repo_in_lint() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main = tmp.path().join("main");
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir_all(&main).unwrap();
+        let run_git = |dir: &Path, args: &[&str]| {
+            let mut cmd = std::process::Command::new("git");
+            for (k, _) in std::env::vars_os() {
+                if k.to_str().is_some_and(|s| s.starts_with("GIT_")) {
+                    cmd.env_remove(&k);
+                }
+            }
+            let st = cmd
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&main, &["init", "-b", "main"]);
+        std::fs::write(main.join("README.md"), "hi\n").unwrap();
+        run_git(&main, &["add", "README.md"]);
+        run_git(&main, &["commit", "-m", "init"]);
+        run_git(
+            &main,
+            &["worktree", "add", "-b", "wt", wt.to_str().unwrap()],
+        );
+
+        std::fs::create_dir_all(main.join(".loops/loops")).unwrap();
+        std::fs::create_dir_all(main.join(".loops/workflows")).unwrap();
+        std::fs::write(
+            main.join(".loops/loops/custom-main.toml"),
+            "name = \"custom-main\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            main.join(".loops/workflows/legacy-main.toml"),
+            "name = \"legacy-main\"\n",
+        )
+        .unwrap();
+
+        let t1 = ticket("f/01", &[], &[], Some("custom-main"));
+        let t2 = ticket("f/02", &[], &[], Some("legacy-main"));
+        let all = vec![t1, t2];
+        let report = lint_tickets(&all, &all, &LintOptions::new(&wt)).unwrap();
         assert!(!report.has_errors(), "{:?}", report.errors);
     }
 

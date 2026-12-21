@@ -1,7 +1,7 @@
 ---
 id: t-165358
 title: cabeçalho do ticket usa melhor o espaço do painel
-status: backlog
+status: done
 blocked_by: [t-273224]
 files: ["src/tui/board.rs", "CHANGELOG.md", "docs/DECISIONS.md"]
 workflow: planner-worker-reviewer
